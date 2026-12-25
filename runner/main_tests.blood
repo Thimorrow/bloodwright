@@ -8,15 +8,160 @@ priv fn script(dir: std.r#test.TempDir, name: str, body: str) -> str needs { std
     path
 }
 
-test "defaults to one attempt with a 30 second timeout" {
+test "defaults to one worker and one attempt with a 30 second timeout" {
     let options = cli.parse<Options>(["./spec"])?
+    assert options.workers == 1
     assert options.retries == 0
     assert options.timeout == 30000
     assert !options.fail_on_flaky_tests
 }
 
+test "worker counts outside 1 through 16 are rejected before launch" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        for value in ["0", "17"] {
+            assert execute(cli.parse<Options>(["--workers", value.clone(), "spec"])?)? == 2
+        }
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("PASS")
+        for value in ["1", "16"] {
+            assert execute(cli.parse<Options>(["--workers=$value", "spec"])?)? == 0
+        }
+    }
+}
+
+test "two workers overlap, refill a free slot and report each executable once in input order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The first worker cannot finish until the second worker has run both other jobs.
+        let first = script(dir, "first", r#"echo first >> "$0.calls"
+while [ ! -f "${0%/*}/third.calls" ]; do sleep 0.01; done
+echo first"#)?
+        let second = script(dir, "second", r#"while [ ! -f "${0%/*}/first.calls" ]; do sleep 0.01; done
+sleep 0.1
+echo second >> "$0.calls"
+echo second"#)?
+        let third = script(dir, "third", r#"echo third >> "$0.calls"
+[ -f "${0%/*}/second.calls" ] || exit 3
+echo third"#)?
+        let options = cli.parse<Options>(["--workers=2", "--timeout=3000", "--json", first, second, third])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(options)? == 0
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.expected == 3
+            assert report.specs.len() == 3
+            let names: Vec<str> = ["first", "second", "third"]
+            for i in 0..names.len() {
+                let name = names[i]
+                assert std.sys.Fs.read_text(dir.join("$name.calls")?)? == "$name\n"
+                assert report.specs[i].path == dir.join(name)?
+                assert report.specs[i].attempts.len() == 1
+                assert report.specs[i].attempts[0].stdout == "$name\n"
+            }
+            let order = "PASS ${options.specs[0]}\nPASS ${options.specs[1]}\nPASS ${options.specs[2]}\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with(order)
+        }
+    }
+}
+
+test "parallel timeouts and launch errors preserve neighboring attempts and JSON output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let slow = script(dir, "slow", "sleep 5")?
+        let bad = script(dir, "bad", "echo broken >&2\nexit 7")?
+        let good = script(dir, "good ' ; spec", "echo ok")?
+        let options = cli.parse<Options>(["--workers", "2", "--timeout=200", "--retries=1", "--json",
+            slow, dir.join("missing")?, bad, good])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(options)? == 1
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.expected == 1
+            assert report.stats.unexpected == 3
+            assert report.specs.len() == 4
+            for i in 0..3 {
+                assert report.specs[i].outcome is .Unexpected
+                assert report.specs[i].attempts.len() == 2
+                assert report.specs[i].attempts[1].retry == 1
+            }
+            for item in report.specs[0].attempts {
+                assert item.status is .TimedOut
+                assert item.exit_code.is_none()
+                assert item.error == "timed out after 200 ms"
+            }
+            assert report.specs[1].attempts[0].status is .Failed
+            assert report.specs[1].attempts[0].exit_code.is_none()
+            assert report.specs[2].attempts[1].exit_code == .Some(7)
+            assert report.specs[2].attempts[1].stderr == "broken\n"
+            assert report.specs[3].outcome is .Expected
+            assert report.specs[3].attempts.len() == 1
+            assert report.specs[3].attempts[0].stdout == "ok\n"
+        }
+    }
+}
+
+// Exercise the real discovery and scheduling paths without requiring Node or a browser.
+priv layer SpecHost: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "/usr/bin/env" { return std.sys.Process.run_status(cmd)? }
+        if cmd.args[3] == "list" {
+            return std.sys.Output { status: .Code(0), stdout: r#"["case ' one","skip","case retry"]"#, stderr: "" }
+        }
+        let code: u8 = if cmd.args[4] == "case retry" && cmd.args[6] == "0" { 1 } else { 0 }
+        std.sys.Output { status: .Code(code), stdout: std.json.encode(cmd.args), stderr: "" }
+    }
+    ..
+}
+
+test "parallel JS and TS jobs preserve filtered titles, browser order and independent retries" {
+    provide { std.sys.Process.Test, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        for strict in [false, true] {
+            let options = cli.parse<Options>(["--workers=3", "--browser=all", "--filter=case", "--retries=2",
+                "--json", "suite ' 1.ts", "suite 2.mjs", "excluded"])?
+            options.fail_on_flaky_tests = strict
+            assert execute(options)? == (if strict { 1 } else { 0 })
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.expected == 6
+            assert report.stats.flaky == 6
+            assert report.stats.unexpected == 0
+            assert report.specs.len() == 12
+            let i: u64 = 0
+            for path in ["suite ' 1.ts", "suite 2.mjs"] {
+                for browser in ["chromium", "firefox", "webkit"] {
+                    for title in ["case ' one", "case retry"] {
+                        let spec = report.specs[i]
+                        assert spec.path == path
+                        assert spec.title == title
+                        assert spec.browser == browser
+                        assert spec.attempts.len() == (if title == "case retry" { 2 } else { 1 })
+                        for item in spec.attempts {
+                            let args = std.json.decode<Vec<str>>(item.stdout)?
+                            assert args == ["node", "client/spec-host.mjs", path.clone(), "run", title.clone(),
+                                browser.clone(), "${item.retry}"]
+                        }
+                        i += 1
+                    }
+                }
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+    }
+}
+
+test "discovery failure stays in place without retries or browser expansion" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let options = cli.parse<Options>(["--workers=3", "--browser=all", "--retries=1", "first", "empty.ts", "last"])?
+        let report = run(options)
+        assert report.stats.expected == 2
+        assert report.stats.unexpected == 1
+        assert report.specs[1].path == "empty.ts"
+        assert report.specs[1].title == "discovery"
+        assert report.specs[1].attempts.len() == 1
+        assert report.specs[1].attempts[0].error == "No test titles returned"
+    }
+}
+
 test "a pass stops retries and JSON keeps child output separate" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = script(dir, "pass ' spec", "echo hello")?
@@ -34,7 +179,7 @@ test "a pass stops retries and JSON keeps child output separate" {
 }
 
 test "failure exhausts retries and continues to the next spec" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let bad = script(dir, "bad", "echo broken >&2\nexit 7")?
@@ -54,7 +199,7 @@ test "failure exhausts retries and continues to the next spec" {
 }
 
 test "timeout applies separately to each attempt" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = script(dir, "slow", "sleep 5")?
@@ -72,7 +217,7 @@ test "timeout applies separately to each attempt" {
 }
 
 test "flaky specs succeed unless fail-on-flaky-tests is set" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         for strict in [false, true] {
@@ -96,17 +241,20 @@ exit 1"#)?
 }
 
 test "filter selects paths by substring and empty selection fails" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let options = cli.parse<Options>(["--filter", "login", "other", "login-spec"])?
         let report = run(options)
         assert report.specs.len() == 1
         assert report.specs[0].path == "login-spec"
         assert execute(cli.parse<Options>(["--filter", "login", "other"])?)? == 1
+        let empty = cli.parse<Options>(["--json", "--workers=2", "--filter", "login", "other"])?
+        assert execute(empty)? == 1
+        assert std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?.specs.is_empty()
     }
 }
 
 test "missing executable fails the run" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         provide { std.sys.Stdio.Capture } {

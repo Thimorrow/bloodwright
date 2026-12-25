@@ -1,13 +1,15 @@
 namespace runner
 
-/// Run one executable per spec, in argument order.
+/// Run executable and JS/TS specs and report results in argument order.
 @derive(cli.Command)
 priv struct Options {
+    @cli.Command(default: "1", help: "Maximum concurrent tests (1 to 16)")
+    workers: u32,
     @cli.Command(default: "30000", help: "Milliseconds per attempt (0 disables the timeout)")
     timeout: u32,
     @cli.Command(default: "0", help: "Additional attempts after failure or timeout")
     retries: u32,
-    @cli.Command(help: "Run only paths containing this text")
+    @cli.Command(help: "Run only paths or titles containing this text")
     filter: Option<str>,
     @cli.Command(help: "Write the JSON report to stdout")
     json: bool,
@@ -15,8 +17,13 @@ priv struct Options {
     fail_on_flaky_tests: bool,
     @cli.Command(default: "chromium", help: "Browser for JS/TS specs: chromium, firefox, webkit or all")
     browser: str,
-    @cli.Command(positional: true, help: "Executable paths")
+    @cli.Command(positional: true, help: "Executable or JS/TS spec paths")
     specs: Vec<str>,
+}
+
+priv enum Job {
+    Run { path: str, title: str, browser: str },
+    DiscoveryError { path: str, error: str },
 }
 
 @derive(Copy, std.Json)
@@ -108,11 +115,11 @@ priv fn attempt(spec: Spec, retry: u64, timeout: u32) -> Attempt needs { std.sys
     result
 }
 
-priv fn record(mut report: Report, move spec: Spec) needs { std.sys.Stdio } {
+priv fn record(mut stats: Stats, spec: Spec) needs { std.sys.Stdio } {
     let label = match spec.outcome {
-        .Expected => { report.stats.expected += 1; "PASS" }
-        .Unexpected => { report.stats.unexpected += 1; "FAIL" }
-        .Flaky => { report.stats.flaky += 1; "FLAKY" }
+        .Expected => { stats.expected += 1; "PASS" }
+        .Unexpected => { stats.unexpected += 1; "FAIL" }
+        .Flaky => { stats.flaky += 1; "FLAKY" }
     }
     let suffix = if spec.browser.is_empty() { "" } else { " [${spec.browser}] ${spec.title}" }
     std.sys.Stdio.eprintln("$label ${spec.path}$suffix")
@@ -123,13 +130,18 @@ priv fn record(mut report: Report, move spec: Spec) needs { std.sys.Stdio } {
             if !item.stderr.is_empty() { std.sys.Stdio.eprintln(item.stderr.trim_end()) }
         }
     }
-    report.specs.push(move spec)
 }
 
-priv fn run_spec(mut report: Report, path: str, title: str, browser: str, options: Options)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    if options.filter is .Some(pattern) && !path.contains(pattern) && !title.contains(pattern) { return }
-    let spec = Spec { path: path.clone(), title: title.clone(), browser: browser.clone(), outcome: .Unexpected, attempts: [] }
+priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, std.sys.Clock } {
+    let spec = match job {
+        .Run { path, title, browser } => Spec {
+            path: path.clone(), title: title.clone(), browser: browser.clone(), outcome: .Unexpected, attempts: []
+        },
+        .DiscoveryError { path, error } => {
+            let attempts: Vec<Attempt> = [Attempt { retry: 0, error: error.clone() }]
+            return Spec { path: path.clone(), title: "discovery", outcome: .Unexpected, attempts }
+        }
+    }
     for retry in 0..(options.retries.to_u64() + 1) {
         let result = attempt(spec, retry, options.timeout)
         let passed = result.status is .Passed
@@ -139,47 +151,76 @@ priv fn run_spec(mut report: Report, path: str, title: str, browser: str, option
             break
         }
     }
-    record(mut report, move spec)
+    spec
 }
 
-priv fn discovery_error(mut report: Report, path: str, error: str) needs { std.sys.Stdio } {
-    let attempts: Vec<Attempt> = [Attempt { retry: 0, error: error.clone() }]
-    record(mut report, Spec { path: path.clone(), title: "discovery", outcome: .Unexpected, attempts })
+priv fn selected(options: Options, path: str, title: str) -> bool {
+    if options.filter is .Some(pattern) { return path.contains(pattern) || title.contains(pattern) }
+    true
 }
 
-priv fn run(options: Options) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let report = Report { stats: Stats {}, specs: [] }
+priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process } {
     for path in options.specs {
         if !(path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts")) {
-            run_spec(mut report, path, "", "", options)
+            if selected(options, path, "") { submit(.Run { path: path.clone(), title: "", browser: "" }) }
             continue
         }
         let cmd = host(path, 0, "", "")
         std.sys.timeout(mut cmd, 30000000000)
         let output = try { std.sys.Process.run_status(cmd)? } catch {
             std.sys.IoError { kind, .. } => {
-                discovery_error(mut report, path, kind.message())
+                submit(.DiscoveryError { path: path.clone(), error: kind.message() })
                 continue
             }
         }
         if output.status != .Code(0) {
-            discovery_error(mut report, path, "Discovery failed: ${output.stderr}")
+            submit(.DiscoveryError { path: path.clone(), error: "Discovery failed: ${output.stderr}" })
             continue
         }
         let titles = std.json.decode<Vec<str>>(output.stdout) ?? []
         if titles.is_empty() {
-            discovery_error(mut report, path, "No test titles returned")
+            submit(.DiscoveryError { path: path.clone(), error: "No test titles returned" })
             continue
         }
         for engine in ["chromium", "firefox", "webkit"] {
             if options.browser != "all" && options.browser != engine { continue }
-            for title in titles { run_spec(mut report, path, title, engine, options) }
+            for title in titles {
+                if selected(options, path, title) {
+                    submit(.Run { path: path.clone(), title: title.clone(), browser: engine.clone() })
+                }
+            }
         }
     }
-    report
 }
 
-priv fn execute(options: Options) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run(options: Options) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let stats = Stats {}
+    let specs: Vec<Spec> = []
+    if options.workers == 1 {
+        // Keep serial progress visible before discovering the next file.
+        discover(options) { move job =>
+            let spec = run_spec(job, options)
+            record(mut stats, spec)
+            specs.push(move spec)
+        }
+    } else {
+        let jobs: Vec<Job> = []
+        discover(options) { move job => jobs.push(move job) }
+        // A worker keeps a case through its retries. Results arrive in discovery order.
+        specs = std.tasks.for_n_bounded<Spec>(jobs.len(), options.workers.to_u64()) { i =>
+            run_spec(jobs[i], options)
+        }
+        for spec in specs { record(mut stats, spec) }
+    }
+    Report { stats, specs }
+}
+
+priv fn execute(options: Options) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if options.workers == 0 || options.workers > 16 {
+        std.sys.Stdio.eprintln("--workers must be between 1 and 16")
+        return 2
+    }
     let supported: Vec<str> = ["chromium", "firefox", "webkit", "all"]
     if !supported.contains(options.browser) {
         std.sys.Stdio.eprintln("Unknown browser ${options.browser}")
@@ -201,7 +242,7 @@ priv fn execute(options: Options) -> u8 needs { std.sys.Process, std.sys.Clock, 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     try {
-        execute(cli.parse_self<Options>()?)?
+        provide { std.tasks.PoolTasks } { execute(cli.parse_self<Options>()?)? }
     } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Cannot write report: ${kind.message()}")
