@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -10,7 +11,14 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    # Heaven accepts private repositories and same-repository jobs only.
+    runs-on: >-
+      ${{ github.repository == 'Thimorrow/playwright-blood'
+          && github.event.repository.private
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && github.actor != 'dependabot[bot]'
+          && !startsWith(github.actor, 'copilot')
+          && 'heaven-medium' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,9 +69,14 @@ jobs:
 
       - name: Test the runner and guest form in sandboxed Chromium
         timeout-minutes: 3
-        env:
-          CHROMIUM: /opt/google/chrome/chrome
         run: |
+          for browser in /opt/google/chrome/chrome "${CHROME_BIN:-}" "${CHROME_PATH:-}" google-chrome google-chrome-stable chrome chrome-for-testing chromium; do
+            if path="$(command -v "$browser")" && [ -x "$path" ]; then
+              export CHROMIUM="$path"
+              break
+            fi
+          done
+          : "${CHROMIUM:?No Chrome executable found on the runner}"
           "$CHROMIUM" --version
           node tools/runner-test.mjs
           node tools/reuse-test.mjs

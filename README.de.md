@@ -2,6 +2,8 @@
 
 Ein eigenständiger, noch unvollständiger Port von [Microsoft Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Der Blood-Treiber startet Chromium, Firefox und WebKit, sendet native Eingaben und verwaltet Browserkontexte und Seiten. Der Blood-Runner führt einzelne Tests aus und entscheidet über Filter, Zeitlimits, Wiederholungen und Ergebnisstatus.
 
+Das Repository ist vorerst privat und steht unter der Apache-2.0-Lizenz. Für den Checkout ist ein GitHub-Zugang mit Leserechten erforderlich.
+
 ## Schnellstart
 
 Nach der Einrichtung mit `./pw install` im Projektordner starten. Die [Beispieldatei](examples/guest.spec.ts) hat den normalen Import aus `@playwright/test`.
@@ -13,6 +15,12 @@ Nach der Einrichtung mit `./pw install` im Projektordner starten. Die [Beispield
 ```
 
 Der Befehl baut die beiden ausführbaren Programme, sofern nötig. Für eine eigene Spec ihren Dateipfad angeben. Das Startskript arbeitet vom Projektordner aus. Der Runner lädt nur explizit angegebene Dateien. Nur vertrauenswürdige Tests verwenden.
+
+## Agents und Testsuiten
+
+`./pw mcp chromium` stellt das Werkzeug `browser_step` über die Standardein- und -ausgabe bereit. `./pw agent` liest direkt JSON-Zeilen. Der Browser bleibt zwischen Aufrufen offen. Agenten können mehrere Aktionen und Prüfungen zusammen senden und nur Änderungen der Seite anfordern. [Protokoll und Beispiele](AGENT-PROTOCOL.md)
+
+`./pw test --workers 2 --reuse-browser bench/workflows.spec.ts` führt sechs Tests parallel mit getrennten Browserkontexten aus. Der JS-Modulzustand bleibt innerhalb eines Workers erhalten. [Messwerte](evidence/suite.json)
 
 ## Neu einrichten
 
@@ -38,7 +46,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 | Isolation | [Kontexte und Tabs](contexts.blood), mehrere Seiten pro Prozess, isolierter Website-Speicher |
 | Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
 | Netzwerk | [Chromium Fetch](network.blood) und [Callbacks](client/routes.js) für Antworten, Abbruch und Weiterleitung |
-| Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, je ein Prozess pro Testversuch |
+| Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, optional mit Browserwiederverwendung |
 | TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-host.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |
 | Kontrolle | Microsoft Playwright wird zum Beschaffen der Browser und zum Vergleich verwendet. Die native Demo benötigt nur Blood und Chromium. |
 
