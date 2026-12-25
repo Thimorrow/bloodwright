@@ -5,6 +5,8 @@ namespace runner
 priv struct Options {
     @cli.Command(default: "1", help: "Maximum concurrent tests (1 to 16)")
     workers: u32,
+    @cli.Command(help: "Reuse a JS process and browser per file and worker with fresh contexts")
+    reuse_browser: bool,
     @cli.Command(default: "30000", help: "Milliseconds per attempt (0 disables the timeout)")
     timeout: u32,
     @cli.Command(default: "0", help: "Additional attempts after failure or timeout")
@@ -193,10 +195,76 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
     }
 }
 
+// Consecutive tests from one module and engine can share a host. Split
+// them into contiguous ranges so report order is independent of completion.
+@derive(Copy)
+priv struct Lane { first: u64, count: u64 }
+
+priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
+    let lanes: Vec<Lane> = []
+    let i: u64 = 0
+    while i < jobs.len() {
+        let end = i + 1
+        if jobs[i] is .Run { path, browser, .. } && !browser.is_empty() {
+            while end < jobs.len() {
+                let .Run { path: other, browser: engine, .. } = jobs[end] else { break }
+                if path != other || browser != engine { break }
+                end += 1
+            }
+        }
+        let parts = std.num.min(workers, end - i)
+        for part in 0..parts {
+            let count = (end - i + (parts - part) - 1) / (parts - part)
+            lanes.push(Lane { first: i, count })
+            i += count
+        }
+    }
+    lanes
+}
+
+priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options) -> Vec<Spec>
+    needs { std.sys.Process, std.sys.Clock } {
+    let initial = jobs[lane.first]
+    let .Run { path, browser, .. } = initial else { return [run_spec(initial, options)] }
+    if browser.is_empty() { return [run_spec(initial, options)] }
+    let titles: Vec<str> = []
+    for i in lane.first..(lane.first + lane.count) {
+        if jobs[i] is .Run { title, .. } { titles.push(title.clone()) }
+    }
+    let specs: Vec<Spec> = []
+    for item in move warm_cases(path, browser, titles, options.timeout, options.retries) {
+        let attempts: Vec<Attempt> = []
+        let outcome = Outcome.Unexpected
+        for a in move item.attempts {
+            let status = if a.ok { Status.Passed } else if a.timed_out { Status.TimedOut } else { Status.Failed }
+            if a.ok { outcome = if a.retry == 0 { .Expected } else { .Flaky } }
+            attempts.push(Attempt {
+                retry: a.retry, status, duration: a.duration, error: move a.error,
+                stdout: move a.stdout, stderr: move a.stderr
+            })
+        }
+        specs.push(Spec { path: path.clone(), browser: browser.clone(), title: move item.title, outcome, attempts })
+    }
+    specs
+}
+
 priv fn run(options: Options) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let stats = Stats {}
     let specs: Vec<Spec> = []
-    if options.workers == 1 {
+    if options.reuse_browser {
+        let jobs: Vec<Job> = []
+        discover(options) { move job => jobs.push(move job) }
+        let lanes = plan_lanes(jobs, options.workers.to_u64())
+        let batches = std.tasks.for_n_bounded<Vec<Spec>>(lanes.len(), options.workers.to_u64()) { i =>
+            run_lane(jobs, lanes[i], options)
+        }
+        for batch in move batches {
+            for spec in move batch {
+                record(mut stats, spec)
+                specs.push(move spec)
+            }
+        }
+    } else if options.workers == 1 {
         // Keep serial progress visible before discovering the next file.
         discover(options) { move job =>
             let spec = run_spec(job, options)

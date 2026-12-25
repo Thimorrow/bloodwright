@@ -28,7 +28,11 @@ pub fn Page.press_key(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdi
         let _ = p.send_engine("Page.dispatchKeyEvent", "{\"type\":\"keyup\",$keys}")?
     } else {
         let keys = "$fields,\"windowsVirtualKeyCode\":$code,\"modifiers\":0"
-        let edit = if p.engine == "webkit" && key == "Backspace" { ",\"macCommands\":[\"deleteBackward:\"]" } else { "" }
+        let edit = if p.engine == "webkit" {
+            let command = if key == "Backspace" { "deleteBackward:" } else if key == "Enter" { "insertNewline:" } else { "" }
+            let mac = if command.is_empty() { "" } else { ",\"macCommands\":[\"$command\"]" }
+            ",\"unmodifiedText\":${std.json.encode(text)},\"autoRepeat\":false,\"isKeypad\":false$mac"
+        } else { "" }
         let _ = p.call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",$keys,\"text\":${std.json.encode(text)}$edit}")?
         let _ = p.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$keys}")?
     }

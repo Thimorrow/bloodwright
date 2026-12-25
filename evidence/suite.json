@@ -1,0 +1,95 @@
+{
+  "chromium": "Google Chrome for Testing 161.0.8219.4",
+  "executable": "chrome-headless-shell",
+  "node": "v25.9.0",
+  "playwright": "1.66.1",
+  "titles": [
+    "add an item and reset the form",
+    "append a trimmed item with Enter",
+    "hide and restore packed items",
+    "pack and unpack an item",
+    "reject blank item names",
+    "remove a packed item"
+  ],
+  "rounds": 6,
+  "results": [
+    {
+      "runner": "blood",
+      "workers": 1,
+      "median_ms": 1665.4966875,
+      "samples_ms": [
+        1815.782459,
+        1629.87225,
+        1583.049834,
+        1701.121125,
+        1884.675458,
+        1617.85075
+      ]
+    },
+    {
+      "runner": "blood_reuse",
+      "workers": 1,
+      "median_ms": 706.7019375,
+      "samples_ms": [
+        700.399458,
+        709.178125,
+        704.22575,
+        688.496459,
+        820.509083,
+        819.986208
+      ]
+    },
+    {
+      "runner": "playwright",
+      "workers": 1,
+      "median_ms": 1084.757,
+      "samples_ms": [
+        1106.9265,
+        1044.237792,
+        1058.982791,
+        1062.5875,
+        1243.198791,
+        1131.284917
+      ]
+    },
+    {
+      "runner": "blood",
+      "workers": 2,
+      "median_ms": 968.2198535,
+      "samples_ms": [
+        909.962041,
+        948.711791,
+        987.727916,
+        894.80675,
+        1066.648875,
+        994.3585
+      ]
+    },
+    {
+      "runner": "blood_reuse",
+      "workers": 2,
+      "median_ms": 640.776958,
+      "samples_ms": [
+        616.043167,
+        625.262917,
+        669.630875,
+        628.193291,
+        653.360625,
+        657.961875
+      ]
+    },
+    {
+      "runner": "playwright",
+      "workers": 2,
+      "median_ms": 898.1313545,
+      "samples_ms": [
+        872.1245,
+        850.049917,
+        972.378667,
+        881.662459,
+        1077.7595,
+        914.60025
+      ]
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+namespace runner
+
+// A host is scoped to one spec file, one engine and one lane. Do not retry
+// on a failed host. Its page or module state may be invalid after a failure.
+@derive(std.Json)
+struct HostReply {
+    title: str
+    retry: u64
+    ok: bool
+    stdout: str
+    stderr: str
+}
+
+struct WarmAttempt {
+    retry: u64
+    ok: bool = false
+    timed_out: bool = false
+    duration: u64 = 0
+    stdout: str = ""
+    stderr: str = ""
+    error: str = ""
+}
+
+struct WarmCase {
+    title: str
+    attempts: Vec<WarmAttempt>
+}
+
+priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, budget: u64, start: u64)
+    -> WarmAttempt needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry}\n"
+    worker.write_all(line)?
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let spent = std.sys.Clock.now() - start
+        if budget > 0 && spent >= budget { fail std.sys.io(.TimedOut, "test") }
+        let count = if budget == 0 { worker.read_stdout_some(mut bytes)? }
+            else { worker.read_stdout_within(mut bytes, budget - spent)? }
+        if count == 0 { return WarmAttempt { retry, error: "Test host disconnected" } }
+        if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }
+        if bytes.view_of()[bytes.len() - 1] == 10 { break }
+    }
+    let reply = std.json.decode<HostReply>(bytes.to_str()?)?
+    if title != reply.title || retry != reply.retry {
+        return WarmAttempt { retry, error: "Unexpected test host response" }
+    }
+    let error = if reply.ok { "" } else { "Test failed" }
+    WarmAttempt { retry, ok: reply.ok, stdout: move reply.stdout, stderr: move reply.stderr, error }
+}
+
+priv fn next_attempt(mut worker: std.sys.IoChild, title: str, retry: u64, timeout: u32, start: u64)
+    -> WarmAttempt needs { std.sys.Clock } {
+    let value = try {
+        request(mut worker, title, retry, timeout.to_u64() * 1000000, start)?
+    } catch {
+        std.sys.IoError { kind, .. } => WarmAttempt { retry, error: kind.message(), timed_out: kind is .TimedOut },
+        std.json.Bad { .. } | std.Malformed { .. } => WarmAttempt { retry, error: "Invalid host response" }
+    }
+    value.duration = (std.sys.Clock.now() - start) / 1000000
+    value
+}
+
+fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u32)
+    -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
+    let cases: Vec<WarmCase> = []
+    for title in titles { cases.push(WarmCase { title: title.clone(), attempts: [] }) }
+    let at: u64 = 0
+    while at < cases.len() {
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = ["node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
+        let start = std.sys.Clock.now()
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+            std.sys.IoError { kind, .. } => {
+                let retry = cases[at].attempts.len()
+                cases[at].attempts.push(WarmAttempt { retry, error: kind.message() })
+                if retry >= retries.to_u64() { at += 1 }
+                continue
+            }
+        }
+        defer child.abort()
+        loop {
+            let retry = cases[at].attempts.len()
+            let result = next_attempt(mut child, cases[at].title, retry, timeout, start)
+            let last = at + 1 == cases.len()
+            if !result.ok || last {
+                child.close_stdin()
+                if !result.timed_out {
+                    let status = child.wait_within(10000000000) ?? .None
+                    if status != .Some(.Code(0)) && result.ok {
+                        result.ok = false
+                        result.error = "Test host failed during teardown"
+                    }
+                }
+            }
+            let passed = result.ok
+            cases[at].attempts.push(move result)
+            if passed || retry >= retries.to_u64() { at += 1 }
+            if !passed || last { break }
+            start = std.sys.Clock.now()
+        }
+    }
+    cases
+}

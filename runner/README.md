@@ -1,6 +1,6 @@
 # Test-Runner in Blood
 
-Aus dem Projektordner startet `./pw test --browser all --workers 3 examples/guest.spec.ts` zwei Tests in drei Browsern. Von diesen sechs Kombinationen laufen bis zu drei gleichzeitig. Der [Runner](main.blood) sammelt die Titel über [den Node-Host](../client/spec-host.mjs), wählt passende Tests aus und ordnet die Ergebnisse den Titeln und Browsern zu. Der Host lädt die Datei bei der Erkennung und bei jedem Versuch. Die Definitionen einer Datei müssen deshalb bei jedem Laden dieselben Titel ergeben. Code auf Modulebene läuft mehrfach.
+Aus dem Projektordner startet `./pw test --browser all --workers 3 examples/guest.spec.ts` zwei Tests in drei Browsern. Von diesen sechs Kombinationen laufen bis zu drei gleichzeitig. Der [Runner](main.blood) sammelt die Titel über [den Node-Host](../client/spec-host.mjs), wählt passende Tests aus und ordnet die Ergebnisse den Titeln und Browsern zu. Der Host lädt die Datei für die Erkennung und je nach Modus für jeden Versuch oder einmal pro Worker. Die Definitionen einer Datei müssen deshalb bei jedem Laden dieselben Titel ergeben. Code auf Modulebene läuft mehrfach.
 
 Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host-Prozess verweist dieser Import auf die lokale Teilimplementierung. TypeScript wird durch Node ausgeführt. Nur Syntax, die Node direkt entfernen kann, wird unterstützt. Es gibt keinen TS-Compiler im Runner. Die Beispielkonfiguration für die statische Prüfung steht in [examples/tsconfig.json](../examples/tsconfig.json).
 
@@ -8,6 +8,7 @@ Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host
 
 - `--browser chromium|firefox|webkit|all` wählt die Browser für JS und TS. Standard ist Chromium.
 - `--workers N` begrenzt die Zahl gleichzeitig laufender Tests auf 1 bis 16. Standard ist 1 (seriell).
+- `--reuse-browser` teilt einen Browser und ein geladenes JS-Modul pro Datei, Browsertyp und Worker. Jeder Test erhält einen neuen Kontext. Modulvariablen bleiben erhalten. Nach Fehlern und Timeouts startet der nächste Versuch in einem neuen Prozess.
 - `--timeout MS` begrenzt den gesamten Prozess jedes Versuchs inklusive Browserstart. Standard sind 30 000 ms, mit 0 entfällt das Limit. Die Erkennung hat ein separates Limit von 30 Sekunden.
 - `--retries N` erlaubt nach einem Fehler oder einer Zeitüberschreitung bis zu N weitere Versuche.
 - `--filter TEXT` wählt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen.
@@ -22,9 +23,11 @@ Der Runner endet mit 0 bei Erfolg, 1 bei einem Fehler oder einer leeren Auswahl 
 
 Die Erkennung läuft seriell. Jeder ausgewählte Test belegt pro Browser einen Platz, auch wenn mehrere Tests in derselben Datei stehen. Ein ausführbares Programm belegt unabhängig von `--browser` genau einen Platz. Wiederholungen laufen nacheinander auf demselben Platz. Sobald ein Platz frei wird, kann der nächste Test starten. Die Wartezeit zählt nicht zum Timeout.
 
-Jeder JS/TS-Versuch startet einen eigenen Browser. Über den Client kann ein Test mehrere Kontexte und Seiten im selben Browser anlegen. Parallel laufende Tests müssen gemeinsam genutzte Ressourcen wie Dateien und Ports selbst koordinieren.
+Ohne Browserwiederverwendung startet jeder JS/TS-Versuch einen eigenen Browser. Über den Client kann ein Test mehrere Kontexte und Seiten im selben Browser anlegen. Parallel laufende Tests müssen gemeinsam genutzte Ressourcen wie Dateien und Ports selbst koordinieren.
 
-Mit einem Worker meldet der Runner jedes Ergebnis sofort auf stderr. Mit mehreren Workern gibt er die Ergebnisse nach Abschluss aller Tests aus. Sowohl die Ausgabe auf stderr als auch der JSON-Bericht folgen der Reihenfolge der Pfade auf der Kommandozeile, dann der Browser (Chromium, Firefox, WebKit) und schließlich der Titel in der Datei.
+Bei Wiederverwendung verteilt der Runner aufeinanderfolgende Tests einer Datei gleichmäßig auf die Worker. Er wartet auf die Ergebnisse der Gruppen und gibt sie in der ursprünglichen Reihenfolge aus. Der erste Versuch eines Workers enthält die Startzeit, der separate Prozessabbau hat ein eigenes Zeitlimit. Im JSON-Bericht gibt es für einzelne Tests im geteilten Prozess keinen separaten Exit-Code. Pro Test werden höchstens 262144 Zeichen je Standardstream gespeichert.
+
+Mit einem Worker ohne Browserwiederverwendung meldet der Runner jedes Ergebnis sofort auf stderr. Mit mehreren Workern gibt er die Ergebnisse nach Abschluss aller Tests aus. Sowohl die Ausgabe auf stderr als auch der JSON-Bericht folgen der Reihenfolge der Pfade auf der Kommandozeile, dann der Browser (Chromium, Firefox, WebKit) und schließlich der Titel in der Datei.
 
 ## Reine Programme
 
