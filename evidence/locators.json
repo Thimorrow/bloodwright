@@ -1,0 +1,473 @@
+{
+  "stats": {
+    "expected": 33,
+    "unexpected": 0,
+    "flaky": 0
+  },
+  "specs": [
+    {
+      "path": "tests/page/locator-list.spec.ts",
+      "title": "LO-126 locator.all should work",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 216,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-list.spec.ts",
+      "title": "LO-126 locator.all should work",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1111,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-list.spec.ts",
+      "title": "LO-126 locator.all should work",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 445,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-084 should work @smoke",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 223,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-085 should retrieve content from subtree",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 221,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-086 should work for all",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 213,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-087 should retrieve content from subtree for all",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 267,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-088 should not throw in case of missing selector for all",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 240,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-084 should work @smoke",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1005,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-085 should retrieve content from subtree",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 950,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-086 should work for all",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1062,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-087 should retrieve content from subtree for all",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 930,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-088 should not throw in case of missing selector for all",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 966,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-084 should work @smoke",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 427,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-085 should retrieve content from subtree",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 427,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-086 should work for all",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 432,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-087 should retrieve content from subtree for all",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 470,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-evaluate.spec.ts",
+      "title": "LO-088 should not throw in case of missing selector for all",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 452,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-052 should work @smoke",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 267,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-053 should work with Node removed",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 266,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-054 should double click the button",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 272,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-055 should click if the target element is removed in pointerup event",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 277,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-056 should click if the target element is removed in pointerdown event",
+      "browser": "chromium",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 294,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-052 should work @smoke",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1074,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-053 should work with Node removed",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1078,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-054 should double click the button",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1085,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-055 should click if the target element is removed in pointerup event",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1025,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-056 should click if the target element is removed in pointerdown event",
+      "browser": "firefox",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 1026,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-052 should work @smoke",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 536,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-053 should work with Node removed",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 532,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-054 should double click the button",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 558,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-055 should click if the target element is removed in pointerup event",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 539,
+          "exitCode": 0
+        }
+      ]
+    },
+    {
+      "path": "tests/page/locator-click.spec.ts",
+      "title": "LO-056 should click if the target element is removed in pointerdown event",
+      "browser": "webkit",
+      "outcome": "expected",
+      "attempts": [
+        {
+          "retry": 0,
+          "status": "passed",
+          "duration": 541,
+          "exitCode": 0
+        }
+      ]
+    }
+  ],
+  "reference": "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd",
+  "fixtures": "local pageTest adapter and loopback HTTP assets"
+}

@@ -1,0 +1,212 @@
+namespace runner
+
+/// Run one executable per spec, in argument order.
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(default: "30000", help: "Milliseconds per attempt (0 disables the timeout)")
+    timeout: u32,
+    @cli.Command(default: "0", help: "Additional attempts after failure or timeout")
+    retries: u32,
+    @cli.Command(help: "Run only paths containing this text")
+    filter: Option<str>,
+    @cli.Command(help: "Write the JSON report to stdout")
+    json: bool,
+    @cli.Command(help: "Return failure if any spec passes only on retry")
+    fail_on_flaky_tests: bool,
+    @cli.Command(default: "chromium", help: "Browser for JS/TS specs: chromium, firefox, webkit or all")
+    browser: str,
+    @cli.Command(positional: true, help: "Executable paths")
+    specs: Vec<str>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv enum Status { Passed, Failed, TimedOut }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Attempt {
+    retry: u64,
+    status: Status = .Failed,
+    duration: u64 = 0,
+    exit_code: Option<u8> = .None,
+    @std.Json(omit_empty)
+    error: str = "",
+    @std.Json(omit_empty)
+    stdout: str = "",
+    @std.Json(omit_empty)
+    stderr: str = "",
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv enum Outcome { Expected, Unexpected, Flaky }
+
+@derive(std.Json)
+priv struct Spec {
+    path: str,
+    title: str = "",
+    browser: str = "",
+    outcome: Outcome,
+    attempts: Vec<Attempt>,
+}
+
+@derive(Copy, std.Json)
+priv struct Stats {
+    expected: u64 = 0,
+    unexpected: u64 = 0,
+    flaky: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Report {
+    stats: Stats,
+    specs: Vec<Spec>,
+}
+
+priv fn host(path: str, retry: u64, title: str, engine: str) -> std.sys.Command {
+    let action = if engine.is_empty() { "list" } else { "run" }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["node", "client/spec-host.mjs", path.clone(), action.clone(), title.clone(), engine.clone(), "$retry"]
+    cmd
+}
+
+priv fn attempt(spec: Spec, retry: u64, timeout: u32) -> Attempt needs { std.sys.Process, std.sys.Clock } {
+    let path = spec.path.clone()
+    let cmd = if spec.browser.is_empty() {
+        std.sys.command(if path.contains("/") { path.clone() } else { "./$path" })
+    } else {
+        host(path, retry, spec.title, spec.browser)
+    }
+    std.sys.timeout(mut cmd, timeout.to_u64() * 1_000_000)
+    let result = Attempt { retry }
+    let start = std.sys.Clock.now()
+    try {
+        let output = std.sys.Process.run_status(cmd)?
+        match output.status {
+            .Code { code } => {
+                result.exit_code = .Some(code)
+                if code == 0 { result.status = .Passed }
+                else { result.error = "exit $code" }
+            }
+            .Signal { number } => result.error = "signal $number",
+            .Unknown => result.error = "unknown exit status",
+        }
+        result.stdout = move output.stdout
+        result.stderr = move output.stderr
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                result.status = .TimedOut
+                result.error = "timed out after $timeout ms"
+            } else {
+                result.error = kind.message()
+            }
+        }
+    }
+    result.duration = (std.sys.Clock.now() - start) / 1_000_000
+    result
+}
+
+priv fn record(mut report: Report, move spec: Spec) needs { std.sys.Stdio } {
+    let label = match spec.outcome {
+        .Expected => { report.stats.expected += 1; "PASS" }
+        .Unexpected => { report.stats.unexpected += 1; "FAIL" }
+        .Flaky => { report.stats.flaky += 1; "FLAKY" }
+    }
+    let suffix = if spec.browser.is_empty() { "" } else { " [${spec.browser}] ${spec.title}" }
+    std.sys.Stdio.eprintln("$label ${spec.path}$suffix")
+    for item in spec.attempts {
+        if !item.error.is_empty() {
+            std.sys.Stdio.eprintln("  attempt ${item.retry + 1}: ${item.error}")
+            if !item.stdout.is_empty() { std.sys.Stdio.eprintln(item.stdout.trim_end()) }
+            if !item.stderr.is_empty() { std.sys.Stdio.eprintln(item.stderr.trim_end()) }
+        }
+    }
+    report.specs.push(move spec)
+}
+
+priv fn run_spec(mut report: Report, path: str, title: str, browser: str, options: Options)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if options.filter is .Some(pattern) && !path.contains(pattern) && !title.contains(pattern) { return }
+    let spec = Spec { path: path.clone(), title: title.clone(), browser: browser.clone(), outcome: .Unexpected, attempts: [] }
+    for retry in 0..(options.retries.to_u64() + 1) {
+        let result = attempt(spec, retry, options.timeout)
+        let passed = result.status is .Passed
+        spec.attempts.push(move result)
+        if passed {
+            spec.outcome = if retry == 0 { .Expected } else { .Flaky }
+            break
+        }
+    }
+    record(mut report, move spec)
+}
+
+priv fn discovery_error(mut report: Report, path: str, error: str) needs { std.sys.Stdio } {
+    let attempts: Vec<Attempt> = [Attempt { retry: 0, error: error.clone() }]
+    record(mut report, Spec { path: path.clone(), title: "discovery", outcome: .Unexpected, attempts })
+}
+
+priv fn run(options: Options) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let report = Report { stats: Stats {}, specs: [] }
+    for path in options.specs {
+        if !(path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts")) {
+            run_spec(mut report, path, "", "", options)
+            continue
+        }
+        let cmd = host(path, 0, "", "")
+        std.sys.timeout(mut cmd, 30000000000)
+        let output = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, .. } => {
+                discovery_error(mut report, path, kind.message())
+                continue
+            }
+        }
+        if output.status != .Code(0) {
+            discovery_error(mut report, path, "Discovery failed: ${output.stderr}")
+            continue
+        }
+        let titles = std.json.decode<Vec<str>>(output.stdout) ?? []
+        if titles.is_empty() {
+            discovery_error(mut report, path, "No test titles returned")
+            continue
+        }
+        for engine in ["chromium", "firefox", "webkit"] {
+            if options.browser != "all" && options.browser != engine { continue }
+            for title in titles { run_spec(mut report, path, title, engine, options) }
+        }
+    }
+    report
+}
+
+priv fn execute(options: Options) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let supported: Vec<str> = ["chromium", "firefox", "webkit", "all"]
+    if !supported.contains(options.browser) {
+        std.sys.Stdio.eprintln("Unknown browser ${options.browser}")
+        return 2
+    }
+    let report = run(options)
+    let stats = report.stats
+    std.sys.Stdio.eprintln("${stats.expected} passed, ${stats.unexpected} failed, ${stats.flaky} flaky")
+    if options.json {
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out("\n")?
+    }
+    if report.specs.is_empty() {
+        std.sys.Stdio.eprintln("No tests found.")
+        return 1
+    }
+    if stats.unexpected > 0 || (options.fail_on_flaky_tests && stats.flaky > 0) { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        execute(cli.parse_self<Options>()?)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot write report: ${kind.message()}")
+            1
+        }
+        usage => cli.report(usage),
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "typeRoots": ["../bench/node_modules/@types"],
+    "paths": { "@playwright/test": ["../client/test.d.ts"] }
+  },
+  "include": ["*.spec.ts", "../bench/direct.ts"]
+}

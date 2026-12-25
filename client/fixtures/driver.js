@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+assert.equal(process.argv.length, 2);
+assert.equal(process.env.BLOOD_DRIVER_MODE, '1');
+let sequence = 0;
+let contexts = 0;
+let pages = 0;
+let content = '';
+let busy = false;
+const lines = createInterface({ input: process.stdin });
+lines.on('line', line => {
+  assert.equal(busy, false, 'received another request before replying');
+  busy = true;
+  const request = JSON.parse(line);
+  const { id, method, context, page, selector, value } = request;
+  assert.equal(id, String(++sequence));
+  assert.deepEqual(request, { id, method, context, page, selector, value });
+  for (const field of Object.values(request))
+    assert.equal(typeof field, 'string');
+  if (process.env.MOCK_LOG)
+    writeFileSync(process.env.MOCK_LOG, line + '\n', { flag: 'a' });
+
+  const reply = { id, ok: true, value: '' };
+  switch (method) {
+    case 'newContext': reply.value = 'c' + ++contexts; break;
+    case 'newPage': reply.value = 'p' + ++pages; break;
+    case 'goto': reply.value = value + '/final'; break;
+    case 'url': reply.value = 'https://example.org/final'; break;
+    case 'setContent': content = value; break;
+    case 'content': reply.value = content; break;
+    case 'title': reply.value = process.env.CHROMIUM; break;
+    case 'inputValue': reply.value = 'input'; break;
+    case 'textContent': reply.value = 'text'; break;
+    case 'count': reply.value = '3'; break;
+    case 'isVisible': reply.value = String(selector !== '.hidden'); break;
+    case 'screenshot': writeFileSync(value, Buffer.from([0, 128, 255])); break;
+    case 'click':
+      if (selector === '.hang')
+        return;
+      if (selector === '.exit')
+        process.exit(7);
+      if (selector === '.bad-id')
+        reply.id = '0';
+      if (selector === '.bad-json')
+        return process.stdout.write('invalid\n');
+      break;
+  }
+  if (method === process.env.MOCK_ERROR || selector === '.missing') {
+    delete reply.value;
+    reply.ok = false;
+    reply.error = 'mock error';
+  }
+  setImmediate(() => {
+    busy = false;
+    process.stdout.write(JSON.stringify(reply) + '\n');
+    if (selector === '.end-output')
+      process.stdout.end();
+    if (method === 'closeBrowser' && reply.ok)
+      lines.close();
+  });
+});

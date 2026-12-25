@@ -1,0 +1,178 @@
+namespace playwright
+
+// One request per line. The IDs are always JSON strings, including for errors.
+priv struct Command { id: str, method: str, context: str, page: str, selector: str, value: str }
+
+priv fn parse_command(line: str) -> Command fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    Command {
+        id: c.field("id")?.as_str()?, method: c.field("method")?.as_str()?,
+        context: c.str_or("context", "")?, page: c.str_or("page", "")?,
+        selector: c.str_or("selector", "")?, value: c.str_or("value", "")?
+    }
+}
+
+pub fn Page.eval_string(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
+    let reply = p.call("Runtime.evaluate", params)?
+    remote_result(reply)?.field("value")?.as_str()?
+}
+
+pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let expression = "new Promise(resolve=>{document.open();window.addEventListener('load',()=>resolve('ok'),{once:true});document.write(${std.json.encode(html)});document.close()})"
+    if p.engine == "webkit" {
+        // WebKit supports awaitPromise on callFunctionOn but not on evaluate.
+        let id = p.remote_object("({})")?
+        defer p.release_remote(id)?
+        let _ = p.invoke(id, "function(){return $expression}")?
+    } else {
+        let _ = p.eval_string(expression)?
+    }
+}
+
+priv const READ: str = r#"((select,selector,method,arg) => {
+    const matches = select(selector)
+    if (method === 'allInnerTexts') return JSON.stringify(matches.map(el => el.innerText))
+    if (method === 'allTextContents') return JSON.stringify(matches.map(el => el.textContent))
+    if (method === 'count') return String(matches.length)
+    if (!matches.length && method === 'isVisible') return 'false'
+    if (matches.length !== 1) throw Error('Expected exactly one match: ' + selector)
+    const el = matches[0]
+    if (method === 'textContent') return el.textContent
+    if (method === 'innerHTML') return el.innerHTML
+    if (method === 'innerText') return el.innerText
+    if (method === 'getAttribute') return JSON.stringify(el.getAttribute(arg))
+    if (method === 'isChecked') {
+        if (!el.matches('input[type=checkbox],input[type=radio]')) throw Error('Expected checkbox or radio')
+        return String(el.checked)
+    }
+    const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled=true]')
+    if (method === 'isEnabled') return String(!disabled)
+    if (method === 'isDisabled') return String(disabled)
+    if (method === 'isEditable') return String(!disabled && !el.readOnly && (el.isContentEditable || el.matches('input, textarea, select')))
+    if (method === 'boundingBox') {
+        const {x,y,width,height} = el.getBoundingClientRect()
+        return JSON.stringify(width && height && getComputedStyle(el).visibility === 'visible' ? {x,y,width,height} : null)
+    }
+    if (method === 'inputValue') {
+        if (!el.matches('input, textarea, select')) throw Error('Expected form control')
+        return el.value
+    }
+    const box = el.getBoundingClientRect()
+    return String(getComputedStyle(el).visibility === 'visible' && box.width > 0 && box.height > 0)
+})"#
+
+pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.eval_string("$READ($SELECT,${std.json.encode(selector)},${std.json.encode(method)},\"\")")?
+}
+
+priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if c.method == "closeBrowser" { return "" }
+    if c.method == "newContext" { return p.new_context()? }
+    if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method == "newPage" { return p.new_page(c.context)? }
+    if c.method == "closeContext" { p.close_context(c.context)?; return "" }
+    if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
+    p.select_page(c.context, c.page)?
+    if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
+    if c.method == "goto" { p.goto(c.value)?; return p.eval_string("location.href")? }
+    if c.method == "url" { return p.eval_string("location.href")? }
+    if c.method == "title" { return p.eval_string("document.title")? }
+    if c.method == "content" {
+        return p.eval_string("(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + document.documentElement.outerHTML")?
+    }
+    if c.method == "setContent" { p.set_content(c.value)?; return "" }
+    if c.method == "fill" { p.fill(c.selector, c.value)?; return "" }
+    if c.method == "press" { p.press(c.selector, c.value)?; return "" }
+    if c.method == "dblclick" { p.dblclick(c.selector)?; return "" }
+    if c.method == "evalOnSelector" || c.method == "evalOnSelectorAll" {
+        let handle = p.remote_object("({select:$SELECT})")?
+        defer p.release_remote(handle)?
+        let arg = if c.method == "evalOnSelector" { "single" } else { "all" }
+        let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single&&nodes.length!==1)throw Error('Expected exactly one match');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
+        return p.invoke(handle, source)?
+    }
+    if c.method == "click" { p.click(c.selector)?; return "" }
+    let assertions: Vec<str> = ["count", "value", "visible", "hidden", "checked", "enabled", "disabled"]
+    if c.method.starts_with("assert.") && assertions.contains(c.method.replace("assert.", "")) {
+        let _ = p.wait_for(c.selector, c.method.replace("assert.", ""), c.value, 3000)?
+        return ""
+    }
+    if c.method == "expectText" { p.expect_text(c.selector, c.value)?; return "" }
+    if c.method == "screenshot" { p.screenshot(c.value)?; return "" }
+    if c.method == "evaluate" {
+        let handle = p.remote_object("({})")?
+        defer p.release_remote(handle)?
+        return p.invoke(handle, "async function(){return JSON.stringify(await (0,eval)(${std.json.encode(c.value)})) ?? ''}")?
+    }
+    if c.method == "hover" || c.method == "focus" || c.method == "blur" {
+        let _ = p.wait_for(c.selector, c.method, "", 3000)?
+        return ""
+    }
+    if c.method == "check" || c.method == "uncheck" {
+        let goal = if c.method == "check" { "true" } else { "false" }
+        if p.read_element(c.selector, "isChecked")? != goal { p.click(c.selector)? }
+        if p.read_element(c.selector, "isChecked")? != goal {
+            fail BrowserError { message: "Checkbox did not reach requested state" }
+        }
+        return ""
+    }
+    if c.method == "getAttribute" {
+        return p.eval_string("$READ($SELECT,${std.json.encode(c.selector)},'getAttribute',${std.json.encode(c.value)})")?
+    }
+    let reads: Vec<str> = ["textContent","inputValue","count","isVisible","isChecked","isEnabled","isDisabled","isEditable","boundingBox","innerHTML","innerText","allInnerTexts","allTextContents"]
+    if reads.contains(c.method) { return p.read_element(c.selector, c.method)? }
+    fail BrowserError { message: "Unsupported method ${c.method}" }
+}
+
+priv fn respond(id: str, ok: bool, value: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let key = if ok { "value" } else { "error" }
+    std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":$ok,\"$key\":${std.json.encode(value)}}\n")?
+}
+
+priv fn handle_command(mut p: Page, line: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let request = try { parse_command(line)? } catch {
+        std.json.Bad { .. } => {
+            respond("", false, "Invalid driver request")?
+            return false
+        }
+    }
+    let value = try {
+        dispatch(mut p, request)?
+    } catch {
+        BrowserError { message } => { respond(request.id, false, message)?; return false },
+        std.json.Bad { .. } => { respond(request.id, false, "Unexpected browser response")?; return false },
+        std.Malformed { .. } => { respond(request.id, false, "Invalid browser payload")?; return false },
+        std.sys.IoError { path, .. } => { respond(request.id, false, "I/O error: $path")?; return false }
+    }
+    respond(request.id, true, value)?
+    request.method == "closeBrowser"
+}
+
+fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, BrowserError, std.Malformed } {
+    let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+    defer browser.close()?
+    let pending = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(pending, offset, pending.len(), 10)
+        if end > 16777216 { fail BrowserError { message: "Driver request exceeds 16 MiB" } }
+        if end == pending.len() {
+            offset = end
+            if std.sys.Stdio.read_in(mut pending)? == 0 { return }
+            continue
+        }
+        let line = std.text.from_utf8_slice(pending.view_of()[0..end])?
+        if handle_command(mut browser, line)? { return }
+        let next = std.bytes.Bytes.new()
+        next.push_bytes(pending.view_of()[end + 1..pending.len()])
+        pending = move next
+        offset = 0
+    }
+}

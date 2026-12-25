@@ -1,0 +1,230 @@
+namespace playwright
+
+test "debug pipe handles fragmented UTF-8 and coalesced frames" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0xc3)
+    assert next_frame(mut buf, 0)?.is_none()
+    buf.push_byte(0xab)
+    buf.push_str("\0two\0rest")
+    assert next_frame(mut buf, 1)? == .Some("ë")
+    assert next_frame(mut buf, 0)? == .Some("two")
+    assert buf.to_str()? == "rest"
+}
+
+fn fixture_url(html: str) -> str {
+    let url = "data:text/html;charset=utf-8,"
+    std.enc.push_percent(mut url, html, .Component)
+    url
+}
+
+fn rejection(mut page: Page, selector: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        page.wait_for(selector, "click", "", 60)?
+    } catch {
+        BrowserError { message } => message,
+        _ => ?
+    }
+}
+
+test "strict selectors, invalid CSS, disabled, hidden, covered and missing controls" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<button disabled>first</button><button hidden>second</button>
+            <button id="covered">third</button><div style="position:fixed;inset:0"></div>"#))?
+        assert rejection(mut page, "button")?.contains("Ambiguous selector")
+        assert rejection(mut page, "[")?.contains("SyntaxError")
+        assert rejection(mut page, "[disabled]")?.contains("disabled after")
+        assert rejection(mut page, "[hidden]")?.contains("empty box")
+        assert rejection(mut page, "#covered")?.contains("covered after")
+        assert rejection(mut page, "#gone")?.contains("missing after")
+    }
+}
+
+test "delayed element, real click, repeated navigation and literal user input" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        let url = fixture_url(r#"<input value="old"><output></output>
+            <script>setTimeout(() => {
+              const b = document.createElement('button')
+              b.textContent = 'Save'
+              b.onclick = e => { if(e.isTrusted) document.querySelector('output').textContent = document.querySelector('input').value }
+              document.body.append(b)
+            },80)</script>"#)
+        let input = r#"Zoë ' " 🐝 \ "); throw Error(1); //"#
+        for n in 0..2 {
+            page.goto(url)?
+            page.expect_text("output", "")?
+            page.fill("input", input)?
+            page.click("button")?
+            page.expect_text("output", input)?
+        }
+    }
+}
+
+test "reports navigation failure and can use the same session again" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        let reason = try {
+            page.goto("file:///nonexistent-blood-test-fixture/missing.html")?
+            "unexpected success"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert reason.contains("ERR_FILE_NOT_FOUND")
+        page.goto(fixture_url("<h1>recovered</h1>"))?
+        page.expect_text("h1", "recovered")?
+    }
+}
+
+test "PNG screenshot and a mismatched text assertion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let path = dir.join("screenshot.png")?
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url("<h1>Actual</h1>"))?
+        let message = try {
+            page.wait_for("h1", "text", "Different", 50)?
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert message.contains("text mismatch")
+        page.screenshot(path)?
+        let png = std.sys.Fs.read(path)?
+        assert png.len() > 32
+        assert png.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+    }
+}
+
+test "hover overlay cannot intercept the trusted press" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<button>Save</button><output></output>
+            <script>
+              const button = document.querySelector('button')
+              const output = document.querySelector('output')
+              const events = []
+              button.addEventListener('mouseenter', () => {
+                events.push('hover')
+                const cover = document.createElement('div')
+                cover.style = 'position:fixed;inset:0'
+                document.body.append(cover)
+                setTimeout(() => { cover.remove(); events.push('clear') }, 90)
+              }, {once:true})
+              document.onmousedown = e => events.push(e.target.tagName)
+              button.onclick = e => { if (e.isTrusted) output.textContent = events.join(',') }
+            </script>"#))?
+        page.click("button")?
+        page.expect_text("output", "hover,clear,BUTTON")?
+    }
+}
+
+test "hover replaces and relocates the target before the first press" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<button>Move</button><output></output>
+            <script>
+              const first = document.querySelector('button')
+              first.onmouseenter = () => {
+                const next = first.cloneNode(true)
+                next.style.marginLeft = '200px'
+                next.onclick = e => { if(e.isTrusted) document.querySelector('output').textContent = 'new' }
+                first.replaceWith(next)
+              }
+            </script>"#))?
+        page.click("button")?
+        page.expect_text("output", "new")?
+    }
+}
+
+test "stability waits for two frames even when the pointer is already there" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<button>go</button><output></output>
+            <script>
+              const button = document.querySelector('button')
+              let previous = 0, frames = 0, clicks = 0
+              function tick() { frames++; requestAnimationFrame(tick) }
+              requestAnimationFrame(tick)
+              button.onclick = e => {
+                if (e.isTrusted && frames - previous >= 2) clicks++
+                previous = frames
+                document.querySelector('output').textContent = String(clicks)
+              }
+            </script>"#))?
+        page.click("button")?
+        page.click("button")?
+        page.expect_text("output", "2")?
+    }
+}
+
+test "response observer rejects missing, stale and out-of-order results" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.goto(fixture_url("<output>old</output>"))?
+        let expected: Vec<str> = ["first", "second"]
+        for i in 0..2 {
+            let w = p.watch_texts("output", expected)?
+            defer p.stop_watching(move w)?
+            let text = if i == 0 { "second" } else { "first" }
+            let _ = p.eval_string("document.querySelector('output').textContent = '$text'")?
+            let error = try {
+                p.finish_texts(w, 60)?
+                "unexpected success"
+            } catch {
+                BrowserError { message } => message,
+                _ => ?
+            }
+            if i == 0 { assert error.contains("index 0") }
+            else { assert error.contains("1/2") }
+        }
+        let stale = try {
+            let w = p.watch_texts("output", expected)?
+            p.stop_watching(move w)?
+            false
+        } catch {
+            BrowserError { .. } => true,
+            _ => ?
+        }
+        assert stale
+    }
+}
+
+test "paused timer only fires after the requested clock boundary" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.goto(fixture_url("<output>start</output>"))?
+        p.freeze_time()?
+        let _ = p.eval_string("setTimeout(()=>document.querySelector('output').textContent='end',100); 'ok'")?
+        p.advance_time(40)?
+        p.expect_text("output", "start")?
+        p.advance_time(80)?
+        p.expect_text("output", "end")?
+    }
+}
+
+test "a context cannot access another context's tab or one that was closed" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let first = p.new_context()?
+        let other = p.new_context()?
+        let tab = p.new_page(first)?
+        assert (try p.validate_tab(other, tab)).is_err()
+        p.close_context(first)?
+        assert (try p.validate_tab(first, tab)).is_err()
+        p.close_context(other)?
+    }
+}

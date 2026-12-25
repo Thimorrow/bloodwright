@@ -1,0 +1,61 @@
+# Playwright in Blood
+
+Ein eigenständiger, noch unvollständiger Port von [Microsoft Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Der Blood-Treiber startet Chromium, Firefox und WebKit, sendet native Eingaben und verwaltet Browserkontexte und Seiten. Der Blood-Runner führt einzelne Tests aus und entscheidet über Filter, Zeitlimits, Wiederholungen und Ergebnisstatus.
+
+## Schnellstart
+
+Nach der Einrichtung mit `./pw install` im Projektordner starten. Die [Beispieldatei](examples/guest.spec.ts) hat den normalen Import aus `@playwright/test`.
+
+```sh
+./pw test --browser all examples/guest.spec.ts
+./pw test --browser firefox --filter 'trägt einen Gast ein' examples/guest.spec.ts
+./pw test --json --retries 1 examples/guest.spec.ts
+```
+
+Der Befehl baut die beiden ausführbaren Programme, sofern nötig. Für eine eigene Spec ihren Dateipfad angeben. Das Startskript arbeitet vom Projektordner aus. Der Runner lädt nur explizit angegebene Dateien. Nur vertrauenswürdige Tests verwenden.
+
+## Neu einrichten
+
+Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Andere Plattformen sind nicht verifiziert. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
+
+```sh
+./pw install
+./pw build
+./pw verify
+./pw conformance
+```
+
+- `verify` führt die Tests für den Treiber, Runner, die API-Liste und den Client aus. Es prüft die TypeScript-Typen, das Verhalten bei absichtlichen Fehlern und Wiederholungen sowie dieselbe Gästelisten-Spec mit Blood und Microsoft Playwright.
+- `conformance` holt bei Bedarf den öffentlichen Referenzstand, prüft die Commit-ID und führt die vollständigen Dateien `locator-list.spec.ts`, `locator-evaluate.spec.ts` und `locator-click.spec.ts` aus. Die Dateien bleiben unverändert. Der lokale Test-Host stellt die Fixtures für `./pageTest` und einen lokalen Asset-Server. Er verwendet nicht die vollständige Microsoft-Testumgebung.
+- `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
+- `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
+
+## Wo welcher Code läuft
+
+| Bereich | Implementierung |
+| --- | --- |
+| Browserprozesse und Protokolle | [Blood-Pipes und Chromium](browser.blood), [Firefox Juggler und WebKit Inspector](engines.blood) |
+| Isolation | [Kontexte und Tabs](contexts.blood), mehrere Seiten pro Prozess, isolierter Website-Speicher |
+| Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
+| Netzwerk | [Chromium Fetch](network.blood) und [Callbacks](client/routes.js) für Antworten, Abbruch und Weiterleitung |
+| Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, je ein Prozess pro Testversuch |
+| TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-host.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |
+| Kontrolle | Microsoft Playwright wird zum Beschaffen der Browser und zum Vergleich verwendet. Die native Demo benötigt nur Blood und Chromium. |
+
+## Stand und Grenzen
+
+Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeichnet Funktionen als `partial`, wenn es einen passenden Einstieg gibt. Das ist keine Aussage darüber, dass alle Optionen, Ereignisse und Fehlerfälle kompatibel sind. Die dokumentierten Methoden umfassen mehrere Sprachvarianten und nummerierte Überladungen.
+
+[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Netzwerk- und Gerätefunktionen, das Trace-Format und die Oberflächen von Playwright.
+
+## Laufzeit messen
+
+```sh
+./run.sh bench
+./run.sh in-place
+./run.sh series
+```
+
+Die ersten beiden Befehle messen den [Formulartest](bench/fixture.html) mit und ohne Navigation. `series` misst je zehn Einträge im selben Tab. Die Messung speichert die Rohdaten neu. [Details zum Versuchsaufbau](bench/README.md).
+
+Der Referenzcode von Microsoft unterliegt der [Apache-Lizenz](tools/PLAYWRIGHT-LICENSE). Die zugehörigen [Hinweise](tools/PLAYWRIGHT-NOTICE) liegen bei. Browser, Microsoft-Checkout, lokale Profile und installierte npm-Pakete gehören nicht zum Quellarchiv.

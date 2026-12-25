@@ -1,0 +1,58 @@
+namespace playwright
+
+// Keep locator steps as data. Resolve them again after DOM updates and hover.
+const SELECT: str = r#"function select(selector) {
+    if (!selector.startsWith('blood:')) return [...document.querySelectorAll(selector)]
+    const normalize = s => (s || '').replace(/[\s\u200b]+/g, ' ').trim()
+    const matchesText = (a,b,exact) => exact ? normalize(a) === normalize(b)
+        : normalize(a).toLowerCase().includes(normalize(b).toLowerCase())
+    const label = el => {
+        const ids = el.getAttribute('aria-labelledby')
+        if (ids) return ids.split(/\s+/).map(id => el.ownerDocument.getElementById(id)?.textContent).join(' ')
+        return el.getAttribute('aria-label') || Array.from(el.labels || [], l => l.textContent).join(' ')
+    }
+    const role = el => {
+        const explicit = el.getAttribute('role')
+        if (explicit) return explicit.split(' ')[0]
+        if (el.matches('button,input:is([type=button],[type=submit],[type=reset])')) return 'button'
+        if (el.matches('h1,h2,h3,h4,h5,h6')) return 'heading'
+        if (el.matches('a[href]')) return 'link'
+        if (el.matches('input')) return ({
+            checkbox:'checkbox', radio:'radio', number:'spinbutton', range:'slider',
+            search:'searchbox', text:'textbox', email:'textbox', tel:'textbox', url:'textbox'
+        })[el.type]
+        if (el.matches('select')) return el.multiple || el.size > 1 ? 'listbox' : 'combobox'
+        return ({ TEXTAREA:'textbox', IMG:'img', OPTION:'option', UL:'list', OL:'list',
+            LI:'listitem', TABLE:'table', TR:'row', TD:'cell', OUTPUT:'status', NAV:'navigation',
+            MAIN:'main', PROGRESS:'progressbar', DIALOG:'dialog' })[el.tagName]
+    }
+    let roots = [document]
+    for (const step of JSON.parse(selector.slice(6))) {
+        const {kind, value, exact, name} = step
+        if (kind === 'nth') {
+            const el = roots.at(value)
+            roots = el ? [el] : []
+            continue
+        }
+        if (kind === 'filter') {
+            roots = roots.filter(el => matchesText(el.textContent,value,false))
+            continue
+        }
+        let nodes = [...new Set(roots.flatMap(root => [...root.querySelectorAll(kind === 'css' ? value : '*')]))]
+        if (kind === 'text') {
+            nodes = nodes.filter(el => !el.matches('script,style,noscript,head,head *') &&
+                matchesText(el.textContent,value,exact) &&
+                ![...el.children].some(child => matchesText(child.textContent,value,exact)))
+        } else if (kind === 'role') {
+            nodes = nodes.filter(el => role(el) === value && (step.includeHidden ||
+                (!el.closest('[aria-hidden=true]') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible')) &&
+                (name === undefined || matchesText(label(el) || el.alt || (el.matches('input') ? el.value : el.textContent) || el.title, name, exact)))
+        } else if (kind === 'label') {
+            nodes = nodes.filter(el => label(el) && matchesText(label(el),value,exact))
+        } else if (['alt','title','placeholder','data-testid'].includes(kind)) {
+            nodes = nodes.filter(el => el.hasAttribute(kind) && matchesText(el.getAttribute(kind),value,exact))
+        } else if (kind !== 'css') throw Error('Unsupported locator step ' + kind)
+        roots = nodes
+    }
+    return roots
+}"#

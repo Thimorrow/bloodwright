@@ -1,0 +1,50 @@
+namespace playwright
+
+// One independent batch. Every submission still fills, moves, presses and releases.
+// A unique suffix prevents a previous result from satisfying a new assertion.
+fn run_series(mut page: Page, mode: str, round: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let names: Vec<str> = []
+    let expected: Vec<str> = []
+    for i in 0..10 {
+        let name = "Zoë \"O'Neil\" 🐝 $round/$i"
+        expected.push("Hallo $name")
+        names.push(name)
+    }
+    if mode == "pipeline" {
+        let watch = page.watch_texts("output", expected)?
+        defer page.stop_watching(move watch)?
+        for name in names {
+            page.fill("#name", name)?
+            page.click("button")?
+        }
+        page.finish_texts(watch, 3000)?
+    } else {
+        for i in 0..names.len() {
+            page.fill("#name", names[i])?
+            page.click("button")?
+            if mode == "virtual" { page.advance_time(50)? }
+            page.expect_text("output", expected[i])?
+        }
+    }
+}
+
+fn series() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let mode = std.sys.Env.var("SERIES_MODE") ?? "pipeline"
+    let path = std.sys.Env.var("SERIES_FILE") ?? "bench/fixture.html"
+    let url = "file://"
+    std.enc.push_percent(mut url, std.sys.Fs.resolve(path)?, .Path)
+    let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+    defer page.close()?
+    page.goto(url)?
+    if mode == "virtual" { page.freeze_time()? }
+    run_series(mut page, mode, 0)?
+    let timings: Vec<u64> = []
+    for i in 1..=5 {
+        let start = std.sys.Clock.now()
+        run_series(mut page, mode, i)?
+        timings.push(std.sys.Clock.now() - start)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(timings)}\n")?
+}

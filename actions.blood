@@ -1,0 +1,268 @@
+namespace playwright
+
+pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen {
+        fail BrowserError { message: "Virtual time is active. Launch a new page for navigation." }
+    }
+    p.open()?
+    if p.engine != "chromium" { return p.other_navigate(url)? }
+    p.loaded.clear()
+    let response = p.call("Page.navigate", "{\"url\":${std.json.encode(url)}}")?
+    let result = std.json.Cursor.new(response)
+    if result.opt_str("errorText")? is .Some(reason) {
+        fail BrowserError { message: "Navigation failed: $reason" }
+    }
+    // Same-document navigations don't have a new loader.
+    let .Some(loader) = result.opt_str("loaderId")? else { return }
+    let deadline = std.sys.Clock.now() + 10000000000
+    while !p.loaded.contains(loader) {
+        let frame = p.receive(deadline)?
+        p.observe(std.json.Cursor.new(frame))?
+    }
+}
+
+// Keep the helper and at most one hover candidate on a private remote object.
+// Its lifetime is the document's. No page globals and no cached DOM selectors.
+priv const PROBE: str = r#"({
+  candidate: null,
+  select: __SELECT__,
+  async confirm() {
+    const current = this.candidate
+    this.candidate = null
+    return current.confirm()
+  },
+  async run(selector, action, expected, timeout, frozen) {
+    const end = performance.now() + timeout
+    const select = this.select
+    function lookup() {
+        const matches = select(selector)
+        if (matches.length > 1) throw Error('Ambiguous selector: ' + selector)
+        return matches[0]
+    }
+
+    function blocked(el) {
+        if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) return 'disabled'
+        if (getComputedStyle(el).visibility !== 'visible') return 'hidden'
+    }
+
+    function inspect() {
+        if (action === 'count') return String(select(selector).length) === expected ? 'ok' : 'count mismatch'
+        const el = lookup()
+        if (!el) return action === 'hidden' ? 'ok' : 'missing'
+        if (action === 'value') return el.value === expected ? 'ok' : 'value mismatch'
+        if (action === 'checked') return el.checked ? 'ok' : 'unchecked'
+        if (action === 'enabled' || action === 'disabled') {
+            const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled="true"]')
+            return disabled === (action === 'disabled') ? 'ok' : 'disabled state mismatch'
+        }
+        if (action === 'visible' || action === 'hidden') {
+            const rect = el.getBoundingClientRect()
+            const visible = getComputedStyle(el).visibility === 'visible' && !!rect.width && !!rect.height
+            return visible === (action === 'visible') ? 'ok' : 'visibility mismatch'
+        }
+        if (action === 'focus') { el.focus(); return document.activeElement === el ? 'ok' : 'unfocused' }
+        if (action === 'blur') { el.blur(); return 'ok' }
+        if (action === 'text') return el.textContent === expected ? 'ok' : 'text mismatch'
+        const reason = blocked(el)
+        if (reason) return reason
+        el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})
+        const box = el.getBoundingClientRect()
+        if (!box.width || !box.height) return 'empty box'
+        if (action === 'fill') {
+            if (!el.matches('input[type=text],input:not([type]),textarea')) throw Error('Expected text field')
+            if (el.readOnly) return 'readonly'
+            el.focus()
+            el.select()
+            return document.activeElement === el ? 'ok' : 'unfocused'
+        }
+        const x = box.x + box.width / 2, y = box.y + box.height / 2
+        const hit = () => el.contains(document.elementFromPoint(x, y))
+        if (!hit()) return 'covered'
+        const point = JSON.stringify({x,y})
+        function check() {
+            if (!el.isConnected || lookup() !== el) return 'replaced'
+            const reason = blocked(el)
+            if (reason) return reason
+            const now = el.getBoundingClientRect()
+            if (['x','y','width','height'].some(k => box[k] !== now[k])) return 'moving'
+            if (!hit()) return 'covered'
+        }
+        let entered = false
+        const moved = e => { if (e.isTrusted && el.contains(e.target)) entered = true }
+        window.addEventListener('mousemove', moved, true)
+        // Start observing immediately. Mouse movement happens between these
+        // samples and the final synchronous hit test, before the button goes down.
+        let frame, timer
+        const stable = new Promise((resolve, reject) => {
+            let samples = 0
+            function sample() {
+                try {
+                    const reason = check()
+                    if (reason || ++samples === 2) resolve(reason)
+                    else frame = requestAnimationFrame(sample)
+                } catch (error) {
+                    reject(error)
+                }
+            }
+            frame = requestAnimationFrame(sample)
+            timer = setTimeout(() => resolve('frame timeout'), Math.max(0, end - performance.now()))
+        }).finally(() => {
+            clearTimeout(timer)
+            cancelAnimationFrame(frame)
+        })
+        // A selector error can occur before the hover command is acknowledged.
+        // Keep it for confirm() without emitting an unhandled rejection in the page.
+        stable.catch(() => {})
+        return {point, async confirm() {
+            try {
+                const issue = await stable || check()
+                if (issue) return issue
+                // In quirks mode :hover alone can miss a non-link target.
+                return entered || el.matches(':hover') ? point : 'hover not delivered'
+            } finally {
+                window.removeEventListener('mousemove', moved, true)
+            }
+        }}
+    }
+
+    const report = state => {
+        if (typeof state !== 'object') return state
+        this.candidate = state
+        return state.point
+    }
+    const ready = state => state === 'ok' || typeof state === 'object'
+    let state = inspect()
+    if (ready(state) || timeout <= 0 || frozen) return report(state)
+    // Subscribe and inspect in the same JS turn. The timer also catches
+    // changes without DOM mutations, e.g. CSS animations and :focus.
+    let wake
+    const changes = new MutationObserver(() => wake())
+    changes.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
+    try {
+        do {
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, Math.min(action === 'text' ? 100 : 10, end - performance.now()))
+                wake = () => { clearTimeout(timer); resolve() }
+            })
+            state = inspect()
+        } while (!ready(state) && performance.now() < end)
+        return report(state)
+    } finally {
+        changes.disconnect()
+    }
+  }
+})"#
+
+fn remote_result(reply: str) -> std.json.Cursor fails { BrowserError, std.json.Bad } {
+    let result = std.json.Cursor.new(reply)
+    if result.bool_or("wasThrown", false)? {
+        fail BrowserError { message: result.field("result")?.str_or("description", "Script exception")? }
+    }
+    if result.opt_field("exceptionDetails")? is .Some(details) {
+        let reason = if details.opt_field("exception")? is .Some(error) {
+            error.str_or("description", "JavaScript exception")?
+        } else { details.str_or("text", "JavaScript exception")? }
+        fail BrowserError { message: reason }
+    }
+    result.field("result")?
+}
+
+fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let reply = p.call("Runtime.callFunctionOn", params)?
+    remote_result(reply)?.field("value")?.as_str()?
+}
+
+fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Runtime.releaseObject", "{\"objectId\":${std.json.encode(id)}}")?
+}
+
+priv fn mouse_position(coords: str) -> str fails { std.json.Bad } {
+    let point = std.json.Cursor.new(coords)
+    let x = point.field("x")?.as_f64()?
+    let y = point.field("y")?.as_f64()?
+    "\"x\":$x,\"y\":$y"
+}
+
+fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = "{\"expression\":${std.json.encode(expression)}}"
+    let reply = p.call("Runtime.evaluate", params)?
+    remote_result(reply)?.field("objectId")?.as_str()?
+}
+
+priv fn Page.probe_action(mut p: Page, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = if p.helpers.get_cloned(p.session) is .Some(cached) { cached } else {
+        let handle = p.remote_object(PROBE.replace("__SELECT__", SELECT))?
+        p.helpers.insert(p.session.clone(), handle.clone())
+        handle
+    }
+    let state = p.invoke(id, function)?
+    if !state.starts_with("{") { return state }
+    let pos = mouse_position(state)?
+    let _ = p.call("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$pos}")?
+    p.invoke(id, "function(){return this.confirm()}")?
+}
+
+fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let started = std.sys.Clock.now()
+    let remaining = timeout_ms
+    loop {
+        let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$remaining,${p.frozen})}"
+        let state = p.probe_action(function)?
+        if state == "ok" || state.starts_with("{") { return state }
+        let elapsed = (std.sys.Clock.now() - started) / 1000000
+        if p.frozen {
+            fail BrowserError { message: "$action $selector: $state at paused clock" }
+        }
+        if elapsed >= timeout_ms {
+            fail BrowserError { message: "$action $selector: $state after $timeout_ms ms" }
+        }
+        remaining = timeout_ms - elapsed
+    }
+}
+
+pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.wait_for(selector, "fill", "", 3000)?
+    if value.is_empty() { return p.press_key("Backspace")? }
+    let _ = p.call("Input.insertText", "{\"text\":${std.json.encode(value)}}")?
+}
+
+pub fn Page.click(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.click_count(selector, 1)?
+}
+
+pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.click_count(selector, 2)?
+}
+
+priv fn Page.click_count(mut p: Page, selector: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let coords = p.wait_for(selector, "click", "", 3000)?
+    let pos = mouse_position(coords)?
+    for count in 1..=times {
+        for kind in ["mousePressed", "mouseReleased"] {
+            let _ = p.call("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"button\":\"left\",\"clickCount\":$count,$pos}")?
+        }
+    }
+}
+
+pub fn Page.expect_text(mut p: Page, selector: str, expected: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.wait_for(selector, "text", expected, 3000)?
+}
+
+pub fn Page.screenshot(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let reply = p.call("Page.captureScreenshot", r#"{"format":"png"}"#)?
+    let data = std.json.Cursor.new(reply).field("data")?.as_str()?
+    std.sys.Fs.write(path, std.enc.base64_decode_vec(data, .Standard)?)?
+}

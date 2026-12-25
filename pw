@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+. ./tools/engines.sh
+build_blood() {
+    blood build --release -o form-test >&2
+    (cd runner && blood build --release) >&2
+}
+case "${1:-help}" in
+    install)
+        npm ci --prefix bench --no-fund --no-audit --ignore-scripts
+        PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox webkit ;;
+    build) build_blood ;;
+    test)
+        shift
+        build_blood
+        exec ./runner/runner "$@" ;;
+    verify)
+        : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
+        : "${FIREFOX:?Run ./pw install or set FIREFOX}"
+        : "${WEBKIT:?Run ./pw install or set WEBKIT}"
+        unset BLOOD_ENGINE SERIES_MODE BLOOD_DRIVER_MODE BLOOD_FAST_FRAMES BENCH_WARM SCREENSHOT
+        build_blood
+        ./run.sh check
+        (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
+        python3 tools/test_upstream_inventory.py
+        bench/node_modules/.bin/tsc -p examples
+        node --test client/test/client.test.js client/test/native.test.js
+        node tools/runner-test.mjs
+        ./runner/runner --browser all examples/guest.spec.ts
+        node tools/upstream-test.mjs ;;
+    conformance)
+        mkdir -p .reference
+        ./pw inventory > .reference/inventory.json
+        build_blood
+        python3 tools/conformance.py ;;
+    inventory)
+        ref=.reference/playwright
+        if [ ! -d "$ref/.git" ]; then
+            git clone --depth 1 --branch v1.66.1 --single-branch https://github.com/microsoft/playwright.git "$ref" >&2
+        fi
+        if [ "$(git -C "$ref" rev-parse HEAD)" != "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd" ]; then
+            echo "Unexpected Playwright reference commit" >&2
+            exit 1
+        fi
+        python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
+    help|--help|-h)
+        echo "Usage: ./pw install | build | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
+    *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
+esac

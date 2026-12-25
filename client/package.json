@@ -1,0 +1,9 @@
+{
+  "name": "playwright-blood-client",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "engines": { "node": ">=22.18" },
+  "scripts": { "test": "node --test test/client.test.js" }
+}

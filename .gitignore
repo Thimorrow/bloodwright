@@ -1,0 +1,16 @@
+.blood/
+bench/node_modules/
+/form-test
+/example.png
+.reference/
+/playwright-blood.zip
+node_modules/
+.DS_Store
+.env
+.env.*
+__pycache__/
+*.log
+/test-results/
+/playwright-report/
+/artifacts/
+/inventory.json

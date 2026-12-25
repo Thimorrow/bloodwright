@@ -1,0 +1,161 @@
+import { resolveRoute } from './routes.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+
+export class Driver {
+  routes = new Map();
+  #inRoute = new AsyncLocalStorage();
+  #child;
+  #exited;
+  #onClose;
+  #shutdownAcknowledged = false;
+  #failure;
+  #pending;
+  #nextId = 1;
+  #tail = Promise.resolve();
+
+  constructor({ driverPath, executablePath, engine }, onClose) {
+    this.#onClose = onClose;
+    const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
+    const key = engine.toUpperCase();
+    if (executablePath !== undefined) {
+      env[key] = executablePath;
+    } else if (!env[key]) {
+      const mac = process.platform === 'darwin';
+      const binary = {
+        chromium: 'chromium_headless_shell-1260/' + (mac ? 'chrome-headless-shell-mac-arm64' : 'chrome-headless-shell-linux64') + '/chrome-headless-shell',
+        firefox: 'firefox-1589/firefox/' + (mac ? 'Nightly.app/Contents/MacOS/firefox' : 'firefox'),
+        webkit: 'webkit-2413/pw_run.sh',
+      }[engine];
+      const local = fileURLToPath(new URL('../.reference/browsers/' + binary, import.meta.url));
+      if (existsSync(local)) env[key] = local;
+      else if (engine !== 'chromium') throw new Error('Missing ' + engine + ' executable. Set ' + key + ' or executablePath.');
+    }
+    const child = this.#child = spawn(driverPath || env.BLOOD_DRIVER || './form-test', [], {
+      env, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    this.#exited = new Promise(resolve => {
+      child.once('close', (code, signal) => {
+        this.#fail(new Error(`Blood driver exited (${signal || code})`));
+        resolve(code);
+      });
+    });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    for (const stream of [child, child.stdin, lines])
+      stream.on('error', error => this.#fail(error));
+    lines.on('line', line => this.#receive(line));
+    lines.on('close', () => {
+      if (!this.#shutdownAcknowledged)
+        this.#fail(new Error('Blood driver closed stdout unexpectedly'));
+    });
+  }
+
+  async ready() {
+    await once(this.#child, 'spawn');
+  }
+
+  // Queue whole operations, including creation of an owned context and file reads.
+  run(operation) {
+    if (this.#inRoute.getStore()) return Promise.reject(new Error('Nested driver operations inside a route are unsupported'));
+    const result = this.#tail.then(operation);
+    this.#tail = result.catch(() => {});
+    return result;
+  }
+
+  async send(method, { context = '', page = '', selector = '', value = '' } = {}) {
+    if (this.#failure)
+      throw this.#failure;
+    const id = String(this.#nextId);
+    const request = { id, method, context, page, selector, value };
+    if (Object.values(request).some(field => typeof field !== 'string'))
+      throw new TypeError(`${method} requires string arguments`);
+    this.#nextId++;
+    const reply = Promise.withResolvers();
+    this.#pending = { id, method, ...reply };
+    const written = new Promise((resolve, reject) => {
+      this.#child.stdin.write(JSON.stringify(request) + '\n', error => error ? reject(error) : resolve());
+    });
+    const [result] = await Promise.all([reply.promise, written]);
+    return result;
+  }
+
+  #receive(line) {
+    const pending = this.#pending;
+    let response;
+    try {
+      response = JSON.parse(line);
+    } catch {
+      return this.#fail(new Error('Invalid JSON from Blood driver'));
+    }
+    if (pending && response?.event === 'route') {
+      this.#handleRoute(response, pending).catch(error => this.#fail(error));
+      return;
+    }
+    if (!pending || response?.id !== pending.id || typeof response.ok !== 'boolean' ||
+        typeof (response.ok ? response.value : response.error) !== 'string')
+      return this.#fail(new Error('Invalid or out-of-order response from Blood driver'));
+    this.#pending = undefined;
+    if (pending.routeError) pending.reject(pending.routeError);
+    else if (response.ok) {
+      this.#shutdownAcknowledged = pending.method === 'closeBrowser';
+      pending.resolve(response.value);
+    } else {
+      pending.reject(new Error(`${pending.method}: ${response.error}`));
+    }
+  }
+
+  async #handleRoute(event, pending) {
+    let timer, result;
+    try {
+      result = await Promise.race([
+        this.#inRoute.run(true, () => resolveRoute(this.routes.get(event.page) || [], event)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Route callback timed out')), 5000);
+        }),
+      ]);
+    } catch (error) {
+      pending.routeError = error;
+      result = {action:'abort'};
+    } finally { clearTimeout(timer); }
+    this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+  }
+
+  #fail(error) {
+    if (this.#failure)
+      return;
+    this.#failure = error;
+    this.#onClose();
+    this.#pending?.reject(error);
+    this.#pending = undefined;
+    if (this.#child.exitCode === null && this.#child.signalCode === null)
+      this.#child.kill('SIGKILL');
+  }
+
+  async close() {
+    // Include time waiting for an unanswered request ahead of closeBrowser.
+    const timeout = new Error('Blood driver shutdown timed out');
+    const timer = setTimeout(() => this.#fail(timeout), 5000);
+    try {
+      await this.run(async () => {
+        if (this.#failure)
+          return;
+        await this.send('closeBrowser');
+        this.#child.stdin.end();
+        if (await this.#exited !== 0)
+          throw this.#failure;
+      });
+      if (this.#failure === timeout)
+        throw timeout;
+    } catch (error) {
+      this.#fail(error);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      await this.#exited;
+    }
+  }
+}

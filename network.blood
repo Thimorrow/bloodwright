@@ -1,0 +1,57 @@
+namespace playwright
+
+// A request pause may arrive before the reply to navigation or evaluation.
+// Route replies have their own protocol ID so they cannot consume that reply.
+fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError, BrowserError } {
+    let request_id = event.field("requestId")?.as_str()?
+    let req = event.field("request")?
+    let url = req.field("url")?.as_str()?
+    let verb = req.field("method")?.as_str()?
+    let resource = event.str_or("resourceType", "")?
+    let post = req.str_or("postData", "")?
+    let key = std.json.encode(request_id)
+    let session = std.json.encode(source)
+    let message = "{\"event\":\"route\",\"id\":$key,\"page\":$session,\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"post\":${std.json.encode(post)}}\n"
+    std.sys.Stdio.write_out(message)?
+    // The client queues all page commands until the current operation finishes.
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while routing" } }
+        if bytes.len() > 16777216 { fail BrowserError { message: "Route reply exceeds 16 MiB" } }
+        if bytes.view_of()[bytes.len()-1] == 10 { break }
+    }
+    let reply = std.json.Cursor.new(bytes)
+    if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
+    let action = reply.field("action")?.as_str()?
+    let method = if action == "fulfill" { "Fetch.fulfillRequest" } else if action == "continue" { "Fetch.continueRequest" } else { "Fetch.failRequest" }
+    let extra = if action == "fulfill" {
+        let status = reply.field("status")?.as_u64()?
+        let body = reply.field("body")?.as_str()?
+        let headers = reply.field("headers")?.decode<Vec<Header>>()?
+        ",\"responseCode\":$status,\"responseHeaders\":${std.json.encode(headers)},\"body\":${std.json.encode(body)}"
+    } else if action == "continue" { "" } else { ",\"errorReason\":\"Failed\"" }
+    p.id += 1
+    let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"sessionId\":$session,\"params\":{\"requestId\":$key$extra}}\0"
+    p.process.write_all(cmd)?
+}
+
+@derive(std.Json)
+priv struct Header { name: str, value: str }
+
+@derive(std.Json)
+priv struct RequestPattern { urlPattern: str }
+
+fn Page.set_routes(mut p: Page, globs: str) needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    if p.engine != "chromium" { fail BrowserError { message: "Network routing currently requires Chromium" } }
+    let patterns: Vec<RequestPattern> = []
+    for pattern in std.json.decode<Vec<str>>(globs)? {
+        patterns.push(RequestPattern { urlPattern: pattern.replace("**", "*") })
+    }
+    if patterns.is_empty() {
+        let _ = p.call("Fetch.disable", "{}")?
+    } else {
+        let _ = p.call("Fetch.enable", "{\"patterns\":${std.json.encode(patterns)}}")?
+    }
+}

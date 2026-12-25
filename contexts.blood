@@ -1,0 +1,80 @@
+namespace playwright
+
+struct Tab { context: str, target: str }
+
+pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let reply = if p.engine != "chromium" { p.other_context()? } else { p.call("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)? }
+    let id = std.json.Cursor.new(reply).field("browserContextId")?.as_str()?
+    let _ = p.contexts.insert(id.clone())
+    id
+}
+
+pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Cannot switch targets with virtual time active" } }
+    if !context.is_empty() && !p.contexts.contains(context) {
+        fail BrowserError { message: "Unknown or closed browser context" }
+    }
+    if p.engine != "chromium" { return p.other_page(context)? }
+    let ctx = if context.is_empty() { "" } else { ",\"browserContextId\":${std.json.encode(context)}" }
+    let reply = p.call("Target.createTarget", "{\"url\":\"about:blank\"$ctx}")?
+    let target = std.json.Cursor.new(reply).field("targetId")?.as_str()?
+    let attached = p.call("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
+    let session = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+    p.tabs.insert(session.clone(), Tab { context: context.clone(), target })
+    p.session = session.clone()
+    p.loaded.clear()
+    let _ = p.call("Page.enable", "{}")?
+    let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    session
+}
+
+fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {
+    let .Some(tab) = p.tabs.get_cloned(session) else {
+        fail BrowserError { message: "Unknown or closed page" }
+    }
+    if tab.context != context { fail BrowserError { message: "Page belongs to another context" } }
+    tab
+}
+
+pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.validate_tab(context, session)?
+    if p.session == session { return }
+    if p.frozen { fail BrowserError { message: "Cannot switch targets with virtual time active" } }
+    p.session = session.clone()
+    p.loaded.clear()
+    let _ = p.call("Page.bringToFront", "{}")?
+}
+
+priv fn Page.forget_tab(mut p: Page, session: str) {
+    let _ = p.docs.remove(session)
+    let _ = p.tabs.remove(session)
+    let _ = p.helpers.remove(session)
+    if p.session == session {
+        p.session = ""
+        p.loaded.clear()
+        p.frozen = false
+    }
+}
+
+pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let tab = p.validate_tab(context, session)?
+    p.select_page(context, session)?
+    let _ = p.call("Target.closeTarget", "{\"targetId\":\"${tab.target}\"}")?
+    p.forget_tab(session)
+}
+
+pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
+    let _ = p.contexts.remove(context)
+    let closing: Vec<str> = []
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context { closing.push(key.clone()) }
+    }
+    for key in closing { p.forget_tab(key) }
+}

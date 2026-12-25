@@ -1,0 +1,225 @@
+namespace playwright
+
+// Firefox speaks Juggler over the pipe. WebKit routes page messages through
+// a page proxy and wraps the target's reply inside a separate notification.
+struct Document {
+    target: str
+    frame: str = ""
+    world: str = ""
+    loaded: bool = false
+    failure: str = ""
+}
+
+priv fn Page.document(p: Page) -> Document fails { BrowserError } {
+    let .Some(doc) = p.docs.get_cloned(p.session) else {
+        fail BrowserError { message: "No active document" }
+    }
+    doc
+}
+
+priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) fails { std.json.Bad } {
+    let method = msg.str_or("method", "")?
+    let .Some(args) = msg.opt_field("params")? else { return }
+    if method == "Browser.attachedToTarget" || method == "Target.targetCreated" {
+        let info = args.field("targetInfo")?
+        if info.str_or("type", "")? != "page" { return }
+        let session = args.str_or("sessionId", key)?
+        p.offered = session.clone()
+        p.docs.insert(session, Document { target: info.field("targetId")?.as_str()? })
+        return
+    }
+    let .Some(doc) = p.docs.get_cloned(key) else { return }
+    if method == "Page.frameAttached" && doc.frame.is_empty() {
+        doc.frame = args.field("frameId")?.as_str()?
+    } else if method == "Runtime.executionContextCreated" && p.engine == "firefox" {
+        let aux = args.field("auxData")?
+        if aux.str_or("frameId", "")? != doc.frame || !aux.str_or("name", "")?.is_empty() { return }
+        doc.world = args.field("executionContextId")?.as_str()?
+        let _ = p.helpers.remove(key)
+    } else if method == "Page.frameNavigated" {
+        let frame = args.field("frame")?
+        if frame.opt_str("parentId")?.is_some() { return }
+        doc.frame = frame.field("id")?.as_str()?
+        let _ = p.helpers.remove(key)
+    } else if method == "Page.navigationAborted" && args.str_or("frameId", "")? == doc.frame {
+        doc.failure = args.str_or("errorText", "Navigation failed")?
+    } else if (method == "Page.loadEventFired" || (method == "Page.eventFired" && args.str_or("name", "")? == "load")) && args.str_or("frameId", "")? == doc.frame {
+        doc.loaded = true
+    } else { return }
+    p.docs.insert(key.clone(), doc)
+}
+
+priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let raw = p.receive(deadline)?
+    let msg = std.json.Cursor.new(raw)
+    let key = if p.engine == "webkit" { msg.str_or("pageProxyId", "")? } else { msg.str_or("sessionId", "")? }
+    if msg.str_or("method", "")? == "Target.dispatchMessageFromTarget" {
+        let inner = msg.field("params")?.field("message")?.as_str()?
+        p.record(std.json.Cursor.new(inner), key)?
+        return inner
+    }
+    p.record(msg, key)?
+    raw
+}
+
+fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let payload = "\"id\":$expected,\"method\":\"$method\",\"params\":$params"
+    let request = if p.engine == "firefox" {
+        let session = if method.starts_with("Browser.") { "" } else { ",\"sessionId\":\"${p.session}\"" }
+        "{$payload$session}\0"
+    } else if method.starts_with("Playwright.") {
+        "{$payload}\0"
+    } else if method.starts_with("Target.") || method.starts_with("Input.") {
+        "{$payload,\"pageProxyId\":\"${p.session}\"}\0"
+    } else {
+        let inner = std.json.encode("{$payload}")
+        let target = p.document()?.target
+        p.id += 1
+        "{\"id\":${p.id},\"method\":\"Target.sendMessageToTarget\",\"params\":{\"targetId\":\"$target\",\"message\":$inner},\"pageProxyId\":\"${p.session}\"}\0"
+    }
+    p.process.write_all(request)?
+    let deadline = std.sys.Clock.now() + 10000000000
+    loop {
+        let raw = p.next_message(deadline)?
+        let msg = std.json.Cursor.new(raw)
+        let id = msg.u64_or("id", 0)?
+        if id != expected && id != p.id { continue }
+        if msg.opt_field("error")? is .Some(err) {
+            fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
+        }
+        if id != expected { continue }
+        let .Some(result) = msg.opt_field("result")? else { return "{}" }
+        return std.text.from_utf8_slice(result.raw()?)?
+    }
+}
+
+fn Page.other_context(mut p: Page) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.enabled {
+        if p.engine == "firefox" {
+            let _ = p.send_engine("Browser.enable", r#"{"attachToDefaultContext":false,"userPrefs":[]}"#)?
+        } else {
+            let _ = p.send_engine("Playwright.enable", "{}")?
+        }
+        p.enabled = true
+    }
+    if p.engine == "firefox" {
+        return p.send_engine("Browser.createBrowserContext", r#"{"removeOnDetach":true}"#)?
+    }
+    p.send_engine("Playwright.createContext", "{}")?
+}
+
+priv fn Page.await_load(mut p: Page) needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 10000000000
+    loop {
+        let doc = p.document()?
+        if !doc.failure.is_empty() { fail BrowserError { message: "Navigation failed: ${doc.failure}" } }
+        if doc.loaded { return }
+        let _ = p.next_message(deadline)?
+    }
+}
+
+fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let method = if p.engine == "firefox" { "Browser.newPage" } else { "Playwright.createPage" }
+    p.offered = ""
+    let reply = p.send_engine(method, "{\"browserContextId\":\"$context\"}")?
+    let deadline = std.sys.Clock.now() + 10000000000
+    let property = if p.engine == "firefox" { "targetId" } else { "pageProxyId" }
+    let created = std.json.Cursor.new(reply).field(property)?.as_str()?
+    while p.offered.is_empty() { let _ = p.next_message(deadline)? }
+    p.session = p.offered.clone()
+    let target = p.document()?.target
+    if (p.engine == "firefox" && target != created) || (p.engine == "webkit" && p.session != created) {
+        fail BrowserError { message: "Unexpected target during page creation" }
+    }
+    p.tabs.insert(p.session.clone(), Tab { context: context.clone(), target: target.clone() })
+    if p.engine == "firefox" {
+        p.await_load()?
+    } else {
+        let _ = p.send_engine("Page.enable", "{}")?
+        let tree = p.send_engine("Page.getResourceTree", "{}")?
+        let doc = p.document()?
+        doc.frame = std.json.Cursor.new(tree).field("frameTree")?.field("frame")?.field("id")?.as_str()?
+        p.docs.insert(p.session.clone(), doc)
+        let _ = p.send_engine("Runtime.enable", "{}")?
+        let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")?
+    }
+    p.session.clone()
+}
+
+fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let doc = p.document()?
+    doc.loaded = false
+    doc.failure = ""
+    let fields = "\"frameId\":\"${doc.frame}\",\"url\":${std.json.encode(url)}"
+    p.docs.insert(p.session.clone(), doc)
+    if p.engine == "firefox" {
+        let result = p.send_engine("Page.navigate", "{$fields}")?
+        if std.json.Cursor.new(result).opt_str("navigationId")?.is_none() { return }
+    } else {
+        let result = p.send_engine("Playwright.navigate", "{$fields,\"pageProxyId\":\"${p.session}\"}")?
+        if std.json.Cursor.new(result).opt_str("loaderId")?.is_none() { return }
+    }
+    p.await_load()?
+}
+fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let ff = p.engine == "firefox"
+    if method == "Target.disposeBrowserContext" {
+        return p.send_engine(if ff { "Browser.removeBrowserContext" } else { "Playwright.deleteContext" }, params)?
+    }
+    let doc = p.document()?
+    if method == "Target.closeTarget" {
+        if ff { return p.send_engine("Page.close", "{}")? }
+        return p.send_engine("Playwright.closePage", "{\"pageProxyId\":\"${p.session}\"}")?
+    }
+    if method == "Page.bringToFront" {
+        if ff { return p.send_engine(method, params)? }
+        return p.send_engine("Target.activate", "{\"targetId\":\"${doc.target}\"}")?
+    }
+    if method == "Input.dispatchKeyEvent" { return p.send_engine(method, params)? }
+    if method == "Input.insertText" { return p.send_engine("Page.insertText", params)? }
+    let args = std.json.Cursor.new(params)
+    if method == "Input.dispatchMouseEvent" {
+        let kind = args.field("type")?.as_str()?
+        let action = if kind == "mouseMoved" { "move" } else if kind == "mousePressed" { "down" } else { "up" }
+        let x = args.field("x")?.as_f64()?
+        let y = args.field("y")?.as_f64()?
+        let buttons: u8 = if action == "down" { 1 } else { 0 }
+        let count = if action == "move" { "" } else { ",\"clickCount\":${args.u64_or("clickCount", 1)?}" }
+        let pos = "\"x\":$x,\"y\":$y,\"buttons\":$buttons,\"modifiers\":0$count"
+        if ff { return p.send_engine("Page.dispatchMouseEvent", "{\"type\":\"mouse$action\",\"button\":0,$pos}")? }
+        let button = if action == "move" { "none" } else { "left" }
+        return p.send_engine(method, "{\"type\":\"$action\",\"button\":\"$button\",$pos}")?
+    }
+    if method == "Page.captureScreenshot" {
+        let size = p.eval_string("JSON.stringify({x:0,y:0,width:innerWidth,height:innerHeight})")?
+        if ff { return p.send_engine("Page.screenshot", "{\"mimeType\":\"image/png\",\"clip\":$size,\"omitDeviceScaleFactor\":false}")? }
+        let rect = size.trim().replace("}", ",\"coordinateSystem\":\"Viewport\",\"format\":\"png\"}")
+        let snap = p.send_engine("Page.snapshotRect", rect)?
+        let data = std.json.Cursor.new(snap).field("dataURL")?.as_str()?.replace("data:image/png;base64,", "")
+        return "{\"data\":${std.json.encode(data)}}"
+    }
+    if !method.starts_with("Runtime.") { fail BrowserError { message: "Unsupported command $method" } }
+    if !ff { return p.send_engine(method, params)? }
+    let world = "\"executionContextId\":\"${doc.world}\""
+    if method == "Runtime.evaluate" {
+        let expression = std.json.encode(args.field("expression")?.as_str()?)
+        let by_value = args.bool_or("returnByValue", false)?
+        return p.send_engine(method, "{$world,\"expression\":$expression,\"returnByValue\":$by_value,\"userGesture\":true}")?
+    }
+    let object = std.json.encode(args.field("objectId")?.as_str()?)
+    if method == "Runtime.releaseObject" {
+        return p.send_engine("Runtime.disposeObject", "{$world,\"objectId\":$object}")?
+    }
+    let fn_text = args.field("functionDeclaration")?.as_str()?
+    let wrapped = std.json.encode("handle => ($fn_text).call(handle)")
+    p.send_engine("Runtime.callFunction", "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":$object}],\"returnByValue\":true,\"userGesture\":true}")?
+}

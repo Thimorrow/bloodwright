@@ -1,0 +1,61 @@
+namespace playwright
+
+/// Observe a sequence of independent responses on one live output. The initial
+/// content never counts as a response. Each expected change must be observable.
+pub struct TextWatch { priv id: str }
+
+priv const WATCH: str = r#"((selector, expected) => {
+    function read() {
+        const matches = document.querySelectorAll(selector)
+        if (matches.length !== 1) throw Error('Expected exactly one output: ' + selector)
+        return matches[0].textContent
+    }
+    let previous = read(), count = 0, finish
+    if (!expected.length || expected.some((s, i) => s === (i ? expected[i - 1] : previous)))
+        throw Error('Expected distinct consecutive text changes')
+    const done = new Promise(resolve => { finish = resolve })
+    const observer = new MutationObserver(() => {
+        try {
+            const text = read()
+            if (text === previous) return
+            previous = text
+            if (text !== expected[count]) return stop('Unexpected response at index ' + count)
+            if (++count === expected.length) stop('ok')
+        } catch (e) {
+            stop(String(e))
+        }
+    })
+    function stop(status) {
+        observer.disconnect()
+        finish(status)
+    }
+    observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
+    return {
+        stop() { stop('cancelled'); return 'ok' },
+        async wait(timeout) {
+            const timer = setTimeout(() => stop('Received ' + count + '/' + expected.length), timeout)
+            try { return await done } finally { clearTimeout(timer) }
+        }
+    }
+})"#
+
+pub fn Page.watch_texts(mut p: Page, selector: str, expected: Vec<str>) -> TextWatch needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Text sequences require a running clock" } }
+    let expression = "$WATCH(${std.json.encode(selector)},${std.json.encode(expected)})"
+    let id = p.remote_object(expression)?
+    TextWatch { id }
+}
+
+pub fn Page.finish_texts(mut p: Page, watch: TextWatch, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Text sequences require a running clock" } }
+    let status = p.invoke(watch.id, "function(){return this.wait($timeout_ms)}")?
+    if status != "ok" { fail BrowserError { message: status } }
+}
+
+pub fn Page.stop_watching(mut p: Page, move watch: TextWatch) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    defer p.release_remote(watch.id)?
+    let _ = p.invoke(watch.id, "function(){return this.stop()}")?
+}

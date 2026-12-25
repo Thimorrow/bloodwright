@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<title>Gästeliste</title>
+<form>
+  <label>Name <input id="name" required></label>
+  <button disabled>Eintragen</button>
+</form>
+<output></output>
+<script>
+  const input = document.querySelector('input')
+  const button = document.querySelector('button')
+  input.oninput = () => { button.disabled = !input.value.trim() }
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault()
+    if (!event.isTrusted) return
+    const name = input.value
+    setTimeout(() => { document.querySelector('output').textContent = 'Hallo ' + name }, 30)
+  }
+</script>
+</html>
