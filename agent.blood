@@ -1,0 +1,188 @@
+namespace playwright
+
+// One process, one active tab. The agent surface deliberately has no eval,
+// arbitrary file writes or raw protocol passthrough.
+priv struct Step { op: str, target: str, value: str }
+
+struct AgentState {
+    context: str
+    mcp: bool = false
+    initialized: bool = false
+    ready: bool = false
+    previous: Option<Observation> = .None
+}
+
+priv struct Plan {
+    steps: Vec<Step>
+    observe: str
+    reset: bool
+    close: bool
+}
+
+priv fn agent_plan(line: str) -> Plan fails { std.json.Bad, BrowserError } {
+    let source = std.json.Cursor.new(line)
+    source.skip_value()?
+    let c = std.json.Cursor.new(line)
+    if !source.at_end() { fail BrowserError { message: "Trailing data" } }
+    let mode = c.str_or("observe", "delta")?
+    if mode != "delta" && mode != "full" && mode != "none" {
+        fail BrowserError { message: "Unknown observation mode" }
+    }
+    let steps: Vec<Step> = []
+    let allowed: Vec<str> = ["click", "dblclick", "press", "fill", "expectText", "hover", "goto"]
+    if c.opt_field("actions")? is .Some(array) {
+        let actions = array
+        while actions.next_elem()? is .Some(item) {
+            if steps.len() >= 32 { fail BrowserError { message: "At most 32 actions per request" } }
+            let op = item.field("op")?.as_str()?
+            if !allowed.contains(op) { fail BrowserError { message: "Unsupported action" } }
+            let key = item.str_or("ref", "")?
+            let selector = item.str_or("selector", "")?
+            if op == "goto" {
+                let url = item.field("url")?.as_str()?
+                if !key.is_empty() || !selector.is_empty() || !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file:///")) {
+                    fail BrowserError { message: "goto needs an absolute HTTP(S) or local file URL" }
+                }
+                steps.push(Step { op, target: "", value: url })
+            } else {
+                if key.is_empty() == selector.is_empty() {
+                    fail BrowserError { message: "Supply exactly one ref or selector" }
+                }
+                let target = if key.is_empty() { selector } else { "ref:$key" }
+                let value = if op == "fill" || op == "press" || op == "expectText" {
+                    item.field("value")?.as_str()?
+                } else { "" }
+                steps.push(Step { op, target, value })
+            }
+        }
+    }
+    let reset = c.bool_or("reset", false)?
+    let close = c.bool_or("close", false)?
+    if close && (reset || !steps.is_empty()) { fail BrowserError { message: "Send close on its own" } }
+    Plan { steps, observe: mode, reset, close }
+}
+
+priv fn Page.act(mut p: Page, step: Step) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if step.op == "goto" { return p.goto(step.value)? }
+    if step.op == "fill" { return p.fill(step.target, step.value)? }
+    if step.op == "press" { return p.press(step.target, step.value)? }
+    if step.op == "click" { return p.click(step.target)? }
+    if step.op == "dblclick" { return p.dblclick(step.target)? }
+    if step.op == "expectText" { return p.expect_text(step.target, step.value)? }
+    if step.op == "hover" {
+        let _ = p.wait_for(step.target, "hover", "", 3000)?
+        return
+    }
+    fail BrowserError { message: "Unknown operation" }
+}
+
+priv fn run_plan(mut p: Page, mut state: AgentState, plan: Plan, mut completed: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if plan.close { return "null" }
+    if plan.reset {
+        let context = p.new_context()?
+        let _ = p.new_page(context)?
+        p.close_context(state.context)?
+        state.context = context
+        state.previous = .None
+    }
+    for step in plan.steps {
+        if step.op == "goto" { state.previous = .None }
+        p.act(step)?
+        completed += 1
+    }
+    if plan.observe == "none" { return "null" }
+    let snapshot = p.snapshot()?
+    observe_changes(mut state.previous, snapshot, plan.observe == "full")?
+}
+
+struct Answer { ok: bool, json: str, close: bool = false }
+
+fn agent_answer(mut p: Page, mut state: AgentState, line: str) -> Answer
+    needs { std.sys.Stdio, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let id = std.json.encode(std.json.Cursor.new(line).str_or("id", "") ?? "")
+    let plan = try { agent_plan(line)? } catch {
+        std.json.Bad { .. } | BrowserError { .. } => {
+            return Answer { ok: false, json: "{\"id\":$id,\"ok\":false,\"completed\":0,\"error\":\"invalid request\"}" }
+        }
+    }
+    if state.mcp {
+        if plan.close { return Answer { ok: false, json: r#"{"ok":false,"error":"Close the MCP transport to exit"}"# } }
+        for step in plan.steps {
+            if step.op == "goto" && step.value.starts_with("file:") {
+                return Answer { ok: false, json: r#"{"ok":false,"completed":0,"error":"Use an HTTP(S) URL"}"# }
+            }
+        }
+    }
+    let completed: u64 = 0
+    let observation = try {
+        run_plan(mut p, mut state, plan, mut completed)?
+    } catch {
+        BrowserError { .. } | std.json.Bad { .. } | std.Malformed { .. } | std.sys.IoError { .. } => {
+            // Page errors may contain arbitrary text or user-supplied secrets.
+            let error = if completed == plan.steps.len() { "observation failed" } else { "action failed" }
+            state.previous = .None
+            return Answer { ok: false, json: "{\"id\":$id,\"ok\":false,\"completed\":$completed,\"error\":\"$error\"}" }
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - started) / 1000
+    let json = "{\"id\":$id,\"ok\":true,\"completed\":$completed,\"elapsedUs\":$elapsed,\"observation\":$observation}"
+    Answer { ok: true, json, close: plan.close }
+}
+
+priv fn agent_request(mut p: Page, mut state: AgentState, line: str) -> bool
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if state.mcp {
+        let reply = mcp_reply(mut p, mut state, line)
+        if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+        return false
+    }
+    let answer = agent_answer(mut p, mut state, line)
+    std.sys.Stdio.write_out("${answer.json}\n")?
+    answer.close
+}
+
+fn agent() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+    defer p.close()?
+    let context = p.new_context()?
+    let _ = p.new_page(context)?
+    let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp") }
+    let buffer = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(buffer, offset, buffer.len(), 10)
+        if end > 1048576 { fail BrowserError { message: "Agent request exceeds 1 MiB" } }
+        if end == buffer.len() {
+            offset = end
+            if std.sys.Stdio.read_in(mut buffer)? == 0 {
+                if !buffer.is_empty() { let _ = agent_request(mut p, mut state, buffer.to_str()?)? }
+                return
+            }
+            continue
+        }
+        let line = std.text.from_utf8_slice(buffer.view_of()[0..end])?
+        if agent_request(mut p, mut state, line)? { return }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(buffer.view_of()[end + 1..buffer.len()])
+        buffer = move rest
+        offset = 0
+    }
+}
+
+test "agent validates every step before starting a batch" {
+    let good = agent_plan(r#"{"actions":[{"op":"fill","ref":"a","value":"hello"}]}"#)?
+    assert good.steps[0].target == "ref:a"
+    for input in [r#"{"actions":[{"op":"click","selector":"button"},{"op":"noop"}]}"#,
+        r#"{"actions":[{"op":"click","ref":"a","selector":"button"}]}"#,
+        r#"{"actions":[{"op":"goto","url":"javascript:alert(1)"}]}"#,
+        r#"{"close":true,"reset":true}"#] {
+        let valid = try { let _ = agent_plan(input)?; true } catch {
+            std.json.Bad { .. } | BrowserError { .. } => false
+        }
+        assert !valid
+    }
+}

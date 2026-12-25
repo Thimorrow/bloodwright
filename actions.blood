@@ -22,8 +22,8 @@ pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
-// Keep the helper and at most one hover candidate on a private remote object.
-// Its lifetime is the document's. No page globals and no cached DOM selectors.
+// The private remote object owns the document's snapshot handles and hover
+// candidate. Ordinary selectors are still resolved afresh on each inspection.
 priv const PROBE: str = r#"({
   candidate: null,
   select: __SELECT__,
@@ -34,7 +34,11 @@ priv const PROBE: str = r#"({
   },
   async run(selector, action, expected, timeout, frozen) {
     const end = performance.now() + timeout
-    const select = this.select
+    const select = selector.startsWith('ref:') ? () => {
+        const el = this.refs?.get(selector.slice(4))
+        if (!el?.isConnected || el.ownerDocument !== document) throw Error('Stale snapshot reference')
+        return [el]
+    } : this.select
     function lookup() {
         const matches = select(selector)
         if (matches.length > 1) throw Error('Ambiguous selector: ' + selector)
@@ -81,7 +85,7 @@ priv const PROBE: str = r#"({
         if (!hit()) return 'covered'
         const point = JSON.stringify({x,y})
         function check() {
-            if (!el.isConnected || lookup() !== el) return 'replaced'
+            if (lookup() !== el || !el.isConnected) return 'replaced'
             const reason = blocked(el)
             if (reason) return reason
             const now = el.getBoundingClientRect()
@@ -194,13 +198,17 @@ fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock
     remote_result(reply)?.field("objectId")?.as_str()?
 }
 
+fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.helpers.get_cloned(p.session) is .Some(cached) { return cached }
+    let handle = p.remote_object(PROBE.replace("__SELECT__", SELECT))?
+    p.helpers.insert(p.session.clone(), handle.clone())
+    handle
+}
+
 priv fn Page.probe_action(mut p: Page, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = if p.helpers.get_cloned(p.session) is .Some(cached) { cached } else {
-        let handle = p.remote_object(PROBE.replace("__SELECT__", SELECT))?
-        p.helpers.insert(p.session.clone(), handle.clone())
-        handle
-    }
+    let id = p.probe()?
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
     let pos = mouse_position(state)?

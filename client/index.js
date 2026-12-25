@@ -143,6 +143,7 @@ class Page {
   }
   unrouteAll() { return this.#updateRoutes(() => []); }
 
+  async snapshot() { return JSON.parse(await this.#request("snapshot")); }
   goto(url) { return this.#request('goto', '', url); }
   async setContent(html) { await this.#request('setContent', '', html); }
   title() { return this.#request('title'); }

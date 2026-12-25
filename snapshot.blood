@@ -1,0 +1,116 @@
+namespace playwright
+
+// Evaluate on the same remote object as actions. Only the latest bounded set
+// holds nodes strongly. A weak reverse index preserves identity across reorders.
+priv const SNAPSHOT: str = r#"function(serial) {
+    const elements = [], refs = new Map()
+    const ids = this.ids ??= new WeakMap()
+    let truncated = false
+    function bound(s, limit) {
+        if (s.length <= limit) return s
+        truncated = true
+        return s.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
+    }
+    function compact(s, limit = 120) {
+        // A title or link label can echo the URL even without reading href.
+        const clean = bound(s || '', 2048).replace(/[\s\u200b]+/g, ' ').trim()
+            .replace(/\b(?:[a-z][\w+.-]*:\/\/|data:|blob:|mailto:|javascript:|www\.)\S+/gi, '…')
+        return bound(clean, limit).toWellFormed()
+    }
+
+    const namedByText = new Set(['heading','link','button','tab','checkbox','radio','switch',
+        'menuitem','menuitemcheckbox','menuitemradio'])
+    const roles = new Set([...namedByText, 'textbox','searchbox','combobox','listbox','slider',
+        'spinbutton','main','navigation','banner','contentinfo','complementary','search','form',
+        'region','dialog','alertdialog'])
+    const tags = {BUTTON:'button', SUMMARY:'button', TEXTAREA:'textbox', H1:'heading', H2:'heading',
+        H3:'heading', H4:'heading', H5:'heading', H6:'heading', MAIN:'main', NAV:'navigation',
+        ASIDE:'complementary', HEADER:'banner', FOOTER:'contentinfo', FORM:'form', SEARCH:'search',
+        DIALOG:'dialog'}
+    function roleOf(el) {
+        const role = el.getAttribute('role')?.trim().toLowerCase().split(/\s+/, 1)[0]
+        if (roles.has(role)) return role
+        if (el.matches('a[href]')) return 'link'
+        if (el.tagName === 'SELECT') return el.multiple || el.size > 1 ? 'listbox' : 'combobox'
+        if (el.tagName === 'INPUT') {
+            if (el.type === 'hidden') return
+            if (['button','submit','reset','image','file','color'].includes(el.type)) return 'button'
+            return ({checkbox:'checkbox', radio:'radio', number:'spinbutton', range:'slider',
+                search:'searchbox'})[el.type] || 'textbox'
+        }
+        if (el.matches('[contenteditable]:not([contenteditable=false i])')) return 'textbox'
+        if (Object.hasOwn(tags, el.tagName)) return tags[el.tagName]
+    }
+
+    const visible = el => !el.closest('[hidden],[aria-hidden=true i]') &&
+        el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})
+    // Never use a control's value, selected option, or editable text as a
+    // name, including when a label wraps the control or points at it by ID.
+    const privateText = 'script,style,noscript,textarea,select,option,output,[contenteditable]:not([contenteditable=false i]),' +
+        '[role~=textbox i],[role~=searchbox i],[role~=combobox i],[role~=listbox i],[role~=spinbutton i]'
+    function text(root) {
+        if (!root) return ''
+        const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
+        let result = '', visited = 0
+        for (let node; (node = walk.nextNode());) {
+            if (++visited > 256) { truncated = true; break }
+            const image = node.nodeName === 'IMG'
+            if (!image && node.nodeType !== Node.TEXT_NODE) continue
+            const el = image ? node : node.parentElement
+            if (el.closest(privateText) || !visible(el)) continue
+            result += image ? node.alt : node.substringData(0, 2049)
+            if (result.length > 2048) break
+        }
+        return compact(result)
+    }
+    function labels(nodes) {
+        let name = '', count = 0
+        for (const node of nodes) {
+            if (++count > 16) { truncated = true; break }
+            name += ' ' + text(node)
+        }
+        return compact(name)
+    }
+    function nameOf(el, role) {
+        const label = el.getAttribute('aria-labelledby')
+        if (label) {
+            const targets = bound(label, 2048).trim().split(/\s+/, 17)
+            const name = labels(targets.map(id => document.getElementById(id)))
+            if (name) return name
+        }
+        return compact(el.getAttribute('aria-label')) ||
+            (el.matches('button,input,textarea,select') && labels(el.labels || [])) ||
+            compact(el.getAttribute('alt')) || (namedByText.has(role) && text(el)) ||
+            compact(el.getAttribute('placeholder')) || compact(el.getAttribute('title'))
+    }
+
+    const title = compact(document.title, 160)
+    const walk = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT)
+    let visited = 0
+    for (let el; (el = walk.nextNode());) {
+        if (++visited > 10000) { truncated = true; break }
+        const role = roleOf(el)
+        if (!role || !visible(el)) continue
+        const rect = el.getBoundingClientRect()
+        if (!rect.width || !rect.height) continue
+        if (elements.length === 100) { truncated = true; break }
+        const ref = ids.get(el) || 'e' + serial + '-' + elements.length
+        ids.set(el, ref)
+        refs.set(ref, el)
+        const item = {ref, role, name:nameOf(el, role)}
+        if (el.matches(':disabled') || el.closest('[inert],[aria-disabled=true i]')) item.disabled = true
+        if (el.matches('input[type=checkbox],input[type=radio]')) item.checked = el.checked
+        else if (el.hasAttribute('aria-checked')) item.checked = el.getAttribute('aria-checked') === 'true'
+        elements.push(item)
+    }
+    this.refs = refs
+    return JSON.stringify({title, elements, truncated})
+}"#
+
+pub fn Page.snapshot(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.open()?
+    let id = p.probe()?
+    // Command IDs increase across all tabs and navigations in this browser.
+    p.invoke(id, "function(){return ($SNAPSHOT).call(this,'${p.id}')}")?
+}

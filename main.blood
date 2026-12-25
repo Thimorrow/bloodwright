@@ -9,6 +9,7 @@ fn submit_form(mut page: Page, name: str) needs { std.sys.Clock, std.sys.Stdio }
 
 fn demo() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if std.sys.Env.var("BLOOD_AGENT") is .Some("1") | .Some("mcp") { agent()?; return }
     if std.sys.Env.var("BLOOD_DRIVER_MODE") == .Some("1") { serve()?; return }
     if std.sys.Env.var("SERIES_MODE").is_some() {
         series()?

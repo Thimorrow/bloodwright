@@ -1,0 +1,72 @@
+namespace playwright
+
+// Preserve the renderer's order and compare only the public element descriptors.
+// A discarded response can be recovered by requesting a full snapshot.
+struct Observation {
+    items: Map<str, str>
+    title: str
+    truncated: bool
+    revision: u64
+}
+
+fn observe_changes(mut previous: Option<Observation>, snapshot: str, full: bool) -> str
+    fails { std.json.Bad, std.Malformed, BrowserError } {
+    let root = std.json.Cursor.new(snapshot)
+    let elements = root.field("elements")?
+    let items = Map.new<str, str>()
+    while elements.next_elem()? is .Some(element) {
+        let key = element.field("ref")?.as_str()?
+        if items.contains(key) { fail BrowserError { message: "Duplicate snapshot reference" } }
+        items.insert(key, std.text.from_utf8_slice(element.raw()?)?)
+    }
+    let title = root.field("title")?.as_str()?
+    let truncated = root.field("truncated")?.as_bool()?
+    let revision: u64 = 1
+    let response = ""
+    if previous is .Some(before) {
+        revision = before.revision + 1
+        if !full {
+            let removed: Vec<str> = []
+            let changed: Vec<str> = []
+            let order: Vec<str> = []
+            let reordered = items.len() != before.items.len()
+            for key in before.items.keys_view() {
+                if !items.contains(key) { removed.push(key.clone()) }
+            }
+            for key in items.keys_view() {
+                if !reordered && key != before.items.keys_view()[order.len()] { reordered = true }
+                let value = items.get(key) ?? ""
+                if (before.items.get(key) ?? "") != value { changed.push(value) }
+                order.push(key.clone())
+            }
+            response.push("{\"kind\":\"delta\",\"base\":${before.revision},\"revision\":$revision")
+            if title != before.title { response.push(",\"title\":${std.json.encode(title)}") }
+            if truncated != before.truncated { response.push(",\"truncated\":$truncated") }
+            if !changed.is_empty() { response.push(",\"upsert\":[${std.text.join(changed, ",")}]") }
+            if !removed.is_empty() { response.push(",\"removed\":${std.json.encode(removed)}") }
+            if reordered { response.push(",\"order\":${std.json.encode(order)}") }
+            response.push("}")
+        }
+    }
+    if response.is_empty() || response.len() >= snapshot.len() + 40 {
+        response = "{\"kind\":\"full\",\"revision\":$revision,\"page\":$snapshot}"
+    }
+    previous = .Some(Observation { items, title, truncated, revision })
+    response
+}
+
+test "delta includes changed names and removed references, and recovers with a full observation" {
+    let previous: Option<Observation> = .None
+    let a = r#"{"title":"Feed","truncated":false,"elements":[{"ref":"a","name":"First"},{"ref":"b","name":"Second"},{"ref":"c","name":"Third"}]}"#
+    let b = r#"{"title":"Feed","truncated":false,"elements":[{"ref":"c","name":"Third"},{"ref":"a","name":"Edited"}]}"#
+    let first = observe_changes(mut previous, a, false)?
+    assert first.contains("full")
+    let same = observe_changes(mut previous, a, false)?
+    assert same == r#"{"kind":"delta","base":1,"revision":2}"#
+    let changed = observe_changes(mut previous, b, false)?
+    assert changed.contains(r#""removed":["b"]"#)
+    assert changed.contains(r#""order":["c","a"]"#)
+    assert changed.contains("Edited")
+    assert !changed.contains("Third")
+    assert observe_changes(mut previous, b, true)?.contains("Third")
+}

@@ -80,6 +80,7 @@ export interface Page extends Queries {
   isClosed(): boolean;
   close(): Promise<void>;
   /** Returns the final URL after navigation. */
+  snapshot(): Promise<{ title: string; truncated: boolean; elements: { ref: string; role: string; name: string; disabled?: boolean; checked?: boolean }[] }>;
   goto(url: string): Promise<string>;
   setContent(html: string): Promise<void>;
   title(): Promise<string>;

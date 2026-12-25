@@ -2,6 +2,15 @@
 set -eu
 cd "$(dirname "$0")"
 . ./tools/engines.sh
+ensure_driver() {
+    # The long-lived agent should not invoke the compiler on each reconnect.
+    for source in ./*.blood; do
+        if [ ! -x ./form-test ] || [ "$source" -nt ./form-test ]; then
+            blood build --release -o form-test >&2
+            break
+        fi
+    done
+}
 build_blood() {
     blood build --release -o form-test >&2
     (cd runner && blood build --release) >&2
@@ -10,7 +19,25 @@ case "${1:-help}" in
     install)
         npm ci --prefix bench --no-fund --no-audit --ignore-scripts
         PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox webkit ;;
+    agent|mcp)
+        case "${2:-chromium}" in
+            chromium) : "${CHROMIUM:?Run ./pw install or set CHROMIUM}" ;;
+            firefox) : "${FIREFOX:?Run ./pw install or set FIREFOX}" ;;
+            webkit) : "${WEBKIT:?Run ./pw install or set WEBKIT}" ;;
+            *) echo "Use chromium, firefox, or webkit" >&2; exit 2 ;;
+        esac
+        ensure_driver
+        if [ "$1" = mcp ]; then BLOOD_AGENT=mcp; else BLOOD_AGENT=1; fi
+        export BLOOD_AGENT BLOOD_ENGINE="${2:-chromium}"
+        exec ./form-test ;;
     build) build_blood ;;
+    bench)
+        shift
+        case "${1:-}" in
+            agent) shift; ensure_driver; exec python3 bench/agent.py "$@" ;;
+            suite) shift; build_blood; exec python3 bench/suite.py "$@" ;;
+            *) echo "Use ./pw bench agent or ./pw bench suite" >&2; exit 2 ;;
+        esac ;;
     test)
         shift
         build_blood
@@ -19,7 +46,7 @@ case "${1:-help}" in
         : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
         : "${FIREFOX:?Run ./pw install or set FIREFOX}"
         : "${WEBKIT:?Run ./pw install or set WEBKIT}"
-        unset BLOOD_ENGINE SERIES_MODE BLOOD_DRIVER_MODE BLOOD_FAST_FRAMES BENCH_WARM SCREENSHOT
+        unset BLOOD_AGENT BLOOD_ENGINE SERIES_MODE BLOOD_DRIVER_MODE BLOOD_FAST_FRAMES BENCH_WARM SCREENSHOT
         build_blood
         ./run.sh check
         (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
@@ -27,6 +54,10 @@ case "${1:-help}" in
         bench/node_modules/.bin/tsc -p examples
         node --test client/test/client.test.js client/test/native.test.js
         node tools/runner-test.mjs
+        node tools/reuse-test.mjs
+        python3 tools/agent-test.py
+        python3 tools/mcp-test.py
+        ./runner/runner --browser all --workers 2 --reuse-browser bench/workflows.spec.ts
         ./runner/runner --browser all examples/guest.spec.ts
         node tools/upstream-test.mjs ;;
     conformance)
@@ -45,6 +76,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install | build | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
+        echo "Usage: ./pw install | build | agent [ENGINE] | mcp [ENGINE] | bench agent|suite | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

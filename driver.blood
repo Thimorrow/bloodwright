@@ -78,6 +78,7 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     if c.method == "closeContext" { p.close_context(c.context)?; return "" }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     p.select_page(c.context, c.page)?
+    if c.method == "snapshot" { return p.snapshot()? }
     if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
     if c.method == "goto" { p.goto(c.value)?; return p.eval_string("location.href")? }
     if c.method == "url" { return p.eval_string("location.href")? }

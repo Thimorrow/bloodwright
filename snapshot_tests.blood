@@ -1,0 +1,165 @@
+namespace playwright
+
+priv fn snapshot_selector(snapshot: str, index: u64) -> str fails { std.json.Bad } {
+    let element = std.json.Cursor.new(snapshot).field("elements")?.index(index)?
+    "ref:${element.field("ref")?.as_str()?}"
+}
+
+priv fn stale_click(mut page: Page, selector: str) -> bool needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        page.click(selector)?
+        false
+    } catch {
+        BrowserError { message } => message.contains("Stale snapshot reference"),
+        _ => ?
+    }
+}
+
+test "snapshot refs follow nodes across reordering and support all four actions" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<h1>Ready</h1>
+            <label>Name <input onkeydown="if(event.key==='Enter') document.querySelector('h1').textContent=this.value"></label>
+            <button onclick="document.querySelector('h1').textContent='first'">Save</button>
+            <button onclick="if(event.isTrusted) document.querySelector('h1').textContent='second'">Save</button>"#))?
+        let inspect = "JSON.stringify([document.documentElement.outerHTML, Object.getOwnPropertyNames(window).sort()])"
+        let untouched = page.eval_string(inspect)?
+        let before = page.snapshot()?
+        assert page.eval_string(inspect)? == untouched
+        let heading = snapshot_selector(before, 0)?
+        let field = snapshot_selector(before, 1)?
+        let first = snapshot_selector(before, 2)?
+        let second = snapshot_selector(before, 3)?
+        assert first != second
+        let _ = page.eval_string("document.body.insertBefore(document.querySelectorAll('button')[1], document.querySelector('button')); 'ok'")?
+        let after = page.snapshot()?
+        assert snapshot_selector(after, 2)? == second
+        assert snapshot_selector(after, 3)? == first
+        let _ = page.eval_string("document.querySelector('button').hidden = true; 'ok'")?
+        assert snapshot_selector(page.snapshot()?, 2)? == first
+        let _ = page.eval_string("document.querySelector('button').hidden = false; 'ok'")?
+        assert snapshot_selector(page.snapshot()?, 2)? == second
+        page.fill(field, "Zoë")?
+        assert !page.snapshot()?.contains("Zoë")
+        page.press(field, "Enter")?
+        page.expect_text(heading, "Zoë")?
+        page.click(second)?
+        page.expect_text(heading, "second")?
+    }
+}
+
+test "snapshot rejects unknown, detached and hover-replaced targets" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<button>Save</button><output>untouched</output>
+            <script>
+                const button = document.querySelector('button')
+                button.onmouseenter = () => button.replaceWith(button.cloneNode(true))
+                document.onclick = () => document.querySelector('output').textContent = 'clicked'
+            </script>"#))?
+        assert stale_click(mut page, "ref:button")?
+        let original = snapshot_selector(page.snapshot()?, 0)?
+        assert stale_click(mut page, original)?
+        let replacement = snapshot_selector(page.snapshot()?, 0)?
+        assert original != replacement
+        assert stale_click(mut page, original)?
+        let _ = page.eval_string("document.querySelector('button').remove(); 'ok'")?
+        assert stale_click(mut page, replacement)?
+        page.expect_text("output", "untouched")?
+    }
+}
+
+test "snapshot references stay in their tab and expire on navigation" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        let context = page.new_context()?
+        let first = page.new_page(context)?
+        let url = fixture_url("<button>Save</button>")
+        page.goto(url)?
+        let original = snapshot_selector(page.snapshot()?, 0)?
+        let _ = page.new_page(context)?
+        page.goto(url)?
+        let other = snapshot_selector(page.snapshot()?, 0)?
+        assert other != original
+        assert stale_click(mut page, original)?
+        page.select_page(context, first)?
+        page.expect_text(original, "Save")?
+        assert stale_click(mut page, other)?
+        page.goto(url)?
+        let fresh = snapshot_selector(page.snapshot()?, 0)?
+        assert fresh != original
+        assert stale_click(mut page, original)?
+        page.expect_text(fresh, "Save")?
+    }
+}
+
+test "snapshot exposes visible names and states without URLs, markup or form values" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<title>  Guest   list https://secret.invalid/ </title>
+            <nav aria-label="Site"><a href="https://secret.invalid/"><img alt="Home"></a></nav>
+            <main>secret body text<h2>Guests <span hidden>secret</span></h2>
+            <input aria-label="Code" type="password" disabled value="secret">
+            <label>Notes <textarea id="notes">secret</textarea></label>
+            <label>City <select><option selected>secret</option></select></label>
+            <label><input type="checkbox" checked value="secret"> Active</label>
+            <button role="switch" aria-checked="false" aria-labelledby="notes label"></button>
+            <span id="label">Notify</span><input type="submit" value="secret">
+            <div contenteditable aria-label="Editor">secret</div>
+            <button hidden>secret</button><button style="visibility:hidden">secret</button>
+            <div aria-hidden="true"><button>secret</button></div></main>"#))?
+        let raw = page.snapshot()?
+        assert !raw.contains("secret")
+        assert !raw.contains("data:text/html")
+        assert !raw.contains("<main>")
+        let snapshot = std.json.Cursor.new(raw)
+        assert snapshot.field("title")?.as_str()? == "Guest list …"
+        assert !snapshot.field("truncated")?.as_bool()?
+        let items = snapshot.field("elements")?
+        let roles = ["navigation", "link", "main", "heading", "textbox", "textbox", "combobox", "checkbox", "switch", "button", "textbox"]
+        let names = ["Site", "Home", "", "Guests", "Code", "Notes", "City", "Active", "Notify", "", "Editor"]
+        for i in 0..roles.len() {
+            let item = items.index(i)?
+            assert item.field("role")?.as_str()? == roles[i]
+            assert item.field("name")?.as_str()? == names[i]
+            assert !item.field("ref")?.as_str()?.is_empty()
+        }
+        assert items.index(4)?.field("disabled")?.as_bool()?
+        assert items.index(7)?.field("checked")?.as_bool()?
+        assert !items.index(8)?.field("checked")?.as_bool()?
+        assert (try items.index(roles.len())).is_err()
+    }
+}
+
+test "snapshot reports overflow and caps title, names and element count" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<body><script>
+            document.title = 't'.repeat(160)
+            document.body.innerHTML = '<button>Save</button>'.repeat(100)
+            document.querySelector('button').textContent = 'a'.repeat(120)
+        </script>"#))?
+        let exact = page.snapshot()?
+        assert !std.json.Cursor.new(exact).field("truncated")?.as_bool()?
+        let _ = page.eval_string("document.title += 'x'; 'ok'")?
+        let long_title = page.snapshot()?
+        assert std.json.Cursor.new(long_title).field("truncated")?.as_bool()?
+        assert std.json.Cursor.new(long_title).field("title")?.as_str()?.len() == 160
+        let _ = page.eval_string("document.title = ''; document.querySelector('button').textContent = 'a'.repeat(119) + '🐝'; 'ok'")?
+        let long_name = page.snapshot()?
+        assert std.json.Cursor.new(long_name).field("truncated")?.as_bool()?
+        assert std.json.Cursor.new(long_name).field("elements")?.index(0)?.field("name")?.as_str()?.len() == 119
+        let _ = page.eval_string("document.querySelector('button').textContent = 'Save'; document.body.insertAdjacentHTML('beforeend', '<button>Overflow</button>'); 'ok'")?
+        let many = page.snapshot()?
+        assert std.json.Cursor.new(many).field("truncated")?.as_bool()?
+        assert !many.contains("Overflow")
+        assert snapshot_selector(many, 99)? == snapshot_selector(exact, 99)?
+        assert (try snapshot_selector(many, 100)).is_err()
+    }
+}
