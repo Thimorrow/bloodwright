@@ -46,6 +46,9 @@ jobs:
           tools/install-blood-linux.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
+      - name: Verify the source archive and license files
+        run: python3 tools/package.py
+
       - name: Check and lint the driver
         run: |
           blood check
