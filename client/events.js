@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { inspect } from 'node:util';
+import { remoteValue } from './handles.js';
 
 export function installEvents(target, change = () => {}) {
   const events = new EventEmitter();
@@ -64,52 +66,84 @@ class Dialog {
   _close() { if (!this.#finished) return this.dismiss(); }
 }
 
-function stringifyRemote(obj, engine) {
-  if (Object.hasOwn(obj,'value') || obj.subtype === 'null') return String(obj.value ?? null);
-  if (engine === 'firefox' && obj.subtype === 'array') return 'Array';
-  if (engine === 'firefox' && obj.type === 'object' && !obj.subtype) return 'JSHandle@object';
+// Match Playwright's text for each engine's remote objects.
+function previewRemote(obj, engine) {
+  if (!obj.objectId) return String(remoteValue(obj));
+  if (obj.subtype === 'node') return 'JSHandle@node';
+  if (engine === 'firefox') {
+    if (obj.type === 'symbol') return 'Symbol()';
+    const names = {regexp:'RegExp',weakmap:'WeakMap',weakset:'WeakSet'};
+    if (obj.subtype) return names[obj.subtype] || obj.subtype[0].toUpperCase() + obj.subtype.slice(1);
+    return 'JSHandle@' + (obj.type || 'object');
+  }
   const props = obj.preview?.properties;
-  if (obj.subtype === 'array' && props && engine !== 'firefox') {
-    const array = [];
+  if (obj.description === 'Object' && props)
+    return '{' + props.map(p => p.name + ': ' + p.value).join(', ') + '}';
+  if (obj.subtype === 'array' && props) {
+    const tokens = [];
     let index = 0;
-    for (const p of props) {
-      if (!/^\d+$/.test(p.name)) continue;
-      const gap = Number(p.name)-index;
-      if (gap > 0) array.push(gap === 1 ? 'empty' : 'empty x ' + gap);
-      array.push(p.type === 'string' ? JSON.stringify(p.value) : String(p.value));
+    for (const p of props.filter(p => /^\d+$/.test(p.name)).sort((a,b) => a.name - b.name)) {
+      const gap = p.name - index;
+      if (gap > 0) tokens.push(gap === 1 ? 'empty' : 'empty x ' + gap);
+      tokens.push(String(p.value));
       index = Number(p.name) + 1;
     }
-    if (obj.preview.overflow) array.push('…');
-    return '[' + array.join(', ') + ']';
+    return '[' + tokens.join(', ') + ']';
   }
-  return obj.unserializableValue ?? obj.description ?? obj.className ?? obj.type;
+  return obj.description ?? 'JSHandle@' + (obj.subtype || obj.type);
+}
+
+// "Name: message", as reported by all three engines.
+function pageError(text, stack, name) {
+  const colon = text.indexOf(':');
+  const error = Error(colon >= 0 && colon + 2 <= text.length ? text.slice(colon + 2) : text);
+  error.stack = stack;
+  error.name = name ?? (colon < 0 ? '' : text.slice(0,colon));
+  return error;
+}
+
+function parsePageError(data) {
+  const details = data.exceptionDetails;
+  if (!details) {
+    const frames = (data.stack || '').split('\n').filter(Boolean).map(line => line.replace(/([^@]*)@(.*)/, '    at $1 ($2)'));
+    return pageError(data.message, [data.message,...frames].join('\n'));
+  }
+  const {exception} = details;
+  let text = exception ? exception.description || String(exception.value) : details.text;
+  // CDP call frames are zero-based, V8 stacks are one-based.
+  if (!exception) for (const f of details.stackTrace?.callFrames || [])
+    text += '\n    at ' + (f.functionName || '<anonymous>') + ' (' + f.url + ':' + (f.lineNumber + 1) + ':' + (f.columnNumber + 1) + ')';
+  const lines = text.split('\n');
+  const first = lines.findIndex(line => line.startsWith('    at'));
+  const name = exception?.preview?.properties.find(p => p.name === 'name');
+  return pageError(first < 0 ? text : lines.slice(0,first).join('\n'), first < 0 ? '' : text, name && (name.value ?? 'Error'));
 }
 
 class ConsoleMessage {
-  constructor(page, data) {
+  #args;
+  constructor(page, {type,args = [],text,location,time}) {
     this._page = page;
-    const message = typeof data.message === 'object' ? data.message : data;
-    const args = message.args || message.parameters || [];
-    this._type = message.type === 'log' && message.level ? message.level : message.type || message.level || 'log';
-    if (this._type === 'warn') this._type = 'warning';
-    this._args = args;
-    this._text = args.length ? args.map(a => stringifyRemote(a,page._driver.engine)).join(' ') : message.text || '';
-    this._time = data.timestamp ?? Date.now();
-    const loc = message.location ?? message.stackTrace?.callFrames?.[0] ?? message;
-    this._location = {url:loc.url ?? '', lineNumber:loc.lineNumber ?? Math.max(0,(loc.line || 0)-1), columnNumber:loc.columnNumber ?? Math.max(0,(loc.column || 0)-1)};
+    this._type = type === 'warn' ? 'warning' : type;
+    this._remote = args.map(remote => ({remote,preview:previewRemote(remote,page._driver.engine)}));
+    this._text = args.length ? this._remote.map(a => a.preview).join(' ') : text || '';
+    this._time = time ?? Date.now();
+    const {url = '',lineNumber = 0,columnNumber = 0} = location || {};
+    this._location = {url,line:lineNumber,column:columnNumber,lineNumber,columnNumber};
   }
   page() { return this._page; }
   type() { return this._type; }
   text() { return this._text; }
+  args() { return this.#args ??= this._remote.map(a => this._page._remoteHandle(a.remote,a.preview)); }
   location() { return {...this._location}; }
   timestamp() { return this._time; }
+  [inspect.custom]() { return this._text; }
 }
 
-const localEvents = new Set(['close','crash','page','disconnected']);
+const localEvents = new Set(['close','crash','disconnected']);
 export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
-  const watched = () => !page.isClosed() && !page._closing &&
-    [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k));
+  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() ||
+    [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;
     pumping = true;
@@ -137,21 +171,61 @@ export function installPageEvents(page, request) {
     page._context._emit(name, value);
     page._emit(name, value);
   };
-  const messages = [], errors = [];
-  const remember = (array, entry) => {
-    if (array.length === 200) array.shift();
-    array.push(entry);
-  };
-  page.consoleMessages = async () => messages.slice();
-  page.clearConsoleMessages = async () => { messages.length = 0; };
-  page.pageErrors = async () => errors.slice();
-  page.clearPageErrors = async () => { errors.length = 0; };
+  // Keep the last 200 entries and the newest one before the current document.
+  function history() {
+    const entries = [];
+    let mark;
+    return {
+      add(entry) { if (entries.length === 200) entries.shift(); entries.push(entry); },
+      navigated() { mark = entries.at(-1); },
+      clear() { entries.length = 0; },
+      async list({filter = 'since-navigation'} = {}) {
+        // A round trip delivers everything that the browser has already reported.
+        if (!page.isClosed()) await page.urlAsync().catch(() => {});
+        return entries.slice(filter === 'all' ? 0 : entries.lastIndexOf(mark) + 1);
+      },
+    };
+  }
+  const messages = history(), errors = history();
+  page.consoleMessages = messages.list;
+  page.clearConsoleMessages = async () => messages.clear();
+  page.pageErrors = errors.list;
+  page.clearPageErrors = async () => errors.clear();
+  function addMessage(entry) {
+    const message = new ConsoleMessage(page,entry);
+    messages.add(message);
+    broadcast('console',message);
+  }
+  function addError(err) {
+    errors.add(err);
+    page._emit('pageerror',err);
+    page._context._emit('weberror',{page:() => page,error:() => err});
+  }
+  let last;
+  function repeat({count,timestamp}) {
+    if (!last) return;
+    for (; last.count < count; last.count++) addMessage({...last.entry,time:timestamp ? timestamp * 1000 : undefined});
+  }
+  // WebKit reports uncaught errors as console messages and merges repeated ones.
+  function webkitMessage({type,level,text,parameters,url,line,column,source,stackTrace,timestamp}) {
+    last = undefined;
+    if (level === 'error' && source === 'javascript') {
+      const frames = stackTrace?.callFrames.map(f => '    at ' + (f.functionName || 'unknown') + ' (' + f.url + ':' + f.lineNumber + ':' + f.columnNumber + ')');
+      return addError(pageError(text, frames ? [text,...frames].join('\n') : ''));
+    }
+    last = {count:0,entry:{
+      type:type === 'log' ? level : type === 'timing' ? 'timeEnd' : type || '',
+      args:parameters,text,location:{url,lineNumber:(line || 1) - 1,columnNumber:(column || 1) - 1},
+    }};
+    repeat({count:1,timestamp});
+  }
   page._beginClose = () => {
     page._closing = true;
     page._dialog?._close();
   };
   page._closed = () => {
     page._beginClose();
+    page._remotes.clear();
     page._emit('close', page);
     page._context._emit('pageclose', page);
   };
@@ -177,23 +251,36 @@ export function installPageEvents(page, request) {
       const dialog = page._dialog;
       page._dialog = undefined;
       if (dialog) broadcast(name,dialog);
+    } else if (name === 'binding') {
+      page._takeBindingCalls();
     } else if (name === 'console') {
-      const message = new ConsoleMessage(page,data);
-      remember(messages, message);
-      broadcast('console',message);
+      if (data.message) webkitMessage(data.message);
+      // Chromium replays messages of removed contexts when Runtime is enabled.
+      else if (data.executionContextId !== 0)
+        addMessage({type:data.type,args:data.args,location:data.location ?? data.stackTrace?.callFrames[0],time:data.timestamp});
+    } else if (name === 'consolerepeat') {
+      repeat(data);
+    } else if (name === 'log') {
+      const {level,text,source,url,lineNumber,timestamp} = data.entry;
+      if (source !== 'worker') addMessage({type:level,text,location:{url,lineNumber},time:timestamp});
     } else if (name === 'pageerror') {
-      const details = data.exceptionDetails ?? data;
-      const err = Error(details.exception?.description ?? details.message ?? details.text);
-      remember(errors,err);
-      page._emit('pageerror',err);
-      page._context._emit('weberror',{page:() => page,error:() => err});
-    } else if (name === 'navigation') {
-      const frame = data.frame || data;
-      if (!frame.parentId && frame.url) {
-        page.mainFrame()._url = frame.url;
+      addError(parsePageError(data));
+    } else if (name === 'navigation' || name === 'samedocument') {
+      const {url} = data.frame || data;
+      page._navigations++;
+      if (name === 'navigation') {
+        page._generation++;
+        page._remotes.clear();
+        page._loaded = false;
+        messages.navigated();
+        errors.navigated();
+      }
+      if (url) {
+        page.mainFrame()._url = url;
         page._emit('framenavigated',page.mainFrame());
       }
     } else if (name === 'load' || name.toLowerCase() === 'domcontentloaded') {
+      if (name === 'load') page._loaded = true;
       page._emit(name.toLowerCase(),page);
     }
   };

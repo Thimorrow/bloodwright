@@ -24,6 +24,16 @@ pub struct Page {
     priv spare: Spare = Spare {}
     priv created: u64 = 0
     priv contexts: Set<str>
+    priv webkit_settings: Map<str, Vec<WebKitCommand>>
+    priv quiet: Set<u64>
+    priv bound: Set<str>
+    priv worlds: Map<str, str>
+    priv isolated: Map<str, str>
+    priv openers: Map<str, str>
+    priv epoch: u64 = 0
+    // Set while a command runs in a cross-origin frame.
+    priv world: str = ""
+    priv scope: str = ""
     priv frozen: bool = false
     priv tick_done: bool = false
     priv pending: std.bytes.Bytes
@@ -81,6 +91,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         custom_engines: Map.new<str, str>(),
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
+        webkit_settings: Map.new<str, Vec<WebKitCommand>>(),
+        quiet: Set.new<u64>(), bound: Set.new<str>(),
+        worlds: Map.new<str, str>(), isolated: Map.new<str, str>(), openers: Map.new<str, str>(),
         loaded: Set.new<str>(), pending: std.bytes.Bytes.new()
     }
 }
@@ -132,6 +145,11 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     let method = msg.str_or("method", "")?
 
     if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
+    if p.quiet.remove(msg.u64_or("id", 0)?) { return }
+    if p.interactive && (method == "Target.targetCreated" || method == "Target.attachedToTarget") {
+        return p.observe_target(method, msg.field("params")?)?
+    }
+    p.record_world(source, msg)?
     p.relay(source, msg)?
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?)? }
     if msg.opt_field("error")? is .Some(err) {

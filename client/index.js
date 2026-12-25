@@ -6,6 +6,7 @@ import { installStorage } from './storage.js';
 import { Queries, Locator, selectors, customEngines } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
+import { installBindings } from './bindings.js';
 import { installCapture } from './capture.js';
 import { installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
@@ -104,8 +105,11 @@ class BrowserContext {
   async _createPage() {
     if (this.isClosed())
       throw new Error('Context is closed');
-    const id = await this._driver.send('newPage', { context: this._id });
-    const page = new Page(this, id);
+    return this._addPage(await this._driver.send('newPage', { context: this._id }));
+  }
+
+  _addPage(id, opener = null) {
+    const page = new Page(this, id, opener);
     this._pages.add(page);
     this._emit('page',page);
     for (const name of this._eventNames()) page._listen(name);
@@ -138,9 +142,13 @@ class BrowserContext {
 }
 
 class Page extends Queries {
-  constructor(context, id) {
+  constructor(context, id, opener) {
     super();
     this._context = context;
+    this._opener = opener;
+    this._navigations = 0;
+    this._generation = 0;
+    this._loaded = true;
     this._driver = context._driver;
     this._id = id;
     this._driver.pages.set(id, this);
@@ -149,10 +157,12 @@ class Page extends Queries {
     installInput(this, request);
     installCapture(this, request);
     installUploads(this, request);
+    installBindings(this);
     installPageEvents(this, request);
   }
 
   context() { return this._context; }
+  async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
 
   #engines = '[]';
@@ -168,6 +178,20 @@ class Page extends Queries {
     if (custom !== this.#engines) {
       await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
       this.#engines = custom;
+    }
+    if (this._remotes.size) {
+      // Only handle references can trigger adoption. Ignore IDs in user text and script source.
+      const ids = new Set();
+      if (selector?.startsWith('handle:')) ids.add(selector.slice(7));
+      if (value?.includes('c:')) {
+        for (const match of value.matchAll(/"(?:id|h)":"(c:\d+:)"/g)) ids.add(match[1]);
+      }
+      for (const id of ids) {
+        const remote = this._remotes.get(id);
+        if (!remote) continue;
+        await this._driver.send('handle.adopt', {context:this._context._id, page:this._id, value:JSON.stringify({id,...remote})});
+        this._remotes.delete(id);
+      }
     }
     return this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
   }
@@ -190,6 +214,7 @@ class Page extends Queries {
   unrouteAll() { return this.#updateRoutes(() => []); }
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
+  _enableBindings() { return this.#request('enableBindings'); }
   goto(url) { return this.#request('goto', '', url); }
   addScriptTag(options) { return addTag(this,'script',options); }
   addStyleTag(options) { return addTag(this,'style',options); }
@@ -307,10 +332,16 @@ class Page extends Queries {
       await this.waitForTimeout(15);
     }
   }
-  async waitForNavigation(options = {}) {
-    const oldURL = this.url();
-    await this.waitForURL(options.url ?? (url => url.href !== oldURL), options);
-    return null;
+  async waitForNavigation({url, timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
+    const start = performance.now();
+    const before = this._navigations;
+    for (;;) {
+      // The round trip delivers pending events. It fails while the document is replaced.
+      await this.urlAsync().catch(e => { if (this.isClosed()) throw e; });
+      if (this._navigations !== before && this._loaded && (url === undefined || urlMatches(this.url(), url))) return null;
+      if (timeout > 0 && performance.now() - start >= timeout) throw Error('Timeout ' + timeout + 'ms exceeded waiting for navigation');
+      await this.waitForTimeout(15);
+    }
   }
   textContent(selector) { return this.#request('textContent', selector); }
   inputValue(selector) { return this.#request('inputValue', selector); }
@@ -379,7 +410,7 @@ class Page extends Queries {
     return this._driver.run(async () => {
       if (this.isClosed())
         return;
-      if (this._context._owned)
+      if (this._context._owned && !this._opener)
         return this._context._close();
       await this.#send('closePage');
       this._driver.routes.delete(this._id);
@@ -498,10 +529,7 @@ class Frame extends Queries {
     if (arguments.length > 2) throw Error('Too many arguments');
     if (!this._parent) return this._page.evaluate(fn, arg);
     if (this.isDetached()) throw Error('Frame was detached');
-    return this._page.evaluate(({path,source,expression,arg}) => {
-      const target = path.reduce((w,i) => w.frames[i], window);
-      return expression ? target.eval(source) : target.eval('(' + source + ')')(arg);
-    }, {path:this._path,source:String(fn),expression:typeof fn === 'string',arg});
+    return this._page._evaluateInFrame(this._path, fn, arg);
   }
   childFrames() { return this._page.frames().filter(f => f._parent === this); }
   isDetached() { return !this._page.frames().includes(this); }

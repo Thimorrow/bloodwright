@@ -2,7 +2,7 @@
 
 An experimental browser driver and test runner written in [Blood](https://github.com/anomalyco/blood) for AI agents and TypeScript test suites. Use one browser across many actions, keep state in isolated contexts, and run tests on Chromium, Firefox, and WebKit.
 
-[![CI](https://github.com/Thimorrow/playwright-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/playwright-blood/actions/workflows/ci.yml)
+[![CI](https://github.com/Thimorrow/bloodwright/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/bloodwright/actions/workflows/ci.yml)
 
 [Deutsch](README.de.md) · [Compatibility](PORT.md) · [Benchmarks](bench/README.md) · [License](LICENSE)
 
@@ -15,8 +15,8 @@ This repository is currently private. The source is licensed under Apache-2.0. C
 Start with Blood 0.0.23, Node 25.9.0, npm and Python 3 on Apple Silicon macOS. The driver uses POSIX pipes. The browser builds come from Playwright.
 
 ```sh
-git clone https://github.com/Thimorrow/playwright-blood.git
-cd playwright-blood
+git clone https://github.com/Thimorrow/bloodwright.git
+cd bloodwright
 ./pw install
 ./pw test --browser all --workers 2 --reuse-browser examples/guest.spec.ts
 ```
@@ -56,10 +56,11 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | `./run.sh` | Run a local Chromium form using Blood without Node |
 | `./pw verify` | Run tests, type checks, and compare the example with upstream |
 | `./pw conformance` | Run three unmodified upstream locator spec files using local fixtures |
+| `./pw conformance --extended` | Run 35 complete upstream files on Chromium, Firefox and WebKit, including evaluation, console and page errors |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
-The conformance run covers [11 cases on each of three engines](evidence/locators.json). This is a small part of the upstream suite. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
+The default conformance run covers [11 cases on each of three engines](evidence/locators.json). This is a small part of the upstream suite. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
 
 ## Performance
 
@@ -72,20 +73,20 @@ The [six-test packing list suite](bench/workflows.spec.ts) produced these local 
 
 ### Same script, same browser
 
-`./pw bench workflow` runs one script through both libraries, with the same Chromium binary, sandbox and no emulated viewport. Eight processes per library alternate in order. Warm runs keep the browser open. Values are p50 / p95 in milliseconds. All runs returned the expected result.
+`./pw bench workflow` runs one script through both libraries, with the same Chromium binary, sandbox and no emulated viewport. The 26 December 2026 run used eight processes per library in alternating order. Warm runs keep the browser open. Values are p50 / p95 in milliseconds. All runs returned the expected result.
 
 | Workflow | Blood | Playwright 1.66.1 |
 | --- | ---: | ---: |
-| cold launch + form | 186.8 / 367.3 | 299.7 / 453.5 |
-| warm navigation | 49.5 / 72.2 | 76.9 / 95.6 |
-| warm form | 79.6 / 81.5 | 112 / 128.3 |
-| warm dynamic | 132.2 / 134.2 | 172.4 / 187.5 |
-| warm visual | 68.1 / 69.7 | 91.6 / 96.5 |
-| warm contexts | 87.9 / 120.3 | 147.4 / 213 |
-| warm failures | 128 / 132.9 | 142.7 / 162 |
-| cold close | 13.7 / 16.9 | 12.8 / 14.1 |
+| cold launch + form | 208.4 / 242 | 298 / 379.2 |
+| warm navigation | 46.9 / 70.3 | 73 / 88.8 |
+| warm form | 80 / 80.9 | 112.6 / 129.2 |
+| warm dynamic | 131.9 / 133.4 | 171.2 / 188.6 |
+| warm visual | 53.1 / 69.5 | 80.2 / 112.4 |
+| warm contexts | 92.7 / 113.4 | 146.4 / 164.9 |
+| warm failures | 128.1 / 135.1 | 142.7 / 149.3 |
+| cold close | 13.4 / 18.2 | 13.2 / 15.3 |
 
-Median process tree memory was 341 MiB with Blood and 350 MiB with Playwright. [Results](evidence/workflow.json)
+Median process tree memory was 342 MiB with Blood and 345 MiB with Playwright. [Results](evidence/workflow.json)
 
 ### Agent use over MCP
 

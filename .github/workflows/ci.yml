@@ -13,7 +13,8 @@ jobs:
   linux:
     # Heaven accepts private repositories and same-repository jobs only.
     runs-on: >-
-      ${{ github.repository == 'Thimorrow/playwright-blood'
+      ${{ github.repository_owner == 'Thimorrow'
+          && github.repository_id == '1511826894'
           && github.event.repository.private
           && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
           && github.actor != 'dependabot[bot]'

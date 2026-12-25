@@ -3,7 +3,7 @@ import type { Browser, BrowserContext, Page } from './index.js';
 import type { Fixtures } from './fixtures.js';
 
 export { chromium, firefox, webkit } from './index.js';
-export type { LaunchOptions, Browser, BrowserContext, Request, Route, RouteHandler, Page, Locator } from './index.js';
+export type { LaunchOptions, Browser, BrowserContext, Request, Route, RouteHandler, Page, Locator, Frame, ConsoleMessage, BindingSource } from './index.js';
 export { expect } from './expect.js';
 export type { Expect } from './expect.js';
 export type { FixtureOptions, Fixtures, TestFixture, TestFixtureValue, WorkerFixture, WorkerFixtureValue } from './fixtures.js';

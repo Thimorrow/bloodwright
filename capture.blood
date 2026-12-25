@@ -953,24 +953,41 @@ priv fn Page.capture_emulate_media(mut p: Page, value: str)
         let _ = p.send_engine("Page.setEmulatedMedia", params)?
         return
     }
+    let settings = webkit_media(opts)
+    for setting in settings { let _ = p.send_engine(setting.method, setting.params)? }
+    p.webkit_settings.insert(p.session.clone(), settings)
+}
+
+// WebKit applies preferences to the renderer, which may change on navigation.
+priv fn webkit_media(opts: MediaOptions) -> Vec<WebKitCommand> {
+    let settings: Vec<WebKitCommand> = []
     let wk_media = opts.media ?? ""
-    let _ = p.send_engine("Page.setEmulatedMedia", "{\"media\":${std.json.encode(wk_media)}}")?
-    let wk_cs = if opts.color_scheme is .Some("light") { ",\"value\":\"Light\"" }
+    settings.push(WebKitCommand { method: "Page.setEmulatedMedia", params: "{\"media\":${std.json.encode(wk_media)}}" })
+    let wk_cs = if opts.color_scheme.is_none() || opts.color_scheme is .Some("light") { ",\"value\":\"Light\"" }
         else if opts.color_scheme is .Some("dark") { ",\"value\":\"Dark\"" }
         else { "" }
-    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersColorScheme\"$wk_cs}")?
+    settings.push(WebKitCommand { method: "Page.overrideUserPreference", params: "{\"name\":\"PrefersColorScheme\"$wk_cs}" })
     let wk_rm = if opts.reduced_motion is .Some("reduce") { ",\"value\":\"Reduce\"" }
         else if opts.reduced_motion is .Some("no-preference") { ",\"value\":\"NoPreference\"" }
         else { "" }
-    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersReducedMotion\"$wk_rm}")?
+    settings.push(WebKitCommand { method: "Page.overrideUserPreference", params: "{\"name\":\"PrefersReducedMotion\"$wk_rm}" })
     let wk_fc = if opts.forced_colors is .Some("active") { "{\"forcedColors\":\"Active\"}" }
         else if opts.forced_colors is .Some("none") { "{\"forcedColors\":\"None\"}" }
         else { "{}" }
-    let _ = p.send_engine("Page.setForcedColors", wk_fc)?
+    settings.push(WebKitCommand { method: "Page.setForcedColors", params: wk_fc })
     let wk_ct = if opts.contrast is .Some("more") { ",\"value\":\"More\"" }
         else if opts.contrast is .Some("no-preference") { ",\"value\":\"NoPreference\"" }
         else { "" }
-    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersContrast\"$wk_ct}")?
+    settings.push(WebKitCommand { method: "Page.overrideUserPreference", params: "{\"name\":\"PrefersContrast\"$wk_ct}" })
+    settings
+}
+
+fn Page.webkit_page_settings(p: Page, session: str) -> Vec<WebKitCommand> {
+    let settings = p.webkit_settings.get_cloned(session) ?? webkit_media(MediaOptions {
+        media: .None, color_scheme: .None, reduced_motion: .None, forced_colors: .None, contrast: .None
+    })
+    settings.push(WebKitCommand { method: "Page.setTouchEmulationEnabled", params: r#"{"enabled":false}"# })
+    settings
 }
 
 pub fn Page.capture_command(mut p: Page, method: str, selector: str, value: str) -> str

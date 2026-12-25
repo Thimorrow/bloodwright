@@ -25,6 +25,14 @@ lines.on('line', line => {
 
   const reply = { id, ok: true, value: '' };
   switch (method) {
+    case 'handle.evaluate':
+      reply.value = JSON.stringify({ok:true,pending:true});
+      break;
+    case 'handle.poll':
+      delete reply.value;
+      reply.ok = false;
+      reply.error = 'Runtime.callFunction: Failed to find execution context with id = id-2';
+      break;
     case 'newContext': reply.value = 'c' + ++contexts; break;
     case 'newPage': reply.value = 'p' + ++pages; break;
     case 'goto': reply.value = value + '/final'; break;

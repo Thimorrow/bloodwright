@@ -26,6 +26,9 @@ pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
 // candidate. Ordinary selectors are still resolved afresh on each inspection.
 const PROBE: str = r#"({
   candidate: null,
+  // Chromium hides the values of errors thrown by code from callFunctionOn. Code
+  // compiled here belongs to an ordinary script.
+  compile: source => (0,eval)(source),
   async confirm() {
     const current = this.candidate
     this.candidate = null
@@ -174,7 +177,7 @@ fn remote_result(reply: str) -> std.json.Cursor fails { BrowserError, std.json.B
 
 fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let gesture = if p.engine == "chromium" { ",\"userGesture\":true" } else { "" }
+    let gesture = if p.engine == "chromium" { ",\"userGesture\":true" } else { ",\"emulateUserGesture\":true" }
     let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true$gesture}"
     let reply = p.call("Runtime.callFunctionOn", params)?
     remote_result(reply)?.field("value")?.as_str()?
@@ -187,16 +190,18 @@ fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdi
 
 fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let params = "{\"expression\":${std.json.encode(expression)}}"
+    let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
+    let params = "{\"expression\":${std.json.encode(expression)}$world}"
     let reply = p.call("Runtime.evaluate", params)?
     remote_result(reply)?.field("objectId")?.as_str()?
 }
 
 fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if p.helpers.get_cloned(p.session) is .Some(cached) { return cached }
+    let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
+    if p.helpers.get_cloned(key) is .Some(cached) { return cached }
     let handle = p.remote_object(p.dom_expression())?
-    p.helpers.insert(p.session.clone(), handle.clone())
+    p.helpers.insert(key, handle.clone())
     handle
 }
 

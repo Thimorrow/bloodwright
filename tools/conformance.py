@@ -8,11 +8,28 @@ import subprocess
 
 ROOT = Path('.reference/playwright/tests')
 BASELINE = {'locator-list': 1, 'locator-evaluate': 5, 'locator-click': 5}
+# Complete files at the pinned revision. Counts include platform skips.
+EXTENDED = {
+    **BASELINE,
+    'eval-on-selector': 26, 'eval-on-selector-all': 9,
+    'jshandle-as-element': 4, 'jshandle-evaluate': 2, 'jshandle-json-value': 3,
+    'jshandle-properties': 8, 'jshandle-to-string': 6,
+    'locator-convenience': 22, 'locator-element-handle': 5, 'locator-is-visible': 11,
+    'locator-query': 26, 'locator-wait-for-function': 11,
+    'page-add-init-script': 11, 'page-add-script-tag': 12, 'page-add-style-tag': 8,
+    'page-dialog': 13, 'page-dispatchevent': 17, 'page-emulate-media': 12,
+    'page-evaluate': 101, 'page-evaluate-handle': 11,
+    'page-event-console': 20, 'page-event-pageerror': 14,
+    'page-fill': 41, 'page-keyboard': 53, 'page-mouse': 16, 'page-select-option': 34,
+    'page-wait-for-function': 26, 'selectors-css': 27, 'selectors-get-by': 27,
+    'selectors-misc': 21, 'selectors-role': 16, 'selectors-text': 22,
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('specs', nargs='*', help='Spec name under tests/page, or a path relative to tests/')
+    parser.add_argument('--extended', action='store_true', help='Run the 35-file compatibility suite')
     parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'all'], default='all')
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int, default=15000)
@@ -22,8 +39,10 @@ def main():
     args = parser.parse_args()
     if not args.report.replace('-', '').replace('_', '').isalnum():
         parser.error('Invalid report name')
+    if args.extended and args.specs:
+        parser.error('Choose either --extended or individual specs')
     specs = []
-    for name in (args.specs or BASELINE):
+    for name in (args.specs or (EXTENDED if args.extended else BASELINE)):
         rel = Path(name if name.endswith('.spec.ts') else name + '.spec.ts')
         path = ROOT / (rel if '/' in name else Path('page') / rel)
         if not path.resolve().is_relative_to(ROOT.resolve()) or not path.is_file():
@@ -66,10 +85,10 @@ def main():
         for path in specs:
             for browser in matrix:
                 count = seen[str(path), browser]
-                target = BASELINE.get(path.name.removesuffix('.spec.ts'))
+                target = EXTENDED.get(path.name.removesuffix('.spec.ts')) if path.parent == ROOT / 'page' else None
                 if not count or (target is not None and count != target):
                     raise SystemExit(f'Unexpected case count for {path} on {browser}: {count}')
-        if not args.specs and counts != {'passed': 11 * len(matrix)}:
+        if not args.specs and not args.extended and counts != {'passed': 11 * len(matrix)}:
             raise SystemExit('Upstream locator checks failed or the number of cases changed')
     if run.returncode or report['stats']['unexpected'] or report['stats']['flaky']:
         raise SystemExit(1)

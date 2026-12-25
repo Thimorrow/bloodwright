@@ -194,3 +194,122 @@ test('chromium prepared contexts stay isolated, focused and safe to abandon', {
     await browser.close()
   }
 })
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' exposed functions, popups, console values and frames work while a page script runs', {
+    skip: !process.env[name.toUpperCase()], timeout: 30000
+  }, async t => {
+    const server = createServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html')
+      res.end(req.url === '/outer' ? '<!doctype html><iframe src="' + other + '"></iframe>' : '<!doctype html><p>' + req.url + '</p>')
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => server.close())
+    const port = server.address().port
+    const url = 'http://127.0.0.1:' + port
+    const other = 'http://localhost:' + port + '/inner'
+    const browser = await engines[name].launch()
+    try {
+      const page = await browser.newPage()
+      let release
+      const gate = new Promise(resolve => { release = resolve })
+      await page.exposeFunction('add', async (a, b) => a + b + await page.evaluate(() => 1))
+      await page.exposeFunction('hold', () => gate)
+      await page.exposeFunction('fail', () => { throw TypeError('no') })
+      await page.exposeBinding('where', source => source.page === page && source.context === page.context())
+      await assert.rejects(page.exposeFunction('add', () => {}), /already registered/)
+      for (const path of ['/a', '/b']) {
+        await page.goto(url + path)
+        assert.equal(await page.evaluate(() => add(2, 3)), 6)
+        assert.equal(await page.evaluate(() => where()), true)
+        assert.equal(await page.evaluate(() => fail().catch(e => e.name + e.message)), 'TypeErrorno')
+        // The arguments are read at call time.
+        assert.equal(await page.evaluate(() => { const v = [1]; const r = add(v, ''); v.push(2); return r }), '11')
+      }
+      const held = page.evaluate(() => hold())
+      assert.equal(await page.title(), '')
+      release({done: [1n, undefined]})
+      assert.deepEqual(await held, {done: [1n, undefined]})
+
+      const [message] = await Promise.all([
+        page.waitForEvent('console'),
+        page.evaluate(() => console.log('a', NaN, {deep: {list: [1]}}, document.body)),
+      ])
+      const args = message.args()
+      assert.deepEqual(await Promise.all(args.slice(0, 3).map(a => a.jsonValue())), ['a', NaN, {deep: {list: [1]}}])
+      assert.equal(await args[3].asElement().evaluate(el => el.tagName), 'BODY')
+
+      const [popup] = await Promise.all([
+        page.waitForEvent('popup'),
+        page.evaluate(url => { window.open(url) }, url + '/popup'),
+      ])
+      assert.equal(await popup.opener(), page)
+      await popup.waitForFunction(() => document.querySelector('p')?.textContent === '/popup')
+      assert.equal(await page.textContent('p'), '/b')
+      assert.equal(page.context().pages().length, 2)
+      await popup.close()
+      assert.deepEqual(page.context().pages(), [page])
+
+      // Another origin can run in another process.
+      await page.goto(url + '/outer')
+      const frame = page.frames()[1]
+      assert.equal(await frame.evaluate(suffix => location.href + suffix, '!'), other + '!')
+      const never = assert.rejects(frame.evaluate(() => new Promise(() => {})), /detached|destroyed/)
+      await page.evaluate(() => document.querySelector('iframe').remove())
+      await never
+      await assert.rejects(Promise.all([page.evaluate(() => new Promise(() => {})), page.goto(url + '/c')]), /navigation/)
+      assert.equal(await page.textContent('p'), '/c')
+    } finally {
+      await browser.close()
+    }
+  })
+}
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' bindings and console history belong to the calling document', {
+    skip: !process.env[name.toUpperCase()], timeout: 30000
+  }, async t => {
+    const server = createServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
+      res.end('<!doctype html>' + (req.url === '/parent' ? '<iframe name="child" src="/child"></iframe>' : '<p>ready</p>'))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => server.close())
+    const url = 'http://127.0.0.1:' + server.address().port
+    const browser = await engines[name].launch()
+    try {
+      const page = await browser.newPage()
+      const old = Promise.withResolvers(), current = Promise.withResolvers()
+      const started = [Promise.withResolvers(), Promise.withResolvers()]
+      await page.exposeFunction('hold', i => {
+        started[i].resolve()
+        return (i ? current : old).promise
+      })
+      await page.goto(url + '/first')
+      await page.evaluate(() => { console.log('before'); void hold(0) })
+      await started[0].promise
+      await page.goto(url + '/parent')
+      const pending = page.evaluate(() => hold(1))
+      await started[1].promise
+      old.resolve('old')
+      await page.evaluate(() => console.log('after'))
+      current.resolve('current')
+      assert.equal(await pending, 'current')
+      assert.deepEqual((await page.consoleMessages()).map(m => m.text()), ['after'])
+      assert.deepEqual((await page.consoleMessages({filter:'all'})).map(m => m.text()), ['before', 'after'])
+      await page.exposeBinding('who', ({frame}) => frame.name())
+      assert.equal(await page.frames()[1].evaluate(() => who()), 'child')
+      const [error] = await Promise.all([
+        page.waitForEvent('pageerror'),
+        page.evaluate(() => { setTimeout(() => { throw TypeError('inside: callback') }, 0) }),
+      ])
+      assert.equal(error.message, 'inside: callback')
+      assert.equal(error.name, 'TypeError')
+      assert.deepEqual(await page.pageErrors(), [error])
+      await page.clearPageErrors()
+      assert.deepEqual(await page.pageErrors(), [])
+    } finally { await browser.close() }
+  })
+}

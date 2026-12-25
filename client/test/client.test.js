@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { chromium } from '../index.js';
+import { chromium, firefox } from '../index.js';
 
 const driverPath = fileURLToPath(new URL('../fixtures/driver.js', import.meta.url));
 
@@ -73,6 +73,14 @@ test('page and locator calls send all six fields and convert string results', as
     ['isVisible', 'c1', 'p1', '.hidden', ''],
     ['screenshot', 'c1', 'p1', '', path],
   ]);
+});
+
+test('Firefox reports a lost evaluation context on the next poll as a navigation', async t => {
+  const browser = await firefox.launch({ driverPath, executablePath: '/my firefox' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await assert.rejects(page.evaluate(() => new Promise(() => {})), /navigation.*Failed to find execution context/);
+  assert.equal(await page.content(), '');
 });
 
 test('large requests and failures preserve invocation order', async t => {

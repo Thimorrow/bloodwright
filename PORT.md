@@ -1,6 +1,6 @@
 # Stand des Ports
 
-Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsoft/playwright](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Geprüft wurde am 25.12.2026 lokal auf Apple Silicon.
+Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsoft/playwright](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Geprüft wurde am 26.12.2026 lokal auf Apple Silicon mit Blood 0.0.23 und Node 25.9.0. Die Playwright-Builds waren Chromium Headless Shell 161.0.8219.4 (1260), Firefox 162.0.1 (1589) und WebKit 27.2 (2413).
 
 ## Nachweise
 
@@ -8,19 +8,32 @@ Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsof
 | --- | --- |
 | Blood-Treiber | 52 Tests in beiden Chromium-Modi, siehe Beobachtungen zum Schnellmodus |
 | Blood-Runner | 27 Tests bestanden. Zusätzlich Fehler, Wiederholung, Filter, Sharding und Browserwiederverwendung über TypeScript geprüft |
-| Client | 71 Tests bestanden, darunter Integrationstests mit allen drei Browsern |
+| HTTP-API | 11 native Tests bestanden |
+| Client | 79 Tests bestanden, darunter Integrationstests mit allen drei Browsern |
 | Identische TS-Spec | Je 6 Ausführungen mit dem eigenen Runner und der Originalversion bestanden |
-| Microsoft-Specs, drei Browser | 9 vollständige Dateien zu Locators, Formularen und Selektoren. 510 bestanden, 6 von Microsoft plattformspezifisch übersprungen |
-| Microsoft-Specs, nur Chromium | 18 weitere Dateien. 398 bestanden, 23 nicht bestanden, 1 übersprungen. Die Lücken liegen bei Konsolen- und `pageerror`-Ereignissen (20 von 34 Fällen offen) und drei Fällen von `page.evaluate` |
+| Microsoft-Specs, Chromium | Alle 23 zuvor offenen Fälle bestanden. In den ursprünglichen 18 Dateien bestanden damit 421 Fälle, einer wurde übersprungen |
 | Inventar | 82 Klassen, 797 Methodeneinträge, 325 Protokollbefehle und 549 Spec-Dateien. Die Statusdatei kennzeichnet umgesetzte Methoden als teilweise kompatibel |
 
 Die [Agentenschnittstelle](AGENT-PROTOCOL.md) wurde über JSON-Zeilen mit den drei Engines und über MCP mit Chromium geprüft. Die zusätzliche Packlisten-Suite besteht in allen drei Browsern mit je sechs Tests.
 
-Die übrigen Spec-Dateien wurden nicht als vollständige Dateien gegen den Port ausgeführt. Die Testzahlen sind keine Schätzung des Fertigstellungsgrades.
+### Microsoft-Tests
+
+`./pw conformance --extended` prüft 35 vollständige Dateien aus `tests/page`. Der Runner verwendet drei Worker, frische Kontexte und den lokalen Testserver der Referenzversion. Das Zeitlimit liegt bei 15 Sekunden pro Test. Die Dateien werden vor dem Start mit dem Referenzcommit verglichen. Die Testzahlen sagen nichts über die übrigen Playwright-Dateien aus.
+
+| Browser | Bestanden | Übersprungen | Erwarteter Fehler | Unerwarteter Fehler |
+| --- | ---: | ---: | ---: | ---: |
+| Chromium | 645 | 1 | 0 | 0 |
+| Firefox | 635 | 11 | 0 | 0 |
+| WebKit | 640 | 5 | 1 | 0 |
+| Gesamt | 1.920 | 17 | 1 | 0 |
+
+Jeder Fall lief einmal. Microsoft markiert `ER-003` für WebKit als erwarteten Fehler. Die Fehlermeldung enthält die Seitenadresse statt des per `sourceURL` angegebenen Skriptnamens. Die [Ergebnisdatei](evidence/conformance.json) listet die Ausnahmen und die 23 zuvor offenen Fälle auf.
+
+Alle 23 Fälle bestanden in allen drei Browsern. Sie betreffen drei Fälle von `page.evaluate`, elf Konsolentests und neun Fälle von `pageerror`. Dazu gehören verschachtelte Aufrufe, der Abbruch beim Entfernen eines Frames, die Argumente von Konsolenausgaben und die Fehlerhistorie nach einer Navigation. Die [Client-Dokumentation](client/README.md) beschreibt die unterstützten Aufrufe und ihre Grenzen.
 
 ## Bekannte Einschränkungen und weitere Arbeit
 
-1. **Ereignisse und Lebenszyklus.** Der Treiber ordnet Befehle seriell an. Dauerhafte Verarbeitung mehrerer Sitzungen, spontane Navigationen, Popups, abgebrochene Anfragen, Dialoge, Downloads, Worker, Browserabstürze und Wiederverbindung fehlen ganz oder teilweise. Ein Wechsel des WebKit-Prozesses während einer Navigation ist noch nicht umfassend behandelt.
+1. **Ereignisse und Lebenszyklus.** Der Treiber verarbeitet Befehle nacheinander. Während `evaluate` auf ein Promise wartet, können weitere Befehle ausgeführt werden. Popups mit Öffner und einzelne Frames anderer Herkunft sind unterstützt. Vollständige Ereignisfolgen bei Prozesswechseln, Downloads, Worker, Browserabstürze und Wiederverbindung bleiben offen.
 2. **Locators und Eingaben.** Komplette ARIA-Namen und Rollen, Frames, Shadow DOM, mehrere Treffer, vollständige Tastaturbelegung, Zwischenablage, Dateiauswahl, Drag-and-drop, Touch, koordinierte Animationen und alle Auto-Wait-Regeln anhand der Originaltests abgleichen. Derzeit ist der sichtbare Mittelpunkt das Klickziel. Änderungen zwischen letzter Prüfung und Mausklick bleiben möglich.
 3. **Kontexte, Netzwerk und API-Tests.** Cookie- und Storage-State-APIs, Berechtigungen, Geolocation, Offlinebetrieb, Proxy, Geräteprofile, APIRequestContext, HAR und WebSockets ergänzen. Die ersten Route-Callbacks laufen in Chromium nur während eines Treiberbefehls. Die unterstützten Browseroptionen sind begrenzt.
 4. **Test-Runner.** Projektkonfiguration, Testsuche, vollständige Fixtures, dynamische Lastverteilung für geteilte Browser, Abhängigkeiten, Sharding, Wiederholungen auf Suite-Ebene und Reporter ergänzen. Parallele Worker und Browserwiederverwendung sind für explizit angegebene Dateien implementiert. Hooks laufen pro Test. Der lokale JSON-Bericht und die TypeScript-Bindung decken nur einen Teil des Originals ab.
@@ -30,6 +43,10 @@ Die übrigen Spec-Dateien wurden nicht als vollständige Dateien gegen den Port 
 Für jede weitere Gruppe die relevanten vollständigen Upstream-Specs in [tools/conformance.py](tools/conformance.py) aufnehmen und in allen betroffenen Browsern ausführen. Fehler nicht als bestanden markieren, nur weil die API vorhanden ist. Die Statusdatei wird bewusst getrennt vom Testinventar geführt.
 
 ## Beobachtungen
+
+Bei hoher paralleler Last auf dem Mac liefen einzelne Firefox-Fälle in ein Zeitlimit (`LO-180`, `SE-088`, `SE-093`). Bei `SE-135` endete die Verbindung zum Testprozess. 180 Wiederholungen des Zwei-Frame-Ablaufs aus `LO-180` in drei Firefox-Prozessen blieben fehlerfrei. Alle vier Originaltests und der Reload-Test `EV-022` bestanden anschließend je sechsmal mit zwei Workern. Die genaue Ursache der sporadischen Zeitüberschreitungen und des Verbindungsabbruchs ist offen.
+
+Bei WebKit setzt der Treiber das Farbschema beim Zurücksetzen auf hell, wie im Referenztest `EM-004` erwartet. Microsoft Playwright 1.66.1 wechselte auf diesem Mac bei `colorScheme: null` zurück zum dunklen Systemdesign.
 
 Der Test für ein beim Hover ersetztes Element fiel im optionalen Schnellmodus (`BLOOD_FAST_FRAMES=1`) unter Last einmal aus. In über 140 Wiederholungen trat das nicht erneut auf. Die Ursache ist ungeklärt.
 

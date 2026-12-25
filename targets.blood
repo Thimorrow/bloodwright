@@ -1,0 +1,155 @@
+namespace playwright
+
+// Commands without a waiting caller. They can start in the middle of another
+// command, for example while the page opens a popup. Replies are dropped.
+fn Page.send_quietly(mut p: Page, session: str, method: str, params: str) fails { std.sys.IoError } {
+    p.id += 1
+    if p.engine == "chromium" { let _ = p.quiet.insert(p.id) }
+    let owner = if session.is_empty() { "" }
+        else if p.engine == "webkit" { ",\"pageProxyId\":${std.json.encode(session)}" }
+        else { ",\"sessionId\":${std.json.encode(session)}" }
+    p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$owner}\0")?
+}
+
+// WebKit wraps commands for a page target. The inner reply arrives separately.
+struct WebKitCommand { method: str, params: str = "{}" }
+
+priv fn Page.send_target(mut p: Page, session: str, target: str, command: WebKitCommand) fails { std.sys.IoError } {
+    p.id += 1
+    let inner = std.json.encode("{\"id\":${p.id},\"method\":\"${command.method}\",\"params\":${command.params}}")
+    p.send_quietly(session, "Target.sendMessageToTarget", "{\"targetId\":${std.json.encode(target)},\"message\":$inner}")?
+}
+
+// A new WebKit process starts paused and has none of the page's settings.
+fn Page.prepare_target(mut p: Page, session: str, target: str) fails { std.sys.IoError } {
+    for method in ["Page.enable", "Runtime.enable", "Console.enable", "Network.enable"] {
+        p.send_target(session, target, WebKitCommand { method: method.clone() })?
+    }
+    for setting in p.webkit_page_settings(session) { p.send_target(session, target, setting)? }
+    if p.bound.contains(session) { p.send_target(session, target, WebKitCommand { method: "Runtime.addBinding", params: BINDING })? }
+    if p.scripts.get_cloned(session) is .Some(scripts) {
+        p.send_target(session, target, WebKitCommand { method: "Page.setBootstrapScript", params: "{\"source\":${std.json.encode(std.text.join(scripts, "\n;\n"))}}" })?
+    }
+    p.send_quietly(session, "Target.resume", "{\"targetId\":${std.json.encode(target)}}")?
+}
+
+const BINDING: str = r#"{"name":"__blood_notify__"}"#
+
+fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Page.addBinding", r#"{"name":"__blood_notify__","script":""}"#)?
+    } else {
+        let _ = p.call("Runtime.addBinding", BINDING)?
+    }
+    let _ = p.bound.insert(p.session.clone())
+}
+
+// The opener is a target ID in Chromium and Firefox, and a page ID in WebKit.
+fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str) -> bool
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if !p.interactive || p.tabs.contains(session) { return false }
+    let .Some(opener) = info.opt_str("openerId")? else { return false }
+    let context = info.str_or("browserContextId", "")?
+    if !p.contexts.contains(context) { return false }
+    let source = ""
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context && (tab.target == opener || key == opener) { source = key.clone() }
+    }
+    if source.is_empty() { return false }
+    p.tabs.insert(session.clone(), Tab { context: context.clone(), target: target.clone() })
+    p.tracing.on_page_open(context, session)
+    let url = info.str_or("url", "")?
+    std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"url\":${std.json.encode(url)}}\n")?
+    true
+}
+
+// Chromium: find popups through discovery and attach without blocking the opener.
+fn Page.observe_target(mut p: Page, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let info = params.field("targetInfo")?
+    if info.str_or("type", "")? != "page" || info.opt_str("openerId")?.is_none() { return }
+    let target = info.field("targetId")?.as_str()?
+    if method == "Target.targetCreated" {
+        if p.contexts.contains(info.str_or("browserContextId", "")?) {
+            p.send_quietly("", "Target.attachToTarget", "{\"targetId\":${std.json.encode(target)},\"flatten\":true}")?
+        }
+        return
+    }
+    let session = params.field("sessionId")?.as_str()?
+    if !p.add_popup(session, info, target)? { return }
+    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+        p.send_quietly(session, domain, "{}")?
+    }
+    p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+}
+
+// Main-world contexts by frame. Needed for frames that the top document cannot access.
+fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std.json.Bad } {
+    if msg.str_or("method", "")? != "Runtime.executionContextCreated" { return }
+    let params = msg.field("params")?
+    let frame = ""
+    let world = ""
+    if p.engine == "firefox" {
+        let aux = params.field("auxData")?
+        if !aux.str_or("name", "")?.is_empty() { return }
+        frame = aux.str_or("frameId", "")?
+        world = std.json.encode(params.field("executionContextId")?.as_str()?)
+    } else {
+        let context = params.field("context")?
+        world = "${context.field("id")?.as_u64()?}"
+        if p.engine == "webkit" {
+            if context.str_or("type", "normal")? != "normal" { return }
+            frame = context.str_or("frameId", "")?
+        } else {
+            let .Some(aux) = context.opt_field("auxData")? else { return }
+            if !aux.bool_or("isDefault", false)? { return }
+            frame = aux.str_or("frameId", "")?
+        }
+    }
+    let key = "$source $frame"
+    p.worlds.insert(key.clone(), world)
+    let _ = p.helpers.remove(key)
+}
+
+priv const OWNER: str = r#"function(path) {
+    let doc = document, owner
+    for (const index of path.split('.')) {
+        owner = doc?.defaultView.frames[index] && Array.from(doc.querySelectorAll('iframe,frame')).find(el => el.contentWindow === doc.defaultView.frames[index])
+        if (!owner) throw Error('Frame was detached')
+        doc = owner.contentDocument
+    }
+    return owner
+}"#
+
+// Run the following script commands in one cross-origin frame.
+fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let probe = p.probe()?
+    let raw = p.invoke_object(probe, "function(){return ($OWNER)(${std.json.encode(path)})}", false, false)?
+    let owner = remote_result(raw)?.field("objectId")?.as_str()?
+    let object = "\"objectId\":${std.json.encode(owner)}"
+    let frame = if p.engine == "chromium" {
+        std.json.Cursor.new(p.call("DOM.describeNode", "{$object}")?).field("node")?.str_or("frameId", "")?
+    } else if p.engine == "webkit" {
+        std.json.Cursor.new(p.send_engine("DOM.describeNode", "{$object}")?).str_or("contentFrameId", "")?
+    } else {
+        let main = std.json.encode(p.document()?.frame)
+        std.json.Cursor.new(p.send_engine("Page.describeNode", "{\"frameId\":$main,$object}")?).str_or("contentFrameId", "")?
+    }
+    p.release_remote(owner)?
+    let key = "${p.session} $frame"
+    if p.worlds.get_cloned(key) is .Some(world) {
+        p.world = world
+    } else if p.engine == "chromium" {
+        // Site isolation puts this frame in its own process and target.
+        let session = p.isolated.get_cloned(key) ?? ""
+        if session.is_empty() {
+            let reply = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
+            session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
+            p.isolated.insert(key.clone(), session.clone())
+        }
+        p.session = session
+    } else { fail BrowserError { message: "Frame has no execution context" } }
+    p.scope = key
+}

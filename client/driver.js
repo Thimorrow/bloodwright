@@ -102,6 +102,17 @@ export class Driver {
       } catch (err) { pending.routeError = err; }
       return;
     }
+    if (pending && response?.event === 'popup') {
+      const opener = this.pages.get(response.opener);
+      try {
+        const popup = opener?._context._addPage(response.page, opener);
+        if (popup) {
+          popup.mainFrame()._url = response.url || 'about:blank';
+          opener._emit('popup', popup);
+        }
+      } catch (err) { pending.routeError = err; }
+      return;
+    }
     if (pending && response?.event === 'document') {
       try { this.pages.get(response.page)?._document(JSON.parse(response.data)); }
       catch (err) { this.#fail(err); }
@@ -120,7 +131,10 @@ export class Driver {
       this.#shutdownAcknowledged = pending.method === 'closeBrowser';
       pending.resolve(response.value);
     } else {
-      const message = /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/.test(response.error)
+      // Firefox may reject the next poll before reporting the replacement document.
+      const lostContext = /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/.test(response.error)
+        || (this.engine === 'firefox' && /Failed to find execution context with id = /.test(response.error));
+      const message = lostContext
         ? 'Execution context was destroyed, most likely because of a navigation. ' + response.error : response.error;
       pending.reject(new Error(pending.method + ': ' + message));
     }

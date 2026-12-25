@@ -1,4 +1,5 @@
 import type { Buffer } from 'node:buffer';
+import type { JSHandle } from './handles.js';
 
 export interface LaunchOptions {
   driverPath?: string;
@@ -51,6 +52,37 @@ export interface Route {
   abort(): Promise<void>;
   continue(): Promise<void>;
 }
+export interface ConsoleMessage {
+  page(): Page;
+  type(): string;
+  text(): string;
+  /** Values stay in the page. Handles fail after its document is replaced. */
+  args(): JSHandle<any>[];
+  location(): { url: string; line: number; column: number; lineNumber: number; columnNumber: number };
+  timestamp(): number;
+}
+export interface Frame extends Queries {
+  name(): string;
+  url(): string;
+  page(): Page;
+  parentFrame(): Frame | null;
+  childFrames(): Frame[];
+  isDetached(): boolean;
+  evaluate: Page['evaluate'];
+  locator(css: string): Locator;
+}
+export interface BindingSource { page: Page; context: BrowserContext; frame: Frame }
+interface PageEvents {
+  popup: Page;
+  console: ConsoleMessage;
+  pageerror: Error;
+  framenavigated: Frame;
+  close: Page;
+  load: Page;
+  domcontentloaded: Page;
+}
+type EventPredicate<T> = (value: T) => boolean | Promise<boolean>;
+export interface HistoryOptions { filter?: 'all' | 'since-navigation' }
 export type RouteHandler = (route: Route, request: Request) => void | Promise<void>;
 export interface Page extends Queries {
   route(pattern: string, handler: RouteHandler): Promise<void>;
@@ -76,11 +108,31 @@ export interface Page extends Queries {
   blur(selector: string): Promise<void>;
   check(selector: string): Promise<void>;
   uncheck(selector: string): Promise<void>;
+  /** The callback can use the page. Not available in cross-origin frames or popups. */
+  exposeFunction(name: string, callback: (...args: any[]) => unknown): Promise<void>;
+  exposeBinding(name: string, callback: (source: BindingSource, ...args: any[]) => unknown): Promise<void>;
+  /** Messages of the current document. The browser keeps the last 200. */
+  consoleMessages(options?: HistoryOptions): Promise<ConsoleMessage[]>;
+  clearConsoleMessages(): Promise<void>;
+  pageErrors(options?: HistoryOptions): Promise<Error[]>;
+  clearPageErrors(): Promise<void>;
+  mainFrame(): Frame;
+  frames(): Frame[];
+  on<K extends keyof PageEvents>(event: K, handler: (value: PageEvents[K]) => void): this;
+  once<K extends keyof PageEvents>(event: K, handler: (value: PageEvents[K]) => void): this;
+  off<K extends keyof PageEvents>(event: K, handler: (value: PageEvents[K]) => void): this;
+  waitForEvent<K extends keyof PageEvents>(event: K, options?: EventPredicate<PageEvents[K]> | {
+    timeout?: number;
+    predicate?: EventPredicate<PageEvents[K]>;
+  }): Promise<PageEvents[K]>;
+  waitForNavigation(options?: { url?: string | RegExp | ((url: URL) => boolean); timeout?: number }): Promise<null>;
+  /** The page that opened this popup, or null. */
+  opener(): Promise<Page | null>;
   context(): BrowserContext;
   isClosed(): boolean;
   close(): Promise<void>;
-  /** Returns the final URL after navigation. */
   snapshot(): Promise<{ title: string; truncated: boolean; elements: { ref: string; role: string; name: string; disabled?: boolean; checked?: boolean }[] }>;
+  /** Returns the final URL after navigation. */
   goto(url: string): Promise<string>;
   setContent(html: string): Promise<void>;
   title(): Promise<string>;

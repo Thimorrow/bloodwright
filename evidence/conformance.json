@@ -1,0 +1,82 @@
+{
+  "reference": "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd",
+  "command": "./pw conformance --extended --workers 3 --report final-extended",
+  "platform": "darwin-arm64",
+  "date": "2026-12-26",
+  "blood": "0.0.23",
+  "node": "25.9.0",
+  "timeoutMs": 15000,
+  "filesPerEngine": 35,
+  "unexpected": 0,
+  "flaky": 0,
+  "engines": {
+    "chromium": {
+      "version": "161.0.8219.4",
+      "build": "1260",
+      "passed": 645,
+      "skipped": [
+        "KB-037 should expose keyIdentifier in webkit"
+      ],
+      "expectedFailure": []
+    },
+    "firefox": {
+      "version": "162.0.1",
+      "build": "1589",
+      "passed": 635,
+      "skipped": [
+        "JH-023 should work with previewable subtypes",
+        "EV-048 should throw for too deep reference chain",
+        "EV-049 should throw for too deep reference chain 2",
+        "CM-005 should format the message correctly with time/timeLog/timeEnd",
+        "FI-009 input event.composed should be true and cross shadow dom boundary - month",
+        "FI-009 input event.composed should be true and cross shadow dom boundary - week",
+        "FI-015 should fill contenteditable with new lines",
+        "FI-016 should not double-fill in contenteditable with beforeinput handler in Firefox",
+        "KB-008 should dispatch key events in separate tasks",
+        "KB-033 should support MacOS shortcuts",
+        "KB-037 should expose keyIdentifier in webkit"
+      ],
+      "expectedFailure": []
+    },
+    "webkit": {
+      "version": "27.2",
+      "build": "2413",
+      "passed": 640,
+      "skipped": [
+        "AT-008 should include sourceURL when path is provided",
+        "EV-049 should throw for too deep reference chain 2",
+        "EV-099 should work with a using declaration",
+        "FI-009 input event.composed should be true and cross shadow dom boundary - month",
+        "FI-009 input event.composed should be true and cross shadow dom boundary - week"
+      ],
+      "expectedFailure": [
+        "ER-003 should contain sourceURL"
+      ]
+    }
+  },
+  "previouslyFailingChromiumCasesNowPassingOnAllThree": [
+    "EV-026",
+    "EV-063",
+    "EV-093",
+    "CM-001",
+    "CM-003",
+    "CM-004",
+    "CM-007",
+    "CM-008",
+    "CM-009",
+    "CM-010",
+    "CM-011",
+    "CM-012",
+    "CM-019",
+    "CM-020",
+    "ER-001",
+    "ER-004",
+    "ER-005",
+    "ER-006",
+    "ER-007",
+    "ER-008",
+    "ER-011",
+    "ER-012",
+    "ER-022"
+  ]
+}

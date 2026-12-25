@@ -13,26 +13,42 @@ struct Document {
     failure: str = ""
 }
 
-priv fn Page.document(p: Page) -> Document fails { BrowserError } {
+fn Page.document(p: Page) -> Document fails { BrowserError } {
     let .Some(doc) = p.docs.get_cloned(p.session) else {
         fail BrowserError { message: "No active document" }
     }
     doc
 }
 
-priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) fails { std.json.Bad } {
+priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
     let method = msg.str_or("method", "")?
     let .Some(args) = msg.opt_field("params")? else { return }
     if method == "Browser.attachedToTarget" || method == "Target.targetCreated" {
         let info = args.field("targetInfo")?
         if info.str_or("type", "")? != "page" { return }
         let session = args.str_or("sessionId", key)?
-        p.offered = session.clone()
-        p.docs.insert(session, Document { target: info.field("targetId")?.as_str()? })
+        let target = info.field("targetId")?.as_str()?
+        // A cross-process navigation. The page keeps its target until the commit.
+        if info.bool_or("isProvisional", false)? { return p.prepare_target(session, target)? }
+        p.docs.insert(session.clone(), Document { target: target.clone() })
+        if p.openers.remove(key) is .Some(created) {
+            if p.add_popup(session, std.json.Cursor.new(created), target)? { p.prepare_popup(session, target)? }
+        } else if !p.add_popup(session, info, target)? { p.offered = session }
+        return
+    }
+    if method == "Playwright.pageProxyCreated" {
+        if args.opt_str("openerId")? is .Some(opener) {
+            let context = std.json.encode(args.str_or("browserContextId", "")?)
+            p.openers.insert(args.field("pageProxyId")?.as_str()?, "{\"openerId\":${std.json.encode(opener)},\"browserContextId\":$context}")
+        }
         return
     }
     let .Some(doc) = p.docs.get_cloned(key) else { return }
-    if method == "Page.frameAttached" && doc.frame.is_empty() {
+    if method == "Target.didCommitProvisionalTarget" {
+        doc.target = args.field("newTargetId")?.as_str()?
+        let _ = p.helpers.remove(key)
+        if key == p.session { p.epoch += 1 }
+    } else if method == "Page.frameAttached" && doc.frame.is_empty() {
         doc.frame = args.field("frameId")?.as_str()?
     } else if method == "Runtime.executionContextCreated" && p.engine == "firefox" {
         let aux = args.field("auxData")?
@@ -44,6 +60,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) fails { std.jso
         if frame.opt_str("parentId")?.is_some() { return }
         doc.frame = frame.field("id")?.as_str()?
         let _ = p.helpers.remove(key)
+        if key == p.session { p.epoch += 1 }
     } else if method == "Page.navigationAborted" && args.str_or("frameId", "")? == doc.frame {
         doc.failure = args.str_or("errorText", "Navigation failed")?
     } else if (method == "Page.loadEventFired" || (method == "Page.eventFired" && args.str_or("name", "")? == "load")) && args.str_or("frameId", "")? == doc.frame {
@@ -59,10 +76,12 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
     let key = if p.engine == "webkit" { msg.str_or("pageProxyId", "")? } else { msg.str_or("sessionId", "")? }
     if msg.str_or("method", "")? == "Target.dispatchMessageFromTarget" {
         let inner = msg.field("params")?.field("message")?.as_str()?
+        p.record_world(key, std.json.Cursor.new(inner))?
         p.relay(key, std.json.Cursor.new(inner))?
         p.record(std.json.Cursor.new(inner), key)?
         return inner
     }
+    p.record_world(key, msg)?
     p.relay(key, msg)?
     p.record(msg, key)?
     raw
@@ -86,13 +105,19 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
         p.id += 1
         "{\"id\":${p.id},\"method\":\"Target.sendMessageToTarget\",\"params\":{\"targetId\":\"$target\",\"message\":$inner},\"pageProxyId\":\"${p.session}\"}\0"
     }
+    let outer = p.id
     p.process.write_all(request)?
     let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
+    let epoch = p.epoch
     loop {
         let raw = p.next_message(deadline)?
         let msg = std.json.Cursor.new(raw)
         let id = msg.u64_or("id", 0)?
-        if id != expected && id != p.id { continue }
+        // WebKit never answers a call on an object of the previous document.
+        if p.epoch != epoch && method == "Runtime.callFunctionOn" && id != expected {
+            fail BrowserError { message: "Execution context was destroyed" }
+        }
+        if id != expected && id != outer { continue }
         if msg.opt_field("error")? is .Some(err) {
             fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
         }
@@ -129,6 +154,24 @@ priv fn Page.await_load(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
+// A popup is usable once its first document exists.
+fn Page.await_document(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
+    while p.engine == "firefox" && p.document()?.world.is_empty() { let _ = p.next_message(deadline)? }
+    if p.engine == "webkit" && p.document()?.frame.is_empty() {
+        let tree = p.send_engine("Page.getResourceTree", "{}")?
+        let doc = p.document()?
+        doc.frame = std.json.Cursor.new(tree).field("frameTree")?.field("frame")?.field("id")?.as_str()?
+        p.docs.insert(p.session.clone(), doc)
+    }
+}
+
+priv fn Page.prepare_popup(mut p: Page, session: str, target: str) fails { std.sys.IoError } {
+    p.send_quietly(session, "Dialog.enable", "{}")?
+    p.prepare_target(session, target)?
+}
+
 fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let method = if p.engine == "firefox" { "Browser.newPage" } else { "Playwright.createPage" }
@@ -158,6 +201,7 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
             let _ = p.send_engine("Console.enable", "{}")?
             let _ = p.send_engine("Network.enable", "{}")?
         }
+        for setting in p.webkit_page_settings(p.session) { let _ = p.send_engine(setting.method, setting.params)? }
         let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")?
     }
     p.session.clone()
@@ -274,7 +318,8 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
     }
     if !method.starts_with("Runtime.") { fail BrowserError { message: "Unsupported command $method" } }
     if !ff { return p.send_engine(method, params)? }
-    let world = "\"executionContextId\":\"${doc.world}\""
+    let context = if p.world.is_empty() { std.json.encode(doc.world) } else { p.world.clone() }
+    let world = "\"executionContextId\":$context"
     if method == "Runtime.evaluate" {
         let expression = std.json.encode(args.field("expression")?.as_str()?)
         let by_value = args.bool_or("returnByValue", false)?

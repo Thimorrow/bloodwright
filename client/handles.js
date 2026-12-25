@@ -253,6 +253,14 @@ function decodeValue(wire, refs) {
   throw new Error('Unsupported serialized value from Blood driver');
 }
 
+// WebKit names special numbers in the description only.
+export function remoteValue({type,value,unserializableValue,description}) {
+  if (type === 'undefined') return undefined;
+  const special = unserializableValue ?? (type === 'number' ? description : undefined);
+  if (type === 'bigint') return BigInt((special ?? description).replace(/n$/,''));
+  return ['NaN','Infinity','-Infinity','-0'].includes(special) ? Number(special) : value;
+}
+
 export function parseResult(wire) {
   return decodeValue(wire, new Map());
 }
@@ -274,6 +282,17 @@ function parseEnvelope(raw) {
     throw toThrownError(envelope.error);
   }
   return envelope;
+}
+
+// Page code may run for a long time. The driver replies early so that other
+// commands, for example from an exposed function, can run in between.
+let nextRun = 0;
+async function run(request, method, selector, payload) {
+  const key = 'r' + ++nextRun;
+  let env = parseEnvelope(await request(method, selector, JSON.stringify({...payload,key})));
+  const frame = method === 'handle.evaluate' ? selector : '';
+  while (env.pending) env = parseEnvelope(await request('handle.poll', frame, JSON.stringify({key})));
+  return env;
 }
 
 function encodeFunctionOrExpression(pageFunction, allowString) {
@@ -339,7 +358,7 @@ export class JSHandle {
       ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
       : { id: this[kHandleState].id, fn };
     if (isExpr) payload.isExpr = true;
-    const env = parseEnvelope(await this[kRequest]('handle.call', '', JSON.stringify(payload)));
+    const env = await run(this[kRequest], 'handle.call', '', payload);
     return parseResult(env.value);
   }
 
@@ -350,7 +369,7 @@ export class JSHandle {
       ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
       : { id: this[kHandleState].id, fn };
     if (isExpr) payload.isExpr = true;
-    const env = parseEnvelope(await this[kRequest]('handle.callHandle', '', JSON.stringify(payload)));
+    const env = await run(this[kRequest], 'handle.callHandle', '', payload);
     return wrapHandle(this[kPage], this[kRequest], env.handle);
   }
 
@@ -441,7 +460,7 @@ export class ElementHandle extends JSHandle {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const { fn } = encodeFunctionOrExpression(pageFunction, false);
     const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
-    const env = parseEnvelope(await this[kRequest]('handle.evalOnElement', selector, JSON.stringify(payload)));
+    const env = await run(this[kRequest], 'handle.evalOnElement', selector, payload);
     return parseResult(env.value);
   }
 
@@ -450,7 +469,7 @@ export class ElementHandle extends JSHandle {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const { fn } = encodeFunctionOrExpression(pageFunction, false);
     const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
-    const env = parseEnvelope(await this[kRequest]('handle.evalOnElementAll', selector, JSON.stringify(payload)));
+    const env = await run(this[kRequest], 'handle.evalOnElementAll', selector, payload);
     return parseResult(env.value);
   }
 
@@ -529,7 +548,21 @@ export function installHandles(page, request) {
       if (!finished && !page.isClosed()) await request('handle.cancelWait','',JSON.stringify({key})).catch(() => {});
     }
   }
+  let nextRemote = 0;
+  page._remotes = new Map();
   const methods = {
+    // Console arguments stay in the browser until the first use of their handle.
+    _remoteHandle(remote, preview) {
+      const id = 'c:' + ++nextRemote + ':';
+      const {objectId} = remote;
+      page._remotes.set(id, objectId ? {objectId} : {wire:serializeArgument(remoteValue(remote),page)});
+      return wrapHandle(page,request,{id,isElement:remote.subtype === 'node',preview});
+    },
+    async _evaluateInFrame(path, pageFunction, arg) {
+      const payload = {...encodeFunctionOrExpression(pageFunction,true),arg:serializeArgument(arg,page)};
+      const env = await run(request,'handle.evaluate','',{...payload,path});
+      return parseResult((env.remote ? await run(request,'handle.evaluate','frame:' + path.join('.'),payload) : env).value);
+    },
     waitForFunction(fn,arg,options) { return waitForFunction('',fn,arg,options); },
     _waitForFunction:waitForFunction,
     async evaluate(pageFunction, ...args) {
@@ -538,7 +571,7 @@ export function installHandles(page, request) {
       const payload = args.length > 0 && args[0] !== undefined
         ? { fn, isExpr, arg: serializeArgument(args[0], page) }
         : { fn, isExpr };
-      const env = parseEnvelope(await request('handle.evaluate', '', JSON.stringify(payload)));
+      const env = await run(request, 'handle.evaluate', '', payload);
       return parseResult(env.value);
     },
 
@@ -548,7 +581,7 @@ export function installHandles(page, request) {
       const payload = args.length > 0 && args[0] !== undefined
         ? { fn, isExpr, arg: serializeArgument(args[0], page) }
         : { fn, isExpr };
-      const env = parseEnvelope(await request('handle.evaluateHandle', '', JSON.stringify(payload)));
+      const env = await run(request, 'handle.evaluateHandle', '', payload);
       return wrapHandle(page, request, env.handle);
     },
 
@@ -569,7 +602,7 @@ export function installHandles(page, request) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const payload = { fn, arg: serializeArgument(arg, page), strict: false, timeout: 0 };
-      const env = parseEnvelope(await request('handle.locatorEvaluate', selector, JSON.stringify(payload)));
+      const env = await run(request, 'handle.locatorEvaluate', selector, payload);
       return parseResult(env.value);
     },
 
@@ -578,7 +611,7 @@ export function installHandles(page, request) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const payload = { fn, arg: serializeArgument(arg, page) };
-      const env = parseEnvelope(await request('handle.locatorEvaluateAll', selector, JSON.stringify(payload)));
+      const env = await run(request, 'handle.locatorEvaluateAll', selector, payload);
       return parseResult(env.value);
     },
 
@@ -587,7 +620,7 @@ export function installHandles(page, request) {
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const timeout = validateTimeout(options?.timeout, 3000);
       const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
-      const env = parseEnvelope(await request('handle.locatorEvaluate', selector, JSON.stringify(payload)));
+      const env = await run(request, 'handle.locatorEvaluate', selector, payload);
       return parseResult(env.value);
     },
 
@@ -595,7 +628,7 @@ export function installHandles(page, request) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const payload = { fn, arg: serializeArgument(arg, page) };
-      const env = parseEnvelope(await request('handle.locatorEvaluateAll', selector, JSON.stringify(payload)));
+      const env = await run(request, 'handle.locatorEvaluateAll', selector, payload);
       return parseResult(env.value);
     },
 
@@ -604,7 +637,7 @@ export function installHandles(page, request) {
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const timeout = validateTimeout(options?.timeout, 3000);
       const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
-      const env = parseEnvelope(await request('handle.locatorEvaluateHandle', selector, JSON.stringify(payload)));
+      const env = await run(request, 'handle.locatorEvaluateHandle', selector, payload);
       return wrapHandle(page, request, env.handle);
     },
 

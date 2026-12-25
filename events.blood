@@ -33,6 +33,17 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     p.process.write_all(cmd)?
 }
 
+priv fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if params.opt_field("frame")? is .Some(frame) { return frame.opt_str("parentId")?.is_none() }
+    let id = params.str_or("frameId", "")?
+    if p.engine == "chromium" {
+        let .Some(tab) = p.tabs.get_view(source) else { return false }
+        return tab.target == id
+    }
+    let .Some(doc) = p.docs.get_view(source) else { return false }
+    doc.frame.is_empty() || doc.frame == id
+}
+
 fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
     needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
     let method = msg.str_or("method", "")?
@@ -47,6 +58,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         return p.dialog(source, params)?
     }
     if !p.interactive || !p.tabs.contains(source) { return }
+    let main = p.is_main_frame(source, params)?
     if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
     let page = std.json.encode(source)
     if method == "Page.fileChooserOpened" {
@@ -57,10 +69,14 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
     }
     let name = match method {
         "Runtime.consoleAPICalled" | "Runtime.console" | "Console.messageAdded" => "console",
+        "Console.messageRepeatCountUpdated" => "consolerepeat",
+        "Log.entryAdded" => "log",
+        "Runtime.bindingCalled" | "Page.bindingCalled" => "binding",
         "Runtime.exceptionThrown" | "Page.uncaughtError" => "pageerror",
         "Page.javascriptDialogClosed" | "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => "dialogclosed",
-        "Page.eventFired" => params.str_or("name", "")?,
-        "Page.frameNavigated" | "Page.navigationCommitted" | "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => "navigation",
+        "Page.eventFired" => if main { params.str_or("name", "")? } else { "" },
+        "Page.frameNavigated" | "Page.navigationCommitted" => if main { "navigation" } else { "" },
+        "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => if main { "samedocument" } else { "" },
         "Network.requestWillBeSent" => "request",
         "Network.responseReceived" => "response",
         "Network.loadingFinished" | "Network.requestFinished" => "requestfinished",

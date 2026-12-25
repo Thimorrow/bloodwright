@@ -13,3 +13,6 @@
 - Prepared the next Chromium context in the background once a client opens a second one.
 - Matched Playwright's Chromium switches for timers, screenshots and startup, and its 30 second limit for Firefox and WebKit commands.
 - Added workflow and MCP comparisons with Playwright, and types for `expect` and type imports from `@playwright/test`.
+- Allow nested evaluations through exposed functions and report interrupted evaluations on navigation and frame detachment.
+- Added popup events, console argument handles and per-document console and error history.
+- Preserve WebKit media preferences across renderer changes and run 35 unmodified upstream files with `./pw conformance --extended`.

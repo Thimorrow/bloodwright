@@ -24,6 +24,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
     }}
     const map = new Map()
     const waits = new Map()
+    const runs = new Map()
     let next = 0
     const HOP = Object.prototype.hasOwnProperty || function(k){ return Object.hasOwn(this,k) }
     const TO_STRING = Object.prototype.toString
@@ -469,11 +470,59 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         return signal
     }
 
+    // Reply after 10 ms even if page code is still running. handle.poll resumes.
+    async function settle(probe, key, run) {
+        const {setTimeout, clearTimeout} = probe.dom.utils.builtins
+        let timer
+        const reply = await Promise.race([run.work, new Promise(resolve => { timer = setTimeout(resolve, 10) })])
+        clearTimeout(timer)
+        if (reply === undefined) {
+            if (run.view) {
+                if (run.view.closed) throw Error('Frame was detached')
+                if (run.view.document !== run.document) throw Error('Execution context was destroyed, most likely because of a navigation')
+            }
+            runs.set(key, run)
+            return JSON.stringify({ok:true,pending:true})
+        }
+        runs.delete(key)
+        return reply
+    }
+
     return {
         getHandle, decode,
         register,
-        async call(probe, method, selector, rawPayload, frozen) {
+        adopt(id, value) { map.set(id, value) },
+        async evaluate(probe, method, selector, rawPayload, frozen) {
             const payload = rawPayload ? JSON.parse(rawPayload) : {}
+            try {
+                if (method === 'handle.poll') {
+                    const run = runs.get(payload.key)
+                    if (!run) throw Error('Execution context was destroyed, most likely because of a navigation')
+                    runs.delete(payload.key)
+                    return await settle(probe, payload.key, run)
+                }
+                if (method === 'handle.adopt') {
+                    if (payload.id) map.set(payload.id, decode(payload.wire))
+                    return JSON.stringify({ok:true})
+                }
+                const run = {}
+                // Waits keep their own state and check the frame on every poll.
+                const waiting = method === 'handle.wait' || method === 'handle.cancelWait'
+                if (payload.path && !waiting) {
+                    let view = window
+                    for (const i of payload.path) view = view?.frames[i]
+                    if (!view) throw Error('Frame was detached')
+                    try { run.document = view.document } catch { return JSON.stringify({ok:true,remote:true}) }
+                    run.view = view
+                }
+                run.work = this.perform(probe, method, selector, payload, frozen, run.view)
+                if (frozen || waiting || !payload.key) return await run.work
+                return await settle(probe, payload.key, run)
+            } catch (err) {
+                return JSON.stringify({ ok: false, error: encode(err) })
+            }
+        },
+        async perform(probe, method, selector, payload, frozen, view) {
             try {
                 if (method === 'handle.wait') {
                     const signal = waits.get(payload.key) || startWait(probe,selector,payload,frozen)
@@ -492,7 +541,8 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 if (method === 'handle.evaluate') {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
-                    const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    const result = view ? await (payload.isExpr ? view.eval(payload.fn) : view.eval('(' + payload.fn + ')')(arg))
+                        : await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
                 if (method === 'handle.evaluateHandle') {
@@ -649,6 +699,8 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
 priv fn is_handle_method(method: str) -> bool {
     let allowed: Vec<str> = [
         "handle.wait",
+        "handle.poll",
+        "handle.adopt",
         "handle.cancelWait",
         "handle.evaluate",
         "handle.evaluateHandle",
@@ -685,6 +737,53 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
     if !is_handle_method(method) {
         fail BrowserError { message: "Unsupported handle method: $method" }
     }
+    if method == "handle.adopt" { return p.adopt_remote(value)? }
+    if (method != "handle.evaluate" && method != "handle.poll") || !selector.starts_with("frame:") {
+        return p.run_handle(method, selector, value)?
+    }
+    let home = p.session.clone()
+    let result = try {
+        p.enter_frame(selector.replace("frame:", ""))?
+        p.run_handle(method, "", value)?
+    } catch {
+        e => {
+            p.leave_frame(home)
+            fail e
+        }
+    }
+    p.leave_frame(home)
+    result
+}
+
+priv fn Page.leave_frame(mut p: Page, home: str) {
+    p.session = home.clone()
+    p.world = ""
+    p.scope = ""
+}
+
+// Give a value from a console message the handle ID that the client chose.
+priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = std.json.Cursor.new(value)
+    let .Some(object) = params.opt_str("objectId")? else { return p.run_handle("handle.adopt", "", value)? }
+    let _ = p.run_handle("handle.adopt", "", "{\"wire\":null}")?
+    let probe = std.json.encode(p.probe()?)
+    let id = std.json.encode(params.field("id")?.as_str()?)
+    let remote = "{\"objectId\":${std.json.encode(object)}}"
+    let reply = if p.engine == "firefox" {
+        let source = std.json.encode("(probe, value) => { probe.__bh.adopt($id, value) }")
+        p.send_engine("Runtime.callFunction", "{\"executionContextId\":${std.json.encode(p.document()?.world)},\"functionDeclaration\":$source,\"args\":[{\"objectId\":$probe},$remote],\"returnByValue\":true}")?
+    } else {
+        let source = std.json.encode("function(value) { this.__bh.adopt($id, value) }")
+        p.call("Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":$source,\"arguments\":[$remote],\"returnByValue\":true}")?
+    }
+    if std.json.Cursor.new(reply).opt_field("result")?.is_some() { let _ = remote_result(reply)? }
+    ""
+}
+
+priv fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The full argument can be much deeper than Blood's JSON cursor limit.
     // Always pass it as a quoted value to JSON.parse in the tab.
     validate_handle_payload(value)?
@@ -692,12 +791,12 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
     let m = std.json.encode(method)
     let s = std.json.encode(selector)
     let v = std.json.encode(value)
-    let fast = "function(){return this.__bh?this.__bh.call(this,$m,$s,$v,${p.frozen}):\"__BH_INIT__\"}"
+    let fast = "function(){return this.__bh?this.__bh.evaluate(this,$m,$s,$v,${p.frozen}):\"__BH_INIT__\"}"
     let reply = p.invoke(probe, fast)?
     if reply != "__BH_INIT__" { return p.handle_preview(probe, method, reply)? }
     // p.id strictly increases across all tabs and navigations in this browser.
     let epoch = std.json.encode("d${p.id}")
-    let init = "function(){if(!this.__bh)this.__bh=($HANDLE_RUNTIME)($epoch,this);return this.__bh.call(this,$m,$s,$v,${p.frozen})}"
+    let init = "function(){if(!this.__bh)this.__bh=this.compile(${std.json.encode(HANDLE_RUNTIME)})($epoch,this);return this.__bh.evaluate(this,$m,$s,$v,${p.frozen})}"
     let first = p.invoke(probe, init)?
     p.handle_preview(probe, method, first)?
 }
@@ -706,7 +805,7 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
 // Request the descriptor for ambiguous handles, then release the extra remote.
 priv fn Page.handle_preview(mut p: Page, probe: str, method: str, reply: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if method != "handle.evaluateHandle" && method != "handle.callHandle" && method != "handle.locatorEvaluateHandle" { return reply.clone() }
+    if method != "handle.poll" && method != "handle.evaluateHandle" && method != "handle.callHandle" && method != "handle.locatorEvaluateHandle" { return reply.clone() }
     let .Some(desc) = std.json.Cursor.new(reply).opt_field("handle")? else { return reply.clone() }
     if desc.str_or("preview", "")? != "Object" { return reply.clone() }
     let key = desc.field("id")?.as_str()?

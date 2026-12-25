@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -216,3 +218,29 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     }
   });
 }
+
+test('webkit preserves desktop media settings when a navigation swaps renderers', {
+  skip: !process.env.WEBKIT, timeout: 30000,
+}, async t => {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cross-Origin-Opener-Policy': 'same-origin' });
+    res.end('<!doctype html><title>New renderer</title>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const browser = await engines.webkit.launch();
+  try {
+    const page = await browser.newPage();
+    const media = () => page.evaluate(() => [
+      '(hover: hover)', '(pointer: fine)', '(prefers-color-scheme: light)',
+      '(prefers-reduced-motion: reduce)', '(forced-colors: active)',
+    ].map(q => matchMedia(q).matches));
+    assert.deepEqual(await media(), [true, true, true, false, false]);
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce', forcedColors: 'active' });
+    await page.goto('http://127.0.0.1:' + server.address().port);
+    assert.deepEqual(await media(), [true, true, false, true, true]);
+    await page.emulateMedia({ colorScheme: null, reducedMotion: null, forcedColors: null });
+    assert.deepEqual(await media(), [true, true, true, false, false]);
+  } finally { await browser.close(); }
+});

@@ -35,6 +35,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 - `verify` führt die Tests für den Treiber, Runner, die API-Liste und den Client aus. Es prüft die TypeScript-Typen, das Verhalten bei absichtlichen Fehlern und Wiederholungen sowie dieselbe Gästelisten-Spec mit Blood und Microsoft Playwright.
 - `conformance` holt bei Bedarf den öffentlichen Referenzstand, prüft die Commit-ID und führt die vollständigen Dateien `locator-list.spec.ts`, `locator-evaluate.spec.ts` und `locator-click.spec.ts` aus. Die Dateien bleiben unverändert. Der lokale Test-Host stellt die Fixtures für `./pageTest` und einen lokalen Asset-Server. Er verwendet nicht die vollständige Microsoft-Testumgebung.
+- `./pw conformance --extended` prüft 35 vollständige Dateien mit je 646 Fällen in Chromium, Firefox und WebKit, darunter `evaluate`, Konsole, Seitenfehler, Frames und Formulare. `--browser firefox` wählt einen einzelnen Browser aus.
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 
@@ -54,7 +55,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeichnet Funktionen als `partial`, wenn es einen passenden Einstieg gibt. Das ist keine Aussage darüber, dass alle Optionen, Ereignisse und Fehlerfälle kompatibel sind. Die dokumentierten Methoden umfassen mehrere Sprachvarianten und nummerierte Überladungen.
 
-[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Netzwerk- und Gerätefunktionen, das Trace-Format und die Oberflächen von Playwright.
+[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Netzwerk- und Gerätefunktionen, die vollständige Trace-Unterstützung und die Oberflächen von Playwright.
 
 ## Laufzeit messen
 
