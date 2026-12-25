@@ -1,4 +1,14 @@
-import { readFile } from 'node:fs/promises';
+import { installEvents, installPageEvents } from './events.js';
+import { installHandles, ElementHandle, serializeArgument } from './handles.js';
+import { installInput } from './input.js';
+import { installTracing } from './tracing.js';
+import { installStorage } from './storage.js';
+import { Queries, Locator, selectors, customEngines } from './locators.js';
+export { selectors };
+export { errors } from './errors.js';
+import { installCapture } from './capture.js';
+import { installUploads } from './uploads.js';
+export { request, APIResponse, APIRequestContext } from './api.js';
 import { rule } from './routes.js';
 import { Driver } from './driver.js';
 
@@ -22,10 +32,12 @@ class Browser {
   #closed = false;
 
   constructor(options) {
+    installEvents(this);
     this._driver = new Driver(options, () => {
       this.#closed = true;
       for (const context of this._contexts)
         context._didClose();
+      this._emit('disconnected', this);
     });
   }
 
@@ -57,6 +69,7 @@ class Browser {
   }
 
   close() {
+    for (const context of this._contexts) for (const page of context.pages()) page._beginClose();
     return this._driver.close();
   }
 }
@@ -65,10 +78,15 @@ class BrowserContext {
   _pages = new Set();
 
   constructor(browser, id, owned) {
+    installEvents(this, name => { for (const page of this._pages) page._listen(name); });
     this._browser = browser;
     this._driver = browser._driver;
     this._id = id;
     this._owned = owned;
+    for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.run(() => {
+      if (this.isClosed()) throw Error('Context is closed');
+      return this._driver.send(method, {context:this._id, value});
+    }));
   }
 
   browser() { return this._browser; }
@@ -89,10 +107,13 @@ class BrowserContext {
     const id = await this._driver.send('newPage', { context: this._id });
     const page = new Page(this, id);
     this._pages.add(page);
+    this._emit('page',page);
+    for (const name of this._eventNames()) page._listen(name);
     return page;
   }
 
   close() {
+    for (const page of this._pages) page._beginClose();
     return this._driver.run(() => this._close());
   }
 
@@ -104,25 +125,50 @@ class BrowserContext {
   }
 
   _didClose() {
-    for (const page of this._pages) this._driver.routes.delete(page._id);
-    this._pages.clear();
+    if (this.isClosed()) return;
     this._browser._contexts.delete(this);
+    for (const page of this._pages) {
+      this._pages.delete(page);
+      page._closed();
+      this._driver.routes.delete(page._id);
+      this._driver.pages.delete(page._id);
+    }
+    this._emit('close',this);
   }
 }
 
-class Page {
+class Page extends Queries {
   constructor(context, id) {
+    super();
     this._context = context;
     this._driver = context._driver;
     this._id = id;
+    this._driver.pages.set(id, this);
+    const request = this.#request.bind(this);
+    installHandles(this, request);
+    installInput(this, request);
+    installCapture(this, request);
+    installUploads(this, request);
+    installPageEvents(this, request);
   }
 
   context() { return this._context; }
   isClosed() { return !this._context._pages.has(this); }
 
-  #send(method, selector, value) {
+  #engines = '[]';
+  async #send(method, selector, value) {
     if (this.isClosed())
       throw new Error('Page is closed');
+    if (this._eventFailure && method !== 'closePage') {
+      const error = this._eventFailure;
+      this._eventFailure = undefined;
+      throw error;
+    }
+    const custom = JSON.stringify(customEngines());
+    if (custom !== this.#engines) {
+      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
+      this.#engines = custom;
+    }
     return this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
   }
 
@@ -145,14 +191,127 @@ class Page {
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
   goto(url) { return this.#request('goto', '', url); }
+  addScriptTag(options) { return addTag(this,'script',options); }
+  addStyleTag(options) { return addTag(this,'style',options); }
   async setContent(html) { await this.#request('setContent', '', html); }
+  async reload() { await this.#request('reload'); return null; }
+  async addInitScript(fn, arg) {
+    let source;
+    if (typeof fn === 'function') source = '(' + fn + ')(' + (JSON.stringify(arg) ?? 'undefined') + ')';
+    else if (typeof fn === 'string') source = fn;
+    else if (fn?.path) source = await (await import('node:fs/promises')).readFile(fn.path, 'utf8');
+    else source = fn?.content;
+    if (typeof source !== 'string') throw TypeError('Either path or content property must be present');
+    const id = await this.#request('initScript', '', source);
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed || this.isClosed()) return;
+      await this.#request('removeInitScript', '', id);
+      disposed = true;
+    };
+    return {dispose,[Symbol.asyncDispose]:dispose};
+  }
   title() { return this.#request('title'); }
   urlAsync() { return this.#request('url'); }
   content() { return this.#request('content'); }
-  async press(selector, key) { await this.#request("press", selector, key); }
+  async press(selector, key, options = {}) {
+    if (options.delay) await this.#request('pressDelayed',selector,JSON.stringify({text:key, delay:options.delay}));
+    else await this.#request('press',selector,key);
+  }
+  async type(selector, text, {delay=0} = {}) {
+    if (typeof text !== 'string') throw TypeError('Expected text');
+    await this.#request('type',selector,JSON.stringify({text,delay}));
+  }
   async dblclick(selector) { await this.#request('dblclick', selector); }
   async click(selector) { await this.#request('click', selector); }
-  async fill(selector, value) { await this.#request('fill', selector, value); }
+  setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
+  setDefaultNavigationTimeout(value) { this._navigationTimeout = checkedTimeout(value); }
+  async #control(method, selector, payload, options) {
+    const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const start = performance.now();
+    for (;;) {
+      let result;
+      try { result = await this.#request(method, selector, payload); }
+      catch (err) {
+        const detail = err.message.slice(method.length + 2).split('\n    at ')[0];
+        err.message = method + ': ' + (/^\w*Error:/.test(detail) ? detail : 'Error: ' + detail) + '\nCall log:\n  - waiting for ' + this.locator(selector);
+        throw err;
+      }
+      if (!result.startsWith('~')) return result;
+      if (timeout && performance.now() - start >= timeout)
+        throw Error(method + ': Timeout ' + timeout + 'ms exceeded\nCall log:\n  - ' + result.slice(1));
+    }
+  }
+  async fill(selector, value, options = {}) {
+    if (typeof value !== 'string') throw TypeError('value: expected string, got ' + typeof value);
+    await this.#control(options.force ? 'fillForce' : 'fill', selector, value, options);
+  }
+  async selectOption(selector, values, options = {}) {
+    const list = values === null ? [] : Array.isArray(values) ? values : [values];
+    const payload = list.map((v, i) => {
+      if (v instanceof ElementHandle) return {handle:serializeArgument(v,this).h};
+      if (typeof v === 'string') return {valueOrLabel:v};
+      const label = 'options[' + i + ']';
+      if (!v || typeof v !== 'object') throw TypeError(label + ': expected object, got ' + (v === null ? 'null' : typeof v));
+      const entry = {};
+      for (const key of ['label','value','index']) {
+        if (v[key] === undefined) continue;
+        if (key === 'index' ? !Number.isInteger(v[key]) : typeof v[key] !== 'string')
+          throw TypeError(label + '.' + key + ': expected ' + (key === 'index' ? 'integer' : 'string') + ', got ' + typeof v[key]);
+        entry[key] = v[key];
+      }
+      return entry;
+    });
+    return JSON.parse(await this.#control(options.force ? 'force.selectOption' : 'control.selectOption', selector, JSON.stringify(payload), options));
+  }
+  async selectText(selector, options) { await this.#control('control.selectText',selector,'{}',options); }
+  async scrollIntoViewIfNeeded(selector, options) { await this.#control('control.scroll',selector,'{}',options); }
+  async dispatchEvent(selector, type, init = {}, options) {
+    const encoded = serializeArgument(init, this);
+    const payload = containsHandles(encoded) ? {type,encoded} : {type,init};
+    await this.#control('control.dispatchEvent', selector, JSON.stringify(payload), options);
+  }
+  ariaSnapshot(selector, options = {}) {
+    if (typeof selector !== 'string') { options = selector || {}; selector = 'body'; }
+    return this.#control('control.ariaSnapshot', selector, JSON.stringify(options), options);
+  }
+  async waitForSelector(selector, {state = 'visible', timeout = this._timeout ?? 3000, strict = false} = {}) {
+    if (!['attached','visible','hidden','detached'].includes(state)) throw Error('Unsupported wait state: ' + state);
+    const start = performance.now();
+    const entire = this.locator(selector);
+    const target = strict ? entire : entire.first();
+    for (;;) {
+      const current = state === 'attached' || state === 'detached' ? await target.count() > 0 : await target.isVisible();
+      if (state === 'hidden' || state === 'detached') {
+        if (!current) return null;
+      } else if (current) {
+        const handle = await this.$(selector);
+        if (handle) return handle;
+      }
+      if (timeout && performance.now() - start >= timeout)
+        throw Error('Timeout ' + timeout + 'ms exceeded\nCall log:\n  - waiting for ' + entire + ' to be ' + state);
+      await this.waitForTimeout(20);
+    }
+  }
+  async waitForTimeout(ms) { await new Promise(resolve => setTimeout(resolve, ms)); }
+  async waitForURL(pattern, {timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
+    const start = performance.now();
+    for (;;) {
+      try {
+        const url = await this.urlAsync();
+        if (urlMatches(url, pattern)) { this.mainFrame()._url = url; return; }
+      } catch (e) {
+        if (!/context|navigat|injected script/i.test(e.message) || this.isClosed()) throw e;
+      }
+      if (timeout > 0 && performance.now() - start >= timeout) throw Error('Timeout ' + timeout + 'ms exceeded waiting for URL ' + pattern);
+      await this.waitForTimeout(15);
+    }
+  }
+  async waitForNavigation(options = {}) {
+    const oldURL = this.url();
+    await this.waitForURL(options.url ?? (url => url.href !== oldURL), options);
+    return null;
+  }
   textContent(selector) { return this.#request('textContent', selector); }
   inputValue(selector) { return this.#request('inputValue', selector); }
   async _expect(selector, state, value) { await this.#request('assert.' + state, selector, value); }
@@ -188,43 +347,35 @@ class Page {
   async check(selector) { await this.#request('check', selector); }
   async uncheck(selector) { await this.#request('uncheck', selector); }
 
-  async _evaluateNodes(method, selector, fn, arg) {
-    if (typeof fn !== 'function') throw new TypeError('Expected function');
-    const result = await this.#request(method, selector, `node => (${fn})(node,${JSON.stringify(arg) ?? 'undefined'})`);
-    return result === '' ? undefined : JSON.parse(result);
+  _query(selector, display, opts) { return new Locator(this.mainFrame(), selector, display, opts); }
+  mainFrame() { return this._mainFrame ??= new Frame(this); }
+  frames() { return [this.mainFrame(), ...(this._children || [])]; }
+  url() { return this.mainFrame().url(); }
+  frame(options) {
+    if (typeof options === 'string') options = {name:options};
+    return this.frames().find(frame => (options.name === undefined || frame.name() === options.name) &&
+      (options.url === undefined || urlMatches(frame.url(),options.url))) || null;
   }
-  $eval(selector, fn, arg) { return this._evaluateNodes('evalOnSelector', selector, fn, arg); }
-  $$eval(selector, fn, arg) { return this._evaluateNodes('evalOnSelectorAll', selector, fn, arg); }
-  async evaluate(expression, arg) {
-    if (typeof expression !== 'function' && typeof expression !== 'string')
-      throw new TypeError('Expected function or expression');
-    const source = typeof expression === 'string' ? expression : `(${expression})(${JSON.stringify(arg) ?? 'undefined'})`;
-    const result = await this.#request('evaluate', '', source);
-    return result === '' ? undefined : JSON.parse(result);
+  _refreshDocument() { return this.#request('frameTree'); }
+  _document({url,frames}) {
+    const all = [this.mainFrame()];
+    all[0]._url = url;
+    for (const {parent,index,name,url} of frames) {
+      const prefix = all[parent]._prefix + 'iframe, frame >> nth=' + index + ' >> internal:control=enter-frame >> ';
+      const frame = new Frame(this,prefix,all[parent],name,url);
+      frame._path = [...all[parent]._path,index];
+      all.push(frame);
+    }
+    this._children = all.slice(1);
   }
-
-  screenshot({ path }) {
-    return this._driver.run(async () => {
-      await this.#send('screenshot', '', path);
-      return readFile(path);
-    });
+  async _assert(options, selector = ':root') {
+    await this.#request('expect', selector, JSON.stringify({isNot: false, ...options}));
   }
-
-  locator(css) {
-    if (css.includes(' >> ') && !css.startsWith('blood:') && !/["']/.test(css))
-      return new Locator(this, 'blood:' + JSON.stringify(css.split(' >> ').map(value => ({kind:'css',value}))));
-    return new Locator(this, css);
-  }
-  _step(step) { return this.locator('blood:' + JSON.stringify([step])); }
   async isHidden(selector) { return !await this.isVisible(selector); }
   setChecked(selector, value) { return value ? this.check(selector) : this.uncheck(selector); }
 
-  getByTestId(id) {
-    const escaped = id.replace(/[\x00-\x1f\x7f"\\]/g, char => `\\${char.charCodeAt(0).toString(16)} `);
-    return this.locator(`[data-testid="${escaped}"]`);
-  }
-
   close() {
+    this._beginClose();
     return this._driver.run(async () => {
       if (this.isClosed())
         return;
@@ -232,76 +383,129 @@ class Page {
         return this._context._close();
       await this.#send('closePage');
       this._driver.routes.delete(this._id);
+      this._driver.pages.delete(this._id);
       this._context._pages.delete(this);
+      this._closed();
     });
   }
 }
-
-class Locator {
-  constructor(page, selector) {
-    this._page = page;
-    this._selector = selector;
-  }
-
-  innerHTML() { return this._page.innerHTML(this._selector); }
-  innerText() { return this._page.innerText(this._selector); }
-  isChecked() { return this._page.isChecked(this._selector); }
-  isEnabled() { return this._page.isEnabled(this._selector); }
-  isDisabled() { return this._page.isDisabled(this._selector); }
-  isEditable() { return this._page.isEditable(this._selector); }
-  allTextContents() { return this._page.allTextContents(this._selector); }
-  allInnerTexts() { return this._page.allInnerTexts(this._selector); }
-  getAttribute(name) { return this._page.getAttribute(this._selector, name); }
-  boundingBox() { return this._page.boundingBox(this._selector); }
-  hover() { return this._page.hover(this._selector); }
-  focus() { return this._page.focus(this._selector); }
-  blur() { return this._page.blur(this._selector); }
-  check() { return this._page.check(this._selector); }
-  uncheck() { return this._page.uncheck(this._selector); }
-
-  clear() { return this.fill(''); }
-  async isHidden() { return !await this.isVisible(); }
-  setChecked(value) { return value ? this.check() : this.uncheck(); }
-  page() { return this._page; }
-  nth(value) {
-    if (!Number.isInteger(value)) throw new TypeError('Expected integer index');
-    return this._step({kind:'nth',value});
-  }
-  first() { return this.nth(0); }
-  last() { return this.nth(-1); }
-  async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
-  filter({hasText}) { return this._step({kind:'filter',value:hasText}); }
-  locator(value) { return this._step({kind:'css',value}); }
-  getByTestId(value) { return this._step({kind:'data-testid',value,exact:true}); }
-  _step(step) {
-    const steps = this._selector.startsWith('blood:') ? JSON.parse(this._selector.slice(6)) : [{kind:'css',value:this._selector}];
-    return new Locator(this._page, 'blood:' + JSON.stringify([...steps,step]));
-  }
-  press(key) { return this._page.press(this._selector, key); }
-  dblclick() { return this._page.dblclick(this._selector); }
-  evaluate(fn, arg) { return this._page.$eval(this._selector, fn, arg); }
-  evaluateAll(fn, arg) { return this._page.$$eval(this._selector, fn, arg); }
-  click() { return this._page.click(this._selector); }
-  fill(value) { return this._page.fill(this._selector, value); }
-  textContent() { return this._page.textContent(this._selector); }
-  inputValue() { return this._page.inputValue(this._selector); }
-  count() { return this._page.count(this._selector); }
-  isVisible() { return this._page.isVisible(this._selector); }
-  _expect(state, value = '') { return this._page._expect(this._selector, state, value); }
-  expectText(value) { return this._page.expectText(this._selector, value); }
+function containsHandles(value) {
+  if (!value || typeof value !== 'object') return false;
+  return Object.hasOwn(value,'h') || Object.values(value).some(containsHandles);
 }
 
-
-// Use the same locator grammar for Page and nested Locator instances.
-for (const type of [Page, Locator]) {
-  for (const [method, kind] of Object.entries({
-    getByLabel: 'label', getByRole: 'role', getByText: 'text', getByAltText: 'alt',
-    getByTitle: 'title', getByPlaceholder: 'placeholder',
-  })) {
-    type.prototype[method] = function(value, { exact = false, name, includeHidden = false } = {}) {
-      if (typeof value !== 'string' || (name !== undefined && typeof name !== 'string'))
-        throw new TypeError('Only literal locator strings are supported');
-      return this._step({kind, value, exact, name, includeHidden});
+async function addTag(frame, kind, options) {
+  if (!options || typeof options !== 'object' ||
+      ['url','content','path'].filter(key => options[key] !== undefined).length !== 1)
+    throw Error('Provide an object with a `url`, `path` or `content` property');
+  const {url,type,path} = options;
+  let content = options.content;
+  if (path !== undefined) {
+    content = await (await import('node:fs/promises')).readFile(path,'utf8');
+    const name = path.replace(/[\n\r]/g, '');
+    content += kind === 'script' ? '\n//# sourceURL=' + name : '\n/*# sourceURL=' + name.replaceAll('*/','') + '*/';
+  }
+  return frame.evaluateHandle(async ({kind,url,type,content}) => {
+    const script = kind === 'script';
+    const node = document.createElement(script ? 'script' : url ? 'link' : 'style');
+    if (script) {
+      node.type = type || 'text/javascript';
+      if (url) node.src = url;
+      else node.text = content;
+    } else if (url) { node.rel = 'stylesheet'; node.href = url; }
+    else node.textContent = content;
+    let violation;
+    const csp = event => {
+      if (event.effectiveDirective.startsWith(kind+'-src'))
+        violation = Error('Refused to load ' + kind + ' due to Content Security Policy');
     };
+    document.addEventListener('securitypolicyviolation', csp);
+    try {
+      if (url) {
+        await new Promise((resolve,reject) => {
+          node.onload = resolve;
+          node.onerror = () => reject(Error('Error loading ' + kind + ' at ' + (url || 'inline module')));
+          document.head.appendChild(node);
+        });
+      } else {
+        document.head.appendChild(node);
+        await new Promise(resolve => setTimeout(resolve,0));
+      }
+      if (violation) throw violation;
+      return node;
+    } finally { document.removeEventListener('securitypolicyviolation',csp); }
+  },{kind,url,type,content});
+}
+
+function checkedTimeout(value) {
+  if (!Number.isFinite(value) || value < 0) throw TypeError('Expected a non-negative timeout');
+  return value;
+}
+
+function urlMatches(url, pattern) {
+  if (typeof pattern === 'function') return pattern(new URL(url));
+  if (pattern instanceof RegExp) return new RegExp(pattern).test(url);
+  if (!pattern.includes('*')) return url === pattern;
+  const regex = pattern.split('**').map(s => s.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*');
+  return new RegExp('^' + regex + '$').test(url);
+}
+
+class Frame extends Queries {
+  _path = [];
+  constructor(page, prefix = '', parent = null, name = '', url = 'about:blank') {
+    super();
+    this._frame = this;
+    this._page = page;
+    this._prefix = prefix;
+    this._parent = parent;
+    this._name = name;
+    this._url = url;
+  }
+  page() { return this._page; }
+  url() { return this._url; }
+  name() { return this._name; }
+  parentFrame() { return this._parent; }
+  $(selector) { return this._page.$(this._prefix + selector); }
+  $$(selector) { return this._page.$$(this._prefix + selector); }
+  $eval(selector, ...args) { return this._page.$eval(this._prefix + selector,...args); }
+  $$eval(selector, ...args) { return this._page.$$eval(this._prefix + selector,...args); }
+  addScriptTag(options) { return addTag(this,'script',options); }
+  addStyleTag(options) { return addTag(this,'style',options); }
+  async evaluateHandle(fn,arg) {
+    if (arguments.length > 2) throw Error('Too many arguments');
+    if (!this._parent) return this._page.evaluateHandle(fn,arg);
+    if (this.isDetached()) throw Error('Frame was detached');
+    return this._page.evaluateHandle(({path,source,expression,arg}) => {
+      const target = path.reduce((w,i) => w.frames[i],window);
+      return expression ? target.eval(source) : target.eval('(' + source + ')')(arg);
+    }, {path:this._path,source:String(fn),expression:typeof fn === 'string',arg});
+  }
+  waitForFunction(fn,arg,options) { return this._page._waitForFunction('',fn,arg,options,this._path); }
+  waitForSelector(selector,options) { return this._page.waitForSelector(this._prefix + selector,options); }
+  async setContent(html, options) {
+    if (!this._parent) return this._page.setContent(html, options);
+    if (this.isDetached()) throw Error('Frame was detached');
+    return this._page.evaluate(({path,html}) => {
+      const target = path.reduce((w,i) => w.frames[i], window);
+      const doc = target.document;
+      return new Promise(resolve => {
+        doc.open(); target.addEventListener('load', () => resolve(), {once:true});
+        doc.write(html); doc.close();
+      });
+    }, {path:this._path, html});
+  }
+  async evaluate(fn, arg) {
+    if (arguments.length > 2) throw Error('Too many arguments');
+    if (!this._parent) return this._page.evaluate(fn, arg);
+    if (this.isDetached()) throw Error('Frame was detached');
+    return this._page.evaluate(({path,source,expression,arg}) => {
+      const target = path.reduce((w,i) => w.frames[i], window);
+      return expression ? target.eval(source) : target.eval('(' + source + ')')(arg);
+    }, {path:this._path,source:String(fn),expression:typeof fn === 'string',arg});
+  }
+  childFrames() { return this._page.frames().filter(f => f._parent === this); }
+  isDetached() { return !this._page.frames().includes(this); }
+  _query(selector, display, opts) {
+    return new Locator(this, this._prefix + selector, display, opts);
   }
 }

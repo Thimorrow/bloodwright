@@ -1,58 +1,86 @@
 namespace playwright
 
-// Keep locator steps as data. Resolve them again after DOM updates and hover.
-const SELECT: str = r#"function select(selector) {
-    if (!selector.startsWith('blood:')) return [...document.querySelectorAll(selector)]
-    const normalize = s => (s || '').replace(/[\s\u200b]+/g, ' ').trim()
-    const matchesText = (a,b,exact) => exact ? normalize(a) === normalize(b)
-        : normalize(a).toLowerCase().includes(normalize(b).toLowerCase())
-    const label = el => {
-        const ids = el.getAttribute('aria-labelledby')
-        if (ids) return ids.split(/\s+/).map(id => el.ownerDocument.getElementById(id)?.textContent).join(' ')
-        return el.getAttribute('aria-label') || Array.from(el.labels || [], l => l.textContent).join(' ')
+// A private remote object per document. No state is installed on window.
+// The DOM library is compiled into the binary. Only user data is JSON encoded.
+const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false) => {
+    const module = {}
+    const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent } = globalThis
+    __DOM__
+    const dom = new (module.exports.InjectedScript())(globalThis, {
+        isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
+        testIdAttributeName: 'data-testid', stableRafCount: 1, customEngines
+    })
+    probe.dom = dom
+    probe.browserName = browserName
+    const parse = selector => {
+        try { return dom.parseSelector(selector) }
+        catch (e) { throw new SyntaxError(e.message) }
     }
-    const role = el => {
-        const explicit = el.getAttribute('role')
-        if (explicit) return explicit.split(' ')[0]
-        if (el.matches('button,input:is([type=button],[type=submit],[type=reset])')) return 'button'
-        if (el.matches('h1,h2,h3,h4,h5,h6')) return 'heading'
-        if (el.matches('a[href]')) return 'link'
-        if (el.matches('input')) return ({
-            checkbox:'checkbox', radio:'radio', number:'spinbutton', range:'slider',
-            search:'searchbox', text:'textbox', email:'textbox', tel:'textbox', url:'textbox'
-        })[el.type]
-        if (el.matches('select')) return el.multiple || el.size > 1 ? 'listbox' : 'combobox'
-        return ({ TEXTAREA:'textbox', IMG:'img', OPTION:'option', UL:'list', OL:'list',
-            LI:'listitem', TABLE:'table', TR:'row', TD:'cell', OUTPUT:'status', NAV:'navigation',
-            MAIN:'main', PROGRESS:'progressbar', DIALOG:'dialog' })[el.tagName]
-    }
-    let roots = [document]
-    for (const step of JSON.parse(selector.slice(6))) {
-        const {kind, value, exact, name} = step
-        if (kind === 'nth') {
-            const el = roots.at(value)
-            roots = el ? [el] : []
-            continue
+    probe.frameVisible = el => {
+        let view = el?.ownerDocument?.defaultView
+        while (view && view !== window) {
+            const frame = view.frameElement
+            if (!frame || !dom.utils.isElementVisible(frame)) return false
+            view = frame.ownerDocument.defaultView
         }
-        if (kind === 'filter') {
-            roots = roots.filter(el => matchesText(el.textContent,value,false))
-            continue
-        }
-        let nodes = [...new Set(roots.flatMap(root => [...root.querySelectorAll(kind === 'css' ? value : '*')]))]
-        if (kind === 'text') {
-            nodes = nodes.filter(el => !el.matches('script,style,noscript,head,head *') &&
-                matchesText(el.textContent,value,exact) &&
-                ![...el.children].some(child => matchesText(child.textContent,value,exact)))
-        } else if (kind === 'role') {
-            nodes = nodes.filter(el => role(el) === value && (step.includeHidden ||
-                (!el.closest('[aria-hidden=true]') && el.getClientRects().length && getComputedStyle(el).visibility === 'visible')) &&
-                (name === undefined || matchesText(label(el) || el.alt || (el.matches('input') ? el.value : el.textContent) || el.title, name, exact)))
-        } else if (kind === 'label') {
-            nodes = nodes.filter(el => label(el) && matchesText(label(el),value,exact))
-        } else if (['alt','title','placeholder','data-testid'].includes(kind)) {
-            nodes = nodes.filter(el => el.hasAttribute(kind) && matchesText(el.getAttribute(kind),value,exact))
-        } else if (kind !== 'css') throw Error('Unsupported locator step ' + kind)
-        roots = nodes
+        return true
     }
-    return roots
-}"#
+    const query = (root, parsed) => {
+        const boundary = parsed.parts.findIndex(part => part.name === 'internal:control')
+        if (boundary < 0) return dom.querySelectorAll(parsed, root)
+        const mode = parsed.parts[boundary].body
+        if (parsed.capture !== undefined && parsed.capture <= boundary)
+            throw Error('Can not capture the selector before diving into the frame')
+        const tail = {parts: parsed.parts.slice(boundary+1)}
+        if (parsed.capture !== undefined) tail.capture = parsed.capture - boundary - 1
+        const frames = []
+        if (mode === 'any-frame') {
+            const visit = doc => {
+                frames.push(doc)
+                for (const f of dom.querySelectorAll(parse('iframe, frame'), doc))
+                    if (f.contentDocument) visit(f.contentDocument)
+            }
+            visit(root)
+        } else if (mode === 'enter-frame') {
+            const frame = dom.querySelector({parts: parsed.parts.slice(0,boundary)}, root, true)
+            if (frame && !frame.matches('iframe, frame')) throw Error('Selector resolved to ' + dom.previewNode(frame) + ', <iframe> was expected')
+            if (frame?.contentDocument) frames.push(frame.contentDocument)
+        } else throw Error('Unknown frame control ' + mode)
+        return frames.flatMap(doc => query(doc, tail))
+    }
+    probe.select = (selector, root = document) => {
+        if (selector.startsWith('handle:')) {
+            const node = probe.__bh?.getHandle(selector.slice(7))
+            if (!node?.isConnected) throw Error('Element is not attached to the DOM')
+            return [node]
+        }
+        if (selector.startsWith('ref:')) {
+            const node = probe.refs?.get(selector.slice(4))
+            if (!node?.isConnected || node.ownerDocument !== document) throw Error('Stale snapshot reference')
+            return [node]
+        }
+        const parsed = parse(selector)
+        for (const part of parsed.parts) {
+            if (part.body?.parsed?.parts.some(p => p.name === 'internal:control'))
+                throw Error('Frame locators are not allowed inside composite locators, while querying "' + dom.utils.asLocator('javascript', selector) + '"')
+        }
+        try { return query(root, parsed) }
+        catch (error) {
+            throw Error(error.message + '\nCall log:\n  - waiting for ' + dom.utils.asLocator('javascript', selector))
+        }
+    }
+    probe.strict = (selector, matches) => {
+        if (matches.length > 1) {
+            const error = dom.strictModeViolationError(parse(selector), matches)
+            throw Error('Ambiguous selector: ' + error.message)
+        }
+        return matches[0]
+    }
+    return probe
+})"#
+
+fn Page.dom_expression(p: Page) -> str {
+    let source = SELECT.replace("__DOM__", DOM_SCRIPT)
+    let extra = p.custom_engines.get_cloned(p.session) ?? "[]"
+    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(extra)}),${p.under_test})"
+}

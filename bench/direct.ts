@@ -13,7 +13,9 @@ async function script(file: string, name: string) {
   return src.split('const ' + name + ': str = r#"')[1].split('"#')[0]
 }
 
-const probe = (await script('actions.blood', 'PROBE')).replace('__SELECT__', await script('selectors.blood', 'SELECT'))
+const dom = (await readFile('injected.blood', 'utf8')).split('const DOM_SCRIPT: str = r###"')[1].split('"###')[0]
+const selector = (await script('selectors.blood', 'SELECT')).replace('__DOM__', () => dom)
+const probe = selector + '(' + await script('actions.blood', 'PROBE') + ',"chromium")'
 const watch = await script('watch.blood', 'WATCH')
 const mode = process.env.SERIES_MODE
 const dir = await mkdtemp(join(tmpdir(), 'direct-cdp-'))

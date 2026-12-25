@@ -14,6 +14,7 @@ ensure_driver() {
 build_blood() {
     blood build --release -o form-test >&2
     (cd runner && blood build --release) >&2
+    (cd api && blood build --release) >&2
 }
 case "${1:-help}" in
     install)
@@ -36,7 +37,8 @@ case "${1:-help}" in
         case "${1:-}" in
             agent) shift; ensure_driver; exec python3 bench/agent.py "$@" ;;
             suite) shift; build_blood; exec python3 bench/suite.py "$@" ;;
-            *) echo "Use ./pw bench agent or ./pw bench suite" >&2; exit 2 ;;
+            workflow|mcp) mode=$1; shift; ensure_driver; exec node "bench/$mode.mjs" "$@" ;;
+            *) echo "Use ./pw bench agent, suite, workflow or mcp" >&2; exit 2 ;;
         esac ;;
     test)
         shift
@@ -52,9 +54,11 @@ case "${1:-help}" in
         (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
         python3 tools/test_upstream_inventory.py
         bench/node_modules/.bin/tsc -p examples
-        node --test client/test/client.test.js client/test/native.test.js
+        node --test client/test/*.test.js
         node tools/runner-test.mjs
         node tools/reuse-test.mjs
+        node tools/runner-options-test.mjs
+        node tools/tracing-test.mjs
         python3 tools/agent-test.py
         python3 tools/mcp-test.py
         ./runner/runner --browser all --workers 2 --reuse-browser bench/workflows.spec.ts
@@ -64,7 +68,8 @@ case "${1:-help}" in
         mkdir -p .reference
         ./pw inventory > .reference/inventory.json
         build_blood
-        python3 tools/conformance.py ;;
+        shift
+        python3 tools/conformance.py "$@" ;;
     inventory)
         ref=.reference/playwright
         if [ ! -d "$ref/.git" ]; then
@@ -76,6 +81,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install | build | agent [ENGINE] | mcp [ENGINE] | bench agent|suite | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
+        echo "Usage: ./pw install | build | agent [ENGINE] | mcp [ENGINE] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

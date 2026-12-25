@@ -4,16 +4,25 @@ namespace playwright
 pub struct BrowserError { message: str }
 
 pub struct Page {
+    priv tracing: TraceStore
+    priv trace_requests: Map<str, TraceRequest>
     priv engine: str
     priv enabled: bool = false
+    priv interactive: bool = false
+    priv under_test: bool = false
     priv docs: Map<str, Document>
     priv offered: str = ""
     priv process: std.sys.IoChild
     priv session: str = ""
     priv loaded: Set<str>
     priv id: u64 = 0
+    priv inputs: Map<str, InputState>
+    priv custom_engines: Map<str, str>
+    priv scripts: Map<str, Vec<str>>
     priv helpers: Map<str, str>
     priv tabs: Map<str, Tab>
+    priv spare: Spare = Spare {}
+    priv created: u64 = 0
     priv contexts: Set<str>
     priv frozen: bool = false
     priv tick_done: bool = false
@@ -33,7 +42,17 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
         executable.clone(), "--remote-debugging-pipe", "--headless", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
-        "--user-data-dir=${dir.path()}", "--no-startup-window"]
+        "--user-data-dir=${dir.path()}", "--no-startup-window",
+        // Match Playwright 1.66.1 where a switch changes page behavior or startup.
+        "--use-mock-keychain", "--password-store=basic", "--force-color-profile=srgb",
+        "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding", "--disable-back-forward-cache", "--disable-field-trial-config",
+        "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-breakpad",
+        "--disable-dev-shm-usage", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
+        "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input",
+        "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
+        "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
+        "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
     if engine == "firefox" {
         cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
             "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
@@ -56,13 +75,18 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     }
     Page {
         process, engine, profile: dir,
+        tracing: TraceStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
+        scripts: Map.new<str, Vec<str>>(),
+        custom_engines: Map.new<str, str>(),
+        inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         loaded: Set.new<str>(), pending: std.bytes.Bytes.new()
     }
 }
 
 pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BrowserError } {
+    p.tracing.clear()
     let Page { process, profile, engine, .. } = move p
     defer profile.close()?
     defer process.abort()
@@ -103,10 +127,12 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
 }
 
 // Load may arrive before the navigate response. Match it to the document, not the URL.
-fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Stdio } fails { std.json.Bad, BrowserError, std.sys.IoError } {
+fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, BrowserError, std.sys.IoError } {
     let source = msg.str_or("sessionId", "")?
     let method = msg.str_or("method", "")?
 
+    if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
+    p.relay(source, msg)?
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?)? }
     if msg.opt_field("error")? is .Some(err) {
         fail BrowserError { message: err.str_or("message", "Route command failed")? }

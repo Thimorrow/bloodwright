@@ -1,45 +1,12 @@
 namespace playwright
 
-priv fn keycode(key: str) -> u64 fails { BrowserError } {
-    if key == "Backspace" { return 8 }
-    if key == "Tab" { return 9 }
-    if key == "Enter" { return 13 }
-    if key == "Escape" { return 27 }
-    if key == "Space" { return 32 }
-    if key == "End" { return 35 }
-    if key == "Home" { return 36 }
-    if key == "ArrowLeft" { return 37 }
-    if key == "ArrowUp" { return 38 }
-    if key == "ArrowRight" { return 39 }
-    if key == "ArrowDown" { return 40 }
-    if key == "Delete" { return 46 }
-    fail BrowserError { message: "Unsupported key $key" }
-}
-
 pub fn Page.press_key(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let code = keycode(key)?
-    let name = if key == "Space" { " " } else { key.clone() }
-    let text = if key == "Space" { " " } else if key == "Enter" && p.engine != "firefox" { "\r" } else { "" }
-    let fields = "\"code\":\"$key\",\"key\":\"$name\""
-    if p.engine == "firefox" {
-        let keys = "$fields,\"keyCode\":$code,\"location\":0,\"repeat\":false"
-        let _ = p.send_engine("Page.dispatchKeyEvent", "{\"type\":\"keydown\",$keys,\"text\":${std.json.encode(text)}}")?
-        let _ = p.send_engine("Page.dispatchKeyEvent", "{\"type\":\"keyup\",$keys}")?
-    } else {
-        let keys = "$fields,\"windowsVirtualKeyCode\":$code,\"modifiers\":0"
-        let edit = if p.engine == "webkit" {
-            let command = if key == "Backspace" { "deleteBackward:" } else if key == "Enter" { "insertNewline:" } else { "" }
-            let mac = if command.is_empty() { "" } else { ",\"macCommands\":[\"$command\"]" }
-            ",\"unmodifiedText\":${std.json.encode(text)},\"autoRepeat\":false,\"isKeypad\":false$mac"
-        } else { "" }
-        let _ = p.call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",$keys,\"text\":${std.json.encode(text)}$edit}")?
-        let _ = p.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$keys}")?
-    }
+    p.keyboard_press(key, 0)?
 }
 
 pub fn Page.press(mut p: Page, selector: str, key: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let _ = p.wait_for(selector, "focus", "", 3000)?
+    let _ = p.wait_for(selector, "keyboard", "", 3000)?
     p.press_key(key)?
 }

@@ -1,0 +1,89 @@
+type Text = string | RegExp;
+type Texts = Text | readonly Text[];
+interface Wait { timeout?: number }
+interface TextOptions extends Wait { ignoreCase?: boolean; useInnerText?: boolean }
+
+/** Page and locator matchers retry until they pass or time out. */
+interface WebMatchers {
+  toBeVisible(options?: Wait & { visible?: boolean }): Promise<void>;
+  toBeHidden(options?: Wait): Promise<void>;
+  toBeAttached(options?: Wait & { attached?: boolean }): Promise<void>;
+  toBeChecked(options?: Wait & { checked?: boolean; indeterminate?: boolean }): Promise<void>;
+  toBeEnabled(options?: Wait & { enabled?: boolean }): Promise<void>;
+  toBeDisabled(options?: Wait): Promise<void>;
+  toBeEditable(options?: Wait & { editable?: boolean }): Promise<void>;
+  toBeFocused(options?: Wait): Promise<void>;
+  toBeEmpty(options?: Wait): Promise<void>;
+  toBeInViewport(options?: Wait & { ratio?: number }): Promise<void>;
+  toMatchAriaSnapshot(expected: string, options?: Wait): Promise<void>;
+  toHaveText(expected: Texts, options?: TextOptions): Promise<void>;
+  toContainText(expected: Texts, options?: TextOptions): Promise<void>;
+  toHaveId(expected: Text, options?: Wait): Promise<void>;
+  toHaveClass(expected: Texts, options?: Wait): Promise<void>;
+  toContainClass(expected: string | readonly string[], options?: Wait): Promise<void>;
+  toHaveValue(expected: Text, options?: Wait): Promise<void>;
+  toHaveValues(expected: readonly Text[], options?: Wait): Promise<void>;
+  toHaveRole(expected: string, options?: Wait): Promise<void>;
+  toHaveAccessibleName(expected: Text, options?: TextOptions): Promise<void>;
+  toHaveAccessibleDescription(expected: Text, options?: TextOptions): Promise<void>;
+  toHaveAccessibleErrorMessage(expected: Text, options?: TextOptions): Promise<void>;
+  toHaveTitle(expected: Text, options?: Wait): Promise<void>;
+  toHaveURL(expected: Text, options?: Wait & { ignoreCase?: boolean }): Promise<void>;
+  toHaveAttribute(name: string, options?: Wait): Promise<void>;
+  toHaveAttribute(name: string, expected: Text, options?: Wait & { ignoreCase?: boolean }): Promise<void>;
+  toHaveCSS(name: string, expected: Text, options?: Wait & { pseudo?: string }): Promise<void>;
+  toHaveJSProperty(name: string, expected: unknown, options?: Wait): Promise<void>;
+  toHaveCount(expected: number, options?: Wait): Promise<void>;
+  toPass(options?: Wait & { intervals?: number[] }): Promise<void>;
+}
+
+/** R is a promise after resolves, rejects and poll. */
+interface ValueMatchers<R> {
+  toBe(expected: unknown): R;
+  toEqual(expected: unknown): R;
+  toStrictEqual(expected: unknown): R;
+  toMatchObject(expected: object): R;
+  toBeTruthy(): R;
+  toBeFalsy(): R;
+  toBeDefined(): R;
+  toBeUndefined(): R;
+  toBeNull(): R;
+  toBeNaN(): R;
+  toHaveLength(expected: number): R;
+  toBeInstanceOf(expected: Function): R;
+  toBeGreaterThan(expected: number | bigint): R;
+  toBeGreaterThanOrEqual(expected: number | bigint): R;
+  toBeLessThan(expected: number | bigint): R;
+  toBeLessThanOrEqual(expected: number | bigint): R;
+  toBeCloseTo(expected: number, digits?: number): R;
+  toMatch(expected: Text): R;
+  toContain(expected: unknown): R;
+  toContainEqual(expected: unknown): R;
+  toHaveProperty(path: string | readonly string[], expected?: unknown): R;
+  toThrow(expected?: unknown): R;
+  toThrowError(expected?: unknown): R;
+  toBeOK(): R;
+}
+
+type Custom<M, R> = { [K in keyof M]: M[K] extends (value: any, ...args: infer A) => infer Result
+  ? (...args: A) => Result extends Promise<any> ? Promise<void> : R : never };
+type Matchers<R, M> = WebMatchers & ValueMatchers<R> & Custom<M, R> & { not: Matchers<R, M> };
+type Assertion<M> = Matchers<void, M> & { not: Assertion<M>; resolves: Matchers<Promise<void>, M>; rejects: Matchers<Promise<void>, M> };
+interface MatcherResult { pass: boolean; message?: () => string }
+interface PollOptions { message?: string; timeout?: number; intervals?: number[] }
+
+export interface Expect<M = {}> {
+  (actual: unknown, message?: string | { message?: string }): Assertion<M>;
+  soft(actual: unknown, message?: string): Assertion<M>;
+  poll(actual: () => unknown, options?: PollOptions): Matchers<Promise<void>, M>;
+  configure(options: { timeout?: number; soft?: boolean }): Expect<M>;
+  extend<T extends Record<string, (value: any, ...args: any[]) => MatcherResult | Promise<MatcherResult>>>(matchers: T): Expect<M & T>;
+  any(constructor: Function): any;
+  anything(): any;
+  objectContaining(expected: object): any;
+  arrayContaining(expected: readonly unknown[]): any;
+  stringContaining(expected: string): any;
+  stringMatching(expected: Text): any;
+  closeTo(expected: number, digits?: number): any;
+}
+export const expect: Expect;

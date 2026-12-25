@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 
 export class Driver {
   routes = new Map();
+  pages = new Map();
   #inRoute = new AsyncLocalStorage();
   #child;
   #exited;
@@ -19,6 +20,7 @@ export class Driver {
   #tail = Promise.resolve();
 
   constructor({ driverPath, executablePath, engine }, onClose) {
+    this.engine = engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
     const key = engine.toUpperCase();
@@ -91,6 +93,20 @@ export class Driver {
     } catch {
       return this.#fail(new Error('Invalid JSON from Blood driver'));
     }
+    if (pending && ['signal','dialog','filechooser'].includes(response?.event)) {
+      const page = this.pages.get(response.page);
+      const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
+      try {
+        if (!page && response.event === 'dialog') reply({id:response.id,accept:false});
+        else page?._signal(response,reply);
+      } catch (err) { pending.routeError = err; }
+      return;
+    }
+    if (pending && response?.event === 'document') {
+      try { this.pages.get(response.page)?._document(JSON.parse(response.data)); }
+      catch (err) { this.#fail(err); }
+      return;
+    }
     if (pending && response?.event === 'route') {
       this.#handleRoute(response, pending).catch(error => this.#fail(error));
       return;
@@ -104,7 +120,9 @@ export class Driver {
       this.#shutdownAcknowledged = pending.method === 'closeBrowser';
       pending.resolve(response.value);
     } else {
-      pending.reject(new Error(`${pending.method}: ${response.error}`));
+      const message = /Inspected target navigated or closed|Execution context was destroyed|Cannot find context with specified id/.test(response.error)
+        ? 'Execution context was destroyed, most likely because of a navigation. ' + response.error : response.error;
+      pending.reject(new Error(pending.method + ': ' + message));
     }
   }
 

@@ -1,0 +1,836 @@
+namespace playwright
+
+priv struct ContextTrace {
+    engine: str
+    trace_name: str
+    title: str
+    started: bool = false
+    recording: bool = false
+    want_screenshots: bool = false
+    want_snapshot_dom: bool = false
+    want_snapshot_aria: bool = false
+    want_snapshot_screen: bool = false
+    sources: bool = false
+    live: bool = false
+    chunk_ordinal: u64 = 0
+    screenshot_seq: u64 = 0
+    trace_buf: std.text.Builder
+    network_buf: std.text.Builder
+    chunk_resources: Map<str, Vec<u8>>
+    cross_chunk_resources: Map<str, Vec<u8>>
+    group_stack: Vec<str>
+    active_starts: Map<str, f64>
+}
+
+pub struct TraceStore {
+    priv contexts: Map<str, ContextTrace>
+    priv next_call_id: u64 = 1
+    priv next_trace_id: u64 = 1
+}
+
+fn TraceStore.new() -> TraceStore {
+    TraceStore {
+        contexts: Map.new<str, ContextTrace>(),
+        next_call_id: 1,
+        next_trace_id: 1,
+    }
+}
+
+fn TraceStore.is_recording(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.recording
+    }
+    false
+}
+
+fn TraceStore.wants_screenshots(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.recording && ctx.want_screenshots
+    }
+    false
+}
+
+fn TraceStore.wants_action_screenshots(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.recording && ctx.want_snapshot_screen
+    }
+    false
+}
+
+fn TraceStore.has_context(t: TraceStore, context: str) -> bool {
+    t.contexts.contains_str(context)
+}
+
+priv fn now_mono_ms() -> f64 needs { std.sys.Clock } {
+    std.u64.to_f64(std.sys.Clock.now()) / 1000000.0
+}
+
+priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+priv fn fmt_ms(ms: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, ms, 3)
+    s
+}
+
+priv fn push_pad2(mut b: std.text.Builder, n: u64) {
+    if n < 10 { b.push_byte(48) }
+    b.push_u64(n)
+}
+
+priv fn push_pad3(mut b: std.text.Builder, n: u64) {
+    if n < 100 { b.push_byte(48) }
+    if n < 10 { b.push_byte(48) }
+    b.push_u64(n)
+}
+
+priv fn push_pad4(mut b: std.text.Builder, n: u64) {
+    if n < 1000 { b.push_byte(48) }
+    if n < 100 { b.push_byte(48) }
+    if n < 10 { b.push_byte(48) }
+    b.push_u64(n)
+}
+
+priv fn fmt_iso8601_utc(wall_ns: i64) -> str {
+    if wall_ns < 0 { return "1970-01-01T00:00:00.000Z" }
+    let total_ms = wall_ns / 1000000
+    let ms = total_ms % 1000
+    let total_sec = total_ms / 1000
+    let sec = total_sec % 60
+    let total_min = total_sec / 60
+    let min = total_min % 60
+    let total_hr = total_min / 60
+    let hr = total_hr % 24
+    let days = total_hr / 24
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return "1970-01-01T00:00:00.000Z"
+    }
+    let d = std.time.civil_from_days(days)
+    let b = std.text.Builder.with_capacity(24)
+    let y: u64 = if d.year < 0 { 0 } else { d.year.to_u64() }
+    push_pad4(mut b, y)
+    b.push_byte(45)
+    push_pad2(mut b, d.month.to_u64())
+    b.push_byte(45)
+    push_pad2(mut b, d.day.to_u64())
+    b.push_byte(84)
+    push_pad2(mut b, hr.to_u64())
+    b.push_byte(58)
+    push_pad2(mut b, min.to_u64())
+    b.push_byte(58)
+    push_pad2(mut b, sec.to_u64())
+    b.push_byte(46)
+    push_pad3(mut b, ms.to_u64())
+    b.push_byte(90)
+    b.finish()
+}
+
+priv fn clone_slice_to_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn read_u32_be(data: [u8], offset: u64) -> u64 {
+    (data[offset].to_u64() << 24)
+        | (data[offset + 1].to_u64() << 16)
+        | (data[offset + 2].to_u64() << 8)
+        | data[offset + 3].to_u64()
+}
+
+priv fn parse_png_size(png: [u8]) -> (u64, u64) {
+    if png.len() < 24 { return (0, 0) }
+    if png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71
+        || png[4] != 13 || png[5] != 10 || png[6] != 26 || png[7] != 10 {
+        return (0, 0)
+    }
+    if png[12] != 73 || png[13] != 72 || png[14] != 68 || png[15] != 82 {
+        return (0, 0)
+    }
+    (read_u32_be(png, 16), read_u32_be(png, 20))
+}
+
+priv fn mime_extension(mime_type: str) -> str {
+    let base = if (try std.text.split_once(mime_type, ";")).ok() is .Some(pair) {
+        pair.before.trim()
+    } else {
+        mime_type.trim()
+    }
+    if base == "text/html" { return ".html" }
+    if base == "text/css" { return ".css" }
+    if base == "text/javascript" || base == "application/javascript" || base == "application/x-javascript" { return ".js" }
+    if base == "application/json" || base.ends_with("+json") { return ".json" }
+    if base == "text/plain" { return ".txt" }
+    if base == "image/png" { return ".png" }
+    if base == "image/jpeg" || base == "image/jpg" { return ".jpeg" }
+    if base == "image/svg+xml" { return ".svg" }
+    if base == "image/webp" { return ".webp" }
+    if base == "image/gif" { return ".gif" }
+    if base == "application/wasm" { return ".wasm" }
+    if base == "font/woff2" { return ".woff2" }
+    if base == "font/woff" { return ".woff" }
+    if base == "application/xml" || base == "text/xml" || base.ends_with("+xml") { return ".xml" }
+    ".bin"
+}
+
+priv fn http_status_text(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 204 { return "No Content" }
+    if status == 301 { return "Moved Permanently" }
+    if status == 302 { return "Found" }
+    if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
+    if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 500 { return "Internal Server Error" }
+    ""
+}
+
+priv fn sha1_hex(data: [u8]) -> str {
+    if data.len() >= (1u64 << 61) {
+        return "0000000000000000000000000000000000000000"
+    }
+    let digest = std.crypto.sha1(data)
+    std.enc.hex_str(digest[..])
+}
+
+priv fn normalize_json_object(raw: str) -> str fails { std.json.Bad } {
+    if raw.trim_view().is_empty() { return "{}" }
+    let scan = std.json.Cursor.new(raw)
+    if !(scan.kind()? is .Object) {
+        fail std.json.Bad { at: 0, expected: "object", found: .Other }
+    }
+    loop {
+        if scan.next_field()? is .None { break }
+    }
+    raw.clone()
+}
+
+priv fn emit_line(mut b: std.text.Builder, line: str) {
+    b.push_str(line)
+    b.push_byte(10)
+}
+
+priv fn current_parent(ctx: ContextTrace) -> str {
+    let n = ctx.group_stack.len()
+    if n == 0 { return "" }
+    ctx.group_stack[n - 1].clone()
+}
+
+priv fn alloc_call_id(mut t: TraceStore) -> str {
+    let id = "call@${t.next_call_id}"
+    t.next_call_id += 1
+    id
+}
+
+priv fn emit_context_options(mut ctx: ContextTrace) needs { std.sys.Clock } {
+    let wall = now_wall_ms()
+    let mono = fmt_ms(now_mono_ms())
+    let title_field = if ctx.title.is_empty() { "" } else { ",\"title\":${std.json.encode(ctx.title)}" }
+    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":{},\"sdkLanguage\":\"javascript\",\"testIdAttributeName\":\"data-testid\"}"
+    emit_line(mut ctx.trace_buf, line)
+}
+
+priv fn emit_page_event(mut ctx: ContextTrace, method: str, page_id: str) needs { std.sys.Clock } {
+    if page_id.is_empty() { return }
+    let ts = fmt_ms(now_mono_ms())
+    let line = "{\"type\":\"event\",\"time\":$ts,\"class\":\"BrowserContext\",\"method\":${std.json.encode(method)},\"params\":{\"pageId\":${std.json.encode(page_id)}}}"
+    emit_line(mut ctx.trace_buf, line)
+}
+
+priv fn emit_group_end(mut ctx: ContextTrace, call_id: str) needs { std.sys.Clock } {
+    let now = now_mono_ms()
+    let start = ctx.active_starts.remove(call_id) ?? now
+    let end_ms = if now < start { start } else { now }
+    let line = "{\"type\":\"after\",\"callId\":${std.json.encode(call_id)},\"endTime\":${fmt_ms(end_ms)}}"
+    emit_line(mut ctx.trace_buf, line)
+}
+
+priv fn close_all_groups(mut ctx: ContextTrace) needs { std.sys.Clock } {
+    while ctx.group_stack.len() > 0 {
+        let last = ctx.group_stack.len() - 1
+        let call_id = ctx.group_stack[last].clone()
+        ctx.group_stack.truncate(last)
+        emit_group_end(mut ctx, call_id)
+    }
+}
+
+priv fn reset_chunk_state(mut ctx: ContextTrace) {
+    ctx.trace_buf = std.text.Builder.new()
+    ctx.chunk_resources = Map.new<str, Vec<u8>>()
+    ctx.group_stack = []
+    ctx.active_starts = Map.new<str, f64>()
+    ctx.recording = false
+}
+
+priv fn write_chunk_zip(ctx: ContextTrace, path: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, BrowserError } {
+    try {
+        let w = ZipWriter.new()
+        w.add_text("trace.trace", ctx.trace_buf.to_str())?
+        w.add_text("trace.network", ctx.network_buf.to_str())?
+        for key in ctx.chunk_resources.keys_view() {
+            if w.has_entry(key) { continue }
+            if ctx.chunk_resources.get_view_str(key) is .Some(bytes) {
+                w.add_bytes(key, bytes.view_of())?
+            }
+        }
+        for key in ctx.cross_chunk_resources.keys_view() {
+            if w.has_entry(key) { continue }
+            if ctx.cross_chunk_resources.get_view_str(key) is .Some(bytes) {
+                w.add_bytes(key, bytes.view_of())?
+            }
+        }
+        if w.entry_count() < 2 { fail BrowserError { message: "Incomplete trace" } }
+        w.write_to_file(path)?
+    } catch {
+        ZipError { message } => fail BrowserError { message: "Trace zip error: $message" },
+        _ => ?
+    }
+}
+
+priv fn start_new_chunk(mut ctx: ContextTrace, open_pages: Vec<str>) needs { std.sys.Clock } {
+    reset_chunk_state(mut ctx)
+    ctx.chunk_ordinal += 1
+    ctx.recording = true
+    emit_context_options(mut ctx)
+    for page_id in open_pages {
+        emit_page_event(mut ctx, "page", page_id)
+    }
+}
+
+priv fn handle_start(
+    mut t: TraceStore,
+    engine: str,
+    context_exists: bool,
+    open_pages: Vec<str>,
+    context: str,
+    value: str,
+) needs { std.sys.Clock } fails { BrowserError, std.json.Bad } {
+    if !context_exists { fail BrowserError { message: "Unknown or closed browser context" } }
+    if t.contexts.contains_str(context) {
+        fail BrowserError { message: "Tracing has been already started" }
+    }
+    let json = normalize_json_object(value)?
+    let c = std.json.Cursor.new(json)
+    let raw_name = c.str_or("name", "")?
+    let trace_name = if raw_name.is_empty() {
+        let generated = "trace-${t.next_trace_id}"
+        t.next_trace_id += 1
+        generated
+    } else {
+        raw_name
+    }
+    let title = c.str_or("title", "")?
+    let want_screenshots = c.bool_or("screenshots", false)? || c.bool_or("screencast", false)?
+    let want_dom = false
+    let want_aria = false
+    let want_screen = false
+    if c.opt_field("snapshots")? is .Some(snaps) {
+        let kind = snaps.kind()?
+        if kind is .Bool {
+            want_dom = snaps.as_bool()?
+        } else if kind is .Object {
+            want_dom = snaps.bool_or("dom", false)?
+            want_aria = snaps.bool_or("aria", false)?
+            want_screen = snaps.bool_or("screen", false)?
+        } else {
+            fail std.json.Bad { at: snaps.offset(), expected: "bool or object", found: .Other }
+        }
+    }
+    if c.opt_bool("snapshotDom")? is .Some(v) { want_dom = v }
+    if c.opt_bool("snapshotAria")? is .Some(v) { want_aria = v }
+    if c.opt_bool("snapshotScreen")? is .Some(v) { want_screen = v }
+    let sources = c.bool_or("sources", false)?
+    let live = c.bool_or("live", false)?
+
+    let ctx = ContextTrace {
+        engine: engine.clone(),
+        trace_name,
+        title,
+        started: true,
+        recording: false,
+        want_screenshots,
+        want_snapshot_dom: want_dom,
+        want_snapshot_aria: want_aria,
+        want_snapshot_screen: want_screen,
+        sources,
+        live,
+        chunk_ordinal: 0,
+        screenshot_seq: 0,
+        trace_buf: std.text.Builder.new(),
+        network_buf: std.text.Builder.new(),
+        chunk_resources: Map.new<str, Vec<u8>>(),
+        cross_chunk_resources: Map.new<str, Vec<u8>>(),
+        group_stack: [],
+        active_starts: Map.new<str, f64>(),
+    }
+    start_new_chunk(mut ctx, open_pages)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+priv fn handle_start_chunk(
+    mut t: TraceStore,
+    context_exists: bool,
+    open_pages: Vec<str>,
+    context: str,
+    value: str,
+) needs { std.sys.Clock } fails { BrowserError, std.json.Bad } {
+    if !context_exists { fail BrowserError { message: "Unknown or closed browser context" } }
+    let json = normalize_json_object(value)?
+    let c = std.json.Cursor.new(json)
+    let new_name = c.str_or("name", "")?
+    let new_title = c.str_or("title", "")?
+
+    let .Some(ctx) = t.contexts.remove(context) else {
+        fail BrowserError { message: "Must start tracing before starting a new chunk" }
+    }
+    if !ctx.started {
+        t.contexts.insert(context.clone(), move ctx)
+        fail BrowserError { message: "Must start tracing before starting a new chunk" }
+    }
+    if !new_name.is_empty() { ctx.trace_name = new_name }
+    ctx.title = new_title
+    start_new_chunk(mut ctx, open_pages)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+priv fn handle_stop_chunk(
+    mut t: TraceStore,
+    context: str,
+    value: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let json = normalize_json_object(value)?
+    let c = std.json.Cursor.new(json)
+    let path = c.str_or("path", "")?
+
+    let .Some(ctx) = t.contexts.remove(context) else {
+        if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
+        return
+    }
+    if !ctx.started || !ctx.recording {
+        t.contexts.insert(context.clone(), move ctx)
+        if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
+        return
+    }
+    close_all_groups(mut ctx)
+    let result = if !path.is_empty() {
+        try {
+            write_chunk_zip(ctx, path)?
+            ""
+        } catch {
+            e => {
+                reset_chunk_state(mut ctx)
+                t.contexts.insert(context.clone(), move ctx)
+                fail e
+            }
+        }
+    } else {
+        ""
+    }
+    let _ = result
+    reset_chunk_state(mut ctx)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+priv fn handle_stop(
+    mut t: TraceStore,
+    context: str,
+    value: str,
+) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let json = normalize_json_object(value)?
+    let c = std.json.Cursor.new(json)
+    let path = c.str_or("path", "")?
+
+    let .Some(ctx) = t.contexts.remove(context) else {
+        if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
+        return
+    }
+    if !ctx.started || !ctx.recording {
+        if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
+        return
+    }
+    close_all_groups(mut ctx)
+    if !path.is_empty() {
+        write_chunk_zip(ctx, path)?
+    }
+}
+
+priv fn handle_group(
+    mut t: TraceStore,
+    context: str,
+    value: str,
+) needs { std.sys.Clock } fails { BrowserError, std.json.Bad } {
+    let json = normalize_json_object(value)?
+    let c = std.json.Cursor.new(json)
+    let name = c.str_or("name", "")?
+    if name.is_empty() { fail BrowserError { message: "trace.group requires a name" } }
+
+    let stack_json = ""
+    if c.opt_field("location")? is .Some(loc) {
+        if !(loc.kind()? is .Null) {
+            if !(loc.kind()? is .Object) { fail std.json.Bad { at: loc.offset(), expected: "object", found: .Other } }
+            let file = loc.str_or("file", "")?
+            if !file.is_empty() {
+                let line_num = loc.u64_or("line", 0)?
+                let col_num = loc.u64_or("column", 0)?
+                stack_json = ",\"stack\":[{\"file\":${std.json.encode(file)},\"line\":$line_num,\"column\":$col_num}]"
+            }
+        }
+    }
+
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let call_id = alloc_call_id(mut t)
+    let start_ms = now_mono_ms()
+    let parent = current_parent(ctx)
+    let parent_json = if parent.is_empty() { "" } else { ",\"parentId\":${std.json.encode(parent)}" }
+    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)},\"title\":${std.json.encode(name)},\"class\":\"Tracing\",\"method\":\"tracingGroup\",\"params\":{}$parent_json$stack_json}"
+    emit_line(mut ctx.trace_buf, line)
+    ctx.group_stack.push(call_id.clone())
+    ctx.active_starts.insert(call_id, start_ms)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+priv fn handle_group_end(mut t: TraceStore, context: str, value: str) needs { std.sys.Clock } fails { std.json.Bad } {
+    let _ = normalize_json_object(value)?
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if ctx.recording && ctx.group_stack.len() > 0 {
+        let last = ctx.group_stack.len() - 1
+        let call_id = ctx.group_stack[last].clone()
+        ctx.group_stack.truncate(last)
+        emit_group_end(mut ctx, call_id)
+    }
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn TraceStore.handle_command(
+    mut t: TraceStore,
+    engine: str,
+    context_exists: bool,
+    open_pages: Vec<str>,
+    context: str,
+    method: str,
+    value: str,
+) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    if method == "trace.start" {
+        handle_start(mut t, engine, context_exists, open_pages, context, value)?
+        return ""
+    }
+    if method == "trace.startChunk" {
+        handle_start_chunk(mut t, context_exists, open_pages, context, value)?
+        return ""
+    }
+    if method == "trace.stopChunk" {
+        handle_stop_chunk(mut t, context, value)?
+        return ""
+    }
+    if method == "trace.stop" {
+        handle_stop(mut t, context, value)?
+        return ""
+    }
+    if method == "trace.group" {
+        handle_group(mut t, context, value)?
+        return ""
+    }
+    if method == "trace.groupEnd" {
+        handle_group_end(mut t, context, value)?
+        return ""
+    }
+    fail BrowserError { message: "Unsupported method $method" }
+}
+
+fn TraceStore.on_page_open(mut t: TraceStore, context: str, page_id: str) needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if ctx.recording { emit_page_event(mut ctx, "page", page_id) }
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn TraceStore.on_page_close(mut t: TraceStore, context: str, page_id: str) needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if ctx.recording { emit_page_event(mut ctx, "pageClosed", page_id) }
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn TraceStore.on_context_close(mut t: TraceStore, context: str) {
+    let _ = t.contexts.remove(context)
+}
+
+fn TraceStore.clear(mut t: TraceStore) {
+    t.contexts.clear()
+}
+
+priv fn action_meta(method: str, selector: str, value: str) -> (str, str, str) {
+    if method == "goto" {
+        return ("Page", "goto", "{\"url\":${std.json.encode(value)}}")
+    }
+    if method == "click" || method == "dblclick" || method == "hover"
+        || method == "focus" || method == "blur" || method == "check" || method == "uncheck" {
+        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
+    }
+    if method == "fill" {
+        return ("Page", "fill", "{\"selector\":${std.json.encode(selector)},\"value\":${std.json.encode(value)}}")
+    }
+    if method == "press" {
+        return ("Page", "press", "{\"selector\":${std.json.encode(selector)},\"key\":${std.json.encode(value)}}")
+    }
+    if method == "screenshot" {
+        if value.is_empty() { return ("Page", "screenshot", "{}") }
+        return ("Page", "screenshot", "{\"path\":${std.json.encode(value)}}")
+    }
+    if method == "setContent" {
+        return ("Page", "setContent", "{\"html\":${std.json.encode(value)}}")
+    }
+    if method == "title" || method == "url" || method == "content" || method == "snapshot" {
+        return ("Page", method.clone(), "{}")
+    }
+    if method == "evaluate" {
+        return ("Page", "evaluate", "{\"expression\":${std.json.encode(value)}}")
+    }
+    if method == "evalOnSelector" || method == "evalOnSelectorAll" {
+        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(value)}}")
+    }
+    if method == "getAttribute" {
+        return ("Page", "getAttribute", "{\"selector\":${std.json.encode(selector)},\"name\":${std.json.encode(value)}}")
+    }
+    if method == "setRoutes" {
+        return ("Page", "setRoutes", "{\"patterns\":${std.json.encode(value)}}")
+    }
+    if method == "expectText" {
+        return ("Locator", "expectText", "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
+    }
+    if method == "newPage" {
+        return ("BrowserContext", "newPage", "{}")
+    }
+    if method == "closePage" {
+        return ("Page", "close", "{}")
+    }
+    if method == "closeContext" {
+        return ("BrowserContext", "close", "{}")
+    }
+    if method == "textContent" || method == "inputValue" || method == "innerHTML"
+        || method == "innerText" || method == "allInnerTexts" || method == "allTextContents"
+        || method == "boundingBox" || method == "isVisible" || method == "isChecked"
+        || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
+        || method == "count" {
+        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
+    }
+    if method.starts_with("assert.") {
+        return ("Expect", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
+    }
+    let b = std.text.Builder.new()
+    b.push_byte(123)
+    let first = true
+    if !selector.is_empty() {
+        b.push_str("\"selector\":${std.json.encode(selector)}")
+        first = false
+    }
+    if !value.is_empty() {
+        if !first { b.push_byte(44) }
+        b.push_str("\"value\":${std.json.encode(value)}")
+    }
+    b.push_byte(125)
+    ("Page", method.clone(), b.finish())
+}
+
+pub struct TraceAction {
+    pub context: str
+    pub page_id: str
+    pub method: str
+    pub selector: str
+    pub value: str
+}
+
+pub struct TraceOutcome {
+    pub context: str
+    pub call_id: str
+    pub result_value: str
+    pub error_message: str
+}
+
+pub struct TraceScreenshot {
+    pub context: str
+    pub call_id: str
+    pub phase: str
+    pub page_id: str
+}
+
+pub struct TraceNetwork {
+    pub context: str
+    pub page_id: str
+    pub url: str
+    pub method: str
+    pub status: u64
+    pub mime_type: str
+}
+
+fn TraceStore.begin_action(
+    mut t: TraceStore,
+    action: TraceAction,
+) -> str needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(action.context) else { return "" }
+    if !ctx.recording {
+        t.contexts.insert(action.context.clone(), move ctx)
+        return ""
+    }
+    let call_id = alloc_call_id(mut t)
+    let start_ms = now_mono_ms()
+    let (cls, mapped_method, params_json) = action_meta(action.method, action.selector, action.value)
+    let parent = current_parent(ctx)
+    let parent_json = if parent.is_empty() { "" } else { ",\"parentId\":${std.json.encode(parent)}" }
+    let page_json = if action.page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(action.page_id)}" }
+    let title = "$cls.$mapped_method"
+    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)},\"title\":${std.json.encode(title)},\"class\":${std.json.encode(cls)},\"method\":${std.json.encode(mapped_method)},\"params\":$params_json$page_json$parent_json}"
+    emit_line(mut ctx.trace_buf, line)
+    ctx.active_starts.insert(call_id.clone(), start_ms)
+    t.contexts.insert(action.context.clone(), move ctx)
+    call_id
+}
+
+fn TraceStore.end_action(
+    mut t: TraceStore,
+    outcome: TraceOutcome,
+) needs { std.sys.Clock } {
+    if outcome.call_id.is_empty() { return }
+    let .Some(ctx) = t.contexts.remove(outcome.context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(outcome.context.clone(), move ctx)
+        return
+    }
+    let now = now_mono_ms()
+    let start = ctx.active_starts.remove(outcome.call_id) ?? now
+    let end_ms = if now < start { start } else { now }
+    let err_json = if outcome.error_message.is_empty() {
+        ""
+    } else {
+        ",\"error\":{\"name\":\"Error\",\"message\":${std.json.encode(outcome.error_message)}}"
+    }
+    let res_json = if outcome.result_value.is_empty() {
+        ""
+    } else {
+        ",\"result\":{\"value\":${std.json.encode(outcome.result_value)}}"
+    }
+    let line = "{\"type\":\"after\",\"callId\":${std.json.encode(outcome.call_id)},\"endTime\":${fmt_ms(end_ms)}$err_json$res_json}"
+    emit_line(mut ctx.trace_buf, line)
+    t.contexts.insert(outcome.context.clone(), move ctx)
+}
+
+fn TraceStore.record_screenshot(
+    mut t: TraceStore,
+    shot: TraceScreenshot,
+    png_bytes: [u8],
+) needs { std.sys.Clock } {
+    if png_bytes.len() == 0 { return }
+    let .Some(ctx) = t.contexts.remove(shot.context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(shot.context.clone(), move ctx)
+        return
+    }
+    let now = now_mono_ms()
+    let wall = now_wall_ms()
+    let is_action = shot.phase == "before" || shot.phase == "action" || shot.phase == "after"
+    let page_prefix = if shot.page_id.is_empty() { "page" } else { shot.page_id }
+    if is_action {
+        let file = if !shot.call_id.is_empty() {
+            "screenshots/${shot.call_id}-${shot.phase}.png"
+        } else {
+            ctx.screenshot_seq += 1
+            "screenshots/$page_prefix-${ctx.screenshot_seq}.png"
+        }
+        if !ctx.chunk_resources.contains_str(file) {
+            ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
+        }
+        let line = "{\"type\":\"screenshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now)},\"file\":${std.json.encode(file)}}"
+        emit_line(mut ctx.trace_buf, line)
+        if ctx.want_screenshots {
+            let (w, h) = parse_png_size(png_bytes)
+            let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
+            emit_line(mut ctx.trace_buf, frame_line)
+        }
+    } else {
+        ctx.screenshot_seq += 1
+        let file = "screencast/$page_prefix-${ctx.screenshot_seq}.png"
+        if !ctx.chunk_resources.contains_str(file) {
+            ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
+        }
+        let (w, h) = parse_png_size(png_bytes)
+        let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
+        emit_line(mut ctx.trace_buf, frame_line)
+    }
+    t.contexts.insert(shot.context.clone(), move ctx)
+}
+
+fn TraceStore.record_network(
+    mut t: TraceStore,
+    entry: TraceNetwork,
+    body: [u8],
+) needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(entry.context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(entry.context.clone(), move ctx)
+        return
+    }
+    let mono = fmt_ms(now_mono_ms())
+    let started = fmt_iso8601_utc(std.sys.Clock.wall().ns)
+    let clean_mime = if entry.mime_type.is_empty() { "x-unknown" } else { entry.mime_type }
+    let body_len = body.len()
+    let file_field = if body_len > 0 {
+        let hash = sha1_hex(body)
+        let ext = mime_extension(clean_mime)
+        let file = "resources/$hash$ext"
+        if !ctx.cross_chunk_resources.contains_str(file) {
+            ctx.cross_chunk_resources.insert(file.clone(), clone_slice_to_vec(body))
+        }
+        ",\"_file\":${std.json.encode(file)}"
+    } else {
+        ""
+    }
+    let headers = if entry.mime_type.is_empty() {
+        "[]"
+    } else {
+        "[{\"name\":\"content-type\",\"value\":${std.json.encode(entry.mime_type)}}]"
+    }
+    let page_fields = if entry.page_id.is_empty() {
+        ""
+    } else {
+        ",\"pageref\":${std.json.encode(entry.page_id)},\"_frameref\":${std.json.encode(entry.page_id)}"
+    }
+    let status_text = http_status_text(entry.status)
+    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":0},\"response\":{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$body_len,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":$body_len},\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields,\"_monotonicTime\":$mono}}"
+    emit_line(mut ctx.network_buf, line)
+    t.contexts.insert(entry.context.clone(), move ctx)
+}
+
+fn TraceStore.record_log(
+    mut t: TraceStore,
+    context: str,
+    call_id: str,
+    message: str,
+) needs { std.sys.Clock } {
+    if call_id.is_empty() { return }
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let ts = fmt_ms(now_mono_ms())
+    let line = "{\"type\":\"log\",\"callId\":${std.json.encode(call_id)},\"time\":$ts,\"message\":${std.json.encode(message)}}"
+    emit_line(mut ctx.trace_buf, line)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let reply = p.call("Page.captureScreenshot", r#"{"format":"png"}"#)?
+    let data = std.json.Cursor.new(reply).field("data")?.as_str()?
+    std.enc.base64_decode_vec(data, .Standard)?
+}

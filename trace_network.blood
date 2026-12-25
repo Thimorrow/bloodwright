@@ -1,0 +1,30 @@
+namespace playwright
+
+struct TraceRequest { url: str, verb: str }
+
+fn Page.trace_network_event(mut p: Page, source: str, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    let .Some(tab) = p.tabs.get_cloned(source) else { return }
+    let key = "$source:${params.str_or("requestId", "")?}"
+    if method == "Network.loadingFailed" || method == "Network.requestFailed" || method == "Network.loadingFinished" || method == "Network.requestFinished" {
+        let _ = p.trace_requests.remove(key)
+        return
+    }
+    if !p.tracing.has_context(tab.context) || !p.tracing.is_recording(tab.context) { return }
+    if method == "Network.requestWillBeSent" {
+        let req = params.opt_field("request")? ?? params
+        let url = req.str_or("url", "")?
+        let verb = req.str_or("method", "GET")?
+        p.trace_requests.insert(key, TraceRequest { url, verb })
+    } else if method == "Network.responseReceived" {
+        let req = p.trace_requests.remove(key) ?? TraceRequest { url: "", verb: "GET" }
+        let res = params.opt_field("response")? ?? params
+        let url = res.str_or("url", req.url)?
+        let status = res.u64_or("status", 0)?
+        let mime = res.str_or("mimeType", "")?
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let empty: Vec<u8> = []
+            p.tracing.record_network(TraceNetwork { context: tab.context, page_id: source.clone(), url, method: req.verb, status, mime_type: mime }, empty.view_of())
+        }
+    }
+}

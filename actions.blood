@@ -24,9 +24,8 @@ pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
 
 // The private remote object owns the document's snapshot handles and hover
 // candidate. Ordinary selectors are still resolved afresh on each inspection.
-priv const PROBE: str = r#"({
+const PROBE: str = r#"({
   candidate: null,
-  select: __SELECT__,
   async confirm() {
     const current = this.candidate
     this.candidate = null
@@ -34,19 +33,14 @@ priv const PROBE: str = r#"({
   },
   async run(selector, action, expected, timeout, frozen) {
     const end = performance.now() + timeout
-    const select = selector.startsWith('ref:') ? () => {
-        const el = this.refs?.get(selector.slice(4))
-        if (!el?.isConnected || el.ownerDocument !== document) throw Error('Stale snapshot reference')
-        return [el]
-    } : this.select
+    const select = this.select
+    const {strict, dom} = this
     function lookup() {
-        const matches = select(selector)
-        if (matches.length > 1) throw Error('Ambiguous selector: ' + selector)
-        return matches[0]
+        return strict(selector, select(selector))
     }
 
     function blocked(el) {
-        if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) return 'disabled'
+        if (el.closest('[inert]') || (action !== 'hover' && (el.matches(':disabled') || el.closest('[aria-disabled="true"]')))) return 'disabled'
         if (getComputedStyle(el).visibility !== 'visible') return 'hidden'
     }
 
@@ -65,7 +59,7 @@ priv const PROBE: str = r#"({
             const visible = getComputedStyle(el).visibility === 'visible' && !!rect.width && !!rect.height
             return visible === (action === 'visible') ? 'ok' : 'visibility mismatch'
         }
-        if (action === 'focus') { el.focus(); return document.activeElement === el ? 'ok' : 'unfocused' }
+        if (action === 'focus' || action === 'keyboard') return dom.focusNode(el,action === 'keyboard') === 'done' ? 'ok' : 'unfocused'
         if (action === 'blur') { el.blur(); return 'ok' }
         if (action === 'text') return el.textContent === expected ? 'ok' : 'text mismatch'
         const reason = blocked(el)
@@ -73,15 +67,21 @@ priv const PROBE: str = r#"({
         el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})
         const box = el.getBoundingClientRect()
         if (!box.width || !box.height) return 'empty box'
-        if (action === 'fill') {
-            if (!el.matches('input[type=text],input:not([type]),textarea')) throw Error('Expected text field')
-            if (el.readOnly) return 'readonly'
-            el.focus()
-            el.select()
-            return document.activeElement === el ? 'ok' : 'unfocused'
+        const local = {x:box.x + box.width / 2, y:box.y + box.height / 2}
+        let x = local.x, y = local.y, view = el.ownerDocument.defaultView
+        const localView = view
+        const parents = []
+        while (view && view !== window) {
+            const frame = view.frameElement
+            if (!frame) return 'detached frame'
+            const r = frame.getBoundingClientRect()
+            x += r.x + frame.clientLeft
+            y += r.y + frame.clientTop
+            parents.push({frame, point:{x,y}})
+            view = frame.ownerDocument.defaultView
         }
-        const x = box.x + box.width / 2, y = box.y + box.height / 2
-        const hit = () => el.contains(document.elementFromPoint(x, y))
+        const hit = () => dom.expectHitTarget(local,el) === 'done' &&
+            parents.every(({frame,point}) => dom.expectHitTarget(point,frame) === 'done')
         if (!hit()) return 'covered'
         const point = JSON.stringify({x,y})
         function check() {
@@ -93,8 +93,8 @@ priv const PROBE: str = r#"({
             if (!hit()) return 'covered'
         }
         let entered = false
-        const moved = e => { if (e.isTrusted && el.contains(e.target)) entered = true }
-        window.addEventListener('mousemove', moved, true)
+        const moved = e => { if (e.isTrusted && e.composedPath().includes(el)) entered = true }
+        localView.addEventListener('mousemove', moved, true)
         // Start observing immediately. Mouse movement happens between these
         // samples and the final synchronous hit test, before the button goes down.
         let frame, timer
@@ -125,7 +125,7 @@ priv const PROBE: str = r#"({
                 // In quirks mode :hover alone can miss a non-link target.
                 return entered || el.matches(':hover') ? point : 'hover not delivered'
             } finally {
-                window.removeEventListener('mousemove', moved, true)
+                localView.removeEventListener('mousemove', moved, true)
             }
         }}
     }
@@ -174,7 +174,8 @@ fn remote_result(reply: str) -> std.json.Cursor fails { BrowserError, std.json.B
 
 fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let gesture = if p.engine == "chromium" { ",\"userGesture\":true" } else { "" }
+    let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true$gesture}"
     let reply = p.call("Runtime.callFunctionOn", params)?
     remote_result(reply)?.field("value")?.as_str()?
 }
@@ -182,13 +183,6 @@ fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock
 fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Runtime.releaseObject", "{\"objectId\":${std.json.encode(id)}}")?
-}
-
-priv fn mouse_position(coords: str) -> str fails { std.json.Bad } {
-    let point = std.json.Cursor.new(coords)
-    let x = point.field("x")?.as_f64()?
-    let y = point.field("y")?.as_f64()?
-    "\"x\":$x,\"y\":$y"
 }
 
 fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
@@ -201,7 +195,7 @@ fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock
 fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.helpers.get_cloned(p.session) is .Some(cached) { return cached }
-    let handle = p.remote_object(PROBE.replace("__SELECT__", SELECT))?
+    let handle = p.remote_object(p.dom_expression())?
     p.helpers.insert(p.session.clone(), handle.clone())
     handle
 }
@@ -211,8 +205,8 @@ priv fn Page.probe_action(mut p: Page, function: str) -> str needs { std.sys.Clo
     let id = p.probe()?
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
-    let pos = mouse_position(state)?
-    let _ = p.call("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$pos}")?
+    let point = std.json.Cursor.new(state)
+    p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, 1)?
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
@@ -237,9 +231,14 @@ fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout
 
 pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let _ = p.wait_for(selector, "fill", "", 3000)?
-    if value.is_empty() { return p.press_key("Backspace")? }
-    let _ = p.call("Input.insertText", "{\"text\":${std.json.encode(value)}}")?
+    let start = std.sys.Clock.now()
+    loop {
+        let status = p.control_step(selector, "fill", value, false)?
+        if status.is_empty() { return }
+        if p.frozen || std.sys.Clock.now() - start >= 3000000000 {
+            fail BrowserError { message: "fill $selector: $status" }
+        }
+    }
 }
 
 pub fn Page.click(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
@@ -254,12 +253,10 @@ pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.
 
 priv fn Page.click_count(mut p: Page, selector: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let coords = p.wait_for(selector, "click", "", 3000)?
-    let pos = mouse_position(coords)?
+    let _ = p.wait_for(selector, "click", "", 3000)?
     for count in 1..=times {
-        for kind in ["mousePressed", "mouseReleased"] {
-            let _ = p.call("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"button\":\"left\",\"clickCount\":$count,$pos}")?
-        }
+        p.mouse_down("left", count)?
+        p.mouse_up("left", count)?
     }
 }
 

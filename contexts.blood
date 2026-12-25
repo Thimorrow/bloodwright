@@ -2,8 +2,55 @@ namespace playwright
 
 struct Tab { context: str, target: str }
 
+// A new renderer takes over 20 ms to start. Once a client has asked for a second
+// context, prepare the next empty one while the current page is in use.
+struct Spare { context: str = "", target: str = "", session: str = "", waiting: u64 = 0, claimed: bool = false }
+
+priv fn Page.spare_send(mut p: Page, method: str, params: str) fails { std.sys.IoError } {
+    p.id += 1
+    p.spare.waiting = p.id
+    let session = if p.spare.session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(p.spare.session)}" }
+    p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$session}\0")?
+}
+
+// Each reply triggers the next step. The current command never waits for it.
+fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, std.sys.IoError } {
+    p.spare.waiting = 0
+    if msg.opt_field("error")?.is_some() {
+        // Fall back to an ordinary page. A claimed context itself is still valid.
+        p.spare = Spare {}
+        return
+    }
+    let result = msg.field("result")?
+    if p.spare.context.is_empty() {
+        p.spare.context = result.field("browserContextId")?.as_str()?
+        p.spare_send("Target.createTarget", "{\"url\":\"about:blank\",\"background\":true,\"browserContextId\":${std.json.encode(p.spare.context)}}")?
+    } else if p.spare.target.is_empty() {
+        p.spare.target = result.field("targetId")?.as_str()?
+        p.spare_send("Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
+    } else if p.spare.session.is_empty() {
+        p.spare.session = result.field("sessionId")?.as_str()?
+        p.spare_send("Page.enable", "{}")?
+    }
+}
+
+priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 10000000000
+    while p.spare.waiting != 0 {
+        let raw = p.receive(deadline)?
+        p.observe(std.json.Cursor.new(raw))?
+    }
+}
+
 pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.spare.waiting != 0 && p.spare.context.is_empty() { p.settle_spare()? }
+    if !p.spare.context.is_empty() && !p.spare.claimed {
+        p.spare.claimed = true
+        let _ = p.contexts.insert(p.spare.context.clone())
+        return p.spare.context.clone()
+    }
     let reply = if p.engine != "chromium" { p.other_context()? } else { p.call("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)? }
     let id = std.json.Cursor.new(reply).field("browserContextId")?.as_str()?
     let _ = p.contexts.insert(id.clone())
@@ -16,18 +63,39 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     if !context.is_empty() && !p.contexts.contains(context) {
         fail BrowserError { message: "Unknown or closed browser context" }
     }
-    if p.engine != "chromium" { return p.other_page(context)? }
+    if p.engine != "chromium" {
+        let session = p.other_page(context)?
+        p.tracing.on_page_open(context, session)
+        return session
+    }
+    let prepared = p.spare.claimed && p.spare.context == context
+    if prepared { p.settle_spare()? }
+    let ready = if prepared { p.spare.clone() } else { Spare {} }
+    if prepared { p.spare = Spare {} }
     let ctx = if context.is_empty() { "" } else { ",\"browserContextId\":${std.json.encode(context)}" }
-    let reply = p.call("Target.createTarget", "{\"url\":\"about:blank\"$ctx}")?
-    let target = std.json.Cursor.new(reply).field("targetId")?.as_str()?
-    let attached = p.call("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
-    let session = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+    let target = ready.target.clone()
+    let session = ready.session.clone()
+    if session.is_empty() {
+        let reply = p.call("Target.createTarget", "{\"url\":\"about:blank\"$ctx}")?
+        target = std.json.Cursor.new(reply).field("targetId")?.as_str()?
+        let attached = p.call("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
+        session = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+    }
     p.tabs.insert(session.clone(), Tab { context: context.clone(), target })
     p.session = session.clone()
     p.loaded.clear()
-    let _ = p.call("Page.enable", "{}")?
+    let _ = p.call(if ready.session.is_empty() { "Page.enable" } else { "Page.bringToFront" }, "{}")?
+    if p.interactive {
+        let _ = p.call("Runtime.enable", "{}")?
+        let _ = p.call("Network.enable", "{}")?
+    }
+    p.tracing.on_page_open(context, session)
     let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
-    session
+    p.created += 1
+    if p.interactive && p.created > 1 && !context.is_empty() && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
+        p.spare_send("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    }
+    p.session.clone()
 }
 
 fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {
@@ -52,6 +120,9 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.docs.remove(session)
     let _ = p.tabs.remove(session)
     let _ = p.helpers.remove(session)
+    let _ = p.inputs.remove(session)
+    let _ = p.scripts.remove(session)
+    let _ = p.custom_engines.remove(session)
     if p.session == session {
         p.session = ""
         p.loaded.clear()
@@ -64,13 +135,19 @@ pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.
     let tab = p.validate_tab(context, session)?
     p.select_page(context, session)?
     let _ = p.call("Target.closeTarget", "{\"targetId\":\"${tab.target}\"}")?
+    p.tracing.on_page_close(context, session)
     p.forget_tab(session)
 }
 
 pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    if p.spare.claimed && p.spare.context == context {
+        p.settle_spare()?
+        p.spare = Spare {}
+    }
     let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
+    p.tracing.on_context_close(context)
     let _ = p.contexts.remove(context)
     let closing: Vec<str> = []
     for key in p.tabs.keys_view() {

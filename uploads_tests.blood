@@ -1,0 +1,284 @@
+namespace playwright
+
+test "upload payload parsing handles clear, paths, memory payloads, MIME inference and rejections" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let file_a = dir.join("alpha.txt")?
+        std.sys.Fs.write(file_a, [104, 105])?
+        let file_b = dir.join("beta.bin")?
+        std.sys.Fs.write(file_b, [1, 2, 3])?
+        let sub = dir.join("folder")?
+        std.sys.Fs.create_dir_mode(sub, 448)?
+
+        // Clear
+        let cleared = parse_upload_request(r#"{"kind":"clear"}"#, false)?
+        assert cleared.kind is .Clear
+
+        // Empty paths array clears
+        let empty_paths = parse_upload_request(r#"{"kind":"paths","paths":[]}"#, false)?
+        assert empty_paths.kind is .Clear
+
+        // Absolute file paths
+        let req_files = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(file_a)},${std.json.encode(file_b)}]}", false)?
+        assert req_files.kind is .Paths
+        assert !req_files.is_dir
+        assert req_files.paths.len() == 2
+
+        // Directory path
+        let req_dir = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(sub)}]}", false)?
+        assert req_dir.kind is .Paths
+        assert req_dir.is_dir
+        assert req_dir.paths.len() == 1
+
+        // Memory payload with MIME inference and explicit MIME
+        let b64 = std.enc.base64_str([65, 66, 67], .Standard)
+        let req_payloads = parse_upload_request("{\"kind\":\"payloads\",\"payloads\":[{\"name\":\"doc.PDF\",\"buffer\":${std.json.encode(b64)}},{\"name\":\"raw.bin\",\"mimeType\":\"application/x-custom\",\"buffer\":${std.json.encode(b64)},\"lastModifiedMs\":1700000000000}]}", false)?
+        assert req_payloads.kind is .Payloads
+        assert req_payloads.payloads.len() == 2
+        assert req_payloads.payloads[0].mime_type == "application/pdf"
+        assert req_payloads.payloads[1].mime_type == "application/x-custom"
+        assert req_payloads.payloads[1].has_last_modified
+
+        // Shorthand files array (empty, paths, payloads)
+        let short_clear = parse_upload_request(r#"{"files":[]}"#, false)?
+        assert short_clear.kind is .Clear
+
+        // Reject mixed file + directory
+        let mixed = try {
+            let _ = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(file_a)},${std.json.encode(sub)}]}", false)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert mixed.contains("all files or a single directory")
+
+        // Reject multiple directories
+        let sub2 = dir.join("folder2")?
+        std.sys.Fs.create_dir_mode(sub2, 448)?
+        let two_dirs = try {
+            let _ = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(sub)},${std.json.encode(sub2)}]}", false)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert two_dirs.contains("Multiple directories")
+
+        // Reject missing path
+        let missing = try {
+            let _ = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(dir.join("nope.txt")?)}]}", false)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert missing.contains("does not exist")
+
+        // Reject mixed paths and payloads in shorthand
+        let mixed_kind = try {
+            let _ = parse_upload_request("{\"files\":[${std.json.encode(file_a)},{\"name\":\"a.txt\",\"buffer\":${std.json.encode(b64)}}]}", false)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert mixed_kind.contains("cannot be mixed")
+
+        // Reject traversal name
+        let bad_name = try {
+            let _ = parse_upload_request("{\"kind\":\"payloads\",\"payloads\":[{\"name\":\"../secret\",\"buffer\":${std.json.encode(b64)}}]}", false)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_name.contains("Invalid file payload name")
+
+        // Reject malformed chooserRef
+        let bad_ref = try {
+            let _ = parse_upload_request(r#"{"kind":"clear","target":{"chooserRef":"bad;ref"}}"#, true)?
+            "unexpected ok"
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_ref.contains("Invalid chooser reference")
+    }
+}
+
+test "parse_file_chooser_event normalizes Chromium, Firefox and WebKit payloads" {
+    let cr = parse_file_chooser_event("chromium", std.json.Cursor.new(r#"{"frameId":"f1","mode":"selectMultiple","backendNodeId":42}"#))?
+    assert cr.frame_id == "f1"
+    assert cr.multiple
+    assert cr.backend_node_id == 42
+    assert cr.object_id.is_empty()
+
+    let ff = parse_file_chooser_event("firefox", std.json.Cursor.new(r#"{"executionContextId":"ctx1","element":{"objectId":"obj-9"}}"#))?
+    assert ff.execution_context_id == "ctx1"
+    assert ff.object_id == "obj-9"
+    assert !ff.multiple
+
+    let wk = parse_file_chooser_event("webkit", std.json.Cursor.new(r#"{"frameId":"f2","element":{"objectId":"wk-7"},"multiple":true}"#))?
+    assert wk.frame_id == "f2"
+    assert wk.object_id == "wk-7"
+    assert wk.multiple
+}
+
+test "upload_command validates MIME table and path safety" {
+    assert mime_type_for_name("photo.JPG") == "image/jpeg"
+    assert mime_type_for_name("archive.tar.gz") == "application/gzip"
+    assert mime_type_for_name("noext") == "application/octet-stream"
+    assert is_safe_payload_name("sub/dir/file.txt")
+    assert !is_safe_payload_name("/etc/passwd")
+    assert !is_safe_payload_name("a/../b")
+    assert !is_safe_payload_name("")
+    assert is_safe_chooser_ref("fc_12-ab")
+    assert !is_safe_chooser_ref("fc/12")
+}
+
+test "upload_command end-to-end files, memory payloads, events, labels, clearing and invalid targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let f1 = dir.join("hello.txt")?
+        let f2 = dir.join("data.json")?
+        let sub = dir.join("bundle")?
+        let nested = dir.join("bundle/nested.txt")?
+        std.sys.Fs.write(f1, [104, 101, 108, 108, 111])?
+        std.sys.Fs.write(f2, [123, 125])?
+        std.sys.Fs.create_dir_mode(sub, 448)?
+        std.sys.Fs.write(nested, [111, 107])?
+
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"
+            <input id="single" type="file" hidden>
+            <input id="multi" type="file" multiple>
+            <input id="dir" type="file" webkitdirectory>
+            <input id="text" type="text">
+            <label id="lbl-for" for="single">Upload</label>
+            <label id="lbl-wrap"><span>Wrap</span><input id="wrapped" type="file"></label>
+            <label id="lbl-empty">Orphan</label>
+            <output id="events"></output>
+            <output id="info"></output>
+            <script>
+              const events = []
+              for (const el of document.querySelectorAll('input[type=file]')) {
+                el.addEventListener('input', () => events.push('input:' + el.id + ':' + el.files.length))
+                el.addEventListener('change', () => events.push('change:' + el.id + ':' + el.files.length))
+              }
+              window.__read = id => {
+                const el = document.getElementById(id)
+                return JSON.stringify(Array.from(el.files, f => ({ name: f.name, type: f.type, size: f.size, rel: f.webkitRelativePath || '' })))
+              }
+              window.__events = () => events.join(',')
+            </script>
+        "#))?
+
+        // Single hidden file input via absolute path
+        let r1 = page.upload_command("upload.setInputFiles", "#single", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?
+        assert r1.contains("\"count\":1")
+        let s1 = page.eval_string("window.__read('single')")?
+        assert s1.contains("hello.txt")
+        assert s1.contains("\"size\":5")
+        assert !s1.contains(dir.path())
+
+        // Events fired
+        let ev1 = page.eval_string("window.__events()")?
+        assert ev1.contains("input:single:1")
+        assert ev1.contains("change:single:1")
+
+        // Clearing via upload.setInputFiles
+        let rc = page.upload_command("upload.setInputFiles", "#single", r#"{"kind":"clear"}"#)?
+        assert rc.contains("\"count\":0")
+        assert page.eval_string("window.__read('single')")? == "[]"
+        let ev_clear = page.eval_string("window.__events()")?
+        assert ev_clear.contains("input:single:0")
+        assert ev_clear.contains("change:single:0")
+
+        // FileChooser setChooserFiles via real Chromium backendNodeId
+        let doc_reply = page.call("DOM.getDocument", r#"{"depth":1}"#)?
+        let root_id = std.json.Cursor.new(doc_reply).field("root")?.field("nodeId")?.as_u64()?
+        let q_reply = page.call("DOM.querySelector", "{\"nodeId\":$root_id,\"selector\":\"#single\"}")?
+        let node_id = std.json.Cursor.new(q_reply).field("nodeId")?.as_u64()?
+        let desc_reply = page.call("DOM.describeNode", "{\"nodeId\":$node_id}")?
+        let backend_id = std.json.Cursor.new(desc_reply).field("node")?.field("backendNodeId")?.as_u64()?
+        let rfc = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}],\"target\":{\"backendNodeId\":$backend_id}}")?
+        assert rfc.contains("\"count\":1")
+        assert page.eval_string("window.__read('single')")?.contains("hello.txt")
+        let _ = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"clear\",\"target\":{\"backendNodeId\":$backend_id}}")?
+        assert page.eval_string("window.__read('single')")? == "[]"
+
+        // Label for= retargeting
+        let rl = page.upload_command("upload.setInputFiles", "#lbl-for", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?
+        assert rl.contains("\"count\":1")
+        assert page.eval_string("window.__read('single')")?.contains("hello.txt")
+
+        // Wrapping label retargeting (via nested span too)
+        let rw = page.upload_command("upload.setInputFiles", "#lbl-wrap span", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f2)}]}")?
+        assert rw.contains("\"count\":1")
+        assert page.eval_string("window.__read('wrapped')")?.contains("data.json")
+
+        // Multiple files on multiple input
+        let rm = page.upload_command("upload.setInputFiles", "#multi", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)},${std.json.encode(f2)}]}")?
+        assert rm.contains("\"count\":2")
+        let sm = page.eval_string("window.__read('multi')")?
+        assert sm.contains("hello.txt") && sm.contains("data.json")
+
+        // Memory payloads with custom MIME & lastModifiedMs
+        let b64 = std.enc.base64_str([72, 105], .Standard)
+        let rp = page.upload_command("upload.setInputFiles", "#multi", "{\"kind\":\"payloads\",\"payloads\":[{\"name\":\"note.bin\",\"mimeType\":\"text/x-note\",\"buffer\":${std.json.encode(b64)},\"lastModifiedMs\":1700000000000}]}")?
+        assert rp.contains("\"count\":1")
+        let sp = page.eval_string("window.__read('multi')")?
+        assert sp.contains("note.bin") && sp.contains("text/x-note") && sp.contains("\"size\":2")
+
+        // Directory upload on webkitdirectory input
+        let rd = page.upload_command("upload.setInputFiles", "#dir", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(sub)}]}")?
+        assert rd.contains("\"mode\":\"directory\"")
+        let sd = page.eval_string("window.__read('dir')")?
+        assert sd.contains("nested.txt") && sd.contains("bundle/nested.txt")
+
+        // Clear webkitdirectory input
+        let _ = page.upload_command("upload.setInputFiles", "#dir", r#"{"kind":"clear"}"#)?
+        assert page.eval_string("window.__read('dir')")? == "[]"
+
+        // Invalid selections
+        let err_non_multi = try {
+            let _ = page.upload_command("upload.setInputFiles", "#single", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)},${std.json.encode(f2)}]}")?
+            "ok"
+        } catch { BrowserError { message } => message, _ => ? }
+        assert err_non_multi.contains("Non-multiple")
+
+        let err_text = try {
+            let _ = page.upload_command("upload.setInputFiles", "#text", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?
+            "ok"
+        } catch { BrowserError { message } => message, _ => ? }
+        assert err_text.contains("input[type=file]")
+
+        let err_dir_on_file = try {
+            let _ = page.upload_command("upload.setInputFiles", "#single", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(sub)}]}")?
+            "ok"
+        } catch { BrowserError { message } => message, _ => ? }
+        assert err_dir_on_file.contains("does not support directories")
+
+        let err_file_on_dir = try {
+            let _ = page.upload_command("upload.setInputFiles", "#dir", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?
+            "ok"
+        } catch { BrowserError { message } => message, _ => ? }
+        assert err_file_on_dir.contains("requires passing a path to a directory")
+
+        let err_orphan = try {
+            let _ = page.upload_command("upload.setInputFiles", "#lbl-empty", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?
+            "ok"
+        } catch { BrowserError { message } => message, _ => ? }
+        assert err_orphan.contains("no associated input element")
+
+        // Intercept file chooser toggle
+        let ic = page.upload_command("upload.setInterceptFileChooser", "", r#"{"enabled":true}"#)?
+        assert ic.contains("true")
+        let ic_off = page.upload_command("upload.setInterceptFileChooser", "", r#"{"enabled":false}"#)?
+        assert ic_off.contains("false")
+    }
+}

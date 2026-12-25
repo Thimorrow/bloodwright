@@ -1,0 +1,502 @@
+namespace playwright
+
+// Port of Microsoft Playwright v1.66.1 usKeyboardLayout.ts, input.ts key
+// description resolution, Firefox key overrides, and macEditingCommands.ts.
+
+const MOD_ALT: u8 = 1
+const MOD_CONTROL: u8 = 2
+const MOD_META: u8 = 4
+const MOD_SHIFT: u8 = 8
+const KEYPAD_LOCATION: u8 = 3
+
+struct KeyDescription {
+    key_code: u64
+    key_code_without_location: u64
+    key: str
+    text: str
+    code: str
+    location: u8
+}
+
+priv fn make_key(code: str, key: str, key_code: u64) -> KeyDescription {
+    let text = if key.len() == 1 { key.clone() } else { "" }
+    KeyDescription {
+        key_code,
+        key_code_without_location: key_code,
+        key: key.clone(),
+        text,
+        code: code.clone(),
+        location: 0,
+    }
+}
+
+priv fn make_key_loc(code: str, key: str, key_code: u64, key_code_no_loc: u64, text: str, location: u8) -> KeyDescription {
+    KeyDescription {
+        key_code,
+        key_code_without_location: key_code_no_loc,
+        key: key.clone(),
+        text: text.clone(),
+        code: code.clone(),
+        location,
+    }
+}
+
+priv fn key_def(
+    code: str,
+    key: str,
+    key_code: u64,
+    key_code_no_loc: u64,
+    text: str,
+    location: u8,
+    shift_key: str,
+    shift_key_code: u64,
+    shifted: bool,
+) -> KeyDescription {
+    let base_text = if text.is_empty() && key.len() == 1 { key.clone() } else { text.clone() }
+    if shifted && !shift_key.is_empty() {
+        let kc = if shift_key_code != 0 { shift_key_code } else { key_code }
+        let kcnl = if shift_key_code != 0 { shift_key_code } else { key_code_no_loc }
+        return KeyDescription {
+            key_code: kc,
+            key_code_without_location: kcnl,
+            key: shift_key.clone(),
+            text: shift_key.clone(),
+            code: code.clone(),
+            location,
+        }
+    }
+    KeyDescription {
+        key_code,
+        key_code_without_location: key_code_no_loc,
+        key: key.clone(),
+        text: base_text,
+        code: code.clone(),
+        location,
+    }
+}
+
+pub fn resolve_smart_modifier(key: str) -> str {
+    if key == "ControlOrMeta" {
+        return if std.os.macos() { "Meta" } else { "Control" }
+    }
+    key.clone()
+}
+
+priv fn lookup_code(code: str, shift: bool) -> Option<KeyDescription> {
+    // Function row
+    if code == "Escape" { return .Some(make_key("Escape", "Escape", 27)) }
+    if code == "F1" { return .Some(make_key("F1", "F1", 112)) }
+    if code == "F2" { return .Some(make_key("F2", "F2", 113)) }
+    if code == "F3" { return .Some(make_key("F3", "F3", 114)) }
+    if code == "F4" { return .Some(make_key("F4", "F4", 115)) }
+    if code == "F5" { return .Some(make_key("F5", "F5", 116)) }
+    if code == "F6" { return .Some(make_key("F6", "F6", 117)) }
+    if code == "F7" { return .Some(make_key("F7", "F7", 118)) }
+    if code == "F8" { return .Some(make_key("F8", "F8", 119)) }
+    if code == "F9" { return .Some(make_key("F9", "F9", 120)) }
+    if code == "F10" { return .Some(make_key("F10", "F10", 121)) }
+    if code == "F11" { return .Some(make_key("F11", "F11", 122)) }
+    if code == "F12" { return .Some(make_key("F12", "F12", 123)) }
+
+    // Numbers row
+    if code == "Backquote" { return .Some(key_def("Backquote", "`", 192, 192, "", 0, "~", 0, shift)) }
+    if code == "Digit1" { return .Some(key_def("Digit1", "1", 49, 49, "", 0, "!", 0, shift)) }
+    if code == "Digit2" { return .Some(key_def("Digit2", "2", 50, 50, "", 0, "@", 0, shift)) }
+    if code == "Digit3" { return .Some(key_def("Digit3", "3", 51, 51, "", 0, "#", 0, shift)) }
+    if code == "Digit4" { return .Some(key_def("Digit4", "4", 52, 52, "", 0, "$", 0, shift)) }
+    if code == "Digit5" { return .Some(key_def("Digit5", "5", 53, 53, "", 0, "%", 0, shift)) }
+    if code == "Digit6" { return .Some(key_def("Digit6", "6", 54, 54, "", 0, "^", 0, shift)) }
+    if code == "Digit7" { return .Some(key_def("Digit7", "7", 55, 55, "", 0, "&", 0, shift)) }
+    if code == "Digit8" { return .Some(key_def("Digit8", "8", 56, 56, "", 0, "*", 0, shift)) }
+    if code == "Digit9" { return .Some(key_def("Digit9", "9", 57, 57, "", 0, "(", 0, shift)) }
+    if code == "Digit0" { return .Some(key_def("Digit0", "0", 48, 48, "", 0, ")", 0, shift)) }
+    if code == "Minus" { return .Some(key_def("Minus", "-", 189, 189, "", 0, "_", 0, shift)) }
+    if code == "Equal" { return .Some(key_def("Equal", "=", 187, 187, "", 0, "+", 0, shift)) }
+    if code == "Backslash" { return .Some(key_def("Backslash", "\\", 220, 220, "", 0, "|", 0, shift)) }
+    if code == "Backspace" { return .Some(make_key("Backspace", "Backspace", 8)) }
+
+    // First row
+    if code == "Tab" { return .Some(make_key("Tab", "Tab", 9)) }
+    if code == "KeyQ" { return .Some(key_def("KeyQ", "q", 81, 81, "", 0, "Q", 0, shift)) }
+    if code == "KeyW" { return .Some(key_def("KeyW", "w", 87, 87, "", 0, "W", 0, shift)) }
+    if code == "KeyE" { return .Some(key_def("KeyE", "e", 69, 69, "", 0, "E", 0, shift)) }
+    if code == "KeyR" { return .Some(key_def("KeyR", "r", 82, 82, "", 0, "R", 0, shift)) }
+    if code == "KeyT" { return .Some(key_def("KeyT", "t", 84, 84, "", 0, "T", 0, shift)) }
+    if code == "KeyY" { return .Some(key_def("KeyY", "y", 89, 89, "", 0, "Y", 0, shift)) }
+    if code == "KeyU" { return .Some(key_def("KeyU", "u", 85, 85, "", 0, "U", 0, shift)) }
+    if code == "KeyI" { return .Some(key_def("KeyI", "i", 73, 73, "", 0, "I", 0, shift)) }
+    if code == "KeyO" { return .Some(key_def("KeyO", "o", 79, 79, "", 0, "O", 0, shift)) }
+    if code == "KeyP" { return .Some(key_def("KeyP", "p", 80, 80, "", 0, "P", 0, shift)) }
+    if code == "BracketLeft" { return .Some(key_def("BracketLeft", "[", 219, 219, "", 0, "{", 0, shift)) }
+    if code == "BracketRight" { return .Some(key_def("BracketRight", "]", 221, 221, "", 0, "}", 0, shift)) }
+
+    // Second row
+    if code == "CapsLock" { return .Some(make_key("CapsLock", "CapsLock", 20)) }
+    if code == "KeyA" { return .Some(key_def("KeyA", "a", 65, 65, "", 0, "A", 0, shift)) }
+    if code == "KeyS" { return .Some(key_def("KeyS", "s", 83, 83, "", 0, "S", 0, shift)) }
+    if code == "KeyD" { return .Some(key_def("KeyD", "d", 68, 68, "", 0, "D", 0, shift)) }
+    if code == "KeyF" { return .Some(key_def("KeyF", "f", 70, 70, "", 0, "F", 0, shift)) }
+    if code == "KeyG" { return .Some(key_def("KeyG", "g", 71, 71, "", 0, "G", 0, shift)) }
+    if code == "KeyH" { return .Some(key_def("KeyH", "h", 72, 72, "", 0, "H", 0, shift)) }
+    if code == "KeyJ" { return .Some(key_def("KeyJ", "j", 74, 74, "", 0, "J", 0, shift)) }
+    if code == "KeyK" { return .Some(key_def("KeyK", "k", 75, 75, "", 0, "K", 0, shift)) }
+    if code == "KeyL" { return .Some(key_def("KeyL", "l", 76, 76, "", 0, "L", 0, shift)) }
+    if code == "Semicolon" { return .Some(key_def("Semicolon", ";", 186, 186, "", 0, ":", 0, shift)) }
+    if code == "Quote" { return .Some(key_def("Quote", "'", 222, 222, "", 0, "\"", 0, shift)) }
+    if code == "Enter" { return .Some(make_key_loc("Enter", "Enter", 13, 13, "\r", 0)) }
+
+    // Third row
+    if code == "ShiftLeft" { return .Some(make_key_loc("ShiftLeft", "Shift", 160, 16, "", 1)) }
+    if code == "KeyZ" { return .Some(key_def("KeyZ", "z", 90, 90, "", 0, "Z", 0, shift)) }
+    if code == "KeyX" { return .Some(key_def("KeyX", "x", 88, 88, "", 0, "X", 0, shift)) }
+    if code == "KeyC" { return .Some(key_def("KeyC", "c", 67, 67, "", 0, "C", 0, shift)) }
+    if code == "KeyV" { return .Some(key_def("KeyV", "v", 86, 86, "", 0, "V", 0, shift)) }
+    if code == "KeyB" { return .Some(key_def("KeyB", "b", 66, 66, "", 0, "B", 0, shift)) }
+    if code == "KeyN" { return .Some(key_def("KeyN", "n", 78, 78, "", 0, "N", 0, shift)) }
+    if code == "KeyM" { return .Some(key_def("KeyM", "m", 77, 77, "", 0, "M", 0, shift)) }
+    if code == "Comma" { return .Some(key_def("Comma", ",", 188, 188, "", 0, "<", 0, shift)) }
+    if code == "Period" { return .Some(key_def("Period", ".", 190, 190, "", 0, ">", 0, shift)) }
+    if code == "Slash" { return .Some(key_def("Slash", "/", 191, 191, "", 0, "?", 0, shift)) }
+    if code == "ShiftRight" { return .Some(make_key_loc("ShiftRight", "Shift", 161, 16, "", 2)) }
+
+    // Last row
+    if code == "ControlLeft" { return .Some(make_key_loc("ControlLeft", "Control", 162, 17, "", 1)) }
+    if code == "MetaLeft" { return .Some(make_key_loc("MetaLeft", "Meta", 91, 91, "", 1)) }
+    if code == "AltLeft" { return .Some(make_key_loc("AltLeft", "Alt", 164, 18, "", 1)) }
+    if code == "Space" { return .Some(make_key("Space", " ", 32)) }
+    if code == "AltRight" { return .Some(make_key_loc("AltRight", "Alt", 165, 18, "", 2)) }
+    if code == "AltGraph" { return .Some(make_key("AltGraph", "AltGraph", 225)) }
+    if code == "MetaRight" { return .Some(make_key_loc("MetaRight", "Meta", 92, 92, "", 2)) }
+    if code == "ContextMenu" { return .Some(make_key("ContextMenu", "ContextMenu", 93)) }
+    if code == "ControlRight" { return .Some(make_key_loc("ControlRight", "Control", 163, 17, "", 2)) }
+
+    // Center block
+    if code == "PrintScreen" { return .Some(make_key("PrintScreen", "PrintScreen", 44)) }
+    if code == "ScrollLock" { return .Some(make_key("ScrollLock", "ScrollLock", 145)) }
+    if code == "Pause" { return .Some(make_key("Pause", "Pause", 19)) }
+    if code == "PageUp" { return .Some(make_key("PageUp", "PageUp", 33)) }
+    if code == "PageDown" { return .Some(make_key("PageDown", "PageDown", 34)) }
+    if code == "Insert" { return .Some(make_key("Insert", "Insert", 45)) }
+    if code == "Delete" { return .Some(make_key("Delete", "Delete", 46)) }
+    if code == "Home" { return .Some(make_key("Home", "Home", 36)) }
+    if code == "End" { return .Some(make_key("End", "End", 35)) }
+    if code == "ArrowLeft" { return .Some(make_key("ArrowLeft", "ArrowLeft", 37)) }
+    if code == "ArrowUp" { return .Some(make_key("ArrowUp", "ArrowUp", 38)) }
+    if code == "ArrowRight" { return .Some(make_key("ArrowRight", "ArrowRight", 39)) }
+    if code == "ArrowDown" { return .Some(make_key("ArrowDown", "ArrowDown", 40)) }
+
+    // Media keys
+    if code == "AudioVolumeMute" { return .Some(make_key("AudioVolumeMute", "AudioVolumeMute", 173)) }
+    if code == "AudioVolumeDown" { return .Some(make_key("AudioVolumeDown", "AudioVolumeDown", 174)) }
+    if code == "AudioVolumeUp" { return .Some(make_key("AudioVolumeUp", "AudioVolumeUp", 175)) }
+    if code == "MediaTrackNext" { return .Some(make_key("MediaTrackNext", "MediaTrackNext", 176)) }
+    if code == "MediaTrackPrevious" { return .Some(make_key("MediaTrackPrevious", "MediaTrackPrevious", 177)) }
+    if code == "MediaPlayPause" { return .Some(make_key("MediaPlayPause", "MediaPlayPause", 179)) }
+
+    // Numpad
+    if code == "NumLock" { return .Some(make_key("NumLock", "NumLock", 144)) }
+    if code == "NumpadDivide" { return .Some(make_key_loc("NumpadDivide", "/", 111, 111, "/", KEYPAD_LOCATION)) }
+    if code == "NumpadMultiply" { return .Some(make_key_loc("NumpadMultiply", "*", 106, 106, "*", KEYPAD_LOCATION)) }
+    if code == "NumpadSubtract" { return .Some(make_key_loc("NumpadSubtract", "-", 109, 109, "-", KEYPAD_LOCATION)) }
+    if code == "NumpadAdd" { return .Some(make_key_loc("NumpadAdd", "+", 107, 107, "+", KEYPAD_LOCATION)) }
+    if code == "NumpadEnter" { return .Some(make_key_loc("NumpadEnter", "Enter", 13, 13, "\r", KEYPAD_LOCATION)) }
+    if code == "Numpad7" { return .Some(key_def("Numpad7", "Home", 36, 36, "", KEYPAD_LOCATION, "7", 103, shift)) }
+    if code == "Numpad8" { return .Some(key_def("Numpad8", "ArrowUp", 38, 38, "", KEYPAD_LOCATION, "8", 104, shift)) }
+    if code == "Numpad9" { return .Some(key_def("Numpad9", "PageUp", 33, 33, "", KEYPAD_LOCATION, "9", 105, shift)) }
+    if code == "Numpad4" { return .Some(key_def("Numpad4", "ArrowLeft", 37, 37, "", KEYPAD_LOCATION, "4", 100, shift)) }
+    if code == "Numpad5" { return .Some(key_def("Numpad5", "Clear", 12, 12, "", KEYPAD_LOCATION, "5", 101, shift)) }
+    if code == "Numpad6" { return .Some(key_def("Numpad6", "ArrowRight", 39, 39, "", KEYPAD_LOCATION, "6", 102, shift)) }
+    if code == "Numpad1" { return .Some(key_def("Numpad1", "End", 35, 35, "", KEYPAD_LOCATION, "1", 97, shift)) }
+    if code == "Numpad2" { return .Some(key_def("Numpad2", "ArrowDown", 40, 40, "", KEYPAD_LOCATION, "2", 98, shift)) }
+    if code == "Numpad3" { return .Some(key_def("Numpad3", "PageDown", 34, 34, "", KEYPAD_LOCATION, "3", 99, shift)) }
+    if code == "Numpad0" { return .Some(key_def("Numpad0", "Insert", 45, 45, "", KEYPAD_LOCATION, "0", 96, shift)) }
+    if code == "NumpadDecimal" { return .Some(key_def("NumpadDecimal", "Delete", 46, 46, "", KEYPAD_LOCATION, ".", 110, shift)) }
+
+    .None
+}
+
+// Aliases and single-character reverse mappings (non-numpad only, matching
+// buildLayoutClosure in Playwright v1.66.1 input.ts).
+priv fn lookup_key_alias(key: str) -> Option<KeyDescription> {
+    // Modifier and Enter aliases (never shifted)
+    if key == "Shift" { return lookup_code("ShiftLeft", false) }
+    if key == "Control" { return lookup_code("ControlLeft", false) }
+    if key == "Alt" { return lookup_code("AltLeft", false) }
+    if key == "Meta" { return lookup_code("MetaLeft", false) }
+    if key == "\n" || key == "\r" { return lookup_code("Enter", false) }
+
+    if key.len() != 1 { return .None }
+
+    // Space
+    if key == " " { return lookup_code("Space", false) }
+
+    // Lowercase and uppercase letters
+    let b = key.byte(0)
+    if b >= 97 && b <= 122 {
+        let upper = std.text.from_scalar((b - 32).to_u32())
+        return lookup_code("Key$upper", false)
+    }
+    if b >= 65 && b <= 90 {
+        return lookup_code("Key$key", true)
+    }
+
+    // Digits (unshifted)
+    if b >= 48 && b <= 57 {
+        return lookup_code("Digit$key", false)
+    }
+
+    // Shifted digits & punctuation
+    if key == "`" { return lookup_code("Backquote", false) }
+    if key == "~" { return lookup_code("Backquote", true) }
+    if key == "!" { return lookup_code("Digit1", true) }
+    if key == "@" { return lookup_code("Digit2", true) }
+    if key == "#" { return lookup_code("Digit3", true) }
+    if key == "$" { return lookup_code("Digit4", true) }
+    if key == "%" { return lookup_code("Digit5", true) }
+    if key == "^" { return lookup_code("Digit6", true) }
+    if key == "&" { return lookup_code("Digit7", true) }
+    if key == "*" { return lookup_code("Digit8", true) }
+    if key == "(" { return lookup_code("Digit9", true) }
+    if key == ")" { return lookup_code("Digit0", true) }
+    if key == "-" { return lookup_code("Minus", false) }
+    if key == "_" { return lookup_code("Minus", true) }
+    if key == "=" { return lookup_code("Equal", false) }
+    if key == "+" { return lookup_code("Equal", true) }
+    if key == "\\" { return lookup_code("Backslash", false) }
+    if key == "|" { return lookup_code("Backslash", true) }
+    if key == "[" { return lookup_code("BracketLeft", false) }
+    if key == "{" { return lookup_code("BracketLeft", true) }
+    if key == "]" { return lookup_code("BracketRight", false) }
+    if key == "}" { return lookup_code("BracketRight", true) }
+    if key == ";" { return lookup_code("Semicolon", false) }
+    if key == ":" { return lookup_code("Semicolon", true) }
+    if key == "'" { return lookup_code("Quote", false) }
+    if key == "\"" { return lookup_code("Quote", true) }
+    if key == "," { return lookup_code("Comma", false) }
+    if key == "<" { return lookup_code("Comma", true) }
+    if key == "." { return lookup_code("Period", false) }
+    if key == ">" { return lookup_code("Period", true) }
+    if key == "/" { return lookup_code("Slash", false) }
+    if key == "?" { return lookup_code("Slash", true) }
+
+    .None
+}
+
+pub fn has_key_in_layout(key_str: str) -> bool {
+    let resolved = resolve_smart_modifier(key_str)
+    if lookup_code(resolved, false).is_some() { return true }
+    lookup_key_alias(resolved).is_some()
+}
+
+pub fn resolve_key_description(key_str: str, modifiers: u8) -> KeyDescription fails { BrowserError } {
+    let resolved = resolve_smart_modifier(key_str)
+    let shift = (modifiers & MOD_SHIFT) != 0
+    // Code lookup respects Shift; alias/char lookup does NOT re-shift
+    // (matches Playwright buildLayoutClosure).
+    let desc = match lookup_code(resolved, shift) {
+        .Some(d) => d,
+        .None => match lookup_key_alias(resolved) {
+            .Some(d) => d,
+            .None => fail BrowserError { message: "Unknown key: \"$resolved\"" }
+        }
+    }
+    // If any modifier besides Shift is pressed, no text should be sent.
+    if (modifiers & (MOD_ALT | MOD_CONTROL | MOD_META)) != 0 {
+        return KeyDescription {
+            key_code: desc.key_code,
+            key_code_without_location: desc.key_code_without_location,
+            key: desc.key,
+            text: "",
+            code: desc.code,
+            location: desc.location,
+        }
+    }
+    desc
+}
+
+pub fn firefox_key_override(desc: KeyDescription) -> KeyDescription {
+    if desc.key == "AudioVolumeMute" {
+        return KeyDescription {
+            key_code: desc.key_code,
+            key_code_without_location: 181,
+            key: desc.key.clone(),
+            text: desc.text.clone(),
+            code: "VolumeMute",
+            location: desc.location,
+        }
+    }
+    if desc.key == "AudioVolumeDown" {
+        return KeyDescription {
+            key_code: desc.key_code,
+            key_code_without_location: 182,
+            key: desc.key.clone(),
+            text: desc.text.clone(),
+            code: "VolumeDown",
+            location: desc.location,
+        }
+    }
+    if desc.key == "AudioVolumeUp" {
+        return KeyDescription {
+            key_code: desc.key_code,
+            key_code_without_location: 183,
+            key: desc.key.clone(),
+            text: desc.text.clone(),
+            code: "VolumeUp",
+            location: desc.location,
+        }
+    }
+    desc.clone()
+}
+
+priv fn raw_mac_commands(shortcut: str) -> Vec<str> {
+    if shortcut == "Backspace" { return ["deleteBackward:"] }
+    if shortcut == "Enter" || shortcut == "NumpadEnter" { return ["insertNewline:"] }
+    if shortcut == "Escape" { return ["cancelOperation:"] }
+    if shortcut == "ArrowUp" { return ["moveUp:"] }
+    if shortcut == "ArrowDown" { return ["moveDown:"] }
+    if shortcut == "ArrowLeft" { return ["moveLeft:"] }
+    if shortcut == "ArrowRight" { return ["moveRight:"] }
+    if shortcut == "F5" { return ["complete:"] }
+    if shortcut == "Delete" { return ["deleteForward:"] }
+    if shortcut == "Home" { return ["scrollToBeginningOfDocument:"] }
+    if shortcut == "End" { return ["scrollToEndOfDocument:"] }
+    if shortcut == "PageUp" { return ["scrollPageUp:"] }
+    if shortcut == "PageDown" { return ["scrollPageDown:"] }
+    if shortcut == "Shift+Backspace" { return ["deleteBackward:"] }
+    if shortcut == "Shift+Enter" || shortcut == "Shift+NumpadEnter" { return ["insertNewline:"] }
+    if shortcut == "Shift+Escape" { return ["cancelOperation:"] }
+    if shortcut == "Shift+ArrowUp" { return ["moveUpAndModifySelection:"] }
+    if shortcut == "Shift+ArrowDown" { return ["moveDownAndModifySelection:"] }
+    if shortcut == "Shift+ArrowLeft" { return ["moveLeftAndModifySelection:"] }
+    if shortcut == "Shift+ArrowRight" { return ["moveRightAndModifySelection:"] }
+    if shortcut == "Shift+F5" { return ["complete:"] }
+    if shortcut == "Shift+Delete" { return ["deleteForward:"] }
+    if shortcut == "Shift+Home" { return ["moveToBeginningOfDocumentAndModifySelection:"] }
+    if shortcut == "Shift+End" { return ["moveToEndOfDocumentAndModifySelection:"] }
+    if shortcut == "Shift+PageUp" { return ["pageUpAndModifySelection:"] }
+    if shortcut == "Shift+PageDown" { return ["pageDownAndModifySelection:"] }
+    if shortcut == "Shift+Numpad5" { return ["delete:"] }
+    if shortcut == "Control+Tab" { return ["selectNextKeyView:"] }
+    if shortcut == "Control+Enter" || shortcut == "Control+NumpadEnter" { return ["insertLineBreak:"] }
+    if shortcut == "Control+Quote" { return ["insertSingleQuoteIgnoringSubstitution:"] }
+    if shortcut == "Control+KeyA" { return ["moveToBeginningOfParagraph:"] }
+    if shortcut == "Control+KeyB" { return ["moveBackward:"] }
+    if shortcut == "Control+KeyD" { return ["deleteForward:"] }
+    if shortcut == "Control+KeyE" { return ["moveToEndOfParagraph:"] }
+    if shortcut == "Control+KeyF" { return ["moveForward:"] }
+    if shortcut == "Control+KeyH" { return ["deleteBackward:"] }
+    if shortcut == "Control+KeyK" { return ["deleteToEndOfParagraph:"] }
+    if shortcut == "Control+KeyL" { return ["centerSelectionInVisibleArea:"] }
+    if shortcut == "Control+KeyN" { return ["moveDown:"] }
+    if shortcut == "Control+KeyO" { return ["insertNewlineIgnoringFieldEditor:", "moveBackward:"] }
+    if shortcut == "Control+KeyP" { return ["moveUp:"] }
+    if shortcut == "Control+KeyT" { return ["transpose:"] }
+    if shortcut == "Control+KeyV" { return ["pageDown:"] }
+    if shortcut == "Control+KeyY" { return ["yank:"] }
+    if shortcut == "Control+Backspace" { return ["deleteBackwardByDecomposingPreviousCharacter:"] }
+    if shortcut == "Control+ArrowUp" { return ["scrollPageUp:"] }
+    if shortcut == "Control+ArrowDown" { return ["scrollPageDown:"] }
+    if shortcut == "Control+ArrowLeft" { return ["moveToLeftEndOfLine:"] }
+    if shortcut == "Control+ArrowRight" { return ["moveToRightEndOfLine:"] }
+    if shortcut == "Shift+Control+Enter" || shortcut == "Shift+Control+NumpadEnter" { return ["insertLineBreak:"] }
+    if shortcut == "Shift+Control+Tab" { return ["selectPreviousKeyView:"] }
+    if shortcut == "Shift+Control+Quote" { return ["insertDoubleQuoteIgnoringSubstitution:"] }
+    if shortcut == "Shift+Control+KeyA" { return ["moveToBeginningOfParagraphAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyB" { return ["moveBackwardAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyE" { return ["moveToEndOfParagraphAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyF" { return ["moveForwardAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyN" { return ["moveDownAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyP" { return ["moveUpAndModifySelection:"] }
+    if shortcut == "Shift+Control+KeyV" { return ["pageDownAndModifySelection:"] }
+    if shortcut == "Shift+Control+Backspace" { return ["deleteBackwardByDecomposingPreviousCharacter:"] }
+    if shortcut == "Shift+Control+ArrowUp" { return ["scrollPageUp:"] }
+    if shortcut == "Shift+Control+ArrowDown" { return ["scrollPageDown:"] }
+    if shortcut == "Shift+Control+ArrowLeft" { return ["moveToLeftEndOfLineAndModifySelection:"] }
+    if shortcut == "Shift+Control+ArrowRight" { return ["moveToRightEndOfLineAndModifySelection:"] }
+    if shortcut == "Alt+Backspace" { return ["deleteWordBackward:"] }
+    if shortcut == "Alt+Enter" || shortcut == "Alt+NumpadEnter" { return ["insertNewlineIgnoringFieldEditor:"] }
+    if shortcut == "Alt+Escape" { return ["complete:"] }
+    if shortcut == "Alt+ArrowUp" { return ["moveBackward:", "moveToBeginningOfParagraph:"] }
+    if shortcut == "Alt+ArrowDown" { return ["moveForward:", "moveToEndOfParagraph:"] }
+    if shortcut == "Alt+ArrowLeft" { return ["moveWordLeft:"] }
+    if shortcut == "Alt+ArrowRight" { return ["moveWordRight:"] }
+    if shortcut == "Alt+Delete" { return ["deleteWordForward:"] }
+    if shortcut == "Alt+PageUp" { return ["pageUp:"] }
+    if shortcut == "Alt+PageDown" { return ["pageDown:"] }
+    if shortcut == "Shift+Alt+Backspace" { return ["deleteWordBackward:"] }
+    if shortcut == "Shift+Alt+Enter" || shortcut == "Shift+Alt+NumpadEnter" { return ["insertNewlineIgnoringFieldEditor:"] }
+    if shortcut == "Shift+Alt+Escape" { return ["complete:"] }
+    if shortcut == "Shift+Alt+ArrowUp" { return ["moveParagraphBackwardAndModifySelection:"] }
+    if shortcut == "Shift+Alt+ArrowDown" { return ["moveParagraphForwardAndModifySelection:"] }
+    if shortcut == "Shift+Alt+ArrowLeft" { return ["moveWordLeftAndModifySelection:"] }
+    if shortcut == "Shift+Alt+ArrowRight" { return ["moveWordRightAndModifySelection:"] }
+    if shortcut == "Shift+Alt+Delete" { return ["deleteWordForward:"] }
+    if shortcut == "Shift+Alt+PageUp" { return ["pageUp:"] }
+    if shortcut == "Shift+Alt+PageDown" { return ["pageDown:"] }
+    if shortcut == "Control+Alt+KeyB" { return ["moveWordBackward:"] }
+    if shortcut == "Control+Alt+KeyF" { return ["moveWordForward:"] }
+    if shortcut == "Control+Alt+Backspace" { return ["deleteWordBackward:"] }
+    if shortcut == "Shift+Control+Alt+KeyB" { return ["moveWordBackwardAndModifySelection:"] }
+    if shortcut == "Shift+Control+Alt+KeyF" { return ["moveWordForwardAndModifySelection:"] }
+    if shortcut == "Shift+Control+Alt+Backspace" { return ["deleteWordBackward:"] }
+    if shortcut == "Meta+NumpadSubtract" { return ["cancel:"] }
+    if shortcut == "Meta+Backspace" { return ["deleteToBeginningOfLine:"] }
+    if shortcut == "Meta+ArrowUp" { return ["moveToBeginningOfDocument:"] }
+    if shortcut == "Meta+ArrowDown" { return ["moveToEndOfDocument:"] }
+    if shortcut == "Meta+ArrowLeft" { return ["moveToLeftEndOfLine:"] }
+    if shortcut == "Meta+ArrowRight" { return ["moveToRightEndOfLine:"] }
+    if shortcut == "Shift+Meta+NumpadSubtract" { return ["cancel:"] }
+    if shortcut == "Shift+Meta+Backspace" { return ["deleteToBeginningOfLine:"] }
+    if shortcut == "Shift+Meta+ArrowUp" { return ["moveToBeginningOfDocumentAndModifySelection:"] }
+    if shortcut == "Shift+Meta+ArrowDown" { return ["moveToEndOfDocumentAndModifySelection:"] }
+    if shortcut == "Shift+Meta+ArrowLeft" { return ["moveToLeftEndOfLineAndModifySelection:"] }
+    if shortcut == "Shift+Meta+ArrowRight" { return ["moveToRightEndOfLineAndModifySelection:"] }
+    if shortcut == "Meta+KeyA" { return ["selectAll:"] }
+    if shortcut == "Meta+KeyC" { return ["copy:"] }
+    if shortcut == "Meta+KeyX" { return ["cut:"] }
+    if shortcut == "Meta+KeyV" { return ["paste:"] }
+    if shortcut == "Meta+KeyZ" { return ["undo:"] }
+    if shortcut == "Shift+Meta+KeyZ" { return ["redo:"] }
+    []
+}
+
+@derive(Copy)
+enum MacCommandStyle { Chromium, WebKit }
+
+fn mac_editing_commands(code: str, modifiers: u8, style: MacCommandStyle) -> Vec<str> {
+    let parts: Vec<str> = []
+    if (modifiers & MOD_SHIFT) != 0 { parts.push("Shift") }
+    if (modifiers & MOD_CONTROL) != 0 { parts.push("Control") }
+    if (modifiers & MOD_ALT) != 0 { parts.push("Alt") }
+    if (modifiers & MOD_META) != 0 { parts.push("Meta") }
+    parts.push(code.clone())
+    let shortcut = std.text.join(parts, "+")
+    let out: Vec<str> = []
+    for cmd in raw_mac_commands(shortcut) {
+        if style is .Chromium {
+            if cmd.starts_with("insert") { continue }
+            if cmd.ends_with(":") {
+                let trimmed = try { cmd.strip_suffix(":")? } catch { NotFound => cmd.clone() }
+                out.push(trimmed)
+                continue
+            }
+        }
+        out.push(cmd.clone())
+    }
+    out
+}
+
+pub fn split_key_combo(combo: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let building = ""
+    for ch in std.text.chars(combo) {
+        if ch == 43 && !building.is_empty() {
+            keys.push(building)
+            building = ""
+        } else {
+            std.text.push_char(mut building, ch)
+        }
+    }
+    keys.push(building)
+    keys
+}

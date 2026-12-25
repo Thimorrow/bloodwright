@@ -1,0 +1,137 @@
+namespace playwright
+
+// Parse indented lists of roles and text. Build JSON data, never JavaScript
+// source from template text. Reject unknown syntax rather than dropping it.
+priv struct AriaLine { indent: u64, body: str }
+
+priv fn aria_text(text: str) -> str {
+    let words: Vec<str> = []
+    for word in text.replace("\t", " ").replace("\r", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let normalized = std.text.join(words, " ")
+    "{\"raw\":${std.json.encode(text)},\"normalized\":${std.json.encode(normalized)}}"
+}
+
+priv fn aria_scalar(s: str) -> str fails { std.json.Bad } {
+    if s.starts_with("\"") { return std.json.Cursor.new(s).as_str()? }
+    if s.len() > 1 && s.starts_with("'") && s.ends_with("'") { return s[1..s.len()-1].clone().replace("''", "'") }
+    s.clone()
+}
+
+priv fn aria_node(lines: Vec<AriaLine>, start: u64, depth: u64) -> (str, u64)
+    fails { BrowserError, std.json.Bad } {
+    if depth > 64 { fail BrowserError { message: "ARIA template nesting exceeds 64 levels" } }
+    let s = lines[start].body
+    let level = lines[start].indent
+    let next = start + 1
+    if s.starts_with("text:") {
+        let value = aria_text(aria_scalar(s[5..s.len()].trim())?)
+        return ("{\"kind\":\"text\",\"text\":$value}", next)
+    }
+    let end: u64 = 0
+    while end < s.len() {
+        let c = s.byte(end)
+        if !(c >= 97 && c <= 122) && c != 45 { break }
+        end += 1
+    }
+    if end == 0 { fail BrowserError { message: "Expected ARIA role in '$s'" } }
+    let role = s[0..end].clone()
+    let node = "{\"kind\":\"role\",\"role\":${std.json.encode(role)}"
+    let tail = s[end..s.len()].trim()
+    if tail.starts_with("\"") || tail.starts_with("/") {
+        let q = tail.byte(0)
+        let i: u64 = 1
+        while i < tail.len() && tail.byte(i) != q {
+            if tail.byte(i) == 92 { i += 1 }
+            i += 1
+        }
+        if i >= tail.len() { fail BrowserError { message: "Missing closing delimiter in '$s'" } }
+        let name = if q == 47 {
+            "{\"pattern\":${std.json.encode(tail[1..i])}}"
+        } else { std.json.encode(aria_scalar(tail[0..i+1].clone())?) }
+        node.push(",\"name\":$name")
+        tail = tail[i+1..tail.len()].trim()
+    }
+    while tail.starts_with("[") {
+        let close = try { tail.find("]")? } catch {
+            _ => fail BrowserError { message: "Missing ] in '$s'" }
+        }
+        let attr = tail[1..close].clone().split("=")
+        let key = attr[0]
+        let val = if attr.len() == 1 { "true" } else { attr[1] }
+        let keys: Vec<str> = ["checked","pressed","expanded","selected","disabled","level","active","invalid"]
+        if !keys.contains(key) || attr.len() > 2 { fail BrowserError { message: "Invalid ARIA attribute in '$s'" } }
+        let encoded = if key == "level" {
+            let number = try { std.num.parse_u64(val)? } catch { _ => fail BrowserError { message: "Expected numeric heading level" } }
+            "$number"
+        } else if val == "mixed" { "\"mixed\"" }
+        else if val == "true" || val == "false" { val.clone() }
+        else { fail BrowserError { message: "Invalid ARIA state in '$s'" } }
+        node.push(",\"$key\":$encoded")
+        tail = tail[close+1..tail.len()].trim()
+    }
+    let children: Vec<str> = []
+    if !tail.is_empty() {
+        if !tail.starts_with(":") { fail BrowserError { message: "Unexpected ARIA template suffix '$tail'" } }
+        let text = tail[1..tail.len()].trim()
+        if !text.is_empty() {
+            let literal = aria_text(aria_scalar(text)?)
+            children.push("{\"kind\":\"text\",\"text\":$literal}")
+        }
+    }
+    let props: Vec<str> = []
+    while next < lines.len() && lines[next].indent > level {
+        let part = lines[next].body
+        if part.starts_with("/") {
+            let colon = try { part.find(":")? } catch { _ => fail BrowserError { message: "Expected property value in '$part'" } }
+            let key = part[1..colon]
+            let value = aria_scalar(part[colon+1..part.len()].trim())?
+            if key == "children" {
+                if value != "contain" && value != "equal" && value != "deep-equal" { fail BrowserError { message: "Unknown ARIA children mode" } }
+                node.push(",\"containerMode\":${std.json.encode(value)}")
+            } else {
+                props.push("${std.json.encode(key)}:${aria_text(value)}")
+            }
+            next += 1
+        } else {
+            let (n, after) = aria_node(lines, next, depth+1)?
+            children.push(move n)
+            next = after
+        }
+    }
+    if !props.is_empty() { node.push(",\"props\":{${std.text.join(props, ",")}}") }
+    if !children.is_empty() { node.push(",\"children\":[${std.text.join(children, ",")}]") }
+    node.push("}")
+    (node, next)
+}
+
+fn aria_template(text: str) -> str fails { BrowserError, std.json.Bad } {
+    let lines: Vec<AriaLine> = [AriaLine { indent: 0, body: "fragment:" }]
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if !line.starts_with("- ") { fail BrowserError { message: "Expected '- ' before '$line'" } }
+        let indent: u64 = 1
+        while indent <= raw.len() && raw.byte(indent-1) == 32 { indent += 1 }
+        lines.push(AriaLine { indent, body: line[2..line.len()].trim() })
+    }
+    if lines.len() == 1 { fail BrowserError { message: "Expected a non-empty ARIA snapshot" } }
+    if !lines[1].body.starts_with("/") {
+        let (single, after) = aria_node(lines, 1, 0)?
+        if after == lines.len() { return single }
+    }
+    let (root, end) = aria_node(lines, 0, 0)?
+    if end != lines.len() { fail BrowserError { message: "Invalid ARIA indentation" } }
+    root
+}
+
+test "ARIA templates preserve nested roles, properties and text" {
+    let raw = aria_template("- list:\n  - listitem: Foo\n  - checkbox \"Done\" [checked]\n  - /children: equal")?
+    let root = std.json.Cursor.new(raw)
+    assert root.field("role")?.as_str()? == "list"
+    assert root.field("children")?.index(1)?.field("checked")?.as_bool()?
+    assert root.field("containerMode")?.as_str()? == "equal"
+    let malformed: Option<str> = try aria_template("- button [unknown]")
+    assert malformed.is_none()
+}

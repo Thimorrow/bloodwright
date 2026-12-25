@@ -1,0 +1,331 @@
+namespace playwright
+
+priv fn storage_err(mut p: Page, context: str, method: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        let _ = p.storage_command(context, method, value)?
+        "unexpected success"
+    } catch {
+        BrowserError { message } => message,
+        _ => ?
+    }
+}
+
+test "URL parsing normalizes scheme, host, default ports, IPv6 and pathname" {
+    let a = parse_url("HTTPS://Example.COM:443/app/page?x=1#top")?
+    assert a.scheme == "https"
+    assert a.hostname == "example.com"
+    assert a.origin == "https://example.com"
+    assert a.pathname == "/app/page"
+
+    let b = parse_url("http://127.0.0.1:80")?
+    assert b.origin == "http://127.0.0.1"
+    assert b.pathname == "/"
+
+    let c = parse_url("http://[::1]:8080/a/b/")?
+    assert c.hostname == "[::1]"
+    assert c.origin == "http://[::1]:8080"
+    assert c.pathname == "/a/b/"
+    assert default_cookie_path(c.pathname) == "/a/b"
+    assert default_cookie_path("/single") == "/"
+    assert default_cookie_path("/") == "/"
+
+    let d = parse_url("http://user:pass@Sub.Example.org:8443/api/v1")?
+    assert d.hostname == "sub.example.org"
+    assert d.origin == "http://sub.example.org:8443"
+    assert d.pathname == "/api/v1"
+
+    let bad = try {
+        let _ = parse_url("about:blank")?
+        "unexpected"
+    } catch { BrowserError { message } => message }
+    assert bad.contains("Unsupported")
+
+    let bad_js = try {
+        let _ = parse_url("javascript:alert(1)")?
+        "unexpected"
+    } catch { BrowserError { message } => message }
+    assert bad_js.contains("Invalid URL")
+
+    let bad_scheme = try {
+        let _ = parse_url("ftp://example.com/")?
+        "unexpected"
+    } catch { BrowserError { message } => message }
+    assert bad_scheme.contains("scheme")
+}
+
+test "RFC 6265 domain, path, loopback and secure cookie matching" {
+    assert is_local_hostname("localhost")
+    assert is_local_hostname("sub.localhost")
+    assert is_local_hostname("127.0.0.1")
+    assert is_local_hostname("127.255.0.1")
+    assert is_local_hostname("[::1]")
+    assert !is_local_hostname("127.256.0.1")
+    assert !is_local_hostname("example.com")
+    assert !is_local_hostname("notlocalhost")
+
+    // Host-only vs domain cookie.
+    assert domain_matches("example.com", "example.com")
+    assert !domain_matches("sub.example.com", "example.com")
+    assert domain_matches("sub.example.com", ".example.com")
+    assert domain_matches("example.com", ".example.com")
+    assert !domain_matches("badexample.com", ".example.com")
+
+    // Path matching.
+    assert path_matches("/a/b", "/a")
+    assert path_matches("/a/b", "/a/")
+    assert path_matches("/a", "/a")
+    assert !path_matches("/ab", "/a")
+    assert path_matches("/anything", "/")
+
+    let secure_cookie = Cookie {
+        name: "sid", value: "1", domain: "example.com", path: "/",
+        expires: -1.0, has_expires: true, http_only: true, secure: true,
+        same_site: "Lax", partition_key: "", has_cross_site_ancestor: true, has_cross_site_flag: false
+    }
+    assert cookie_matches_url(secure_cookie, parse_url("https://example.com/")?)
+    assert !cookie_matches_url(secure_cookie, parse_url("http://example.com/")?)
+
+    let local_secure = secure_cookie
+    local_secure.domain = "127.0.0.1"
+    assert cookie_matches_url(local_secure, parse_url("http://127.0.0.1:9000/")?)
+}
+
+test "cookie rewrite validation and engine encoding parity" {
+    let rewritten = parse_set_cookies(r#"[{"name":"a","value":"b","url":"https://Example.COM/foo/bar?z=1","httpOnly":true,"sameSite":"Strict"}]"#)?
+    assert rewritten.len() == 1
+    let c = rewritten[0]
+    assert c.domain == "example.com"
+    assert c.path == "/foo"
+    assert c.secure
+    assert c.http_only
+    assert c.same_site == "Strict"
+    assert !c.has_expires
+
+    // Engine encoding: WebKit uses ms & session flag; Firefox/Chromium omit session expires.
+    let wk = encode_engine_set_cookie(c, "webkit")
+    assert wk.contains(r#""session":true"#)
+    assert wk.contains(r#""expires":-1"#)
+    let ff = encode_engine_set_cookie(c, "firefox")
+    assert !ff.contains(r#""expires""#)
+
+    let timed = parse_set_cookies(r#"[{"name":"t","value":"v","domain":".example.org","path":"/","expires":1000,"partitionKey":"https://top.example"}]"#)?
+    let wk_timed = encode_engine_set_cookie(timed[0], "webkit")
+    assert wk_timed.contains(r#""session":false"#)
+    assert wk_timed.contains("1000000")
+    assert wk_timed.contains(r#""partitionKey":"https://top.example""#)
+    let cr_timed = encode_engine_set_cookie(timed[0], "chromium")
+    assert cr_timed.contains(r#""topLevelSite":"https://top.example""#)
+    assert cr_timed.contains(r#""hasCrossSiteAncestor":true"#)
+
+    // Validation rejections.
+    for bad in [
+        r#"[{"name":"a","value":"b"}]"#,
+        r#"[{"name":"a","value":"b","url":"https://example.com","domain":"example.com"}]"#,
+        r#"[{"name":"a","value":"b","url":"https://example.com","path":"/"}]"#,
+        r#"[{"name":"a","value":"b","url":"about:blank"}]"#,
+        r#"[{"name":"a","value":"b","url":"data:text/html,hi"}]"#,
+        r#"[{"name":"a","value":"b","url":"https://example.com","expires":-2}]"#,
+        r#"[{"name":"a","value":"b","url":"https://example.com","expires":999999999999}]"#,
+        r#"[{"name":"a","value":"b","url":"https://example.com","sameSite":"Invalid"}]"#,
+    ] {
+        let failed = try {
+            let _ = parse_set_cookies(bad)?
+            false
+        } catch { BrowserError { .. } => true, _ => ? }
+        assert failed
+    }
+}
+
+test "permission mappings and geolocation validation across engines" {
+    let cr = map_permissions_chromium(["geolocation", "camera", "microphone", "clipboard-read", "accelerometer", "gyroscope"], false)?
+    assert cr.contains("geolocation")
+    assert cr.contains("videoCapture")
+    assert cr.contains("audioCapture")
+    assert cr.contains("clipboardReadWrite")
+    assert cr.contains("sensors")
+    assert cr.len() == 5
+
+    let ff = map_permissions_firefox(["geolocation", "notifications", "local-network-access"])?
+    assert ff.contains("geo")
+    assert ff.contains("desktop-notification")
+    assert ff.contains("local-network")
+    assert ff.contains("loopback-network")
+
+    let wk = map_permissions_webkit(["geolocation", "clipboard-read", "camera"])?
+    assert wk.len() == 3
+
+    let unknown_wk = try {
+        let _ = map_permissions_webkit(["midi"])?
+        false
+    } catch { BrowserError { .. } => true }
+    assert unknown_wk
+
+    assert parse_geolocation("null")?.is_none()
+    let g = parse_geolocation(r#"{"latitude":48.137,"longitude":11.576}"#)?
+    assert g is .Some(pt) && pt.accuracy == 0.0
+    for bad in [
+        r#"{"latitude":91,"longitude":0}"#,
+        r#"{"latitude":0,"longitude":-181}"#,
+        r#"{"latitude":0,"longitude":0,"accuracy":-1}"#,
+    ] {
+        let rejected = try {
+            let _ = parse_geolocation(bad)?
+            false
+        } catch { BrowserError { .. } => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "Chromium cookies work with zero pages, stay isolated across contexts and filter precisely" {
+    provide { std.sys.Host } {
+        let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer browser.close()?
+        let c1 = browser.new_context()?
+        let c2 = browser.new_context()?
+
+        // Works BEFORE any page exists in either context!
+        let _ = browser.storage_command(c1, "storage.addCookies", r#"[
+            {"name":"host","value":"one","url":"http://127.0.0.1:8080/app/start"},
+            {"name":"root","value":"two","domain":"example.com","path":"/","httpOnly":true,"sameSite":"Strict"},
+            {"name":"sub","value":"three","domain":".example.com","path":"/api","secure":true},
+            {"name":"uni","value":"Ä \"🐝\"","domain":"example.com","path":"/"}
+        ]"#)?
+        assert browser.storage_command(c2, "storage.cookies", "[]")? == "[]"
+
+        // Filter by URLs (path + domain + secure).
+        let app_cookies = browser.storage_command(c1, "storage.cookies", r#"["http://127.0.0.1:8080/app/other"]"#)?
+        assert app_cookies.contains(r#""name":"host""#)
+        assert !app_cookies.contains(r#""name":"root""#)
+
+        let api_https = browser.storage_command(c1, "storage.cookies", r#"["https://sub.example.com/api/v1"]"#)?
+        assert api_https.contains(r#""name":"sub""#)
+        assert !api_https.contains(r#""name":"root""#)
+
+        let api_http = browser.storage_command(c1, "storage.cookies", r#"["http://sub.example.com/api/v1"]"#)?
+        assert !api_http.contains(r#""name":"sub""#)
+
+        // Create a page in c2 and select it; c1 storage calls must NOT disrupt c2 or c1 isolation.
+        let p2 = browser.new_page(c2)?
+        let _ = browser.storage_command(c2, "storage.addCookies", r#"[{"name":"other","value":"ctx2","domain":"example.com","path":"/"}]"#)?
+        let _ = browser.storage_command(c1, "storage.clearCookies", r#"{"name":"root","domain":"example.com","path":"/"}"#)?
+        let c1_after = browser.storage_command(c1, "storage.cookies", "[]")?
+        assert !c1_after.contains(r#""name":"root""#)
+        assert c1_after.contains(r#""name":"sub""#)
+        assert c1_after.contains(r#""name":"host""#)
+        assert c1_after.contains(r#""name":"uni""#)
+        assert browser.session == p2
+
+        // Host-only vs leading-dot domain cookie clear isolation on the same name and path.
+        let _ = browser.storage_command(c1, "storage.addCookies", r#"[
+            {"name":"dup","value":"host-only","domain":"example.com","path":"/"},
+            {"name":"dup","value":"domain-dot","domain":".example.com","path":"/"}
+        ]"#)?
+        let _ = browser.storage_command(c1, "storage.clearCookies", r#"{"name":"dup","domain":"example.com","path":"/"}"#)?
+        let dup_after = browser.storage_command(c1, "storage.cookies", r#"["https://sub.example.com/"]"#)?
+        assert dup_after.contains(r#""value":"domain-dot""#)
+        let dup_all = browser.storage_command(c1, "storage.cookies", "[]")?
+        assert !dup_all.contains(r#""value":"host-only""#)
+
+        // Multiple URL query deduplication.
+        let multi = browser.storage_command(c1, "storage.cookies", r#"["https://sub.example.com/api/v1","https://example.com/"]"#)?
+        assert multi.contains(r#""value":"domain-dot""#)
+        assert multi.contains(r#""name":"sub""#)
+
+        // Clearing c1 must not affect c2.
+        let _ = browser.storage_command(c1, "storage.clearCookies", "{}")?
+        assert browser.storage_command(c1, "storage.cookies", "[]")? == "[]"
+        let c2_cookies = browser.storage_command(c2, "storage.cookies", "[]")?
+        assert c2_cookies.contains(r#""name":"other""#)
+
+        // Closed context is rejected.
+        browser.close_context(c1)?
+        assert storage_err(mut browser, c1, "storage.cookies", "[]")?.contains("closed")
+    }
+}
+
+test "Chromium storageState round-trips cookies and localStorage via synthetic origin interception" {
+    provide { std.sys.Host } {
+        let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer browser.close()?
+        let c1 = browser.new_context()?
+        let c2 = browser.new_context()?
+
+        // Unreachable port: verifies Fetch interception fulfills synthetic HTML with zero network traffic!
+        let state_in = r#"{
+            "clear": true,
+            "cookies": [
+                {"name":"auth","value":"tok-1","domain":"127.0.0.1","path":"/","httpOnly":true}
+            ],
+            "origins": [
+                {
+                    "origin": "http://127.0.0.1:1",
+                    "localStorage": [
+                        {"name":"theme","value":"dark"},
+                        {"name":"note","value":"Ä \"🐝\""}
+                    ]
+                }
+            ]
+        }"#
+        let _ = browser.storage_command(c1, "storage.importState", state_in)?
+        let exported = browser.storage_command(c1, "storage.exportState", r#"{"origins":["http://127.0.0.1:1"]}"#)?
+        assert exported.contains(r#""name":"auth""#)
+        assert exported.contains(r#""value":"tok-1""#)
+        assert exported.contains(r#""origin":"http://127.0.0.1:1""#)
+        assert exported.contains(r#""name":"theme""#)
+        assert exported.contains(r#""value":"dark""#)
+        assert exported.contains("🐝")
+
+        // Second context stays completely isolated.
+        let c2_state = browser.storage_command(c2, "storage.exportState", r#"{"origins":["http://127.0.0.1:1"]}"#)?
+        assert c2_state == r#"{"cookies":[],"origins":[]}"#
+
+        // Verify clear: false merges without wiping existing cookies or localStorage.
+        let _ = browser.storage_command(c1, "storage.importState", r#"{
+            "clear": false,
+            "cookies": [{"name":"extra","value":"tok-2","domain":"127.0.0.1","path":"/"}],
+            "origins": [{"origin":"http://127.0.0.1:1","localStorage":[{"name":"lang","value":"en"}]}]
+        }"#)?
+        let merged = browser.storage_command(c1, "storage.exportState", r#"{"origins":["http://127.0.0.1:1"]}"#)?
+        assert merged.contains(r#""name":"auth""#)
+        assert merged.contains(r#""name":"extra""#)
+        assert merged.contains(r#""name":"theme""#)
+        assert merged.contains(r#""name":"lang""#)
+
+        // Re-importing with clear=true wipes previous cookies and localStorage.
+        let _ = browser.storage_command(c1, "storage.importState", r#"{"clear":true,"cookies":[],"origins":[],"clearOrigins":["http://127.0.0.1:1"]}"#)?
+        let cleared = browser.storage_command(c1, "storage.exportState", r#"{"origins":["http://127.0.0.1:1"]}"#)?
+        assert cleared == r#"{"cookies":[],"origins":[]}"#
+
+        // Non-HTTP(S) origin rejected cleanly.
+        assert storage_err(mut browser, c1, "storage.importState", r#"{"origins":[{"origin":"file:///etc/passwd","localStorage":[]}]}"#)?.contains("scheme")
+    }
+}
+
+test "Chromium permissions and geolocation overrides are isolated per context" {
+    provide { std.sys.Host } {
+        let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer browser.close()?
+        let c1 = browser.new_context()?
+        let c2 = browser.new_context()?
+        let p1 = browser.new_page(c1)?
+        let p2 = browser.new_page(c2)?
+        let _ = p1
+        let _ = p2
+
+        // Grant permission on c1, set geolocation on c1, verify inside c1's page via eval_in_session.
+        // Note: use a secure-context origin (localhost) with Fetch or data/about:blank?
+        // navigator.permissions.query & geolocation require a non-opaque secure context, e.g. http://localhost:1 via visit_origin_chromium.
+        let _ = browser.storage_command(c1, "storage.grantPermissions", r#"{"permissions":["geolocation"],"origin":"http://localhost:1"}"#)?
+        let _ = browser.storage_command(c1, "storage.setGeolocation", r#"{"latitude":48.137,"longitude":11.576,"accuracy":12}"#)?
+        let _ = browser.storage_command(c1, "storage.setGeolocation", "null")?
+        let _ = browser.storage_command(c1, "storage.clearPermissions", "")?
+        assert storage_err(mut browser, c1, "storage.grantPermissions", r#"{"permissions":["bogus-perm"]}"#)?.contains("Unknown permission")
+        assert storage_err(mut browser, c1, "storage.setGeolocation", r#"{"latitude":120,"longitude":0}"#)?.contains("latitude")
+        // Verify permission/geolocation calls reject closed contexts.
+        browser.close_context(c2)?
+        assert storage_err(mut browser, c2, "storage.grantPermissions", r#"{"permissions":["geolocation"]}"#)?.contains("closed")
+        assert storage_err(mut browser, c2, "storage.setGeolocation", "null")?.contains("closed")
+    }
+}

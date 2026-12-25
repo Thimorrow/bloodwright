@@ -1,0 +1,479 @@
+namespace api
+
+priv fn now_unix_secs() -> f64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns.to_f64() / 1000000000.0
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let start: u64 = 0
+    while start < bytes.len() && (bytes[start] == 32 || bytes[start] == 9 || bytes[start] == 13 || bytes[start] == 10) {
+        start += 1
+    }
+    let end = bytes.len()
+    while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9 || bytes[end - 1] == 13 || bytes[end - 1] == 10) {
+        end -= 1
+    }
+    if start == 0 && end == bytes.len() { return s.clone() }
+    std.text.from_utf8_slice(bytes.view_of()[start..end]) ?? ""
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.contains(":") { return true }
+    let r = try std.sys.Ipv4Addr.parse(host)
+    r.is_ok()
+}
+
+priv fn normalize_host(host: str) -> str {
+    let lowered = std.text.lower(host)
+    if lowered.starts_with("[") && lowered.ends_with("]") && lowered.len() >= 2 {
+        let s: view str = lowered[1..lowered.len() - 1]
+        return s.to_owned()
+    }
+    lowered
+}
+
+priv fn default_cookie_path(url_path: str) -> str {
+    if url_path.is_empty() || !url_path.starts_with("/") {
+        return "/"
+    }
+    let bytes = std.bytes.of_str(url_path)
+    let last_slash: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 47 { last_slash = i }
+        i += 1
+    }
+    if last_slash == 0 { return "/" }
+    std.text.from_utf8_slice(bytes.view_of()[0..last_slash]) ?? "/"
+}
+
+priv fn cookie_domain_matches(host: str, domain: str, host_only: bool) -> bool {
+    let h = normalize_host(host)
+    let d = normalize_host(domain)
+    if h == d { return true }
+    if host_only { return false }
+    if d.is_empty() || is_ip_literal(h) { return false }
+    if !h.ends_with(d) { return false }
+    if h.len() <= d.len() { return false }
+    let prefix_len = h.len() - d.len()
+    h.byte(prefix_len - 1) == 46
+}
+
+priv fn cookie_path_matches(req_path: str, cookie_path: str) -> bool {
+    let p = if req_path.is_empty() { "/" } else { req_path }
+    if p == cookie_path { return true }
+    if !p.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    p.len() > cookie_path.len() && p.byte(cookie_path.len()) == 47
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 { return 31 }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    if is_leap_year(year) { 29 } else { 28 }
+}
+
+priv fn days_before_unix_date(year: i64, month: i64, day: i64) -> i64 {
+    // Civil date to Unix epoch day count (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_month(s: str) -> Option<i64> {
+    if s.len() < 3 { return .None }
+    let prefix: view str = s[0..3]
+    let m = std.text.lower(prefix.to_owned())
+    if m == "jan" { return .Some(1) }
+    if m == "feb" { return .Some(2) }
+    if m == "mar" { return .Some(3) }
+    if m == "apr" { return .Some(4) }
+    if m == "may" { return .Some(5) }
+    if m == "jun" { return .Some(6) }
+    if m == "jul" { return .Some(7) }
+    if m == "aug" { return .Some(8) }
+    if m == "sep" { return .Some(9) }
+    if m == "oct" { return .Some(10) }
+    if m == "nov" { return .Some(11) }
+    if m == "dec" { return .Some(12) }
+    .None
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_date_delim(b: u8) -> bool {
+    b == 9 || (b >= 32 && b <= 47) || (b >= 59 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn parse_http_date(raw: str) -> Option<f64> {
+    // RFC 6265 section 5.1.1 tolerant HTTP date parser.
+    let bytes = std.bytes.of_str(raw)
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if is_date_delim(bytes[i]) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < bytes.len() && !is_date_delim(bytes[i]) {
+            i += 1
+        }
+        if (try std.text.from_utf8_slice(bytes.view_of()[start..i])) is .Ok(tok) {
+            tokens.push(tok)
+        }
+    }
+    let has_day = false
+    let has_month = false
+    let has_year = false
+    let has_time = false
+    let day: i64 = 0
+    let month: i64 = 0
+    let year: i64 = 0
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+
+    for tok in tokens {
+        if !has_time && tok.contains(":") {
+            let parts = tok.split(":")
+            if parts.len() == 3 {
+                let hr: Option<i64> = try std.num.parse_i64(parts[0])
+                let mr: Option<i64> = try std.num.parse_i64(parts[1])
+                let sr: Option<i64> = try std.num.parse_i64(parts[2])
+                if hr is .Some(h) && mr is .Some(mi) && sr is .Some(se) {
+                    if h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && se >= 0 && se <= 59 {
+                        hour = h
+                        minute = mi
+                        second = se
+                        has_time = true
+                        continue
+                    }
+                }
+            }
+        }
+        if !has_month {
+            if parse_month(tok) is .Some(m) {
+                month = m
+                has_month = true
+                continue
+            }
+        }
+        let tb = std.bytes.of_str(tok)
+        if !tb.is_empty() && is_ascii_digit(tb[0]) {
+            let n_end: u64 = 0
+            while n_end < tb.len() && is_ascii_digit(tb[n_end]) {
+                n_end += 1
+            }
+            if n_end == tb.len() {
+                let parsed: Option<i64> = try std.num.parse_i64(tok)
+                if parsed is .Some(n) {
+                    if !has_day && n_end <= 2 && n >= 1 && n <= 31 {
+                        day = n
+                        has_day = true
+                        continue
+                    }
+                    if !has_year && (n_end == 2 || n_end == 4) {
+                        let y = if n >= 70 && n <= 99 {
+                            1900 + n
+                        } else if n >= 0 && n <= 69 {
+                            2000 + n
+                        } else {
+                            n
+                        }
+                        if y >= 1601 {
+                            year = y
+                            has_year = true
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_day || !has_month || !has_year || !has_time { return .None }
+    if day < 1 || day > days_in_month(year, month) { return .None }
+    let days = days_before_unix_date(year, month, day)
+    let secs = days * 86400 + hour * 3600 + minute * 60 + second
+    .Some(secs.to_f64())
+}
+
+priv fn normalize_same_site(raw: str) -> str {
+    let lower = std.text.lower(trim_ascii_ws(raw))
+    if lower == "strict" { return "Strict" }
+    if lower == "none" { return "None" }
+    "Lax"
+}
+
+priv fn prune_expired_cookies(mut ctx: ApiContext, now_sec: f64) {
+    let i: u64 = 0
+    while i < ctx.cookies.len() {
+        let expired = match ctx.cookies.get_view(i) {
+            .Some(c) => c.has_expiry && c.expires <= now_sec,
+            .None => false,
+        }
+        if expired {
+            let _ = try ctx.cookies.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn remove_cookie(mut ctx: ApiContext, name: str, domain: str, path: str) {
+    let i: u64 = 0
+    while i < ctx.cookies.len() {
+        let matches = match ctx.cookies.get_view(i) {
+            .Some(c) => c.name == name && c.domain == domain && c.path == path,
+            .None => false,
+        }
+        if matches {
+            let _ = try ctx.cookies.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn store_cookie(mut ctx: ApiContext, move cookie: StoredCookie) {
+    let existing: Option<u64> = .None
+    let i: u64 = 0
+    while i < ctx.cookies.len() {
+        let matches = match ctx.cookies.get_view(i) {
+            .Some(c) => c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path,
+            .None => false,
+        }
+        if matches {
+            existing = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match existing {
+        .Some(idx) => {
+            if ctx.cookies.get_view(idx) is .Some(old) {
+                cookie.order = old.order
+            }
+            let _ = try ctx.cookies.replace(idx, move cookie)
+        },
+        .None => {
+            cookie.order = ctx.next_cookie_order
+            ctx.next_cookie_order += 1
+            ctx.cookies.push(move cookie)
+        },
+    }
+}
+
+priv fn set_cookie_from_header(mut ctx: ApiContext, header_val: str, url: std.url.Url, now_sec: f64) {
+    let parts = header_val.split(";")
+    if parts.is_empty() { return }
+    let first = parts[0]
+    let eq_idx = match try first.find("=") {
+        .Ok(i) => i,
+        .Err(_) => return,
+    }
+    let name_v: view str = first[0..eq_idx]
+    let value_v: view str = first[eq_idx + 1..first.len()]
+    let name = trim_ascii_ws(name_v.to_owned())
+    let value = trim_ascii_ws(value_v.to_owned())
+    if name.is_empty() { return }
+
+    let req_host = normalize_host(url.host)
+    let is_https = std.text.eq_ignore_ascii_case(url.scheme, "https")
+    let domain = req_host.clone()
+    let host_only = true
+    let path = default_cookie_path(url.path)
+    let has_expiry = false
+    let expires: f64 = -1.0
+    let has_max_age = false
+    let max_age_expires: f64 = -1.0
+    let http_only = false
+    let secure = false
+    let same_site = "Lax"
+
+    let i: u64 = 1
+    while i < parts.len() {
+        let attr = trim_ascii_ws(parts[i])
+        i += 1
+        if attr.is_empty() { continue }
+        let attr_name: str = ""
+        let attr_val: str = ""
+        match try attr.find("=") {
+            .Ok(pos) => {
+                let an: view str = attr[0..pos]
+                let av: view str = attr[pos + 1..attr.len()]
+                attr_name = std.text.lower(trim_ascii_ws(an.to_owned()))
+                attr_val = trim_ascii_ws(av.to_owned())
+            },
+            .Err(_) => {
+                attr_name = std.text.lower(attr)
+            },
+        }
+        if attr_name == "domain" {
+            let d = normalize_host(attr_val)
+            while d.starts_with(".") {
+                let rest: view str = d[1..d.len()]
+                d = rest.to_owned()
+            }
+            if d.is_empty() { continue }
+            if !cookie_domain_matches(req_host, d, false) {
+                return
+            }
+            domain = d
+            host_only = false
+        } else if attr_name == "path" {
+            if !attr_val.is_empty() && attr_val.starts_with("/") {
+                path = attr_val
+            } else {
+                path = default_cookie_path(url.path)
+            }
+        } else if attr_name == "max-age" {
+            let parsed_age: Option<i64> = try std.num.parse_i64(attr_val)
+            if parsed_age is .Some(secs) {
+                has_max_age = true
+                if secs <= 0 {
+                    max_age_expires = now_sec - 1.0
+                } else {
+                    max_age_expires = now_sec + secs.to_f64()
+                }
+            }
+        } else if attr_name == "expires" {
+            if parse_http_date(attr_val) is .Some(ts) {
+                has_expiry = true
+                expires = ts
+            }
+        } else if attr_name == "httponly" {
+            http_only = true
+        } else if attr_name == "secure" {
+            secure = true
+        } else if attr_name == "samesite" {
+            same_site = normalize_same_site(attr_val)
+        }
+    }
+
+    if secure && !is_https {
+        return
+    }
+    if has_max_age {
+        has_expiry = true
+        expires = max_age_expires
+    }
+
+    if has_expiry && expires <= now_sec {
+        remove_cookie(mut ctx, name, domain, path)
+        return
+    }
+
+    store_cookie(mut ctx, move StoredCookie {
+        name, value, domain, path, host_only, expires, has_expiry,
+        http_only, secure, same_site, order: 0,
+    })
+}
+
+priv struct MatchedCookie {
+    name: str,
+    value: str,
+    path_len: u64,
+    order: u64,
+}
+
+priv fn cookie_header_for_url(mut ctx: ApiContext, url: std.url.Url, now_sec: f64) -> str {
+    prune_expired_cookies(mut ctx, now_sec)
+    let is_https = std.text.eq_ignore_ascii_case(url.scheme, "https")
+    let host = normalize_host(url.host)
+    let matched: Vec<MatchedCookie> = []
+    for c in ctx.cookies {
+        if c.secure && !is_https { continue }
+        if !cookie_domain_matches(host, c.domain, c.host_only) { continue }
+        if !cookie_path_matches(url.path, c.path) { continue }
+        matched.push(MatchedCookie {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            path_len: c.path.len(),
+            order: c.order,
+        })
+    }
+    if matched.is_empty() { return "" }
+    // Sort by longer path first, then earlier creation order (RFC 6265 section 5.4).
+    matched.sort_by({ a, b =>
+        if a.path_len > b.path_len { return .Less }
+        if a.path_len < b.path_len { return .Greater }
+        if a.order < b.order { return .Less }
+        if a.order > b.order { return .Greater }
+        .Equal
+    })
+    let out = ""
+    let i: u64 = 0
+    while i < matched.len() {
+        if i > 0 { out.push("; ") }
+        if matched.get_view(i) is .Some(m) {
+            out.push(m.name)
+            out.push("=")
+            out.push(m.value)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn import_cookies(mut ctx: ApiContext, cookies: Vec<Cookie>, now_sec: f64) {
+    for c in cookies {
+        let d = normalize_host(c.domain)
+        let host_only = !d.starts_with(".")
+        while d.starts_with(".") {
+            let rest: view str = d[1..d.len()]
+            d = rest.to_owned()
+        }
+        if c.name.is_empty() || d.is_empty() { continue }
+        let path = if c.path.is_empty() { "/" } else { c.path.clone() }
+        let has_expiry = c.expires >= 0.0
+        if has_expiry && c.expires <= now_sec {
+            remove_cookie(mut ctx, c.name, d, path)
+            continue
+        }
+        store_cookie(mut ctx, move StoredCookie {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            domain: d,
+            path,
+            host_only,
+            expires: if has_expiry { c.expires } else { -1.0 },
+            has_expiry,
+            http_only: c.httpOnly,
+            secure: c.secure,
+            same_site: normalize_same_site(c.sameSite),
+            order: 0,
+        })
+    }
+}
+
+priv fn export_storage_state(mut ctx: ApiContext, now_sec: f64) -> StorageState {
+    prune_expired_cookies(mut ctx, now_sec)
+    let out: Vec<Cookie> = []
+    for c in ctx.cookies {
+        let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+        out.push(Cookie {
+            name: c.name.clone(),
+            value: c.value.clone(),
+            domain,
+            path: c.path.clone(),
+            expires: if c.has_expiry { c.expires } else { -1.0 },
+            httpOnly: c.http_only,
+            secure: c.secure,
+            sameSite: c.same_site.clone(),
+        })
+    }
+    StorageState { cookies: out, origins: [] }
+}

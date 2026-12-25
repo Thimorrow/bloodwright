@@ -49,6 +49,8 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | Command | What it does |
 | --- | --- |
 | `./pw bench agent` | Measure startup, action latency, response size and sampled memory |
+| `./pw bench workflow` | Compare six workflows with Playwright, cold and warm |
+| `./pw bench mcp` | Compare the agent interface with Playwright MCP |
 | `./pw bench suite` | Compare the same six tests with one and two workers |
 | `./pw build` | Compile the driver and runner |
 | `./run.sh` | Run a local Chromium form using Blood without Node |
@@ -57,16 +59,48 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
-The conformance run covers [11 cases on each of three engines](evidence/locators.json). This is a small part of the upstream suite. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, tracing, recorder, and many browser APIs remain open.
+The conformance run covers [11 cases on each of three engines](evidence/locators.json). This is a small part of the upstream suite. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
 
 ## Performance
 
-The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has six runs on the same Chromium executable. Both runners used fresh contexts. The default Blood mode starts a new process per test. Browser reuse is optional.
+The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has five runs on the same Chromium executable. Both runners used fresh contexts. The default Blood mode starts a new process per test. Browser reuse is optional.
 
 | Workers | Blood, separate processes | Blood, browser reuse | Playwright 1.66.1 |
 | --- | ---: | ---: | ---: |
-| 1 | 1,665 | 707 | 1,085 |
-| 2 | 968 | 641 | 898 |
+| 1 | 1,561 | 633 | 1,134 |
+| 2 | 944 | 629 | 925 |
+
+### Same script, same browser
+
+`./pw bench workflow` runs one script through both libraries, with the same Chromium binary, sandbox and no emulated viewport. Eight processes per library alternate in order. Warm runs keep the browser open. Values are p50 / p95 in milliseconds. All runs returned the expected result.
+
+| Workflow | Blood | Playwright 1.66.1 |
+| --- | ---: | ---: |
+| cold launch + form | 186.8 / 367.3 | 299.7 / 453.5 |
+| warm navigation | 49.5 / 72.2 | 76.9 / 95.6 |
+| warm form | 79.6 / 81.5 | 112 / 128.3 |
+| warm dynamic | 132.2 / 134.2 | 172.4 / 187.5 |
+| warm visual | 68.1 / 69.7 | 91.6 / 96.5 |
+| warm contexts | 87.9 / 120.3 | 147.4 / 213 |
+| warm failures | 128 / 132.9 | 142.7 / 162 |
+| cold close | 13.7 / 16.9 | 12.8 / 14.1 |
+
+Median process tree memory was 341 MiB with Blood and 350 MiB with Playwright. [Results](evidence/workflow.json)
+
+### Agent use over MCP
+
+`./pw bench mcp` completes the same form task through each MCP server. Playwright waits 500 ms after an action by default so that late updates reach its snapshot. The last column turns that wait off.
+
+| p50 / p95 | Blood | Playwright MCP | Playwright MCP, no wait |
+| --- | ---: | ---: | ---: |
+| Cold start to first page, ms | 140.8 / 158.1 | 337.1 / 411.9 | 313.2 / 356.2 |
+| Fill, click and read the result, ms | 33.4 / 35.4 | 554.8 / 571.8 | 33.3 / 54.9 |
+| Process tree RSS, MiB | 298 | 444 | 441 |
+| Server RSS, MiB | 5 | 134 | 134 |
+| Tool schema, bytes | 1,062 | 21,838 | 21,838 |
+| Replies per task, bytes | 272 | 5,528 | 5,528 |
+
+Without that wait, one action takes the same time in both. Blood starts faster and uses less memory. Reply sizes are not equivalent: Blood lists controls and headings and omits body text by design, while Playwright returns the page text. Blood does not wait for late updates, so use `expectText` after an action with a delayed result. [Results](evidence/mcp.json)
 
 [Suite samples](evidence/suite.json) · [Reproduction steps](bench/suite.md) · [Agent samples](evidence/agent.json)
 

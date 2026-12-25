@@ -1,0 +1,430 @@
+namespace playwright
+
+// Per-session state for native keyboard, mouse, and touchscreen actions.
+// Modifiers use the canonical CDP bitmask: Alt=1, Control=2, Meta=4, Shift=8.
+// Buttons use: left=1, right=2, middle=4.
+struct InputState {
+    pressed_keys: Vec<str>
+    mouse_x: f64 = 0.0
+    mouse_y: f64 = 0.0
+    last_button: str = "none"
+    buttons: u8 = 0
+}
+
+fn new_input_state() -> InputState {
+    InputState { pressed_keys: [] }
+}
+
+priv fn compute_modifiers(pressed_keys: Vec<str>) -> u8 {
+    let mask: u8 = 0
+    for code in pressed_keys {
+        if code == "AltLeft" || code == "AltRight" { mask |= MOD_ALT }
+        if code == "ControlLeft" || code == "ControlRight" { mask |= MOD_CONTROL }
+        if code == "MetaLeft" || code == "MetaRight" { mask |= MOD_META }
+        if code == "ShiftLeft" || code == "ShiftRight" { mask |= MOD_SHIFT }
+    }
+    mask
+}
+
+priv fn has_code(pressed_keys: Vec<str>, target: str) -> bool {
+    for code in pressed_keys {
+        if code == target { return true }
+    }
+    false
+}
+
+priv fn remove_code(pressed_keys: Vec<str>, target: str) -> Vec<str> {
+    let next: Vec<str> = []
+    for code in pressed_keys {
+        if code != target { next.push(code.clone()) }
+    }
+    next
+}
+
+// Convert canonical CDP modifier mask (Alt=1, Ctrl=2, Meta=4, Shift=8)
+// to engine-specific mask.
+fn translate_modifiers(engine: str, canonical: u8) -> u8 {
+    if engine == "chromium" { return canonical }
+    let mask: u8 = 0
+    if engine == "firefox" {
+        if (canonical & MOD_ALT) != 0 { mask |= 1 }
+        if (canonical & MOD_CONTROL) != 0 { mask |= 2 }
+        if (canonical & MOD_SHIFT) != 0 { mask |= 4 }
+        if (canonical & MOD_META) != 0 { mask |= 8 }
+        return mask
+    }
+    // WebKit (WebEvent.h): Shift=1, Control=2, Alt=4, Meta=8
+    if (canonical & MOD_SHIFT) != 0 { mask |= 1 }
+    if (canonical & MOD_CONTROL) != 0 { mask |= 2 }
+    if (canonical & MOD_ALT) != 0 { mask |= 4 }
+    if (canonical & MOD_META) != 0 { mask |= 8 }
+    mask
+}
+
+fn validate_button(button: str) -> str fails { BrowserError } {
+    if button == "left" || button == "right" || button == "middle" { return button.clone() }
+    fail BrowserError { message: "Unsupported mouse button: $button" }
+}
+
+fn button_mask(button: str) -> u8 {
+    if button == "left" { return 1 }
+    if button == "right" { return 2 }
+    if button == "middle" { return 4 }
+    0
+}
+
+fn button_number(button: str) -> u8 {
+    if button == "middle" { return 1 }
+    if button == "right" { return 2 }
+    0
+}
+
+priv fn normalize_f64(value: f64, label: str) -> f64 fails { BrowserError } {
+    if !std.f64.is_finite(value) {
+        fail BrowserError { message: "$label must be a finite number" }
+    }
+    if value == 0.0 { return 0.0 }
+    value
+}
+
+priv fn parse_delay_ms(c: std.json.Cursor) -> u64 fails { BrowserError, std.json.Bad } {
+    let .Some(field) = c.opt_field("delay")? else { return 0 }
+    let ms = field.as_f64()?
+    if !std.f64.is_finite(ms) || ms < 0.0 {
+        fail BrowserError { message: "delay must be a non-negative finite number" }
+    }
+    ms.to_u64()
+}
+
+priv fn parse_positive_u64(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { BrowserError, std.json.Bad } {
+    let .Some(field) = c.opt_field(key)? else { return fallback }
+    let value = field.as_u64()?
+    if value == 0 {
+        fail BrowserError { message: "$key must be at least 1" }
+    }
+    value
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms > 0 { std.time.sleep(std.time.millis(ms.to_i64())) }
+}
+
+priv fn Page.input_state(mut p: Page) -> InputState {
+    if p.inputs.get_cloned(p.session) is .Some(state) { return state }
+    new_input_state()
+}
+
+priv fn Page.save_input_state(mut p: Page, move state: InputState) {
+    p.inputs.insert(p.session.clone(), move state)
+}
+
+@derive(Copy)
+struct KeyDispatchOptions {
+    auto_repeat: bool = false
+    is_mac: bool = false
+}
+
+fn build_keydown_params(
+    engine: str,
+    desc: KeyDescription,
+    modifiers: u8,
+    opts: KeyDispatchOptions,
+) -> str {
+    if engine == "firefox" {
+        let ff = firefox_key_override(desc)
+        let text = if ff.text == "\r" { "" } else { ff.text }
+        let code = std.json.encode(ff.code)
+        let key = std.json.encode(ff.key)
+        return "{\"type\":\"keydown\",\"keyCode\":${ff.key_code_without_location},\"code\":$code,\"key\":$key,\"repeat\":${opts.auto_repeat},\"location\":${ff.location},\"text\":${std.json.encode(text)}}"
+    }
+    let code = std.json.encode(desc.code)
+    let key = std.json.encode(desc.key)
+    let text = std.json.encode(desc.text)
+    let is_keypad = desc.location == KEYPAD_LOCATION
+    if engine == "webkit" {
+        let wk_mods = translate_modifiers("webkit", modifiers)
+        let cmds = mac_editing_commands(desc.code, modifiers, .WebKit)
+        let mac = if cmds.is_empty() { "" } else { ",\"macCommands\":${std.json.encode(cmds)}" }
+        return "{\"type\":\"keyDown\",\"modifiers\":$wk_mods,\"windowsVirtualKeyCode\":${desc.key_code},\"code\":$code,\"key\":$key,\"text\":$text,\"unmodifiedText\":$text,\"autoRepeat\":${opts.auto_repeat},\"isKeypad\":$is_keypad$mac}"
+    }
+    // Chromium CDP
+    let kind = if desc.text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let cmds = if opts.is_mac { mac_editing_commands(desc.code, modifiers, .Chromium) } else { [] }
+    "{\"type\":\"$kind\",\"modifiers\":$modifiers,\"windowsVirtualKeyCode\":${desc.key_code_without_location},\"code\":$code,\"commands\":${std.json.encode(cmds)},\"key\":$key,\"text\":$text,\"unmodifiedText\":$text,\"autoRepeat\":${opts.auto_repeat},\"location\":${desc.location},\"isKeypad\":$is_keypad}"
+}
+
+pub fn build_keyup_params(engine: str, desc: KeyDescription, modifiers: u8) -> str {
+    if engine == "firefox" {
+        let ff = firefox_key_override(desc)
+        let code = std.json.encode(ff.code)
+        let key = std.json.encode(ff.key)
+        return "{\"type\":\"keyup\",\"key\":$key,\"keyCode\":${ff.key_code_without_location},\"code\":$code,\"location\":${ff.location},\"repeat\":false}"
+    }
+    let code = std.json.encode(desc.code)
+    let key = std.json.encode(desc.key)
+    let is_keypad = desc.location == KEYPAD_LOCATION
+    if engine == "webkit" {
+        let wk_mods = translate_modifiers("webkit", modifiers)
+        return "{\"type\":\"keyUp\",\"modifiers\":$wk_mods,\"key\":$key,\"windowsVirtualKeyCode\":${desc.key_code},\"code\":$code,\"isKeypad\":$is_keypad}"
+    }
+    "{\"type\":\"keyUp\",\"modifiers\":$modifiers,\"key\":$key,\"windowsVirtualKeyCode\":${desc.key_code_without_location},\"code\":$code,\"location\":${desc.location},\"isKeypad\":$is_keypad}"
+}
+
+pub fn Page.keyboard_down(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let state = p.input_state()
+    let current_mods = compute_modifiers(state.pressed_keys)
+    let desc = resolve_key_description(key, current_mods)?
+    let auto_repeat = has_code(state.pressed_keys, desc.code)
+    let next_keys = state.pressed_keys.clone()
+    if !auto_repeat { next_keys.push(desc.code.clone()) }
+    let next_mods = compute_modifiers(next_keys)
+    let params = build_keydown_params(p.engine, desc, next_mods, KeyDispatchOptions { auto_repeat, is_mac: std.os.macos() })
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Page.dispatchKeyEvent", params)?
+    } else {
+        let _ = p.call("Input.dispatchKeyEvent", params)?
+    }
+    state.pressed_keys = move next_keys
+    p.save_input_state(state)
+}
+
+pub fn Page.keyboard_up(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let state = p.input_state()
+    let current_mods = compute_modifiers(state.pressed_keys)
+    let desc = resolve_key_description(key, current_mods)?
+    let next_keys = remove_code(state.pressed_keys, desc.code)
+    let next_mods = compute_modifiers(next_keys)
+    let params = build_keyup_params(p.engine, desc, next_mods)
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Page.dispatchKeyEvent", params)?
+    } else {
+        let _ = p.call("Input.dispatchKeyEvent", params)?
+    }
+    state.pressed_keys = move next_keys
+    p.save_input_state(state)
+}
+
+pub fn Page.keyboard_insert_text(mut p: Page, text: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Input.insertText", "{\"text\":${std.json.encode(text)}}")?
+}
+
+pub fn Page.keyboard_press(mut p: Page, key: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let tokens = split_key_combo(key)
+    for token in tokens {
+        if !has_key_in_layout(token) {
+            let resolved = resolve_smart_modifier(token)
+            fail BrowserError { message: "Unknown key: \"$resolved\"" }
+        }
+    }
+    let n = tokens.len()
+    let main = tokens[n - 1].clone()
+    for i in 0..n - 1 {
+        p.keyboard_down(tokens[i])?
+    }
+    p.keyboard_down(main)?
+    sleep_ms(delay_ms)
+    p.keyboard_up(main)?
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        p.keyboard_up(tokens[i])?
+    }
+}
+
+pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    for ch in std.text.chars(text) {
+        let piece = ""
+        std.text.push_char(mut piece, ch)
+        if has_key_in_layout(piece) {
+            p.keyboard_press(piece, delay_ms)?
+        } else {
+            sleep_ms(delay_ms)
+            p.keyboard_insert_text(piece)?
+        }
+    }
+}
+
+pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target_x = normalize_f64(x, "x")?
+    let target_y = normalize_f64(y, "y")?
+    if steps == 0 { fail BrowserError { message: "steps must be at least 1" } }
+    let state = p.input_state()
+    let from_x = state.mouse_x
+    let from_y = state.mouse_y
+    let last_button = state.last_button.clone()
+    let buttons = state.buttons
+    let mods = compute_modifiers(state.pressed_keys)
+    let force: f64 = if buttons > 0 { 0.5 } else { 0.0 }
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let mx = if i == steps { target_x } else { normalize_f64(from_x + (target_x - from_x) * t, "x")? }
+        let my = if i == steps { target_y } else { normalize_f64(from_y + (target_y - from_y) * t, "y")? }
+        let params = "{\"type\":\"mouseMoved\",\"button\":${std.json.encode(last_button)},\"buttons\":$buttons,\"x\":$mx,\"y\":$my,\"modifiers\":$mods,\"force\":$force}"
+        let _ = p.call("Input.dispatchMouseEvent", params)?
+        state.mouse_x = mx
+        state.mouse_y = my
+        p.save_input_state(state.clone())
+    }
+}
+
+pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let btn = validate_button(button)?
+    if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
+    let state = p.input_state()
+    let next_buttons = state.buttons | button_mask(btn)
+    let x = state.mouse_x
+    let y = state.mouse_y
+    let mods = compute_modifiers(state.pressed_keys)
+    let force: f64 = if next_buttons > 0 { 0.5 } else { 0.0 }
+    let params = "{\"type\":\"mousePressed\",\"button\":${std.json.encode(btn)},\"buttons\":$next_buttons,\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"clickCount\":$click_count,\"force\":$force}"
+    let _ = p.call("Input.dispatchMouseEvent", params)?
+    state.last_button = btn
+    state.buttons = next_buttons
+    p.save_input_state(state)
+}
+
+pub fn Page.mouse_up(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let btn = validate_button(button)?
+    if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
+    let state = p.input_state()
+    let next_buttons = state.buttons & (255 ^ button_mask(btn))
+    let x = state.mouse_x
+    let y = state.mouse_y
+    let mods = compute_modifiers(state.pressed_keys)
+    let params = "{\"type\":\"mouseReleased\",\"button\":${std.json.encode(btn)},\"buttons\":$next_buttons,\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"clickCount\":$click_count}"
+    let _ = p.call("Input.dispatchMouseEvent", params)?
+    state.last_button = "none"
+    state.buttons = next_buttons
+    p.save_input_state(state)
+}
+
+pub fn Page.mouse_click(
+    mut p: Page,
+    x: f64,
+    y: f64,
+    button: str,
+    click_count: u64,
+    delay_ms: u64,
+    steps: u64,
+) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let btn = validate_button(button)?
+    if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
+    p.mouse_move(x, y, steps)?
+    for cc in 1..=click_count {
+        p.mouse_down(btn, cc)?
+        sleep_ms(delay_ms)
+        p.mouse_up(btn, cc)?
+        if cc < click_count { sleep_ms(delay_ms) }
+    }
+}
+
+pub fn Page.mouse_wheel(mut p: Page, delta_x: f64, delta_y: f64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let dx = normalize_f64(delta_x, "deltaX")?
+    let dy = normalize_f64(delta_y, "deltaY")?
+    let state = p.input_state()
+    let x = state.mouse_x
+    let y = state.mouse_y
+    let mods = compute_modifiers(state.pressed_keys)
+    let params = "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"deltaX\":$dx,\"deltaY\":$dy}"
+    let _ = p.call("Input.dispatchMouseEvent", params)?
+}
+
+pub fn Page.touchscreen_tap(mut p: Page, x: f64, y: f64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let tx = normalize_f64(x, "x")?
+    let ty = normalize_f64(y, "y")?
+    let state = p.input_state()
+    let mods = compute_modifiers(state.pressed_keys)
+    if p.engine == "firefox" {
+        let ff_mods = translate_modifiers("firefox", mods)
+        let _ = p.send_engine("Page.dispatchTapEvent", "{\"x\":$tx,\"y\":$ty,\"modifiers\":$ff_mods}")?
+        return
+    }
+    if p.engine == "webkit" {
+        let wk_mods = translate_modifiers("webkit", mods)
+        let _ = p.send_engine("Input.dispatchTapEvent", "{\"x\":$tx,\"y\":$ty,\"modifiers\":$wk_mods}")?
+        return
+    }
+    let _ = p.call("Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"modifiers\":$mods,\"touchPoints\":[{\"x\":$tx,\"y\":$ty}]}")?
+    let _ = p.call("Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"modifiers\":$mods,\"touchPoints\":[]}")?
+}
+
+/// Public driver integration point for commands whose method starts with "input.".
+pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let payload = if value.is_empty() { "{}" } else { value }
+    let c = std.json.Cursor.new(payload)
+    if method == "input.keyboard.down" {
+        p.keyboard_down(c.field("key")?.as_str()?)?
+        return ""
+    }
+    if method == "input.keyboard.up" {
+        p.keyboard_up(c.field("key")?.as_str()?)?
+        return ""
+    }
+    if method == "input.keyboard.press" {
+        p.keyboard_press(c.field("key")?.as_str()?, parse_delay_ms(c)?)?
+        return ""
+    }
+    if method == "input.keyboard.type" {
+        p.keyboard_type(c.field("text")?.as_str()?, parse_delay_ms(c)?)?
+        return ""
+    }
+    if method == "input.keyboard.insertText" {
+        p.keyboard_insert_text(c.field("text")?.as_str()?)?
+        return ""
+    }
+    if method == "input.mouse.move" {
+        p.mouse_move(c.field("x")?.as_f64()?, c.field("y")?.as_f64()?, parse_positive_u64(c, "steps", 1)?)?
+        return ""
+    }
+    if method == "input.mouse.down" {
+        p.mouse_down(c.str_or("button", "left")?, parse_positive_u64(c, "clickCount", 1)?)?
+        return ""
+    }
+    if method == "input.mouse.up" {
+        p.mouse_up(c.str_or("button", "left")?, parse_positive_u64(c, "clickCount", 1)?)?
+        return ""
+    }
+    if method == "input.mouse.click" {
+        p.mouse_click(
+            c.field("x")?.as_f64()?,
+            c.field("y")?.as_f64()?,
+            c.str_or("button", "left")?,
+            parse_positive_u64(c, "clickCount", 1)?,
+            parse_delay_ms(c)?,
+            parse_positive_u64(c, "steps", 1)?,
+        )?
+        return ""
+    }
+    if method == "input.mouse.dblclick" {
+        p.mouse_click(
+            c.field("x")?.as_f64()?,
+            c.field("y")?.as_f64()?,
+            c.str_or("button", "left")?,
+            2,
+            parse_delay_ms(c)?,
+            parse_positive_u64(c, "steps", 1)?,
+        )?
+        return ""
+    }
+    if method == "input.mouse.wheel" {
+        p.mouse_wheel(c.field("deltaX")?.as_f64()?, c.field("deltaY")?.as_f64()?)?
+        return ""
+    }
+    if method == "input.touchscreen.tap" {
+        p.touchscreen_tap(c.field("x")?.as_f64()?, c.field("y")?.as_f64()?)?
+        return ""
+    }
+    fail BrowserError { message: "Unsupported input method $method" }
+}

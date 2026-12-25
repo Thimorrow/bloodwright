@@ -1,0 +1,76 @@
+namespace playwright
+
+// A modal dialog blocks the command that triggered it. Use a separate reply
+// for the decision, just like Fetch pauses, without consuming the command id.
+fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, BrowserError } {
+    let kind = params.str_or("type", "alert")?
+    let accept = kind == "beforeunload"
+    let prompt = ""
+    if p.interactive {
+        let message = params.str_or("message", "")?
+        let initial = params.str_or("defaultPrompt", params.str_or("defaultValue", "")?)?
+        let id = "dialog-${p.id}"
+        std.sys.Stdio.write_out("{\"event\":\"dialog\",\"id\":\"$id\",\"page\":${std.json.encode(source)},\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)},\"initial\":${std.json.encode(initial)}}\n")?
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while handling dialog" } }
+            if bytes.len() > 16777216 { fail BrowserError { message: "Dialog reply too large" } }
+            if bytes.view_of()[bytes.len()-1] == 10 { break }
+        }
+        let reply = std.json.Cursor.new(bytes)
+        if reply.field("id")?.as_str()? != id { fail BrowserError { message: "Mismatched dialog reply" } }
+        accept = reply.field("accept")?.as_bool()?
+        if reply.opt_str("promptText")? is .Some(text) { prompt = ",\"promptText\":${std.json.encode(text)}" }
+    }
+    let method = if p.engine == "firefox" { "Page.handleDialog" }
+        else if p.engine == "webkit" { "Dialog.handleJavaScriptDialog" }
+        else { "Page.handleJavaScriptDialog" }
+    let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(params.field("dialogId")?.as_str()?)}" } else { "" }
+    let session_key = if p.engine == "webkit" { "pageProxyId" } else { "sessionId" }
+    p.id += 1
+    let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
+    p.process.write_all(cmd)?
+}
+
+fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
+    let method = msg.str_or("method", "")?
+    if method.is_empty() || source.is_empty() { return }
+    if p.interactive && p.tabs.contains(source) && (method == "Dialog.javascriptDialogClosed" || method == "Page.loadEventFired" || method == "Page.domContentEventFired") {
+        let signal = if method == "Dialog.javascriptDialogClosed" { "dialogclosed" } else if method == "Page.loadEventFired" { "load" } else { "domcontentloaded" }
+        std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"$signal\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
+        return
+    }
+    let .Some(params) = msg.opt_field("params")? else { return }
+    if method == "Page.javascriptDialogOpening" || method == "Page.dialogOpened" || method == "Dialog.javascriptDialogOpening" {
+        return p.dialog(source, params)?
+    }
+    if !p.interactive || !p.tabs.contains(source) { return }
+    if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
+    let page = std.json.encode(source)
+    if method == "Page.fileChooserOpened" {
+        let chooser = parse_file_chooser_event(p.engine, params)?
+        let target = "\"backendNodeId\":${chooser.backend_node_id},\"objectId\":${std.json.encode(chooser.object_id)}"
+        std.sys.Stdio.write_out("{\"event\":\"filechooser\",\"page\":$page,\"multiple\":${chooser.multiple},$target}\n")?
+        return
+    }
+    let name = match method {
+        "Runtime.consoleAPICalled" | "Runtime.console" | "Console.messageAdded" => "console",
+        "Runtime.exceptionThrown" | "Page.uncaughtError" => "pageerror",
+        "Page.javascriptDialogClosed" | "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => "dialogclosed",
+        "Page.eventFired" => params.str_or("name", "")?,
+        "Page.frameNavigated" | "Page.navigationCommitted" | "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => "navigation",
+        "Network.requestWillBeSent" => "request",
+        "Network.responseReceived" => "response",
+        "Network.loadingFinished" | "Network.requestFinished" => "requestfinished",
+        "Network.loadingFailed" | "Network.requestFailed" => "requestfailed",
+        _ => ""
+    }
+    if name.is_empty() { return }
+    let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
+        std.Malformed { .. } => fail BrowserError { message: "Invalid browser event" },
+        _ => ?
+    }
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":${std.json.encode(name)},\"page\":$page,\"data\":$raw}\n")?
+}

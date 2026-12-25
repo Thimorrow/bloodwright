@@ -1,0 +1,987 @@
+namespace playwright
+
+@derive(Copy)
+priv struct ClipRect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+priv struct ScreenshotOptions {
+    path: str
+    format: str
+    quality: Option<u64>
+    full_page: bool
+    clip: Option<ClipRect>
+    omit_background: bool
+    animations: str
+    caret: str
+    scale: str
+    style: str
+    mask: Vec<str>
+    mask_color: str
+    timeout_ms: u64
+}
+
+priv struct PdfOptions {
+    path: str
+    scale: f64
+    display_header_footer: bool
+    header_template: str
+    footer_template: str
+    print_background: bool
+    landscape: bool
+    page_ranges: str
+    paper_width: f64
+    paper_height: f64
+    margin_top: f64
+    margin_right: f64
+    margin_bottom: f64
+    margin_left: f64
+    prefer_css_page_size: bool
+    outline: bool
+    tagged: bool
+}
+
+priv struct MediaOptions {
+    media: Option<str>
+    color_scheme: Option<str>
+    reduced_motion: Option<str>
+    forced_colors: Option<str>
+    contrast: Option<str>
+}
+
+@derive(Copy)
+priv struct ViewportSize {
+    width: u64
+    height: u64
+}
+
+@derive(Copy)
+priv struct ElementMeasure {
+    rect: ClipRect
+    scroll_x: f64
+    scroll_y: f64
+    viewport_width: f64
+    viewport_height: f64
+}
+
+priv const CAPTURE_PREPARE_JS: str = r#"async function(cfg) {
+    if (window.__pwCleanupScreenshot) {
+        try { window.__pwCleanupScreenshot() } catch {}
+    }
+    if (cfg.syncAnimations && document.head) {
+        const s = document.createElement('style')
+        s.textContent = 'body {}'
+        document.head.appendChild(s)
+        document.documentElement.getBoundingClientRect()
+        s.remove()
+    }
+    const needCleanup = !!(cfg.style || cfg.hideCaret || cfg.disableAnimations)
+    if (needCleanup) {
+        const collectRoots = (root, roots = []) => {
+            roots.push(root)
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+            do {
+                const node = walker.currentNode
+                const sr = node instanceof Element ? node.shadowRoot : null
+                if (sr) collectRoots(sr, roots)
+            } while (walker.nextNode())
+            return roots
+        }
+        const roots = collectRoots(document)
+        const cleanups = []
+        if (cfg.style) {
+            for (const root of roots) {
+                const tag = document.createElement('style')
+                tag.textContent = cfg.style
+                if (root === document) document.documentElement.append(tag)
+                else root.append(tag)
+                cleanups.push(() => tag.remove())
+            }
+        }
+        if (cfg.hideCaret) {
+            const saved = new Map()
+            for (const root of roots) {
+                root.querySelectorAll('input,textarea,[contenteditable]').forEach(el => {
+                    saved.set(el, {
+                        value: el.style.getPropertyValue('caret-color'),
+                        priority: el.style.getPropertyPriority('caret-color')
+                    })
+                    el.style.setProperty('caret-color', 'transparent', 'important')
+                })
+            }
+            cleanups.push(() => {
+                for (const [el, prev] of saved) {
+                    if (prev.value) el.style.setProperty('caret-color', prev.value, prev.priority)
+                    else el.style.removeProperty('caret-color')
+                }
+            })
+        }
+        if (cfg.disableAnimations) {
+            const resume = new Set()
+            const handle = root => {
+                for (const anim of root.getAnimations()) {
+                    if (!anim.effect || anim.playbackRate === 0 || resume.has(anim)) continue
+                    if (typeof ScrollTimeline !== 'undefined' && anim.timeline instanceof ScrollTimeline) continue
+                    const endTime = anim.effect.getComputedTiming().endTime
+                    if (Number.isFinite(endTime)) {
+                        try { anim.finish() } catch {}
+                    } else {
+                        try { anim.cancel(); resume.add(anim) } catch {}
+                    }
+                }
+            }
+            for (const root of roots) {
+                const fn = handle.bind(null, root)
+                fn()
+                root.addEventListener('transitionrun', fn)
+                root.addEventListener('animationstart', fn)
+                cleanups.push(() => {
+                    root.removeEventListener('transitionrun', fn)
+                    root.removeEventListener('animationstart', fn)
+                })
+            }
+            cleanups.push(() => {
+                for (const anim of resume) {
+                    try { anim.play() } catch {}
+                }
+            })
+        }
+        window.__pwCleanupScreenshot = () => {
+            for (let i = cleanups.length - 1; i >= 0; i--) {
+                try { cleanups[i]() } catch {}
+            }
+            delete window.__pwCleanupScreenshot
+        }
+    }
+    try { await document.fonts.ready } catch {}
+    return 'ok'
+}"#
+
+priv const CAPTURE_MASK_JS: str = r#"function(select, selectors, color, fullPage) {
+    if (window.__pwCleanupMask) {
+        try { window.__pwCleanupMask() } catch {}
+    }
+    if (!selectors.length) return 'ok'
+    const overlays = []
+    const isFixed = el => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            if (getComputedStyle(cur).position === 'fixed') return true
+        }
+        return false
+    }
+    const sx = window.scrollX || 0
+    const sy = window.scrollY || 0
+    for (const sel of selectors) {
+        for (const el of select(sel)) {
+            const rect = el.getBoundingClientRect()
+            if (rect.width <= 0 || rect.height <= 0) continue
+            const div = document.createElement('div')
+            const useFixed = !fullPage || isFixed(el)
+            div.style.position = useFixed ? 'fixed' : 'absolute'
+            div.style.left = (rect.left + (useFixed ? 0 : sx)) + 'px'
+            div.style.top = (rect.top + (useFixed ? 0 : sy)) + 'px'
+            div.style.width = rect.width + 'px'
+            div.style.height = rect.height + 'px'
+            div.style.backgroundColor = color
+            div.style.pointerEvents = 'none'
+            div.style.zIndex = '2147483647'
+            div.style.margin = '0'
+            div.style.padding = '0'
+            div.style.border = 'none'
+            document.documentElement.appendChild(div)
+            overlays.push(div)
+        }
+    }
+    window.__pwCleanupMask = () => {
+        for (const div of overlays) div.remove()
+        delete window.__pwCleanupMask
+    }
+    return 'ok'
+}"#
+
+priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(select, selector, timeoutMs) {
+    const end = performance.now() + timeoutMs
+    const inspect = () => {
+        const matches = select(selector)
+        if (matches.length > 1)
+            throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
+        if (!matches.length) return { reason: 'missing' }
+        const el = matches[0]
+        if (getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+        const r = el.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
+        return { el, r }
+    }
+    const checkStable = async candidate => {
+        let prev = candidate.r
+        for (let i = 0; i < 2; i++) {
+            await new Promise(resolve => {
+                const left = Math.max(0, end - performance.now())
+                if (left === 0) return resolve()
+                let done = false
+                const finish = () => { if (!done) { done = true; resolve() } }
+                const raf = requestAnimationFrame(() => { clearTimeout(t); finish() })
+                const t = setTimeout(() => { cancelAnimationFrame(raf); finish() }, left)
+            })
+            const matches = select(selector)
+            if (matches.length > 1)
+                throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
+            if (!matches.length || matches[0] !== candidate.el || !candidate.el.isConnected)
+                return { reason: 'replaced' }
+            if (getComputedStyle(candidate.el).visibility !== 'visible')
+                return { reason: 'hidden' }
+            const now = candidate.el.getBoundingClientRect()
+            if (now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
+            if (Math.abs(prev.x - now.x) > 0.5 || Math.abs(prev.y - now.y) > 0.5 ||
+                Math.abs(prev.width - now.width) > 0.5 || Math.abs(prev.height - now.height) > 0.5) {
+                prev = now
+                return { reason: 'moving' }
+            }
+            prev = now
+        }
+        return {
+            ok: true,
+            x: prev.x, y: prev.y, width: prev.width, height: prev.height,
+            scrollX: window.scrollX || 0, scrollY: window.scrollY || 0,
+            viewportWidth: window.innerWidth, viewportHeight: window.innerHeight
+        }
+    }
+    let lastReason = 'missing'
+    while (true) {
+        const res = inspect()
+        if (res.el) {
+            const stable = await checkStable(res)
+            if (stable.ok) return JSON.stringify(stable)
+            lastReason = stable.reason
+        } else {
+            lastReason = res.reason
+        }
+        const left = end - performance.now()
+        if (left <= 0) throw Error('Element screenshot ' + selector + ': ' + lastReason + ' after ' + timeoutMs + ' ms')
+        await new Promise(resolve => {
+            let wake
+            const mo = new MutationObserver(() => wake())
+            mo.observe(document, { subtree: true, childList: true, characterData: true, attributes: true })
+            const t = setTimeout(() => { mo.disconnect(); resolve() }, Math.min(25, left))
+            wake = () => { clearTimeout(t); mo.disconnect(); resolve() }
+        })
+    }
+}"#
+
+priv const CAPTURE_CLEANUP_JS: str = r#"(function(){
+    if (window.__pwCleanupMask) { try { window.__pwCleanupMask() } catch {} }
+    if (window.__pwCleanupScreenshot) { try { window.__pwCleanupScreenshot() } catch {} }
+    return 'ok'
+})()"#
+
+priv const CAPTURE_MASK_CLEANUP_JS: str = r#"(function(){
+    if (window.__pwCleanupMask) { try { window.__pwCleanupMask() } catch {} }
+    return 'ok'
+})()"#
+
+priv fn check_allowed_keys(raw: str, allowed: Vec<str>, label: str) fails { std.json.Bad, BrowserError } {
+    let c = std.json.Cursor.new(raw)
+    if c.kind()? != .Object { fail BrowserError { message: "Expected JSON object for $label" } }
+    while c.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !allowed.contains(key) {
+            fail BrowserError { message: "Unsupported $label option: $key" }
+        }
+    }
+}
+
+priv fn parse_json_object_raw(input: str, label: str) -> str fails { std.json.Bad, BrowserError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return "{}" }
+    let check = std.json.Cursor.new(trimmed)
+    check.skip_value()?
+    if !check.at_end() { fail BrowserError { message: "Trailing data in $label options" } }
+    let c = std.json.Cursor.new(trimmed)
+    if c.kind()? != .Object { fail BrowserError { message: "Expected JSON object for $label options" } }
+    trimmed
+}
+
+priv fn opt_strict_str(c: std.json.Cursor, key: str, label: str) -> Option<str> fails { std.json.Bad, BrowserError } {
+    let .Some(field) = c.opt_field(key)? else { return .None }
+    if field.kind()? == .Null { return .None }
+    if field.kind()? != .Str { fail BrowserError { message: "Expected string for $label.$key" } }
+    .Some(field.as_str()?)
+}
+
+priv fn opt_strict_bool(c: std.json.Cursor, key: str, fallback: bool, label: str) -> bool fails { std.json.Bad, BrowserError } {
+    let .Some(field) = c.opt_field(key)? else { return fallback }
+    if field.kind()? == .Null { return fallback }
+    if field.kind()? != .Bool { fail BrowserError { message: "Expected boolean for $label.$key" } }
+    field.as_bool()?
+}
+
+priv fn opt_strict_f64(c: std.json.Cursor, key: str, label: str) -> Option<f64> fails { std.json.Bad, BrowserError } {
+    let .Some(field) = c.opt_field(key)? else { return .None }
+    if field.kind()? == .Null { return .None }
+    if field.kind()? != .Number { fail BrowserError { message: "Expected number for $label.$key" } }
+    let v = field.as_f64()?
+    if !std.f64.is_finite(v) { fail BrowserError { message: "Expected finite number for $label.$key" } }
+    .Some(v)
+}
+
+priv fn req_strict_f64(c: std.json.Cursor, key: str, label: str) -> f64 fails { std.json.Bad, BrowserError } {
+    let .Some(v) = opt_strict_f64(c, key, label)? else {
+        fail BrowserError { message: "Missing required number $label.$key" }
+    }
+    v
+}
+
+priv fn opt_enum_str(c: std.json.Cursor, key: str, allowed: Vec<str>, label: str) -> Option<str> fails { std.json.Bad, BrowserError } {
+    let .Some(v) = opt_strict_str(c, key, label)? else { return .None }
+    if !allowed.contains(v) {
+        fail BrowserError { message: "Invalid $label.$key value: $v" }
+    }
+    .Some(v)
+}
+
+priv fn infer_screenshot_format(path: str) -> str fails { BrowserError } {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".png") { return "png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "jpeg" }
+    if lower.ends_with(".webp") { return "webp" }
+    fail BrowserError { message: "path: unsupported screenshot file extension in $path" }
+}
+
+priv fn parse_clip(c: std.json.Cursor) -> ClipRect fails { std.json.Bad, BrowserError } {
+    let raw = std.text.from_utf8_slice(c.raw()?) ?? ""
+    if raw.is_empty() { fail BrowserError { message: "Invalid clip object" } }
+    check_allowed_keys(raw, ["x", "y", "width", "height"], "clip")?
+    let x = req_strict_f64(c, "x", "clip")?
+    let y = req_strict_f64(c, "y", "clip")?
+    let width = req_strict_f64(c, "width", "clip")?
+    let height = req_strict_f64(c, "height", "clip")?
+    if width <= 0.0 { fail BrowserError { message: "Expected clip.width to be greater than 0" } }
+    if height <= 0.0 { fail BrowserError { message: "Expected clip.height to be greater than 0" } }
+    ClipRect { x, y, width, height }
+}
+
+priv fn parse_screenshot_options(raw_input: str, is_locator: bool, engine: str) -> ScreenshotOptions
+    fails { std.json.Bad, BrowserError } {
+    let raw = parse_json_object_raw(raw_input, "screenshot")?
+    check_allowed_keys(raw, [
+        "path", "type", "quality", "fullPage", "clip", "omitBackground",
+        "animations", "caret", "scale", "style", "mask", "maskColor", "timeout"
+    ], "screenshot")?
+    let c = std.json.Cursor.new(raw)
+    let path = (opt_strict_str(c, "path", "screenshot")?) ?? ""
+    let explicit_type = opt_enum_str(c, "type", ["png", "jpeg", "webp"], "screenshot")?
+    let format = if explicit_type is .Some(t) {
+        t
+    } else if !path.is_empty() {
+        infer_screenshot_format(path)?
+    } else {
+        "png"
+    }
+    let quality: Option<u64> = .None
+    if c.opt_field("quality")? is .Some(qf) && qf.kind()? != .Null {
+        if format == "png" {
+            fail BrowserError { message: "options.quality is unsupported for png screenshots" }
+        }
+        if qf.kind()? != .Number {
+            fail BrowserError { message: "Expected options.quality to be an integer between 0 and 100" }
+        }
+        let qv = qf.as_f64()?
+        if !std.f64.is_finite(qv) || std.f64.floor(qv) != qv || qv < 0.0 || qv > 100.0 {
+            fail BrowserError { message: "Expected options.quality to be an integer between 0 and 100" }
+        }
+        quality = .Some(qv.to_u64())
+    } else if format == "jpeg" {
+        quality = .Some(80)
+    } else if format == "webp" {
+        quality = .Some(100)
+    }
+    let full_page = opt_strict_bool(c, "fullPage", false, "screenshot")?
+    let clip: Option<ClipRect> = .None
+    if c.opt_field("clip")? is .Some(cf) && cf.kind()? != .Null {
+        clip = .Some(parse_clip(cf)?)
+    }
+    if is_locator && full_page {
+        fail BrowserError { message: "fullPage is not supported for element screenshots" }
+    }
+    if is_locator && clip.is_some() {
+        fail BrowserError { message: "clip is not supported for element screenshots" }
+    }
+    let omit_background = opt_strict_bool(c, "omitBackground", false, "screenshot")?
+    if omit_background && format != "jpeg" && engine == "firefox" {
+        fail BrowserError { message: "omitBackground is not supported in Firefox" }
+    }
+    let animations = (opt_enum_str(c, "animations", ["allow", "disabled"], "screenshot")?) ?? "allow"
+    let caret = (opt_enum_str(c, "caret", ["hide", "initial"], "screenshot")?) ?? "hide"
+    let scale = (opt_enum_str(c, "scale", ["css", "device"], "screenshot")?) ?? "device"
+    let style = (opt_strict_str(c, "style", "screenshot")?) ?? ""
+    let mask: Vec<str> = []
+    if c.opt_field("mask")? is .Some(mf) && mf.kind()? != .Null {
+        if mf.kind()? != .Array { fail BrowserError { message: "Expected array for screenshot.mask" } }
+        let arr = mf
+        while arr.next_elem()? is .Some(item) {
+            if item.kind()? != .Str {
+                fail BrowserError { message: "Expected selector string in screenshot.mask" }
+            }
+            let sel = item.as_str()?
+            if sel.is_empty() {
+                fail BrowserError { message: "Empty selector in screenshot.mask" }
+            }
+            mask.push(sel)
+        }
+    }
+    let mask_color = (opt_strict_str(c, "maskColor", "screenshot")?) ?? "#F0F"
+    let timeout_ms: u64 = 30000
+    if opt_strict_f64(c, "timeout", "screenshot")? is .Some(tv) {
+        if tv < 0.0 { fail BrowserError { message: "Expected non-negative timeout" } }
+        if tv == 0.0 || tv > 60000.0 {
+            timeout_ms = 60000
+        } else {
+            timeout_ms = std.f64.ceil(tv).to_u64()
+        }
+    }
+    ScreenshotOptions {
+        path, format, quality, full_page, clip, omit_background,
+        animations, caret, scale, style, mask, mask_color, timeout_ms
+    }
+}
+
+priv fn enclosing_int_rect(r: ClipRect) -> ClipRect {
+    let x = std.f64.floor(r.x)
+    let y = std.f64.floor(r.y)
+    let right = std.f64.ceil(r.x + r.width)
+    let bottom = std.f64.ceil(r.y + r.height)
+    ClipRect { x, y, width: right - x, height: bottom - y }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn trim_clip(clip: ClipRect, max_w: f64, max_h: f64) -> ClipRect fails { BrowserError } {
+    let x1 = clamp_f64(clip.x, 0.0, max_w)
+    let y1 = clamp_f64(clip.y, 0.0, max_h)
+    let x2 = clamp_f64(clip.x + clip.width, 0.0, max_w)
+    let y2 = clamp_f64(clip.y + clip.height, 0.0, max_h)
+    let w = x2 - x1
+    let h = y2 - y1
+    if w <= 0.0 || h <= 0.0 {
+        fail BrowserError { message: "Clipped area is either empty or outside the resulting image" }
+    }
+    ClipRect { x: x1, y: y1, width: w, height: h }
+}
+
+priv fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn Page.eval_async(mut p: Page, js_fn: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = p.probe()?
+    p.invoke(id, js_fn)?
+}
+
+priv fn Page.send_webkit_proxy(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let request = "{\"id\":$expected,\"method\":\"$method\",\"params\":$params,\"pageProxyId\":\"${p.session}\"}\0"
+    p.process.write_all(request)?
+    let deadline = std.sys.Clock.now() + 10000000000
+    loop {
+        let raw = p.receive(deadline)?
+        let msg = std.json.Cursor.new(raw)
+        if msg.u64_or("id", 0)? != expected { continue }
+        if msg.opt_field("error")? is .Some(err) {
+            fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
+        }
+        let .Some(result) = msg.opt_field("result")? else { return "{}" }
+        return std.text.from_utf8_slice(result.raw()?)?
+    }
+}
+
+priv fn Page.cleanup_capture_dom(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = p.eval_string(CAPTURE_CLEANUP_JS)?
+    } catch {
+        BrowserError { message } => std.sys.Stdio.eprintln("capture DOM cleanup failed: $message"),
+        _ => std.sys.Stdio.eprintln("capture DOM cleanup failed")
+    }
+}
+
+priv fn Page.cleanup_capture_mask(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = p.eval_string(CAPTURE_MASK_CLEANUP_JS)?
+    } catch {
+        BrowserError { message } => std.sys.Stdio.eprintln("capture mask cleanup failed: $message"),
+        _ => std.sys.Stdio.eprintln("capture mask cleanup failed")
+    }
+}
+
+priv fn Page.set_capture_background(mut p: Page, transparent: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = if transparent { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
+    if p.engine == "chromium" {
+        let _ = p.call("Emulation.setDefaultBackgroundColorOverride", params)?
+    } else if p.engine == "webkit" {
+        let _ = p.send_engine("Page.setDefaultBackgroundColorOverride", params)?
+    }
+}
+
+priv fn Page.restore_background_quiet(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        p.set_capture_background(false)?
+    } catch {
+        BrowserError { message } => std.sys.Stdio.eprintln("capture background restore failed: $message"),
+        _ => std.sys.Stdio.eprintln("capture background restore failed")
+    }
+}
+
+priv fn Page.measure_viewport(mut p: Page) -> (f64, f64, f64, f64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let json = p.eval_string("JSON.stringify({w:window.innerWidth,h:window.innerHeight,sx:window.scrollX||0,sy:window.scrollY||0})")?
+    let c = std.json.Cursor.new(json)
+    (c.field("w")?.as_f64()?, c.field("h")?.as_f64()?, c.field("sx")?.as_f64()?, c.field("sy")?.as_f64()?)
+}
+
+priv fn Page.measure_full_page(mut p: Page) -> (f64, f64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let js = r#"JSON.stringify((()=>{const b=document.body,d=document.documentElement;if(!d)return{w:0,h:0};return{w:Math.max(b?.scrollWidth??0,d.scrollWidth,b?.offsetWidth??0,d.offsetWidth,b?.clientWidth??0,d.clientWidth),h:Math.max(b?.scrollHeight??0,d.scrollHeight,b?.offsetHeight??0,d.offsetHeight,b?.clientHeight??0,d.clientHeight)}})())"#
+    let json = p.eval_string(js)?
+    let c = std.json.Cursor.new(json)
+    let w = c.field("w")?.as_f64()?
+    let h = c.field("h")?.as_f64()?
+    if w <= 0.0 || h <= 0.0 {
+        fail BrowserError { message: "Page has empty document dimensions" }
+    }
+    (w, h)
+}
+
+priv fn Page.wait_element_rect(mut p: Page, selector: str, timeout_ms: u64) -> ElementMeasure
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let fn_src = "async function(){return ($CAPTURE_WAIT_ELEMENT_JS)(this.select,${std.json.encode(selector)},$timeout_ms)}"
+    let json = p.eval_async(fn_src)?
+    let c = std.json.Cursor.new(json)
+    ElementMeasure {
+        rect: ClipRect {
+            x: c.field("x")?.as_f64()?,
+            y: c.field("y")?.as_f64()?,
+            width: c.field("width")?.as_f64()?,
+            height: c.field("height")?.as_f64()?,
+        },
+        scroll_x: c.field("scrollX")?.as_f64()?,
+        scroll_y: c.field("scrollY")?.as_f64()?,
+        viewport_width: c.field("viewportWidth")?.as_f64()?,
+        viewport_height: c.field("viewportHeight")?.as_f64()?,
+    }
+}
+
+priv fn extract_data_url_payload(data_url: str) -> str fails { BrowserError } {
+    let comma = try { std.text.find(data_url, ",")? } catch {
+        _ => fail BrowserError { message: "Invalid dataURL in screenshot response" }
+    }
+    let bytes = std.bytes.of_str(data_url)
+    try {
+        std.text.from_utf8_slice(bytes.view_of()[comma + 1..bytes.len()])?
+    } catch {
+        _ => fail BrowserError { message: "Invalid UTF-8 in screenshot dataURL" }
+    }
+}
+
+priv fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, rect: ClipRect, is_doc_rect: bool, fits_viewport: bool, scroll_x: f64, scroll_y: f64) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let quality_field = if opts.quality is .Some(q) { ",\"quality\":$q" } else { "" }
+    let omit_dpr = opts.scale == "css"
+    if p.engine == "chromium" {
+        let metrics_raw = p.call("Page.getLayoutMetrics", "{}")?
+        let metrics = std.json.Cursor.new(metrics_raw)
+        let vp_x: f64 = 0.0
+        let vp_y: f64 = 0.0
+        let vp_scale: f64 = 1.0
+        if metrics.opt_field("visualViewport")? is .Some(vv) {
+            vp_x = vv.f64_or("pageX", 0.0)?
+            vp_y = vv.f64_or("pageY", 0.0)?
+            let s = vv.f64_or("scale", 1.0)?
+            if std.f64.is_finite(s) && s > 0.0 { vp_scale = s }
+        }
+        let dpr: f64 = 1.0
+        if omit_dpr {
+            let content_w = if metrics.opt_field("contentSize")? is .Some(cs) { cs.f64_or("width", 0.0)? } else { 0.0 }
+            let css_w = if metrics.opt_field("cssContentSize")? is .Some(ccs) { ccs.f64_or("width", 0.0)? } else { 0.0 }
+            if content_w > 0.0 && css_w > 0.0 {
+                dpr = content_w / css_w
+            }
+        }
+        let doc_x = if is_doc_rect { rect.x } else { vp_x + rect.x }
+        let doc_y = if is_doc_rect { rect.y } else { vp_y + rect.y }
+        let clip_w = if is_doc_rect { rect.width } else { std.f64.ceil(rect.width / vp_scale) }
+        let clip_h = if is_doc_rect { rect.height } else { std.f64.ceil(rect.height / vp_scale) }
+        let clip_scale = if is_doc_rect { 1.0 } else { vp_scale }
+        if omit_dpr && dpr > 0.0 { clip_scale = clip_scale / dpr }
+        let capture_beyond = !fits_viewport
+        let clip_json = "{\"x\":${std.json.encode(doc_x)},\"y\":${std.json.encode(doc_y)},\"width\":${std.json.encode(clip_w)},\"height\":${std.json.encode(clip_h)},\"scale\":${std.json.encode(clip_scale)}}"
+        let params = "{\"format\":${std.json.encode(opts.format)}$quality_field,\"clip\":$clip_json,\"captureBeyondViewport\":$capture_beyond}"
+        let reply = p.call("Page.captureScreenshot", params)?
+        return std.json.Cursor.new(reply).field("data")?.as_str()?
+    }
+    if p.engine == "firefox" {
+        let doc_x = if is_doc_rect { rect.x } else { rect.x + scroll_x }
+        let doc_y = if is_doc_rect { rect.y } else { rect.y + scroll_y }
+        let clip_json = "{\"x\":${std.json.encode(doc_x)},\"y\":${std.json.encode(doc_y)},\"width\":${std.json.encode(rect.width)},\"height\":${std.json.encode(rect.height)}}"
+        let params = "{\"mimeType\":\"image/${opts.format}\",\"clip\":$clip_json$quality_field,\"omitDeviceScaleFactor\":$omit_dpr}"
+        let reply = p.send_engine("Page.screenshot", params)?
+        return std.json.Cursor.new(reply).field("data")?.as_str()?
+    }
+    let coord_sys = if is_doc_rect { "Page" } else { "Viewport" }
+    let params = "{\"x\":${std.json.encode(rect.x)},\"y\":${std.json.encode(rect.y)},\"width\":${std.json.encode(rect.width)},\"height\":${std.json.encode(rect.height)},\"coordinateSystem\":\"$coord_sys\",\"omitDeviceScaleFactor\":$omit_dpr,\"format\":${std.json.encode(opts.format)}$quality_field}"
+    let reply = p.send_engine("Page.snapshotRect", params)?
+    let data_url = std.json.Cursor.new(reply).field("dataURL")?.as_str()?
+    extract_data_url_payload(data_url)?
+}
+
+priv fn Page.capture_screenshot(mut p: Page, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let is_locator = !selector.is_empty()
+    let opts = parse_screenshot_options(value, is_locator, p.engine)?
+    let hide_caret = opts.caret != "initial"
+    let disable_animations = opts.animations == "disabled"
+    let sync_animations = p.engine == "webkit"
+    let cfg = "{\"style\":${std.json.encode(opts.style)},\"hideCaret\":$hide_caret,\"disableAnimations\":$disable_animations,\"syncAnimations\":$sync_animations}"
+    let _ = p.eval_async("async function(){return ($CAPTURE_PREPARE_JS)($cfg)}")?
+    let data = try {
+        let rect = ClipRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+        let is_doc_rect = false
+        let fits_viewport = true
+        let scroll_x: f64 = 0.0
+        let scroll_y: f64 = 0.0
+        if is_locator {
+            let m = p.wait_element_rect(selector, opts.timeout_ms)?
+            scroll_x = m.scroll_x
+            scroll_y = m.scroll_y
+            fits_viewport = m.rect.width <= m.viewport_width && m.rect.height <= m.viewport_height
+            rect = enclosing_int_rect(ClipRect {
+                x: m.rect.x + m.scroll_x,
+                y: m.rect.y + m.scroll_y,
+                width: m.rect.width,
+                height: m.rect.height,
+            })
+            is_doc_rect = true
+        } else {
+            let (vp_w, vp_h, sx, sy) = p.measure_viewport()?
+            scroll_x = sx
+            scroll_y = sy
+            if opts.full_page {
+                let (fp_w, fp_h) = p.measure_full_page()?
+                fits_viewport = fp_w <= vp_w && fp_h <= vp_h
+                let full_rect = ClipRect { x: 0.0, y: 0.0, width: fp_w, height: fp_h }
+                rect = if opts.clip is .Some(cl) { trim_clip(cl, fp_w, fp_h)? } else { full_rect }
+                is_doc_rect = true
+            } else {
+                let vp_rect = ClipRect { x: 0.0, y: 0.0, width: vp_w, height: vp_h }
+                rect = if opts.clip is .Some(cl) { trim_clip(cl, vp_w, vp_h)? } else { vp_rect }
+                is_doc_rect = false
+            }
+        }
+        let set_bg = opts.omit_background && opts.format != "jpeg"
+        if set_bg { p.set_capture_background(true)? }
+        let mask_applied = false
+        if !opts.mask.is_empty() {
+            let mask_full = is_locator || opts.full_page
+            let mask_js = "function(){return ($CAPTURE_MASK_JS)(this.select,${std.json.encode(opts.mask)},${std.json.encode(opts.mask_color)},$mask_full)}"
+            let _ = try {
+                p.eval_async(mask_js)?
+            } catch {
+                e => {
+                    if set_bg { p.restore_background_quiet() }
+                    fail e
+                }
+            }
+            mask_applied = true
+        }
+        let captured = try {
+            p.protocol_capture(opts, rect, is_doc_rect, fits_viewport, scroll_x, scroll_y)?
+        } catch {
+            e => {
+                if mask_applied { p.cleanup_capture_mask() }
+                if set_bg { p.restore_background_quiet() }
+                fail e
+            }
+        }
+        if mask_applied { p.cleanup_capture_mask() }
+        if set_bg { p.restore_background_quiet() }
+        captured
+    } catch {
+        e => {
+            p.cleanup_capture_dom()
+            fail e
+        }
+    }
+    p.cleanup_capture_dom()
+    if !opts.path.is_empty() {
+        write_output(opts.path, std.enc.base64_decode_vec(data, .Standard)?)?
+    }
+    data
+}
+
+priv fn paper_format_inches(format: str) -> (f64, f64) fails { BrowserError } {
+    let lower = std.text.ascii_lower_str(format)
+    if lower == "letter" { return (8.5, 11.0) }
+    if lower == "legal" { return (8.5, 14.0) }
+    if lower == "tabloid" { return (11.0, 17.0) }
+    if lower == "ledger" { return (17.0, 11.0) }
+    if lower == "a0" { return (33.1, 46.8) }
+    if lower == "a1" { return (23.4, 33.1) }
+    if lower == "a2" { return (16.54, 23.4) }
+    if lower == "a3" { return (11.7, 16.54) }
+    if lower == "a4" { return (8.27, 11.7) }
+    if lower == "a5" { return (5.83, 8.27) }
+    if lower == "a6" { return (4.13, 5.83) }
+    fail BrowserError { message: "Unknown paper format: $format" }
+}
+
+priv fn parse_print_unit_inches(text: str, label: str) -> f64 fails { BrowserError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { fail BrowserError { message: "Failed to parse parameter value for $label: $text" } }
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let unit_px: f64 = 1.0
+    let num_text = trimmed.clone()
+    if n >= 2 {
+        let view = bytes.view_of()
+        let b0 = view[n - 2]
+        let b1 = view[n - 1]
+        if b0 < 128 && b1 < 128 {
+            let tail = std.text.ascii_lower_str(
+                try { std.text.from_utf8_slice(view[n - 2..n])? } catch {
+                    _ => fail BrowserError { message: "Invalid ASCII unit in $label: $text" }
+                }
+            )
+            let matched = true
+            if tail == "px" { unit_px = 1.0 }
+            else if tail == "in" { unit_px = 96.0 }
+            else if tail == "cm" { unit_px = 37.8 }
+            else if tail == "mm" { unit_px = 3.78 }
+            else { matched = false }
+            if matched {
+                num_text = try {
+                    std.text.from_utf8_slice(view[0..n - 2])?
+                } catch {
+                    _ => fail BrowserError { message: "Failed to parse parameter value for $label: $text" }
+                }
+            }
+        }
+    }
+    let v = try { std.num.parse_f64(num_text.trim())? } catch {
+        _ => fail BrowserError { message: "Failed to parse parameter value for $label: $text" }
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        fail BrowserError { message: "Expected non-negative finite value for $label: $text" }
+    }
+    (v * unit_px) / 96.0
+}
+
+priv fn opt_print_inches(c: std.json.Cursor, key: str, fallback: f64, label: str) -> f64 fails { std.json.Bad, BrowserError } {
+    let .Some(field) = c.opt_field(key)? else { return fallback }
+    let kind = field.kind()?
+    if kind == .Null { return fallback }
+    if kind == .Number {
+        let v = field.as_f64()?
+        if !std.f64.is_finite(v) || v < 0.0 {
+            fail BrowserError { message: "Expected non-negative finite number for $label.$key" }
+        }
+        return v / 96.0
+    }
+    if kind == .Str {
+        return parse_print_unit_inches(field.as_str()?, "$label.$key")?
+    }
+    fail BrowserError { message: "Expected string or number for $label.$key" }
+}
+
+priv fn parse_pdf_options(raw_input: str) -> PdfOptions fails { std.json.Bad, BrowserError } {
+    let raw = parse_json_object_raw(raw_input, "pdf")?
+    check_allowed_keys(raw, [
+        "path", "scale", "displayHeaderFooter", "headerTemplate", "footerTemplate",
+        "printBackground", "landscape", "pageRanges", "format", "width", "height",
+        "margin", "preferCSSPageSize", "outline", "tagged"
+    ], "pdf")?
+    let c = std.json.Cursor.new(raw)
+    let path = (opt_strict_str(c, "path", "pdf")?) ?? ""
+    let scale: f64 = 1.0
+    if opt_strict_f64(c, "scale", "pdf")? is .Some(s) {
+        if s < 0.1 || s > 2.0 {
+            fail BrowserError { message: "Expected pdf.scale between 0.1 and 2" }
+        }
+        scale = s
+    }
+    let display_header_footer = opt_strict_bool(c, "displayHeaderFooter", false, "pdf")?
+    let header_template = (opt_strict_str(c, "headerTemplate", "pdf")?) ?? ""
+    let footer_template = (opt_strict_str(c, "footerTemplate", "pdf")?) ?? ""
+    let print_background = opt_strict_bool(c, "printBackground", false, "pdf")?
+    let landscape = opt_strict_bool(c, "landscape", false, "pdf")?
+    let page_ranges = (opt_strict_str(c, "pageRanges", "pdf")?) ?? ""
+    let prefer_css_page_size = opt_strict_bool(c, "preferCSSPageSize", false, "pdf")?
+    let outline = opt_strict_bool(c, "outline", false, "pdf")?
+    let tagged = opt_strict_bool(c, "tagged", false, "pdf")?
+    let paper_width: f64 = 8.5
+    let paper_height: f64 = 11.0
+    if opt_strict_str(c, "format", "pdf")? is .Some(fmt) {
+        let (fw, fh) = paper_format_inches(fmt)?
+        paper_width = fw
+        paper_height = fh
+    } else {
+        let w = opt_print_inches(c, "width", 0.0, "pdf")?
+        let h = opt_print_inches(c, "height", 0.0, "pdf")?
+        if w > 0.0 { paper_width = w }
+        if h > 0.0 { paper_height = h }
+    }
+    let margin_top: f64 = 0.0
+    let margin_right: f64 = 0.0
+    let margin_bottom: f64 = 0.0
+    let margin_left: f64 = 0.0
+    if c.opt_field("margin")? is .Some(mf) && mf.kind()? != .Null {
+        let mraw = std.text.from_utf8_slice(mf.raw()?) ?? ""
+        check_allowed_keys(mraw, ["top", "right", "bottom", "left"], "pdf.margin")?
+        margin_top = opt_print_inches(mf, "top", 0.0, "pdf.margin")?
+        margin_right = opt_print_inches(mf, "right", 0.0, "pdf.margin")?
+        margin_bottom = opt_print_inches(mf, "bottom", 0.0, "pdf.margin")?
+        margin_left = opt_print_inches(mf, "left", 0.0, "pdf.margin")?
+    }
+    PdfOptions {
+        path, scale, display_header_footer, header_template, footer_template,
+        print_background, landscape, page_ranges, paper_width, paper_height,
+        margin_top, margin_right, margin_bottom, margin_left,
+        prefer_css_page_size, outline, tagged
+    }
+}
+
+priv fn Page.capture_pdf(mut p: Page, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine != "chromium" {
+        fail BrowserError { message: "PDF generation is only supported in Chromium" }
+    }
+    let opts = parse_pdf_options(value)?
+    let params = "{\"transferMode\":\"ReturnAsBase64\",\"landscape\":${opts.landscape},\"displayHeaderFooter\":${opts.display_header_footer},\"headerTemplate\":${std.json.encode(opts.header_template)},\"footerTemplate\":${std.json.encode(opts.footer_template)},\"printBackground\":${opts.print_background},\"scale\":${std.json.encode(opts.scale)},\"paperWidth\":${std.json.encode(opts.paper_width)},\"paperHeight\":${std.json.encode(opts.paper_height)},\"marginTop\":${std.json.encode(opts.margin_top)},\"marginBottom\":${std.json.encode(opts.margin_bottom)},\"marginLeft\":${std.json.encode(opts.margin_left)},\"marginRight\":${std.json.encode(opts.margin_right)},\"pageRanges\":${std.json.encode(opts.page_ranges)},\"preferCSSPageSize\":${opts.prefer_css_page_size},\"generateTaggedPDF\":${opts.tagged},\"generateDocumentOutline\":${opts.outline}}"
+    let reply = p.call("Page.printToPDF", params)?
+    let data = std.json.Cursor.new(reply).field("data")?.as_str()?
+    if !opts.path.is_empty() {
+        write_output(opts.path, std.enc.base64_decode_vec(data, .Standard)?)?
+    }
+    data
+}
+
+priv fn parse_viewport_size(raw_input: str) -> ViewportSize fails { std.json.Bad, BrowserError } {
+    let raw = parse_json_object_raw(raw_input, "setViewportSize")?
+    check_allowed_keys(raw, ["width", "height"], "setViewportSize")?
+    let c = std.json.Cursor.new(raw)
+    let w = req_strict_f64(c, "width", "setViewportSize")?
+    let h = req_strict_f64(c, "height", "setViewportSize")?
+    if w < 1.0 || std.f64.floor(w) != w {
+        fail BrowserError { message: "Expected setViewportSize.width to be a positive integer" }
+    }
+    if h < 1.0 || std.f64.floor(h) != h {
+        fail BrowserError { message: "Expected setViewportSize.height to be a positive integer" }
+    }
+    ViewportSize { width: w.to_u64(), height: h.to_u64() }
+}
+
+priv fn Page.capture_set_viewport(mut p: Page, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let vp = parse_viewport_size(value)?
+    let w = vp.width
+    let h = vp.height
+    if p.engine == "chromium" {
+        let params = "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":$w,\"screenHeight\":$h}"
+        let _ = p.call("Emulation.setDeviceMetricsOverride", params)?
+        return
+    }
+    if p.engine == "firefox" {
+        let params = "{\"viewportSize\":{\"width\":$w,\"height\":$h},\"screenSize\":{\"width\":$w,\"height\":$h},\"isMobile\":false}"
+        let _ = p.send_engine("Page.setViewportSize", params)?
+        return
+    }
+    let _ = p.send_webkit_proxy("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"fixedLayout\":false,\"deviceScaleFactor\":1}")?
+    let _ = p.send_engine("Page.setScreenSizeOverride", "{\"width\":$w,\"height\":$h}")?
+}
+
+priv fn parse_media_options(raw_input: str) -> MediaOptions fails { std.json.Bad, BrowserError } {
+    let raw = parse_json_object_raw(raw_input, "emulateMedia")?
+    check_allowed_keys(raw, ["media", "colorScheme", "reducedMotion", "forcedColors", "contrast"], "emulateMedia")?
+    let c = std.json.Cursor.new(raw)
+    MediaOptions {
+        media: opt_enum_str(c, "media", ["screen", "print"], "emulateMedia")?,
+        color_scheme: opt_enum_str(c, "colorScheme", ["light", "dark", "no-preference"], "emulateMedia")?,
+        reduced_motion: opt_enum_str(c, "reducedMotion", ["reduce", "no-preference"], "emulateMedia")?,
+        forced_colors: opt_enum_str(c, "forcedColors", ["active", "none"], "emulateMedia")?,
+        contrast: opt_enum_str(c, "contrast", ["no-preference", "more"], "emulateMedia")?,
+    }
+}
+
+priv fn opt_str_field_json(key: str, val: Option<str>) -> str {
+    if val is .Some(v) { ",\"$key\":${std.json.encode(v)}" } else { "" }
+}
+
+priv fn Page.capture_emulate_media(mut p: Page, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let opts = parse_media_options(value)?
+    if p.engine == "chromium" {
+        let media = opts.media ?? ""
+        let cs = opts.color_scheme ?? ""
+        let rm = opts.reduced_motion ?? ""
+        let fc = opts.forced_colors ?? ""
+        let ct = opts.contrast ?? ""
+        let features = "[{\"name\":\"prefers-color-scheme\",\"value\":${std.json.encode(cs)}},{\"name\":\"prefers-reduced-motion\",\"value\":${std.json.encode(rm)}},{\"name\":\"forced-colors\",\"value\":${std.json.encode(fc)}},{\"name\":\"prefers-contrast\",\"value\":${std.json.encode(ct)}}]"
+        let _ = p.call("Emulation.setEmulatedMedia", "{\"media\":${std.json.encode(media)},\"features\":$features}")?
+        return
+    }
+    if p.engine == "firefox" {
+        let mtype = opts.media ?? ""
+        let params = "{\"type\":${std.json.encode(mtype)}${opt_str_field_json("colorScheme", opts.color_scheme)}${opt_str_field_json("reducedMotion", opts.reduced_motion)}${opt_str_field_json("forcedColors", opts.forced_colors)}${opt_str_field_json("contrast", opts.contrast)}}"
+        let _ = p.send_engine("Page.setEmulatedMedia", params)?
+        return
+    }
+    let wk_media = opts.media ?? ""
+    let _ = p.send_engine("Page.setEmulatedMedia", "{\"media\":${std.json.encode(wk_media)}}")?
+    let wk_cs = if opts.color_scheme is .Some("light") { ",\"value\":\"Light\"" }
+        else if opts.color_scheme is .Some("dark") { ",\"value\":\"Dark\"" }
+        else { "" }
+    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersColorScheme\"$wk_cs}")?
+    let wk_rm = if opts.reduced_motion is .Some("reduce") { ",\"value\":\"Reduce\"" }
+        else if opts.reduced_motion is .Some("no-preference") { ",\"value\":\"NoPreference\"" }
+        else { "" }
+    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersReducedMotion\"$wk_rm}")?
+    let wk_fc = if opts.forced_colors is .Some("active") { "{\"forcedColors\":\"Active\"}" }
+        else if opts.forced_colors is .Some("none") { "{\"forcedColors\":\"None\"}" }
+        else { "{}" }
+    let _ = p.send_engine("Page.setForcedColors", wk_fc)?
+    let wk_ct = if opts.contrast is .Some("more") { ",\"value\":\"More\"" }
+        else if opts.contrast is .Some("no-preference") { ",\"value\":\"NoPreference\"" }
+        else { "" }
+    let _ = p.send_engine("Page.overrideUserPreference", "{\"name\":\"PrefersContrast\"$wk_ct}")?
+}
+
+pub fn Page.capture_command(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.session.is_empty() {
+        fail BrowserError { message: "No active page" }
+    }
+    if method == "capture.screenshot" { return p.capture_screenshot(selector, value)? }
+    if method == "capture.pdf" { return p.capture_pdf(value)? }
+    if method == "capture.setViewportSize" { p.capture_set_viewport(value)?; return "" }
+    if method == "capture.emulateMedia" { p.capture_emulate_media(value)?; return "" }
+    fail BrowserError { message: "Unsupported capture method $method" }
+}

@@ -1,0 +1,55 @@
+namespace playwright
+
+fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let pages: Vec<str> = []
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
+            pages.push(key.clone())
+        }
+    }
+    let engine = p.engine.clone()
+    let has_ctx = p.contexts.contains(context)
+    let reply = p.tracing.handle_command(engine, has_ctx, pages, context, method, value)?
+    if (method == "trace.start" || method == "trace.startChunk")
+        && p.tracing.wants_screenshots(context)
+        && !p.session.is_empty() {
+        let active_in_ctx = p.tabs.get_view(p.session) is .Some(tab) && tab.context == context
+        if active_in_ctx {
+            let png = try { capture_trace_png(mut p)? } catch {
+                BrowserError { .. } => [],
+                std.sys.IoError { .. } => [],
+                std.Malformed { .. } => [],
+                std.json.Bad { .. } => []
+            }
+            if !png.is_empty() {
+                let active_page = p.session.clone()
+                p.tracing.record_screenshot(
+                    TraceScreenshot { context: context.clone(), call_id: "", phase: "screencast", page_id: active_page },
+                    png.view_of(),
+                )
+            }
+        }
+    }
+    reply
+}
+
+priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+    let want_action = p.tracing.wants_action_screenshots(shot.context)
+    let want_screen = p.tracing.wants_screenshots(shot.context)
+    if !want_action && !want_screen { return }
+    if !want_action && shot.phase != "after" { return }
+    let png = try { capture_trace_png(mut p)? } catch {
+        BrowserError { .. } => [],
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+        std.json.Bad { .. } => []
+    }
+    if png.is_empty() { return }
+    let effective_phase = if want_action { shot.phase.clone() } else { "screencast" }
+    p.tracing.record_screenshot(
+        TraceScreenshot { context: shot.context.clone(), call_id: shot.call_id.clone(), phase: effective_phase, page_id: shot.page_id.clone() },
+        png.view_of(),
+    )
+}

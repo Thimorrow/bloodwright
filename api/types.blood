@@ -1,0 +1,128 @@
+namespace api
+
+@derive(Show)
+pub struct ApiError {
+    pub message: str,
+    pub code: str = "error",
+}
+
+priv fn api_code_err(code: str, message: str) -> ApiError {
+    ApiError { message: message.clone(), code: code.clone() }
+}
+
+@derive(std.Json)
+pub struct NameValue {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub expires: f64 = -1.0,
+    pub httpOnly: bool = false,
+    pub secure: bool = false,
+    pub sameSite: str = "Lax",
+}
+
+@derive(std.Json)
+pub struct OriginState {
+    pub origin: str = "",
+    pub localStorage: Vec<NameValue> = [],
+}
+
+@derive(std.Json)
+pub struct StorageState {
+    pub cookies: Vec<Cookie> = [],
+    pub origins: Vec<OriginState> = [],
+}
+
+priv struct StoredCookie {
+    name: str,
+    value: str,
+    domain: str,
+    path: str,
+    host_only: bool,
+    expires: f64,
+    has_expiry: bool,
+    http_only: bool,
+    secure: bool,
+    same_site: str,
+    order: u64,
+}
+
+priv struct ApiContext {
+    base_url: str,
+    extra_headers: Vec<NameValue>,
+    timeout_ms: u64,
+    max_redirects: u64,
+    fail_on_status_code: bool,
+    ignore_https_errors: bool,
+    cookies: Vec<StoredCookie>,
+    next_cookie_order: u64,
+}
+
+priv struct HttpResponse {
+    url: str,
+    status: u16,
+    status_text: str,
+    headers: Vec<NameValue>,
+    body: Vec<u8>,
+}
+
+priv struct ParsedHead {
+    status: u16,
+    status_text: str,
+    headers: Vec<NameValue>,
+    body_offset: u64,
+}
+
+@derive(std.Json)
+priv struct ContextOptionsJson {
+    baseURL: str = "",
+    extraHTTPHeaders: Vec<NameValue> = [],
+    timeout: u64 = 30000,
+    maxRedirects: u64 = 20,
+    failOnStatusCode: bool = false,
+    ignoreHTTPSErrors: bool = false,
+    storageState: Option<StorageState> = .None,
+}
+
+@derive(std.Json)
+priv struct FetchOptionsJson {
+    url: str,
+    method: str = "GET",
+    headers: Vec<NameValue> = [],
+    params: Vec<NameValue> = [],
+    bodyBase64: str = "",
+    hasBody: bool = false,
+    timeout: Option<u64> = .None,
+    maxRedirects: Option<u64> = .None,
+    failOnStatusCode: Option<bool> = .None,
+    ignoreHTTPSErrors: Option<bool> = .None,
+    maxRetries: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct ResponseJson {
+    url: str,
+    status: u16,
+    statusText: str,
+    headers: Vec<NameValue>,
+    bodyBase64: str,
+}
+
+@derive(std.Json)
+priv struct CookiesJson {
+    cookies: Vec<Cookie> = [],
+}
+
+priv struct Command {
+    id: str,
+    method: str,
+    context: str,
+    payload: str,
+}

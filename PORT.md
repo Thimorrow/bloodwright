@@ -6,17 +6,17 @@ Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsof
 
 | Prüfung | Lokales Ergebnis |
 | --- | --- |
-| Blood-Treiber | 18 Tests in beiden Chromium-Modi bestanden, darunter echte Klicks, Abdeckung, Zielwechsel, Timing, Bilddaten, geschlossene Kontexte und fehlerhafte Antwortfolgen |
-| Blood-Runner | 12 Tests bestanden. Zusätzlich Fehler, Wiederholung, Filter und strenger Umgang mit instabilen Tests über TypeScript geprüft |
-| Client | 11 Tests mit simuliertem Treiber und 7 Integrationstests mit echten Browsern bestanden |
+| Blood-Treiber | 52 Tests in beiden Chromium-Modi, siehe Beobachtungen zum Schnellmodus |
+| Blood-Runner | 27 Tests bestanden. Zusätzlich Fehler, Wiederholung, Filter, Sharding und Browserwiederverwendung über TypeScript geprüft |
+| Client | 71 Tests bestanden, darunter Integrationstests mit allen drei Browsern |
 | Identische TS-Spec | Je 6 Ausführungen mit dem eigenen Runner und der Originalversion bestanden |
-| Microsoft-Specs | 11 Fälle aus 3 vollständigen Dateien, je 3 Browser, 33 bestanden, 0 Fehler und 0 Wiederholungen. [Einzelergebnisse](evidence/locators.json) |
-| Inventar | 4 Tests bestanden. 82 Klassen, 797 Methodeneinträge, 276 Eigenschaften, 59 API-Ereignisse, 325 Protokollbefehle, 66 Protokollereignisse und 549 Spec-Dateien |
-| Funktionsumfang | 121 Methodeneinträge als teilweise umgesetzt erfasst. Keine Methode ist pauschal als vollständig kompatibel eingestuft. |
+| Microsoft-Specs, drei Browser | 9 vollständige Dateien zu Locators, Formularen und Selektoren. 510 bestanden, 6 von Microsoft plattformspezifisch übersprungen |
+| Microsoft-Specs, nur Chromium | 18 weitere Dateien. 398 bestanden, 23 nicht bestanden, 1 übersprungen. Die Lücken liegen bei Konsolen- und `pageerror`-Ereignissen (20 von 34 Fällen offen) und drei Fällen von `page.evaluate` |
+| Inventar | 82 Klassen, 797 Methodeneinträge, 325 Protokollbefehle und 549 Spec-Dateien. Die Statusdatei kennzeichnet umgesetzte Methoden als teilweise kompatibel |
 
 Die [Agentenschnittstelle](AGENT-PROTOCOL.md) wurde über JSON-Zeilen mit den drei Engines und über MCP mit Chromium geprüft. Die zusätzliche Packlisten-Suite besteht in allen drei Browsern mit je sechs Tests.
 
-Die drei geprüften Dateien messen Locators und Klicks. Die übrigen 546 Spec-Dateien wurden nicht als vollständige Dateien gegen den Port ausgeführt. Die Testzahlen sind keine Schätzung des Fertigstellungsgrades.
+Die übrigen Spec-Dateien wurden nicht als vollständige Dateien gegen den Port ausgeführt. Die Testzahlen sind keine Schätzung des Fertigstellungsgrades.
 
 ## Bekannte Einschränkungen und weitere Arbeit
 
@@ -30,6 +30,8 @@ Die drei geprüften Dateien messen Locators und Klicks. Die übrigen 546 Spec-Da
 Für jede weitere Gruppe die relevanten vollständigen Upstream-Specs in [tools/conformance.py](tools/conformance.py) aufnehmen und in allen betroffenen Browsern ausführen. Fehler nicht als bestanden markieren, nur weil die API vorhanden ist. Die Statusdatei wird bewusst getrennt vom Testinventar geführt.
 
 ## Beobachtungen
+
+Der Test für ein beim Hover ersetztes Element fiel im optionalen Schnellmodus (`BLOOD_FAST_FRAMES=1`) unter Last einmal aus. In über 140 Wiederholungen trat das nicht erneut auf. Die Ursache ist ungeklärt.
 
 Zwei Hover-Tests fielen in einem früheren schnellen Durchlauf aus. Die aktuelle Version prüft vor dem Drücken auch die tatsächlich eingetroffene Mausbewegung oder den Hover-Zustand. In einem weiteren Versuch lieferte WebKit bei einem symbolischen Link auf die HTML-Datei einen falsch dekodierten Titel. Das Beispiel enthält nun eine reguläre Datei. Die letzten Prüfläufe waren grün. Daraus folgt keine Garantie gegen sporadische Fehler.
 

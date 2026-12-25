@@ -1,0 +1,82 @@
+namespace playwright
+
+fn handle_fixture_url(html: str) -> str {
+    let url = "data:text/html;charset=utf-8,"
+    std.enc.push_percent(mut url, html, .Component)
+    url
+}
+
+test "handle_command rejects cross-page handles, stale navigation handles, and bad methods" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let ctx1 = p.new_context()?
+        let ctx2 = p.new_context()?
+        let tab1 = p.new_page(ctx1)?
+        p.goto(handle_fixture_url("<div id=\"a\">one</div><span class=\"x\">1</span><span class=\"x\">2</span>"))?
+
+        // Invalid method and trailing JSON payload fail explicitly.
+        let r1: Option<str> = try p.handle_command("evaluate", "", "{}")
+        let r2: Option<str> = try p.handle_command("handle.unknown", "", "{}")
+        let r3: Option<str> = try p.handle_command("handle.evaluate", "", "{} trailing")
+        assert r1.is_none()
+        assert r2.is_none()
+        assert r3.is_none()
+
+        // Create handle on tab1.
+        let created1 = p.handle_command("handle.evaluateHandle", "", r#"{"fn":"() => ({ v: 'tab1' })","isExpr":false}"#)?
+        let id1 = std.json.Cursor.new(created1).field("handle")?.field("id")?.as_str()?
+
+        // Invalid CSS returns structured SyntaxError without corrupting registry.
+        let bad_css = p.handle_command("handle.elementHandle", "[", r#"{"strict":false,"timeout":0}"#)?
+        assert std.json.Cursor.new(bad_css).field("ok")?.as_bool()? == false
+        assert bad_css.contains("SyntaxError")
+
+        // Handle from tab1 still works on tab1.
+        let read1 = p.handle_command("handle.jsonValue", "", "{\"id\":${std.json.encode(id1)}}")?
+        assert std.json.Cursor.new(read1).field("ok")?.as_bool()? == true
+        assert read1.contains("tab1")
+
+        // Locator evaluate / evaluateAll / elementHandles on tab1.
+        let loc_eval = p.handle_command("handle.locatorEvaluate", "#a", r#"{"fn":"el => el.textContent","strict":true,"timeout":500}"#)?
+        assert std.json.Cursor.new(loc_eval).field("value")?.as_str()? == "one"
+        let loc_all = p.handle_command("handle.locatorEvaluateAll", ".x", r#"{"fn":"els => els.length"}"#)?
+        assert std.json.Cursor.new(loc_all).field("value")?.as_u64()? == 2
+        let el_handles = p.handle_command("handle.elementHandles", ".x", "{}")?
+        assert std.json.Cursor.new(el_handles).field("ok")?.as_bool()? == true
+
+        // Switch to tab2 in a different context: tab1's handle must be rejected.
+        let tab2 = p.new_page(ctx2)?
+        p.goto(handle_fixture_url("<p>tab2</p>"))?
+        let cross_json = p.handle_command("handle.jsonValue", "", "{\"id\":${std.json.encode(id1)}}")?
+        assert std.json.Cursor.new(cross_json).field("ok")?.as_bool()? == false
+        let cross_arg = p.handle_command("handle.evaluate", "", "{\"fn\":\"x => x\",\"isExpr\":false,\"arg\":{\"h\":${std.json.encode(id1)}}}")?
+        assert std.json.Cursor.new(cross_arg).field("ok")?.as_bool()? == false
+
+        // Back on tab1, navigate and verify old handle never aliases a new handle.
+        p.select_page(ctx1, tab1)?
+        p.goto(handle_fixture_url("<p>navigated</p>"))?
+        let created2 = p.handle_command("handle.evaluateHandle", "", r#"{"fn":"() => ({ v: 'after-nav' })","isExpr":false}"#)?
+        let id2 = std.json.Cursor.new(created2).field("handle")?.field("id")?.as_str()?
+        assert id1 != id2
+
+        let stale_json = p.handle_command("handle.jsonValue", "", "{\"id\":${std.json.encode(id1)}}")?
+        assert std.json.Cursor.new(stale_json).field("ok")?.as_bool()? == false
+        let stale_arg = p.handle_command("handle.evaluate", "", "{\"fn\":\"x => x\",\"isExpr\":false,\"arg\":{\"h\":${std.json.encode(id1)}}}")?
+        assert std.json.Cursor.new(stale_arg).field("ok")?.as_bool()? == false
+
+        // Disposing a stale handle after navigation is safe and returns disposed: false.
+        let stale_dispose = p.handle_command("handle.dispose", "", "{\"id\":${std.json.encode(id1)}}")?
+        assert std.json.Cursor.new(stale_dispose).field("disposed")?.as_bool()? == false
+
+        // Live handle reads and disposes cleanly.
+        let live_json = p.handle_command("handle.jsonValue", "", "{\"id\":${std.json.encode(id2)}}")?
+        assert live_json.contains("after-nav")
+        let live_dispose = p.handle_command("handle.dispose", "", "{\"id\":${std.json.encode(id2)}}")?
+        assert std.json.Cursor.new(live_dispose).field("disposed")?.as_bool()? == true
+
+        let _ = tab2
+        p.close_context(ctx1)?
+        p.close_context(ctx2)?
+    }
+}

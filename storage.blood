@@ -1,0 +1,1200 @@
+namespace playwright
+
+// Maximum cookie expiration timestamp supported by Playwright (year 9999-12-31T23:59:59Z).
+priv const MAX_COOKIE_EXPIRES: f64 = 253402300799.0
+
+// Base64 of "<!doctype html><html></html>" for synthetic origin visits during storageState.
+priv const EMPTY_HTML_B64: str = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg=="
+
+priv struct ParsedUrl {
+    scheme: str
+    hostname: str
+    origin: str
+    pathname: str
+}
+
+priv struct Cookie {
+    name: str
+    value: str
+    domain: str
+    path: str
+    expires: f64
+    has_expires: bool
+    http_only: bool
+    secure: bool
+    same_site: str
+    partition_key: str
+    has_cross_site_ancestor: bool
+    has_cross_site_flag: bool
+}
+
+priv struct ClearFilter {
+    has_name: bool = false
+    name: str = ""
+    has_domain: bool = false
+    domain: str = ""
+    has_path: bool = false
+    path: str = ""
+}
+
+@derive(Copy)
+priv struct GeoPoint {
+    latitude: f64
+    longitude: f64
+    accuracy: f64
+}
+
+priv struct LocalStorageItem {
+    name: str
+    value: str
+}
+
+priv struct OriginState {
+    origin: str
+    items: Vec<LocalStorageItem>
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v >= -1.7976931348623157e308 && v <= 1.7976931348623157e308
+}
+
+priv fn find_byte_in_str(s: str, needle: u8, start: u64) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rfind_byte_in_str(s: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == needle { found = .Some(i) }
+    }
+    found
+}
+
+priv fn parse_u16_port(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 5 { return .None }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let val = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return .None } }
+    if val > 65535 { return .None }
+    .Some(val)
+}
+
+priv fn parse_url(raw: str) -> ParsedUrl fails { BrowserError } {
+    let trimmed = raw.trim()
+    if trimmed == "about:blank" || trimmed.starts_with("data:") {
+        fail BrowserError { message: "Unsupported URL: $trimmed" }
+    }
+    let scheme_end = try { trimmed.find("://")? } catch {
+        _ => { fail BrowserError { message: "Invalid URL: $raw" } }
+    }
+    let scheme = ascii_lower(trimmed[0..scheme_end].clone())
+    if scheme != "http" && scheme != "https" {
+        fail BrowserError { message: "Unsupported URL scheme: $scheme" }
+    }
+    let rest_start = scheme_end + 3
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = trimmed[rest_start..auth_end].clone()
+    if authority.is_empty() {
+        fail BrowserError { message: "URL is missing host: $raw" }
+    }
+    // Strip optional userinfo@ prefix.
+    let host_part = if find_byte_in_str(authority, 64, 0) is .Some(at_idx) {
+        authority[at_idx + 1..authority.len()].clone()
+    } else {
+        authority
+    }
+    if host_part.is_empty() {
+        fail BrowserError { message: "URL is missing host: $raw" }
+    }
+    let hostname = ""
+    let port_str = ""
+    if host_part.byte(0) == 91 {
+        // IPv6 literal: [::1] or [::1]:8080
+        let .Some(close_bracket) = find_byte_in_str(host_part, 93, 1) else {
+            fail BrowserError { message: "Invalid IPv6 host in URL: $raw" }
+        }
+        hostname = ascii_lower(host_part[0..close_bracket + 1].clone())
+        if close_bracket + 1 < host_part.len() {
+            if host_part.byte(close_bracket + 1) != 58 {
+                fail BrowserError { message: "Invalid port syntax in URL: $raw" }
+            }
+            port_str = host_part[close_bracket + 2..host_part.len()].clone()
+        }
+    } else if rfind_byte_in_str(host_part, 58) is .Some(colon_idx) {
+        hostname = ascii_lower(host_part[0..colon_idx].clone())
+        port_str = host_part[colon_idx + 1..host_part.len()].clone()
+    } else {
+        hostname = ascii_lower(host_part)
+    }
+    if hostname.is_empty() {
+        fail BrowserError { message: "URL is missing hostname: $raw" }
+    }
+    // Normalize port (omit default 80 for http and 443 for https).
+    let origin_port = ""
+    if !port_str.is_empty() {
+        let .Some(port_num) = parse_u16_port(port_str) else {
+            fail BrowserError { message: "Invalid port in URL: $raw" }
+        }
+        let is_default = (scheme == "http" && port_num == 80) || (scheme == "https" && port_num == 443)
+        if !is_default { origin_port = ":$port_num" }
+    }
+    let origin = "$scheme://$hostname$origin_port"
+    let pathname = "/"
+    if auth_end < trimmed.len() && trimmed.byte(auth_end) == 47 {
+        let path_end = trimmed.len()
+        for i in auth_end..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == 63 || b == 35 {
+                path_end = i
+                break
+            }
+        }
+        pathname = trimmed[auth_end..path_end].clone()
+        if pathname.is_empty() { pathname = "/" }
+    }
+    ParsedUrl { scheme, hostname, origin, pathname }
+}
+
+priv fn default_cookie_path(pathname: str) -> str {
+    if pathname.is_empty() || pathname.byte(0) != 47 { return "/" }
+    if rfind_byte_in_str(pathname, 47) is .Some(idx) {
+        if idx == 0 { return "/" }
+        return pathname[0..idx].clone()
+    }
+    "/"
+}
+
+priv fn is_ipv4_loopback(host: str) -> bool {
+    if !host.starts_with("127.") { return false }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        for i in 0..part.len() {
+            if !is_ascii_digit(part.byte(i)) { return false }
+        }
+        let val = try { std.num.parse_u64(part)? } catch { std.Malformed { .. } | std.Overflow { .. } => { return false } }
+        if val > 255 { return false }
+    }
+    true
+}
+
+// Mirrors Chromium's net::IsLocalhost() and Playwright network.ts isLocalHostname().
+priv fn is_local_hostname(hostname: str) -> bool {
+    let h = ascii_lower(hostname)
+    h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || h == "::1" || is_ipv4_loopback(h)
+}
+
+// RFC 6265 section 5.1.3 / 5.3 domain match.
+// Without leading dot: host-only (exact match). With leading dot: suffix domain match.
+priv fn domain_matches(hostname: str, cookie_domain: str) -> bool {
+    let h = ascii_lower(hostname)
+    let d = ascii_lower(cookie_domain)
+    if h == d { return true }
+    if !d.starts_with(".") { return false }
+    ".${h}".ends_with(d)
+}
+
+// RFC 6265 section 5.1.4 path match.
+priv fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path { return true }
+    if !request_path.starts_with(cookie_path) { return false }
+    cookie_path.ends_with("/") || request_path.byte(cookie_path.len()) == 47
+}
+
+priv fn cookie_matches_url(cookie: Cookie, url: ParsedUrl) -> bool {
+    if !domain_matches(url.hostname, cookie.domain) { return false }
+    if !path_matches(url.pathname, cookie.path) { return false }
+    if cookie.secure && url.scheme != "https" && !is_local_hostname(url.hostname) { return false }
+    true
+}
+
+priv fn cookie_matches_any_url(cookie: Cookie, urls: Vec<ParsedUrl>) -> bool {
+    if urls.is_empty() { return true }
+    for i in 0..urls.len() {
+        if cookie_matches_url(cookie, urls[i]) { return true }
+    }
+    false
+}
+
+priv fn has_clear_filter(filter: ClearFilter) -> bool {
+    filter.has_name || filter.has_domain || filter.has_path
+}
+
+priv fn cookie_matches_clear_filter(cookie: Cookie, filter: ClearFilter) -> bool {
+    if filter.has_name && cookie.name != filter.name { return false }
+    if filter.has_domain && cookie.domain != filter.domain { return false }
+    if filter.has_path && cookie.path != filter.path { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding / decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn cursor_is_null(v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let raw = v.raw()?
+    raw.len() == 4 && raw[0] == 110 && raw[1] == 117 && raw[2] == 108 && raw[3] == 108
+}
+
+priv fn cursor_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    if cursor_is_null(v)? { return .None }
+    .Some(v.as_f64()?)
+}
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    if cursor_is_null(v)? { return .None }
+    .Some(v.as_bool()?)
+}
+
+priv fn validate_same_site(s: str) -> str fails { BrowserError } {
+    if s == "Strict" || s == "Lax" || s == "None" { return s.clone() }
+    fail BrowserError { message: "Cookie sameSite must be Strict, Lax, or None, got: $s" }
+}
+
+priv fn validate_expires(expires: f64) fails { BrowserError } {
+    if !is_finite_f64(expires) {
+        fail BrowserError { message: "Cookie should have a valid finite expires timestamp" }
+    }
+    if expires < 0.0 && expires != -1.0 {
+        fail BrowserError { message: "Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed" }
+    }
+    if expires > MAX_COOKIE_EXPIRES {
+        fail BrowserError { message: "Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed" }
+    }
+}
+
+priv fn rewrite_cookie_cursor(item: std.json.Cursor) -> Cookie fails { std.json.Bad, BrowserError } {
+    let name = item.field("name")?.as_str()?
+    let value = item.field("value")?.as_str()?
+    let url_str = item.opt_str("url")?
+    let domain_opt = item.opt_str("domain")?
+    let path_opt = item.opt_str("path")?
+    let has_url = if url_str is .Some(u) { !u.is_empty() } else { false }
+    let has_domain = if domain_opt is .Some(d) { !d.is_empty() } else { false }
+    let has_path = if path_opt is .Some(pa) { !pa.is_empty() } else { false }
+    if !has_url && !(has_domain && has_path) {
+        fail BrowserError { message: "Cookie should have a url or a domain/path pair" }
+    }
+    if has_url && has_domain {
+        fail BrowserError { message: "Cookie should have either url or domain" }
+    }
+    if has_url && has_path {
+        fail BrowserError { message: "Cookie should have either url or path" }
+    }
+
+    let expires_opt = cursor_opt_f64(item, "expires")?
+    let expires: f64 = -1.0
+    let has_expires = false
+    if expires_opt is .Some(exp) {
+        validate_expires(exp)?
+        expires = exp
+        has_expires = true
+    }
+
+    let domain = domain_opt ?? ""
+    let path = path_opt ?? ""
+    let secure = cursor_opt_bool(item, "secure")? ?? false
+    if url_str is .Some(raw_url) && !raw_url.is_empty() {
+        if raw_url == "about:blank" {
+            fail BrowserError { message: "Blank page can not have cookie \"$name\"" }
+        }
+        if raw_url.starts_with("data:") {
+            fail BrowserError { message: "Data URL page can not have cookie \"$name\"" }
+        }
+        let parsed = parse_url(raw_url)?
+        domain = parsed.hostname
+        path = default_cookie_path(parsed.pathname)
+        secure = parsed.scheme == "https"
+    }
+
+    let http_only = cursor_opt_bool(item, "httpOnly")? ?? false
+    let same_site = ""
+    if item.opt_str("sameSite")? is .Some(ss) && !ss.is_empty() {
+        same_site = validate_same_site(ss)?
+    }
+
+    let partition_key = item.str_or("partitionKey", "")?
+    let cross_site_opt = cursor_opt_bool(item, "_crHasCrossSiteAncestor")?
+    let has_cross_site_flag = cross_site_opt.is_some()
+    let has_cross_site_ancestor = cross_site_opt ?? true
+
+    Cookie {
+        name, value, domain, path, expires, has_expires,
+        http_only, secure, same_site, partition_key,
+        has_cross_site_ancestor, has_cross_site_flag
+    }
+}
+
+priv fn parse_set_cookies(raw: str) -> Vec<Cookie> fails { std.json.Bad, BrowserError } {
+    let cookies: Vec<Cookie> = []
+    let cursor = std.json.Cursor.new(raw)
+    while cursor.next_elem()? is .Some(item) {
+        cookies.push(rewrite_cookie_cursor(item)?)
+    }
+    cookies
+}
+
+priv fn parse_engine_cookie(item: std.json.Cursor, engine: str) -> Cookie fails { std.json.Bad } {
+    let name = item.str_or("name", "")?
+    let value = item.str_or("value", "")?
+    let domain = item.str_or("domain", "")?
+    let path = item.str_or("path", "/")?
+    let expires: f64 = -1.0
+    if cursor_opt_f64(item, "expires")? is .Some(raw_exp) {
+        if engine == "webkit" && raw_exp != -1.0 {
+            expires = raw_exp / 1000.0
+        } else {
+            expires = raw_exp
+        }
+    }
+    let http_only = item.bool_or("httpOnly", false)?
+    let secure = item.bool_or("secure", false)?
+    let default_ss = if engine == "chromium" { "Lax" } else { "None" }
+    let same_site = item.str_or("sameSite", default_ss)?
+    if same_site.is_empty() { same_site = default_ss }
+
+    let partition_key = ""
+    let has_cross_site_ancestor = true
+    let has_cross_site_flag = false
+    if item.opt_field("partitionKey")? is .Some(pk) && !cursor_is_null(pk)? {
+        if engine == "chromium" {
+            partition_key = pk.str_or("topLevelSite", "")?
+            if cursor_opt_bool(pk, "hasCrossSiteAncestor")? is .Some(cross) {
+                has_cross_site_ancestor = cross
+                has_cross_site_flag = true
+            }
+        } else {
+            partition_key = pk.as_str()?
+        }
+    }
+
+    Cookie {
+        name, value, domain, path, expires, has_expires: true,
+        http_only, secure, same_site, partition_key,
+        has_cross_site_ancestor, has_cross_site_flag
+    }
+}
+
+priv fn encode_network_cookie(c: Cookie) -> str {
+    let out = "{\"name\":${std.json.encode(c.name)},\"value\":${std.json.encode(c.value)},\"domain\":${std.json.encode(c.domain)},\"path\":${std.json.encode(c.path)},\"expires\":${c.expires},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"sameSite\":${std.json.encode(if c.same_site.is_empty() { "Lax" } else { c.same_site })}"
+    if !c.partition_key.is_empty() {
+        out.push(",\"partitionKey\":${std.json.encode(c.partition_key)}")
+        if c.has_cross_site_flag {
+            out.push(",\"_crHasCrossSiteAncestor\":${c.has_cross_site_ancestor}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_network_cookies(cookies: Vec<Cookie>) -> str {
+    let encoded: Vec<str> = []
+    for c in cookies { encoded.push(encode_network_cookie(c)) }
+    "[${std.text.join(encoded, ",")}]"
+}
+
+priv fn encode_engine_set_cookie(c: Cookie, engine: str) -> str {
+    let out = "{\"name\":${std.json.encode(c.name)},\"value\":${std.json.encode(c.value)},\"domain\":${std.json.encode(c.domain)},\"path\":${std.json.encode(c.path)},\"httpOnly\":${c.http_only},\"secure\":${c.secure}"
+    if !c.same_site.is_empty() {
+        out.push(",\"sameSite\":${std.json.encode(c.same_site)}")
+    }
+    if engine == "webkit" {
+        let is_session = !c.has_expires || c.expires == -1.0
+        out.push(",\"session\":$is_session")
+        if is_session {
+            out.push(",\"expires\":-1")
+        } else {
+            let exp_ms = c.expires * 1000.0
+            out.push(",\"expires\":$exp_ms")
+        }
+        if !c.partition_key.is_empty() {
+            out.push(",\"partitionKey\":${std.json.encode(c.partition_key)}")
+        }
+    } else if engine == "firefox" {
+        if c.has_expires && c.expires != -1.0 {
+            out.push(",\"expires\":${c.expires}")
+        }
+    } else {
+        // Chromium CDP Storage.setCookies.
+        if c.has_expires && c.expires != -1.0 {
+            out.push(",\"expires\":${c.expires}")
+        }
+        if !c.partition_key.is_empty() {
+            out.push(",\"partitionKey\":{\"topLevelSite\":${std.json.encode(c.partition_key)},\"hasCrossSiteAncestor\":${c.has_cross_site_ancestor}}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_engine_set_cookies(cookies: Vec<Cookie>, engine: str) -> str {
+    let encoded: Vec<str> = []
+    for c in cookies { encoded.push(encode_engine_set_cookie(c, engine)) }
+    "[${std.text.join(encoded, ",")}]"
+}
+
+priv fn parse_clear_filter(raw: str) -> ClearFilter fails { std.json.Bad } {
+    if raw.trim().is_empty() { return ClearFilter {} }
+    let c = std.json.Cursor.new(raw)
+    let filter = ClearFilter {}
+    if c.opt_field("name")? is .Some(v) && !cursor_is_null(v)? {
+        filter.has_name = true
+        filter.name = v.as_str()?
+    }
+    if c.opt_field("domain")? is .Some(v) && !cursor_is_null(v)? {
+        filter.has_domain = true
+        filter.domain = v.as_str()?
+    }
+    if c.opt_field("path")? is .Some(v) && !cursor_is_null(v)? {
+        filter.has_path = true
+        filter.path = v.as_str()?
+    }
+    filter
+}
+
+// ---------------------------------------------------------------------------
+// Permissions & geolocation mapping (parity with Playwright v1.66.1)
+// ---------------------------------------------------------------------------
+
+priv fn map_permissions_chromium(permissions: Vec<str>, fallback: bool) -> Vec<str> fails { BrowserError } {
+    let out: Vec<str> = []
+    for perm in permissions {
+        if perm == "geolocation" { out.push("geolocation") }
+        else if perm == "midi" { out.push("midi") }
+        else if perm == "notifications" { out.push("notifications") }
+        else if perm == "camera" { out.push("videoCapture") }
+        else if perm == "microphone" { out.push("audioCapture") }
+        else if perm == "background-sync" { out.push("backgroundSync") }
+        else if perm == "ambient-light-sensor" || perm == "accelerometer" || perm == "gyroscope" || perm == "magnetometer" {
+            if !out.contains("sensors") { out.push("sensors") }
+        }
+        else if perm == "clipboard-read" { out.push("clipboardReadWrite") }
+        else if perm == "clipboard-write" { out.push("clipboardSanitizedWrite") }
+        else if perm == "payment-handler" { out.push("paymentHandler") }
+        else if perm == "midi-sysex" { out.push("midiSysex") }
+        else if perm == "storage-access" { out.push("storageAccess") }
+        else if perm == "local-fonts" { out.push("localFonts") }
+        else if perm == "local-network-access" {
+            out.push("localNetworkAccess")
+            if !fallback {
+                out.push("localNetwork")
+                out.push("loopbackNetwork")
+            }
+        }
+        else if perm == "screen-wake-lock" { out.push("wakeLockScreen") }
+        else { fail BrowserError { message: "Unknown permission: $perm" } }
+    }
+    out
+}
+
+priv fn map_permissions_firefox(permissions: Vec<str>) -> Vec<str> fails { BrowserError } {
+    let out: Vec<str> = []
+    for perm in permissions {
+        if perm == "geolocation" { out.push("geo") }
+        else if perm == "persistent-storage" { out.push("persistent-storage") }
+        else if perm == "push" { out.push("push") }
+        else if perm == "notifications" { out.push("desktop-notification") }
+        else if perm == "screen-wake-lock" { out.push("screen-wake-lock") }
+        else if perm == "local-network-access" {
+            out.push("local-network")
+            out.push("loopback-network")
+        }
+        else { fail BrowserError { message: "Unknown permission: $perm" } }
+    }
+    out
+}
+
+priv fn map_permissions_webkit(permissions: Vec<str>) -> Vec<str> fails { BrowserError } {
+    let out: Vec<str> = []
+    for perm in permissions {
+        if perm == "geolocation" || perm == "notifications" || perm == "clipboard-read"
+            || perm == "screen-wake-lock" || perm == "camera" || perm == "microphone" {
+            out.push(perm.clone())
+        } else {
+            fail BrowserError { message: "Unknown permission: $perm" }
+        }
+    }
+    out
+}
+
+priv fn parse_geolocation(raw: str) -> Option<GeoPoint> fails { std.json.Bad, BrowserError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "null" { return .None }
+    let c = std.json.Cursor.new(trimmed)
+    let lat = c.field("latitude")?.as_f64()?
+    let lng = c.field("longitude")?.as_f64()?
+    let acc = cursor_opt_f64(c, "accuracy")? ?? 0.0
+    if !is_finite_f64(lat) || lat < -90.0 || lat > 90.0 {
+        fail BrowserError { message: "geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed." }
+    }
+    if !is_finite_f64(lng) || lng < -180.0 || lng > 180.0 {
+        fail BrowserError { message: "geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed." }
+    }
+    if !is_finite_f64(acc) || acc < 0.0 {
+        fail BrowserError { message: "geolocation.accuracy: precondition 0 <= ACCURACY failed." }
+    }
+    .Some(GeoPoint { latitude: lat, longitude: lng, accuracy: acc })
+}
+
+// ---------------------------------------------------------------------------
+// Direct protocol transport helpers (context-safe, do not disturb p.session)
+// ---------------------------------------------------------------------------
+
+// Sends a Chromium CDP command at browser level (no sessionId) or to an explicit sessionId.
+priv fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let sid = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
+    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$params$sid}\0")?
+    let deadline = std.sys.Clock.now() + 10000000000
+    loop {
+        let frame = p.receive(deadline)?
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? != expected {
+            p.observe(msg)?
+            continue
+        }
+        if msg.opt_field("error")? is .Some(err) {
+            fail BrowserError { message: "$method: ${err.field("message")?.as_str()?}" }
+        }
+        let .Some(result) = msg.opt_field("result")? else { return "{}" }
+        return std.text.from_utf8_slice(result.raw()?)?
+    }
+}
+
+// Sends a WebKit page-proxy command (e.g. Emulation.grantPermissions) to a specific pageProxyId.
+priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: str) -> str
+    needs { std.sys.Clock }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$params,\"pageProxyId\":${std.json.encode(session)}}\0")?
+    let deadline = std.sys.Clock.now() + 10000000000
+    loop {
+        let raw = p.receive(deadline)?
+        let msg = std.json.Cursor.new(raw)
+        if msg.u64_or("id", 0)? != expected { continue }
+        if msg.opt_field("error")? is .Some(err) {
+            fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
+        }
+        let .Some(result) = msg.opt_field("result")? else { return "{}" }
+        return std.text.from_utf8_slice(result.raw()?)?
+    }
+}
+
+// Evaluates a JS expression returning a string in an explicit tab session without changing p.session.
+priv fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
+        let reply = p.cdp_call(session, "Runtime.evaluate", params)?
+        return remote_result(reply)?.field("value")?.as_str()?
+    }
+    let prev = p.session.clone()
+    p.session = session.clone()
+    defer { p.session = prev }
+    let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
+    let reply = p.other_call("Runtime.evaluate", params)?
+    remote_result(reply)?.field("value")?.as_str()?
+}
+
+priv fn Page.context_sessions(p: Page, context: str) -> Vec<str> {
+    let sessions: Vec<str> = []
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
+            sessions.push(key.clone())
+        }
+    }
+    sessions
+}
+
+priv fn Page.require_context(p: Page, context: str) fails { BrowserError } {
+    if context.is_empty() || !p.contexts.contains(context) {
+        fail BrowserError { message: "Unknown or closed browser context" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core context storage operations
+// ---------------------------------------------------------------------------
+
+priv fn Page.get_raw_cookies(mut p: Page, context: str) -> Vec<Cookie>
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = "{\"browserContextId\":${std.json.encode(context)}}"
+    let reply = if p.engine == "chromium" {
+        p.cdp_call("", "Storage.getCookies", params)?
+    } else if p.engine == "firefox" {
+        p.send_engine("Browser.getCookies", params)?
+    } else {
+        p.send_engine("Playwright.getAllCookies", params)?
+    }
+    let out: Vec<Cookie> = []
+    let list = std.json.Cursor.new(reply).field("cookies")?
+    while list.next_elem()? is .Some(item) {
+        out.push(parse_engine_cookie(item, p.engine)?)
+    }
+    out
+}
+
+priv fn Page.set_engine_cookies(mut p: Page, context: str, cookies: Vec<Cookie>)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if cookies.is_empty() { return }
+    let encoded = encode_engine_set_cookies(cookies, p.engine)
+    let params = "{\"browserContextId\":${std.json.encode(context)},\"cookies\":$encoded}"
+    if p.engine == "chromium" {
+        let _ = p.cdp_call("", "Storage.setCookies", params)?
+    } else if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.setCookies", params)?
+    } else {
+        let _ = p.send_engine("Playwright.setCookies", params)?
+    }
+}
+
+priv fn Page.clear_all_cookies(mut p: Page, context: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let params = "{\"browserContextId\":${std.json.encode(context)}}"
+    if p.engine == "chromium" {
+        let _ = p.cdp_call("", "Storage.clearCookies", params)?
+    } else if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.clearCookies", params)?
+    } else {
+        let _ = p.send_engine("Playwright.deleteAllCookies", params)?
+    }
+}
+
+priv fn Page.storage_cookies(mut p: Page, context: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let urls: Vec<ParsedUrl> = []
+    if !value.trim().is_empty() {
+        let cursor = std.json.Cursor.new(value)
+        while cursor.next_elem()? is .Some(item) {
+            urls.push(parse_url(item.as_str()?)?)
+        }
+    }
+    let all = p.get_raw_cookies(context)?
+    let matched: Vec<Cookie> = []
+    for c in all {
+        if cookie_matches_any_url(c, urls) { matched.push(c.clone()) }
+    }
+    encode_network_cookies(matched)
+}
+
+priv fn Page.storage_add_cookies(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let cookies = parse_set_cookies(value)?
+    p.set_engine_cookies(context, cookies)?
+}
+
+priv fn Page.storage_clear_cookies(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let filter = parse_clear_filter(value)?
+    if !has_clear_filter(filter) {
+        p.clear_all_cookies(context)?
+        return
+    }
+    let current = p.get_raw_cookies(context)?
+    let expiring: Vec<Cookie> = []
+    for c in current {
+        if cookie_matches_clear_filter(c, filter) {
+            // Keep original cookie value and attributes: browsers ignore empty name+value expiry.
+            let expired = c.clone()
+            expired.expires = 0.0
+            expired.has_expires = true
+            expiring.push(expired)
+        }
+    }
+    p.set_engine_cookies(context, expiring)?
+}
+
+priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    let perms: Vec<str> = []
+    let list = c.field("permissions")?
+    while list.next_elem()? is .Some(item) {
+        perms.push(item.as_str()?)
+    }
+    let raw_origin = c.str_or("origin", "")?
+    let origin = if raw_origin.is_empty() || raw_origin == "*" {
+        "*"
+    } else {
+        parse_url(raw_origin)?.origin
+    }
+
+    if p.engine == "chromium" {
+        let mapped = map_permissions_chromium(perms, false)?
+        let origin_field = if origin == "*" { "" } else { ",\"origin\":${std.json.encode(origin)}" }
+        let params = "{\"browserContextId\":${std.json.encode(context)},\"permissions\":${std.json.encode(mapped)}$origin_field}"
+        try {
+            let _ = p.cdp_call("", "Browser.grantPermissions", params)?
+        } catch {
+            BrowserError { message } => {
+                // Retry with legacy local-network-access mapping when older Chromium rejects new names.
+                if perms.contains("local-network-access") {
+                    let fallback = map_permissions_chromium(perms, true)?
+                    let fb_params = "{\"browserContextId\":${std.json.encode(context)},\"permissions\":${std.json.encode(fallback)}$origin_field}"
+                    let _ = p.cdp_call("", "Browser.grantPermissions", fb_params)?
+                } else {
+                    fail BrowserError { message }
+                }
+            },
+            _ => ?
+        }
+        return
+    }
+    if p.engine == "firefox" {
+        let mapped = map_permissions_firefox(perms)?
+        let params = "{\"browserContextId\":${std.json.encode(context)},\"origin\":${std.json.encode(origin)},\"permissions\":${std.json.encode(mapped)}}"
+        let _ = p.send_engine("Browser.grantPermissions", params)?
+        return
+    }
+    // WebKit grants permissions per page proxy session.
+    let mapped = map_permissions_webkit(perms)?
+    let params = "{\"origin\":${std.json.encode(origin)},\"permissions\":${std.json.encode(mapped)}}"
+    for session in p.context_sessions(context) {
+        let _ = p.webkit_proxy_call(session, "Emulation.grantPermissions", params)?
+    }
+}
+
+priv fn Page.storage_clear_permissions(mut p: Page, context: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        let _ = p.cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${std.json.encode(context)}}")?
+        return
+    }
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.resetPermissions", "{\"browserContextId\":${std.json.encode(context)}}")?
+        return
+    }
+    for session in p.context_sessions(context) {
+        let _ = p.webkit_proxy_call(session, "Emulation.resetPermissions", "{}")?
+    }
+}
+
+priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let geo = parse_geolocation(value)?
+    if p.engine == "chromium" {
+        let params = if geo is .Some(g) {
+            "{\"latitude\":${g.latitude},\"longitude\":${g.longitude},\"accuracy\":${g.accuracy}}"
+        } else {
+            "{}"
+        }
+        for session in p.context_sessions(context) {
+            let _ = p.cdp_call(session, "Emulation.setGeolocationOverride", params)?
+        }
+        return
+    }
+    if p.engine == "firefox" {
+        let payload = if geo is .Some(g) {
+            "{\"latitude\":${g.latitude},\"longitude\":${g.longitude},\"accuracy\":${g.accuracy}}"
+        } else {
+            "null"
+        }
+        let params = "{\"browserContextId\":${std.json.encode(context)},\"geolocation\":$payload}"
+        let _ = p.send_engine("Browser.setGeolocationOverride", params)?
+        return
+    }
+    // WebKit expects a millisecond timestamp when setting geolocation.
+    let payload = if geo is .Some(g) {
+        let ts = std.json.Cursor.new(value).u64_or("timestamp", 0)?
+        "{\"latitude\":${g.latitude},\"longitude\":${g.longitude},\"accuracy\":${g.accuracy},\"timestamp\":$ts}"
+    } else {
+        "null"
+    }
+    let params = "{\"browserContextId\":${std.json.encode(context)},\"geolocation\":$payload}"
+    let _ = p.send_engine("Playwright.setGeolocationOverride", params)?
+}
+
+// ---------------------------------------------------------------------------
+// localStorage / storageState export & import
+// ---------------------------------------------------------------------------
+
+priv const READ_LOCAL_STORAGE_JS: str = r#"(() => {
+    try {
+        const items = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const name = localStorage.key(i);
+            items.push({ name, value: localStorage.getItem(name) });
+        }
+        return JSON.stringify({ origin: location.origin, items });
+    } catch {
+        return JSON.stringify({ origin: '', items: [] });
+    }
+})()"#
+
+priv fn write_local_storage_js(items_json: str, clear_first: bool) -> str {
+    "((items, clear) => { if (clear) localStorage.clear(); for (const e of items) localStorage.setItem(e.name, e.value); return 'ok'; })($items_json, $clear_first)"
+}
+
+priv fn parse_local_storage_items(mut cursor: std.json.Cursor) -> Vec<LocalStorageItem> fails { std.json.Bad } {
+    let items: Vec<LocalStorageItem> = []
+    while cursor.next_elem()? is .Some(item) {
+        items.push(LocalStorageItem {
+            name: item.field("name")?.as_str()?,
+            value: item.field("value")?.as_str()?,
+        })
+    }
+    items
+}
+
+priv fn encode_local_storage_items(items: Vec<LocalStorageItem>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push("{\"name\":${std.json.encode(item.name)},\"value\":${std.json.encode(item.value)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn encode_origin_state(o: OriginState) -> str {
+    "{\"origin\":${std.json.encode(o.origin)},\"localStorage\":${encode_local_storage_items(o.items)}}"
+}
+
+priv fn url_matches_origin(url: str, origin: str) -> bool {
+    if !url.starts_with(origin) { return false }
+    url.len() == origin.len() || url.byte(origin.len()) == 47
+}
+
+// Handles Chromium Fetch.requestPaused on a temporary storageState page directly in Blood,
+// avoiding deadlocks with client-side route callbacks.
+priv fn Page.handle_temp_pause(mut p: Page, session: str, event: std.json.Cursor, origin: str)
+    fails { std.json.Bad, std.sys.IoError } {
+    let request_id = event.field("requestId")?.as_str()?
+    let req_url = event.field("request")?.field("url")?.as_str()?
+    p.id += 1
+    let cmd = if url_matches_origin(req_url, origin) {
+        "{\"id\":${p.id},\"method\":\"Fetch.fulfillRequest\",\"sessionId\":${std.json.encode(session)},\"params\":{\"requestId\":${std.json.encode(request_id)},\"responseCode\":200,\"responseHeaders\":[{\"name\":\"content-type\",\"value\":\"text/html; charset=utf-8\"}],\"body\":\"$EMPTY_HTML_B64\"}}\0"
+    } else {
+        "{\"id\":${p.id},\"method\":\"Fetch.failRequest\",\"sessionId\":${std.json.encode(session)},\"params\":{\"requestId\":${std.json.encode(request_id)},\"errorReason\":\"BlockedByClient\"}}\0"
+    }
+    p.process.write_all(cmd)?
+}
+
+// Navigates a temporary Chromium tab to `origin` with synthetic empty HTML interception
+// and evaluates `expression`, closing the tab and restoring p.session before returning.
+priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expression: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
+    let prev = p.session.clone()
+    let created = p.cdp_call("", "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(context)}}")?
+    let target = std.json.Cursor.new(created).field("targetId")?.as_str()?
+    let attached = try {
+        p.cdp_call("", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
+    } catch {
+        e => {
+            p.close_temp_target_quiet(target)
+            fail e
+        }
+    }
+    let temp = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+    defer {
+        p.close_temp_target_quiet(target)
+        p.session = prev
+    }
+    let _ = p.cdp_call(temp, "Page.enable", "{}")?
+    let _ = p.cdp_call(temp, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    let _ = p.cdp_call(temp, "Fetch.enable", r#"{"patterns":[{"urlPattern":"*"}]}"#)?
+
+    // Send Page.navigate and pump events until load, fulfilling origin locally.
+    p.id += 1
+    let nav_id = p.id
+    let nav_url = "$origin/"
+    p.process.write_all("{\"id\":$nav_id,\"method\":\"Page.navigate\",\"sessionId\":${std.json.encode(temp)},\"params\":{\"url\":${std.json.encode(nav_url)}}}\0")?
+    let deadline = std.sys.Clock.now() + 10000000000
+    let loader = ""
+    let nav_done = false
+    let load_done = false
+    while !nav_done || !load_done {
+        let frame = p.receive(deadline)?
+        let msg = std.json.Cursor.new(frame)
+        let msg_id = msg.u64_or("id", 0)?
+        if msg_id == nav_id {
+            if msg.opt_field("error")? is .Some(err) {
+                fail BrowserError { message: "Page.navigate: ${err.field("message")?.as_str()?}" }
+            }
+            let res = msg.field("result")?
+            if res.opt_str("errorText")? is .Some(err_text) {
+                if !err_text.is_empty() {
+                    fail BrowserError { message: "storageState navigation failed: $err_text" }
+                }
+            }
+            loader = res.str_or("loaderId", "")?
+            nav_done = true
+            if loader.is_empty() { load_done = true }
+            continue
+        }
+        let src = msg.str_or("sessionId", "")?
+        let ev = msg.str_or("method", "")?
+        if ev == "Fetch.requestPaused" && src == temp {
+            p.handle_temp_pause(temp, msg.field("params")?, origin)?
+            continue
+        }
+        if ev == "Page.lifecycleEvent" && src == temp {
+            let ev_params = msg.field("params")?
+            if ev_params.str_or("name", "")? == "load" {
+                let ev_loader = ev_params.str_or("loaderId", "")?
+                if !ev_loader.is_empty() && (loader.is_empty() || ev_loader == loader) {
+                    load_done = true
+                }
+            }
+            continue
+        }
+        p.observe(msg)?
+    }
+    let _ = p.cdp_call(temp, "Fetch.disable", "{}")?
+    p.eval_in_session(temp, expression)?
+}
+
+priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = p.cdp_call("", "Target.closeTarget", "{\"targetId\":\"$target\"}")?
+    } catch {
+        BrowserError { message } => { std.sys.Stdio.eprintln("storageState cleanup failed: $message") },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("storageState cleanup I/O failed: $path") },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("storageState cleanup malformed frame") },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("storageState cleanup bad JSON") }
+    }
+}
+
+// Non-Chromium fallback for visiting an unopened origin via a temporary page in `context`.
+priv fn Page.visit_origin_other(mut p: Page, context: str, origin: str, expression: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
+    let prev = p.session.clone()
+    let temp = p.new_page(context)?
+    defer {
+        try {
+            p.close_page(context, temp)?
+        } catch {
+            BrowserError { message } => { std.sys.Stdio.eprintln("storageState cleanup failed: $message") },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("storageState cleanup I/O failed: $path") },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("storageState cleanup malformed frame") },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("storageState cleanup bad JSON") }
+        }
+        if !prev.is_empty() && p.tabs.contains(prev) {
+            p.session = prev
+        }
+    }
+    p.other_navigate("$origin/")?
+    p.eval_in_session(temp, expression)?
+}
+
+priv fn Page.visit_origin(mut p: Page, context: str, origin: str, expression: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        return p.visit_origin_chromium(context, origin, expression)?
+    }
+    p.visit_origin_other(context, origin, expression)?
+}
+
+priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let extra_origins: Vec<str> = []
+    if !value.trim().is_empty() {
+        let c = std.json.Cursor.new(value)
+        if c.opt_field("origins")? is .Some(arr_binding) {
+            let arr = arr_binding
+            while arr.next_elem()? is .Some(item) {
+                let parsed = parse_url(item.as_str()?)?
+                if !extra_origins.contains(parsed.origin) {
+                    extra_origins.push(parsed.origin)
+                }
+            }
+        }
+    }
+    let cookies = p.get_raw_cookies(context)?
+    let collected = Set.new<str>()
+    let origin_states: Vec<OriginState> = []
+
+    // First collect from already-open tabs in this context (zero network traffic).
+    for session in p.context_sessions(context) {
+        let raw = try { p.eval_in_session(session, READ_LOCAL_STORAGE_JS)? } catch {
+            BrowserError { .. } => continue,
+            _ => ?
+        }
+        let res = std.json.Cursor.new(raw)
+        let origin = res.str_or("origin", "")?
+        if origin.is_empty() || (!origin.starts_with("http://") && !origin.starts_with("https://")) {
+            continue
+        }
+        if collected.contains(origin) { continue }
+        let _ = collected.insert(origin.clone())
+        let items_cur = res.field("items")?
+        let items = parse_local_storage_items(mut items_cur)?
+        if !items.is_empty() {
+            origin_states.push(OriginState { origin: origin.clone(), items })
+        }
+    }
+
+    // Visit any requested origins that are not currently open in a tab.
+    for origin in extra_origins {
+        if collected.contains(origin) { continue }
+        let raw = p.visit_origin(context, origin, READ_LOCAL_STORAGE_JS)?
+        let res = std.json.Cursor.new(raw)
+        let _ = collected.insert(origin.clone())
+        let items_cur = res.field("items")?
+        let items = parse_local_storage_items(mut items_cur)?
+        if !items.is_empty() {
+            origin_states.push(OriginState { origin: origin.clone(), items })
+        }
+    }
+
+    let encoded_origins: Vec<str> = []
+    for st in origin_states { encoded_origins.push(encode_origin_state(st)) }
+    "{\"cookies\":${encode_network_cookies(cookies)},\"origins\":[${std.text.join(encoded_origins, ",")}]}"
+}
+
+priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    let clear = c.bool_or("clear", true)?
+
+    // Parse & validate all cookies and origins before mutating browser state.
+    let cookies: Vec<Cookie> = []
+    if c.opt_field("cookies")? is .Some(cookie_arr_b) {
+        let cookie_arr = cookie_arr_b
+        while cookie_arr.next_elem()? is .Some(item) {
+            cookies.push(rewrite_cookie_cursor(item)?)
+        }
+    }
+    let origins: Vec<OriginState> = []
+    let clear_origins: Vec<str> = []
+    if c.opt_field("origins")? is .Some(origin_arr_b) {
+        let origin_arr = origin_arr_b
+        while origin_arr.next_elem()? is .Some(entry) {
+            let parsed = parse_url(entry.field("origin")?.as_str()?)?
+            let items: Vec<LocalStorageItem> = []
+            if entry.opt_field("localStorage")? is .Some(ls_arr_b) {
+                let ls_arr = ls_arr_b
+                items = parse_local_storage_items(mut ls_arr)?
+            }
+            origins.push(OriginState { origin: parsed.origin, items })
+        }
+    }
+    if c.opt_field("clearOrigins")? is .Some(co_arr_b) {
+        let co_arr = co_arr_b
+        while co_arr.next_elem()? is .Some(item) {
+            let parsed = parse_url(item.as_str()?)?
+            if !clear_origins.contains(parsed.origin) {
+                clear_origins.push(parsed.origin)
+            }
+        }
+    }
+
+    if clear {
+        p.clear_all_cookies(context)?
+    }
+    p.set_engine_cookies(context, cookies)?
+
+    // Map currently open tabs by origin so we restore live tabs directly.
+    let open_by_origin = Map.new<str, str>()
+    for session in p.context_sessions(context) {
+        let origin = try { p.eval_in_session(session, "location.origin")? } catch {
+            BrowserError { .. } => continue,
+            _ => ?
+        }
+        if origin.starts_with("http://") || origin.starts_with("https://") {
+            if !open_by_origin.contains(origin) {
+                open_by_origin.insert(origin, session.clone())
+            }
+        }
+    }
+
+    let handled = Set.new<str>()
+    for st in origins {
+        let script = write_local_storage_js(encode_local_storage_items(st.items), clear)
+        let _ = handled.insert(st.origin.clone())
+        if open_by_origin.lookup(st.origin) is .Some(session) {
+            let _ = p.eval_in_session(session, script)?
+        } else {
+            let _ = p.visit_origin(context, st.origin, script)?
+        }
+    }
+
+    if clear {
+        let empty_script = write_local_storage_js("[]", true)
+        for origin in clear_origins {
+            if handled.contains(origin) { continue }
+            let _ = handled.insert(origin.clone())
+            if open_by_origin.lookup(origin) is .Some(session) {
+                let _ = p.eval_in_session(session, empty_script)?
+            } else {
+                let _ = p.visit_origin(context, origin, empty_script)?
+            }
+        }
+        // Clear any remaining open tabs in this context that were not in imported origins.
+        for origin in open_by_origin.keys_view() {
+            if handled.contains(origin) { continue }
+            if open_by_origin.lookup(origin) is .Some(session) {
+                let _ = p.eval_in_session(session, empty_script)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point invoked from driver.blood before select_page
+// ---------------------------------------------------------------------------
+
+pub fn Page.storage_command(mut p: Page, context: str, method: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.require_context(context)?
+    if method == "storage.cookies" { return p.storage_cookies(context, value)? }
+    if method == "storage.addCookies" { p.storage_add_cookies(context, value)?; return "" }
+    if method == "storage.clearCookies" { p.storage_clear_cookies(context, value)?; return "" }
+    if method == "storage.grantPermissions" { p.storage_grant_permissions(context, value)?; return "" }
+    if method == "storage.clearPermissions" { p.storage_clear_permissions(context)?; return "" }
+    if method == "storage.setGeolocation" { p.storage_set_geolocation(context, value)?; return "" }
+    if method == "storage.exportState" { return p.storage_export_state(context, value)? }
+    if method == "storage.importState" { p.storage_import_state(context, value)?; return "" }
+    fail BrowserError { message: "Unsupported storage method: $method" }
+}

@@ -1,0 +1,80 @@
+namespace playwright
+
+// A check and its mutation subscription run in the same tab task. This also
+// samples CSS-only changes. Blood owns the deadline across document changes.
+priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) {
+    const {dom} = this
+    const {expression, isNot} = options
+    const many = expression === 'to.have.count' || expression.endsWith('.array')
+    const clock = dom.utils.builtins
+    const end = clock.performance.now() + timeout
+    const check = async () => {
+        const elements = this.select(selector)
+        const element = many ? elements[0] : this.strict(selector, elements)
+        if (!element && !many) {
+            if (['to.be.hidden','to.be.detached'].includes(expression)) return isNot ? 'no matching element' : ''
+            if (['to.be.visible','to.be.attached','to.be.in.viewport'].includes(expression) && isNot) return ''
+            return 'no matching element'
+        }
+        const result = await dom.expect(element, options, elements, this.frameVisible(element))
+        if (result.matches !== isNot) return ''
+        try { return (JSON.stringify(result.received) || 'mismatch').slice(0,4000) }
+        catch { return 'mismatch' }
+    }
+    let wake
+    const observer = new MutationObserver(() => wake?.())
+    observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
+    try {
+        let delay = 8
+        for (;;) {
+            const reason = await check()
+            const left = end - clock.performance.now()
+            if (!reason || left <= 0 || frozen) return reason
+            await new Promise(resolve => {
+                const timer = clock.setTimeout(resolve, Math.min(delay, left))
+                wake = () => { clock.clearTimeout(timer); resolve() }
+            })
+            delay = Math.min(100, 2 * delay)
+        }
+    } finally { observer.disconnect() }
+})"#
+
+fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let opts = std.json.Cursor.new(payload)
+    let expression = opts.field("expression")?.as_str()?
+    let timeout = opts.u64_or("timeout", 5000)?
+    let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1000000
+        let slice: u64 = 1000
+        if timeout > 0 {
+            if elapsed >= timeout { slice = 0 }
+            else if timeout - elapsed < slice { slice = timeout - elapsed }
+        }
+        let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(selector)},options,$slice,${p.frozen})}"
+        let outcome = try {
+            let id = p.probe()?
+            p.invoke(id, source)?
+        } catch {
+            BrowserError { message } => {
+                if !context_gone(message) { fail BrowserError { message } }
+                let _ = p.helpers.remove(p.session)
+                "document changed"
+            },
+            _ => ?
+        }
+        if outcome.is_empty() { return }
+        if p.frozen || (timeout != 0 && (std.sys.Clock.now() - start) / 1000000 >= timeout) {
+            fail BrowserError { message: "Timeout ${timeout}ms waiting for $selector $expression. Received: $outcome" }
+        }
+    }
+}
+
+fn context_gone(reason: str) -> bool {
+    reason.contains("Execution context was destroyed") || reason.contains("Cannot find context") ||
+    reason.contains("Could not find object with given id") || reason.contains("Cannot find object with id") ||
+    reason.contains("Cannot find execution context") || reason.contains("Execution context destroyed") ||
+    reason.contains("Missing injected script") || reason.contains("Failed to find execution context")
+}

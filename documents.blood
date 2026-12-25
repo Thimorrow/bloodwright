@@ -1,0 +1,26 @@
+namespace playwright
+
+// Synchronize the JS client's synchronous URL/frame accessors with the document
+// that just finished loading. A nested browsing context may be cross-origin.
+priv const FRAME_TREE: str = r#"(() => {
+    const frames = []
+    function visit(doc, parent) {
+        let index = 0
+        for (const owner of doc.querySelectorAll('iframe,frame')) {
+            const id = frames.length + 1
+            const inner = owner.contentDocument
+            frames.push({parent, index:index++, name:owner.name || owner.id || '', url:inner?.URL || owner.src || 'about:blank'})
+            if (inner) visit(inner, id)
+        }
+    }
+    visit(document, 0)
+    return JSON.stringify({url:location.href,frames})
+})()"#
+
+fn Page.publish_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let raw = p.eval_string(FRAME_TREE)?
+    let url = std.json.Cursor.new(raw).field("url")?.as_str()?
+    std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(raw)}}\n")?
+    url
+}

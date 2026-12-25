@@ -1,0 +1,633 @@
+import { TimeoutError, throwIfAborted } from './errors.js';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const HOP = Object.prototype.hasOwnProperty;
+const TO_STRING = Object.prototype.toString;
+
+const TYPED_ARRAYS = {
+  Int8Array: typeof Int8Array !== 'undefined' ? Int8Array : null,
+  Uint8Array: typeof Uint8Array !== 'undefined' ? Uint8Array : null,
+  Uint8ClampedArray: typeof Uint8ClampedArray !== 'undefined' ? Uint8ClampedArray : null,
+  Int16Array: typeof Int16Array !== 'undefined' ? Int16Array : null,
+  Uint16Array: typeof Uint16Array !== 'undefined' ? Uint16Array : null,
+  Int32Array: typeof Int32Array !== 'undefined' ? Int32Array : null,
+  Uint32Array: typeof Uint32Array !== 'undefined' ? Uint32Array : null,
+  Float16Array: typeof Float16Array !== 'undefined' ? Float16Array : null,
+  Float32Array: typeof Float32Array !== 'undefined' ? Float32Array : null,
+  Float64Array: typeof Float64Array !== 'undefined' ? Float64Array : null,
+  BigInt64Array: typeof BigInt64Array !== 'undefined' ? BigInt64Array : null,
+  BigUint64Array: typeof BigUint64Array !== 'undefined' ? BigUint64Array : null,
+};
+
+const ERROR_CTORS = {
+  Error,
+  EvalError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  TypeError,
+  URIError,
+  AggregateError: typeof AggregateError !== 'undefined' ? AggregateError : null,
+};
+
+const kHandleState = Symbol('bloodHandleState');
+const kRequest = Symbol('bloodHandleRequest');
+const kPage = Symbol('bloodHandlePage');
+
+function bytesToBase64(bytes) {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+}
+
+function base64ToBytes(b64) {
+  const buf = Buffer.from(b64, 'base64');
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function isErrorValue(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof Error) return true;
+  if (typeof Error.isError === 'function' && Error.isError(value)) return true;
+  const tag = TO_STRING.call(value);
+  return tag === '[object Error]' || tag === '[object DOMException]';
+}
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isPageClosed(page) {
+  return typeof page?.isClosed === 'function' && page.isClosed();
+}
+
+function encodeValue(value, visited, nextId, page, location = '') {
+  if (value === undefined) return { v: 'undefined' };
+  if (value === null) return null;
+  const t = typeof value;
+  if (t === 'boolean' || t === 'string') return value;
+  if (t === 'bigint') return { bi: value.toString() };
+  if (t === 'number') {
+    if (Number.isNaN(value)) return { v: 'NaN' };
+    if (value === Infinity) return { v: 'Infinity' };
+    if (value === -Infinity) return { v: '-Infinity' };
+    if (Object.is(value, -0)) return { v: '-0' };
+    return value;
+  }
+  if (t === 'function') {
+    const where = location ? ' at position "' + location + '"' : '';
+    throw TypeError('Attempting to serialize unexpected value' + where + ': ' + String(value).replace(/\{\s+\}/g, '{}'));
+  }
+  if (t === 'symbol') return { v: 'undefined' };
+
+  if (value instanceof JSHandle) {
+    const state = value[kHandleState];
+    if (page && state.page !== page) {
+      throw new Error('JSHandles can be evaluated only in the context they were created!');
+    }
+    if (state.disposed) {
+      throw new Error('JSHandle is disposed: no object with guid ' + state.id);
+    }
+    return { h: state.id };
+  }
+
+  if (visited.has(value)) return { ref: visited.get(value) };
+
+  const tag = TO_STRING.call(value);
+  if (tag === '[object Date]') {
+    const ms = Date.prototype.getTime.call(value);
+    return { d: Number.isNaN(ms) ? 'Invalid Date' : Date.prototype.toISOString.call(value) };
+  }
+  if (tag === '[object RegExp]') {
+    return { r: { p: value.source, f: value.flags } };
+  }
+  if (tag === '[object URL]') {
+    return { u: value.toString() };
+  }
+  if (isErrorValue(value)) {
+    const id = nextId();
+    visited.set(value, id);
+    const e = {
+      n: String(value.name ?? 'Error'),
+      m: String(value.message ?? ''),
+    };
+    if (typeof value.stack === 'string') e.s = value.stack;
+    if (HOP.call(value, 'cause')) {
+      e.c = encodeValue(value.cause, visited, nextId, page);
+    }
+    if (Array.isArray(value.errors)) {
+      e.es = value.errors.map(item => encodeValue(item, visited, nextId, page));
+    }
+    return { e, id };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (tag === '[object DataView]') {
+      return { dv: bytesToBase64(bytes) };
+    }
+    // Map Node Buffer instances to Uint8Array so browsers can reconstruct them.
+    const rawKind = value.constructor?.name || 'Uint8Array';
+    const kind = Buffer.isBuffer(value) ? 'Uint8Array' : rawKind;
+    return { ta: { k: kind, b: bytesToBase64(bytes) } };
+  }
+  if (tag === '[object ArrayBuffer]') {
+    return { ab: bytesToBase64(new Uint8Array(value)) };
+  }
+  if (Array.isArray(value)) {
+    const id = nextId();
+    visited.set(value, id);
+    const arr = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      arr[i] = encodeValue(value[i], visited, nextId, page, location + '[' + i + ']');
+    }
+    return { a: arr, id };
+  }
+  if (typeof value.toJSON === 'function' && !isPlainObject(value)) {
+    const json = value.toJSON();
+    if (json !== value) {
+      return encodeValue(json, visited, nextId, page);
+    }
+  }
+  const id = nextId();
+  visited.set(value, id);
+  const entries = [];
+  for (const k of Object.keys(value)) {
+    const prop = value[k];
+    entries.push([k, encodeValue(prop, visited, nextId, page, location ? location + '.' + k : k)]);
+  }
+  return { o: entries, id };
+}
+
+export function serializeArgument(value, page) {
+  let counter = 0;
+  const visited = new Map();
+  return encodeValue(value, visited, () => ++counter, page);
+}
+
+function decodeValue(wire, refs) {
+  if (wire === null || typeof wire !== 'object') return wire;
+  if (HOP.call(wire, 'v')) {
+    const v = wire.v;
+    if (v === 'undefined') return undefined;
+    if (v === 'NaN') return NaN;
+    if (v === 'Infinity') return Infinity;
+    if (v === '-Infinity') return -Infinity;
+    if (v === '-0') return -0;
+    throw new Error('Unknown special value: ' + String(v));
+  }
+  if (HOP.call(wire, 'ref')) {
+    if (!refs.has(wire.ref)) throw new Error('Invalid cyclic value reference: ' + wire.ref);
+    return refs.get(wire.ref);
+  }
+  if (HOP.call(wire, 'bi')) return BigInt(wire.bi);
+  if (HOP.call(wire, 'd')) return new Date(wire.d);
+  if (HOP.call(wire, 'r')) return new RegExp(wire.r.p, wire.r.f);
+  if (HOP.call(wire, 'u')) return new URL(wire.u);
+  if (HOP.call(wire, 'ab')) {
+    const bytes = base64ToBytes(wire.ab);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return copy.buffer;
+  }
+  if (HOP.call(wire, 'dv')) {
+    const bytes = base64ToBytes(wire.dv);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
+  }
+  if (HOP.call(wire, 'ta')) {
+    const Ctor = TYPED_ARRAYS[wire.ta.k];
+    if (!Ctor) throw new Error('Unsupported typed array: ' + wire.ta.k);
+    const bytes = base64ToBytes(wire.ta.b);
+    const aligned = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(aligned).set(bytes);
+    return new Ctor(aligned);
+  }
+  if (HOP.call(wire, 'e')) {
+    const spec = wire.e;
+    let err;
+    if (spec.n === 'AggregateError' && ERROR_CTORS.AggregateError) {
+      err = new ERROR_CTORS.AggregateError([], spec.m);
+    } else {
+      const Ctor = HOP.call(ERROR_CTORS, spec.n) && ERROR_CTORS[spec.n] ? ERROR_CTORS[spec.n] : Error;
+      err = new Ctor(spec.m);
+      if (spec.n && err.name !== spec.n) err.name = spec.n;
+    }
+    if (typeof spec.s === 'string') err.stack = spec.s;
+    if (HOP.call(wire, 'id')) refs.set(wire.id, err);
+    if (HOP.call(spec, 'c')) {
+      Object.defineProperty(err, 'cause', {
+        value: decodeValue(spec.c, refs),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    if (Array.isArray(spec.es)) {
+      err.errors = spec.es.map(item => decodeValue(item, refs));
+    }
+    return err;
+  }
+  if (HOP.call(wire, 'a')) {
+    const arr = new Array(wire.a.length);
+    if (HOP.call(wire, 'id')) refs.set(wire.id, arr);
+    for (let i = 0; i < wire.a.length; i++) {
+      arr[i] = decodeValue(wire.a[i], refs);
+    }
+    return arr;
+  }
+  if (HOP.call(wire, 'o')) {
+    const obj = {};
+    if (HOP.call(wire, 'id')) refs.set(wire.id, obj);
+    for (let i = 0; i < wire.o.length; i++) {
+      const entry = wire.o[i];
+      Object.defineProperty(obj, entry[0], {
+        value: decodeValue(entry[1], refs),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return obj;
+  }
+  throw new Error('Unsupported serialized value from Blood driver');
+}
+
+export function parseResult(wire) {
+  return decodeValue(wire, new Map());
+}
+
+function toThrownError(wire) {
+  const value = parseResult(wire);
+  if (value instanceof Error) return value;
+  const err = new Error(value === undefined ? 'undefined' : String(value));
+  err.value = value;
+  return err;
+}
+
+function parseEnvelope(raw) {
+  const envelope = JSON.parse(raw);
+  if (!envelope || typeof envelope.ok !== 'boolean') {
+    throw new Error('Invalid handle response from Blood driver');
+  }
+  if (!envelope.ok) {
+    throw toThrownError(envelope.error);
+  }
+  return envelope;
+}
+
+function encodeFunctionOrExpression(pageFunction, allowString) {
+  if (typeof pageFunction === 'function') {
+    return { fn: pageFunction.toString(), isExpr: false };
+  }
+  if (allowString && typeof pageFunction === 'string') {
+    return { fn: pageFunction, isExpr: true };
+  }
+  throw new TypeError(allowString ? 'Expected function or expression' : 'Expected function');
+}
+
+function validateTimeout(timeout, fallback) {
+  if (timeout === undefined) return fallback;
+  if (typeof timeout !== 'number' || !Number.isFinite(timeout) || timeout < 0) {
+    throw new TypeError('timeout must be a non-negative finite number');
+  }
+  return timeout;
+}
+
+function wrapHandle(page, request, desc) {
+  if (desc === null) return null;
+  if (!desc || typeof desc.id !== 'string' || typeof desc.isElement !== 'boolean') {
+    throw new Error('Invalid handle descriptor from Blood driver');
+  }
+  return desc.isElement
+    ? new ElementHandle(page, request, desc)
+    : new JSHandle(page, request, desc);
+}
+
+function assertAlive(handle) {
+  if (handle[kHandleState].disposed) {
+    throw new Error('JSHandle is disposed');
+  }
+}
+
+export class JSHandle {
+  constructor(page, request, descriptor) {
+    this[kPage] = page;
+    this[kRequest] = request;
+    this[kHandleState] = {
+      page,
+      id: descriptor.id,
+      isElement: !!descriptor.isElement,
+      tagName: descriptor.tagName,
+      preview: typeof descriptor.preview === 'string' ? descriptor.preview : 'JSHandle@object',
+      disposed: false,
+    };
+  }
+
+  asElement() {
+    return null;
+  }
+
+  toString() {
+    return this[kHandleState].preview;
+  }
+
+  async evaluate(pageFunction, ...args) {
+    assertAlive(this);
+    const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
+    const payload = args.length > 0 && args[0] !== undefined
+      ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
+      : { id: this[kHandleState].id, fn };
+    if (isExpr) payload.isExpr = true;
+    const env = parseEnvelope(await this[kRequest]('handle.call', '', JSON.stringify(payload)));
+    return parseResult(env.value);
+  }
+
+  async evaluateHandle(pageFunction, ...args) {
+    assertAlive(this);
+    const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
+    const payload = args.length > 0 && args[0] !== undefined
+      ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
+      : { id: this[kHandleState].id, fn };
+    if (isExpr) payload.isExpr = true;
+    const env = parseEnvelope(await this[kRequest]('handle.callHandle', '', JSON.stringify(payload)));
+    return wrapHandle(this[kPage], this[kRequest], env.handle);
+  }
+
+  async getProperty(propertyName) {
+    assertAlive(this);
+    if (typeof propertyName !== 'string') throw new TypeError('Expected string property name');
+    const payload = { id: this[kHandleState].id, name: propertyName };
+    const env = parseEnvelope(await this[kRequest]('handle.getProperty', '', JSON.stringify(payload)));
+    return wrapHandle(this[kPage], this[kRequest], env.handle);
+  }
+
+  async getProperties() {
+    assertAlive(this);
+    const payload = { id: this[kHandleState].id };
+    const env = parseEnvelope(await this[kRequest]('handle.getProperties', '', JSON.stringify(payload)));
+    const map = new Map();
+    for (const [name, desc] of env.properties) {
+      map.set(name, wrapHandle(this[kPage], this[kRequest], desc));
+    }
+    return map;
+  }
+
+  async jsonValue() {
+    assertAlive(this);
+    const payload = { id: this[kHandleState].id };
+    const env = parseEnvelope(await this[kRequest]('handle.jsonValue', '', JSON.stringify(payload)));
+    return parseResult(env.value);
+  }
+
+  async dispose() {
+    const state = this[kHandleState];
+    if (state.disposed) return;
+    state.disposed = true;
+    if (isPageClosed(this[kPage])) return;
+    try {
+      await this[kRequest]('handle.dispose', '', JSON.stringify({ id: state.id }));
+    } catch (err) {
+      if (isPageClosed(this[kPage]) || /Page is closed|Unknown or closed page/i.test(err?.message || '')) {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.dispose();
+  }
+}
+
+export class ElementHandle extends JSHandle {
+  async contentFrame() {
+    const index = await this.evaluate(el => Array.from(el.ownerDocument.querySelectorAll('iframe, frame')).indexOf(el));
+    if (index < 0) return null;
+    const page = this[kPage];
+    await page._refreshDocument();
+    return page.mainFrame().childFrames()[index] ?? null;
+  }
+  async ownerFrame() {
+    const index = await this.evaluate(el => {
+      const owner = el.ownerDocument.defaultView.frameElement;
+      return owner ? Array.from(document.querySelectorAll('iframe, frame')).indexOf(owner) : -1;
+    });
+    const main = this[kPage].mainFrame();
+    return index === -1 ? main : main.childFrames()[index] || null;
+  }
+  asElement() {
+    return this;
+  }
+
+  async $(selector) {
+    assertAlive(this);
+    if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    const payload = { id: this[kHandleState].id };
+    const env = parseEnvelope(await this[kRequest]('handle.querySelector', selector, JSON.stringify(payload)));
+    return wrapHandle(this[kPage], this[kRequest], env.handle);
+  }
+
+  async $$(selector) {
+    assertAlive(this);
+    if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    const payload = { id: this[kHandleState].id };
+    const env = parseEnvelope(await this[kRequest]('handle.querySelectorAll', selector, JSON.stringify(payload)));
+    return env.handles.map(desc => wrapHandle(this[kPage], this[kRequest], desc));
+  }
+
+  async $eval(selector, pageFunction, arg) {
+    assertAlive(this);
+    if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    const { fn } = encodeFunctionOrExpression(pageFunction, false);
+    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
+    const env = parseEnvelope(await this[kRequest]('handle.evalOnElement', selector, JSON.stringify(payload)));
+    return parseResult(env.value);
+  }
+
+  async $$eval(selector, pageFunction, arg) {
+    assertAlive(this);
+    if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    const { fn } = encodeFunctionOrExpression(pageFunction, false);
+    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
+    const env = parseEnvelope(await this[kRequest]('handle.evalOnElementAll', selector, JSON.stringify(payload)));
+    return parseResult(env.value);
+  }
+
+  async #read(op, arg) {
+    assertAlive(this);
+    const payload = arg === undefined
+      ? { id: this[kHandleState].id, op }
+      : { id: this[kHandleState].id, op, arg };
+    const env = parseEnvelope(await this[kRequest]('handle.elementRead', '', JSON.stringify(payload)));
+    return parseResult(env.value);
+  }
+
+  textContent() { return this.#read('textContent'); }
+  innerHTML() { return this.#read('innerHTML'); }
+  innerText() { return this.#read('innerText'); }
+  getAttribute(name) {
+    if (typeof name !== 'string') throw new TypeError('Expected string attribute name');
+    return this.#read('getAttribute', name);
+  }
+  inputValue() { return this.#read('inputValue'); }
+  isChecked() { return this.#read('isChecked'); }
+  isDisabled() { return this.#read('isDisabled'); }
+  isEditable() { return this.#read('isEditable'); }
+  isEnabled() { return this.#read('isEnabled'); }
+  isHidden() { return this.#read('isHidden'); }
+  isVisible() { return this.#read('isVisible'); }
+  boundingBox() { return this.#read('boundingBox'); }
+}
+
+for (const name of ['press','type','fill','focus','click','dblclick','hover','check','uncheck','setChecked',
+                    'setInputFiles','selectOption','selectText','dispatchEvent','scrollIntoViewIfNeeded']) {
+  ElementHandle.prototype[name] = async function(...args) {
+    assertAlive(this);
+    return this[kPage][name]('handle:' + this[kHandleState].id,...args);
+  };
+}
+ElementHandle.prototype.screenshot = async function(options) {
+  assertAlive(this);
+  return this[kPage]._locatorScreenshot('handle:' + this[kHandleState].id,options);
+};
+
+export function installHandles(page, request) {
+  if (!page || typeof request !== 'function') {
+    throw new TypeError('installHandles(page, request) requires a page and bound request function');
+  }
+
+  let nextWait = 0;
+  async function waitForFunction(selector, pageFunction, arg, options = {}, path) {
+    const {polling = 'raf', signal} = options;
+    throwIfAborted(signal);
+    if (polling !== 'raf' && (typeof polling !== 'number' || !Number.isFinite(polling)))
+      throw new Error('Unknown polling option: ' + polling);
+    if (typeof polling === 'number' && polling <= 0) throw new Error('Cannot poll with non-positive interval');
+    const timeout = validateTimeout(options.timeout, page._timeout ?? page.context()._timeout ?? 30000);
+    const start = performance.now();
+    const key = String(++nextWait);
+    const payload = JSON.stringify({key,...encodeFunctionOrExpression(pageFunction,true),arg:serializeArgument(arg,page),polling,path});
+    let finished = false;
+    try {
+      while (true) {
+        throwIfAborted(signal);
+        if (timeout && performance.now()-start >= timeout) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded');
+        try {
+          const raw = await request('handle.wait',selector,payload);
+          const env = parseEnvelope(raw);
+          if (!env.pending) {
+            finished = true;
+            return selector ? undefined : wrapHandle(page,request,env.handle);
+          }
+        } catch (err) {
+          if (!/Execution context (was )?destroyed|Cannot find context|Could not find object with given id|Missing injected script/i.test(err.message)) throw err;
+        }
+        await delay(timeout ? Math.max(1,Math.min(25,timeout - performance.now()+start)) : 25);
+      }
+    } finally {
+      if (!finished && !page.isClosed()) await request('handle.cancelWait','',JSON.stringify({key})).catch(() => {});
+    }
+  }
+  const methods = {
+    waitForFunction(fn,arg,options) { return waitForFunction('',fn,arg,options); },
+    _waitForFunction:waitForFunction,
+    async evaluate(pageFunction, ...args) {
+      if (args.length > 1) throw Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.');
+      const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
+      const payload = args.length > 0 && args[0] !== undefined
+        ? { fn, isExpr, arg: serializeArgument(args[0], page) }
+        : { fn, isExpr };
+      const env = parseEnvelope(await request('handle.evaluate', '', JSON.stringify(payload)));
+      return parseResult(env.value);
+    },
+
+    async evaluateHandle(pageFunction, ...args) {
+      if (args.length > 1) throw Error('Too many arguments');
+      const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
+      const payload = args.length > 0 && args[0] !== undefined
+        ? { fn, isExpr, arg: serializeArgument(args[0], page) }
+        : { fn, isExpr };
+      const env = parseEnvelope(await request('handle.evaluateHandle', '', JSON.stringify(payload)));
+      return wrapHandle(page, request, env.handle);
+    },
+
+    async $(selector) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const env = parseEnvelope(await request('handle.elementHandle', selector, JSON.stringify({ strict: false, timeout: 0 })));
+      return wrapHandle(page, request, env.handle);
+    },
+
+    async $$(selector) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const env = parseEnvelope(await request('handle.elementHandles', selector, '{}'));
+      return env.handles.map(desc => wrapHandle(page, request, desc));
+    },
+
+    async $eval(selector, pageFunction, arg) {
+      if (arguments.length > 3) throw Error('Too many arguments');
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const { fn } = encodeFunctionOrExpression(pageFunction, false);
+      const payload = { fn, arg: serializeArgument(arg, page), strict: false, timeout: 0 };
+      const env = parseEnvelope(await request('handle.locatorEvaluate', selector, JSON.stringify(payload)));
+      return parseResult(env.value);
+    },
+
+    async $$eval(selector, pageFunction, arg) {
+      if (arguments.length > 3) throw Error('Too many arguments');
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const { fn } = encodeFunctionOrExpression(pageFunction, false);
+      const payload = { fn, arg: serializeArgument(arg, page) };
+      const env = parseEnvelope(await request('handle.locatorEvaluateAll', selector, JSON.stringify(payload)));
+      return parseResult(env.value);
+    },
+
+    async _locatorEvaluate(selector, pageFunction, arg, options) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const { fn } = encodeFunctionOrExpression(pageFunction, false);
+      const timeout = validateTimeout(options?.timeout, 3000);
+      const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
+      const env = parseEnvelope(await request('handle.locatorEvaluate', selector, JSON.stringify(payload)));
+      return parseResult(env.value);
+    },
+
+    async _locatorEvaluateAll(selector, pageFunction, arg) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const { fn } = encodeFunctionOrExpression(pageFunction, false);
+      const payload = { fn, arg: serializeArgument(arg, page) };
+      const env = parseEnvelope(await request('handle.locatorEvaluateAll', selector, JSON.stringify(payload)));
+      return parseResult(env.value);
+    },
+
+    async _locatorEvaluateHandle(selector, pageFunction, arg, options) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const { fn } = encodeFunctionOrExpression(pageFunction, false);
+      const timeout = validateTimeout(options?.timeout, 3000);
+      const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
+      const env = parseEnvelope(await request('handle.locatorEvaluateHandle', selector, JSON.stringify(payload)));
+      return wrapHandle(page, request, env.handle);
+    },
+
+    async _locatorElementHandle(selector, options) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const timeout = validateTimeout(options?.timeout, 3000);
+      const payload = { strict: true, timeout };
+      const env = parseEnvelope(await request('handle.elementHandle', selector, JSON.stringify(payload)));
+      return wrapHandle(page, request, env.handle);
+    },
+
+    async _locatorElementHandles(selector) {
+      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+      const env = parseEnvelope(await request('handle.elementHandles', selector, '{}'));
+      return env.handles.map(desc => wrapHandle(page, request, desc));
+    },
+
+    async _releaseAllHandles() {
+      if (isPageClosed(page)) return;
+      await request('handle.releaseAll', '', '{}');
+    },
+  };
+
+  Object.assign(page, methods);
+  return page;
+}

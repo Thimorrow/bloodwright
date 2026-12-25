@@ -1,0 +1,199 @@
+namespace api
+
+priv fn empty_test_ctx() -> ApiContext {
+    ApiContext {
+        base_url: "",
+        extra_headers: [],
+        timeout_ms: 5000,
+        max_redirects: 20,
+        fail_on_status_code: false,
+        ignore_https_errors: false,
+        cookies: [],
+        next_cookie_order: 1,
+    }
+}
+
+test "url resolution merges baseURL, strips fragment, and encodes params" {
+    let params: Vec<NameValue> = [
+        NameValue { name: "q", value: "hello world&x=1" },
+        NameValue { name: "tag", value: "a" },
+        NameValue { name: "tag", value: "b" },
+    ]
+    let url = resolve_request_url("http://127.0.0.1:8080/api/v1/", "items?existing=1#frag", params.view_of())?
+    assert url.host == "127.0.0.1"
+    assert url.port == .Some(8080)
+    assert url.path == "/api/v1/items"
+    assert url.fragment.is_none()
+    assert request_target(url) == "/api/v1/items?existing=1&q=hello+world%26x%3D1&tag=a&tag=b"
+}
+
+test "url resolution rejects unsupported schemes" {
+    let res = try resolve_request_url("", "file:///etc/passwd", [])
+    assert res.is_err()
+    if res is .Err(ApiError { code, .. }) {
+        assert code == "unsupported_scheme"
+    }
+}
+
+test "header validation rejects CRLF and invalid names" {
+    assert is_valid_header_name("X-Test-Header")
+    assert !is_valid_header_name("Bad Header")
+    assert !is_valid_header_name("Bad:Name")
+    assert !is_valid_header_name("")
+    assert is_valid_header_value("ok value")
+    assert !is_valid_header_value("bad\r\nInjected: 1")
+    assert !is_valid_header_value("bad\nline")
+}
+
+test "status line parsing handles reason phrases, empty reason, and errors" {
+    let (s1, t1) = parse_status_line("HTTP/1.1 200 OK")?
+    assert s1 == 200
+    assert t1 == "OK"
+    let (s2, t2) = parse_status_line("HTTP/1.1 404 Not Found")?
+    assert s2 == 404
+    assert t2 == "Not Found"
+    let (s3, t3) = parse_status_line("HTTP/1.0 204")?
+    assert s3 == 204
+    assert t3 == ""
+    assert (try parse_status_line("NOTHTTP 200 OK")).is_err()
+    assert (try parse_status_line("HTTP/1.1 99 Too Low")).is_err()
+}
+
+test "response head skips 1xx informational responses and preserves duplicate Set-Cookie" {
+    let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\nhello"
+    let bytes = std.bytes.of_str(raw)
+    let .Some(head) = parse_response_head(bytes.view_of())? else {
+        fail api_code_err("test", "expected parsed head")
+    }
+    assert head.status == 200
+    assert head.status_text == "OK"
+    assert head.headers.len() == 3
+    assert head.headers[1].name == "Set-Cookie"
+    assert head.headers[1].value == "a=1"
+    assert head.headers[2].value == "b=2"
+    let body = std.text.from_utf8_slice(bytes.view_of()[head.body_offset..bytes.len()])?
+    assert body == "hello"
+}
+
+test "chunked decoding handles extensions, trailers, and incomplete input" {
+    let partial = std.bytes.of_str("5\r\nhel")
+    assert (try_decode_chunked(partial.view_of())?).is_none()
+
+    let complete = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n")
+    let .Some(decoded) = try_decode_chunked(complete.view_of())? else {
+        fail api_code_err("test", "expected complete chunked body")
+    }
+    assert std.text.from_utf8_slice(decoded.view_of())? == "hello world"
+
+    let bad = try try_decode_chunked(std.bytes.of_str("zz\r\n").view_of())
+    assert bad.is_err()
+}
+
+test "gzip response decompression works with binary payload" {
+    let payload: Vec<u8> = [0, 1, 2, 127, 128, 254, 255, 65, 66, 67]
+    let compressed = std.compress.gzip.compress(payload.view_of())
+    let headers: Vec<NameValue> = [NameValue { name: "Content-Encoding", value: "gzip" }]
+    let out = maybe_decompress_body(headers.view_of(), move compressed)?
+    assert out.len() == payload.len()
+    let i: u64 = 0
+    while i < payload.len() {
+        assert out[i] == payload[i]
+        i += 1
+    }
+}
+
+test "http date parser handles IMF-fixdate and RFC 850" {
+    let .Some(d1) = parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT") else {
+        fail api_code_err("test", "expected unix epoch")
+    }
+    assert d1 == 0.0
+    let .Some(d2) = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") else {
+        fail api_code_err("test", "expected IMF-fixdate")
+    }
+    assert d2 == 784111777.0
+    let .Some(d3) = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") else {
+        fail api_code_err("test", "expected RFC 850")
+    }
+    assert d3 == 784111777.0
+    assert parse_http_date("not a date").is_none()
+}
+
+test "cookie jar enforces domain, path, secure, ordering, expiry, and storageState round-trip" {
+    let ctx = empty_test_ctx()
+    let u_http = std.url.parse("http://sub.example.com/app/page")?
+    let u_https = std.url.parse("https://sub.example.com/app/page")?
+    let u_other = std.url.parse("http://other.example.com/app/page")?
+    let u_root = std.url.parse("http://sub.example.com/")?
+    let now: f64 = 1700000000.0
+
+    set_cookie_from_header(mut ctx, "hostonly=1; Path=/", u_http, now)
+    set_cookie_from_header(mut ctx, "shared=2; Domain=.example.com; Path=/app", u_http, now)
+    set_cookie_from_header(mut ctx, "sec=3; Secure; Path=/", u_http, now)
+    set_cookie_from_header(mut ctx, "sec=4; Secure; Path=/", u_https, now)
+    set_cookie_from_header(mut ctx, "evil=5; Domain=other.example.com", u_http, now)
+    set_cookie_from_header(mut ctx, "exp=6; Max-Age=60; Path=/", u_http, now)
+
+    // Longer path cookie (/app) precedes / cookies.
+    assert cookie_header_for_url(mut ctx, u_http, now) == "shared=2; hostonly=1; exp=6"
+    assert cookie_header_for_url(mut ctx, u_https, now) == "shared=2; hostonly=1; sec=4; exp=6"
+    assert cookie_header_for_url(mut ctx, u_other, now) == "shared=2"
+    assert cookie_header_for_url(mut ctx, u_root, now) == "hostonly=1; exp=6"
+
+    // After Max-Age expires, exp cookie is pruned.
+    assert cookie_header_for_url(mut ctx, u_root, now + 61.0) == "hostonly=1"
+
+    // Max-Age=0 deletes cookie.
+    set_cookie_from_header(mut ctx, "hostonly=gone; Max-Age=0; Path=/", u_http, now + 61.0)
+    assert cookie_header_for_url(mut ctx, u_root, now + 61.0) == ""
+
+    // StorageState round-trip into a fresh context.
+    let state = export_storage_state(mut ctx, now + 61.0)
+    let encoded = std.json.encode(state)
+    let decoded = std.json.decode<StorageState>(encoded)?
+    let ctx2 = empty_test_ctx()
+    import_cookies(mut ctx2, decoded.cookies, now + 61.0)
+    assert cookie_header_for_url(mut ctx2, u_https, now + 61.0) == "shared=2; sec=4"
+}
+
+test "ipv6 host header brackets address and omits default port" {
+    let u1 = std.url.parse("http://[::1]:8080/test")?
+    assert host_header_value(u1) == "[::1]:8080"
+    let u2 = std.url.parse("http://[::1]/test")?
+    assert host_header_value(u2) == "[::1]"
+    let u3 = std.url.parse("https://example.com:443/x")?
+    assert host_header_value(u3) == "example.com"
+}
+
+test "dispatch isolates contexts and rejects disposed context" {
+    let server = Server { contexts: Map.new(), next_id: 1 }
+    provide { std.sys.Host } {
+        let c1 = std.json.decode<str>(dispatch(mut server, Command {
+            id: "1", method: "newContext", context: "", payload: "{\"baseURL\":\"http://127.0.0.1:8080\"}",
+        })?)?
+        let c2 = std.json.decode<str>(dispatch(mut server, Command {
+            id: "2", method: "newContext", context: "", payload: "{}",
+        })?)?
+        assert c1 != c2
+        let _ = dispatch(mut server, Command {
+            id: "3", method: "addCookies", context: c1.clone(),
+            payload: "{\"cookies\":[{\"name\":\"tok\",\"value\":\"abc\",\"domain\":\"127.0.0.1\",\"path\":\"/\"}]}",
+        })?
+        let s1 = std.json.decode<StorageState>(dispatch(mut server, Command {
+            id: "4", method: "storageState", context: c1.clone(), payload: "",
+        })?)?
+        let s2 = std.json.decode<StorageState>(dispatch(mut server, Command {
+            id: "5", method: "storageState", context: c2.clone(), payload: "",
+        })?)?
+        assert s1.cookies.len() == 1
+        assert s1.cookies[0].value == "abc"
+        assert s2.cookies.is_empty()
+
+        let _ = dispatch(mut server, Command {
+            id: "6", method: "disposeContext", context: c1.clone(), payload: "",
+        })?
+        let after = try dispatch(mut server, Command {
+            id: "7", method: "storageState", context: c1, payload: "",
+        })
+        assert after.is_err()
+    }
+}

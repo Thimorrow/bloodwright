@@ -1,0 +1,744 @@
+namespace playwright
+
+// Per-document handle registry and value serializer mounted on the private
+// object returned by Page.probe(). No globals are attached to window,
+// globalThis, document, or DOM elements.
+//
+// Each initialized probe gets a globally monotonic epoch derived from Page.id,
+// so handles from a previous document or another page/context can never alias
+// newly allocated handles.
+priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
+    const nativeStringify = globalThis.JSON.stringify
+    const JSON = {parse:globalThis.JSON.parse, stringify(value) {
+        // A page can install Array.prototype.toJSON during a callback. The wire
+        // arrays are ours, so mask inherited conversion on those arrays only.
+        if (typeof Array.prototype.toJSON === 'function') {
+            const protect = v => {
+                if (!v || typeof v !== 'object') return
+                if (Array.isArray(v)) Object.defineProperty(v,'toJSON',{value:undefined})
+                for (const k of Object.keys(v)) protect(v[k])
+            }
+            protect(value)
+        }
+        return nativeStringify(value)
+    }}
+    const map = new Map()
+    const waits = new Map()
+    let next = 0
+    const HOP = Object.prototype.hasOwnProperty || function(k){ return Object.hasOwn(this,k) }
+    const TO_STRING = Object.prototype.toString
+    const GLOBAL_REF = typeof globalThis !== 'undefined' ? globalThis : null
+
+    const TYPED_ARRAYS = {
+        Int8Array: typeof Int8Array !== 'undefined' ? Int8Array : null,
+        Uint8Array: typeof Uint8Array !== 'undefined' ? Uint8Array : null,
+        Uint8ClampedArray: typeof Uint8ClampedArray !== 'undefined' ? Uint8ClampedArray : null,
+        Int16Array: typeof Int16Array !== 'undefined' ? Int16Array : null,
+        Uint16Array: typeof Uint16Array !== 'undefined' ? Uint16Array : null,
+        Int32Array: typeof Int32Array !== 'undefined' ? Int32Array : null,
+        Uint32Array: typeof Uint32Array !== 'undefined' ? Uint32Array : null,
+        Float16Array: typeof Float16Array !== 'undefined' ? Float16Array : null,
+        Float32Array: typeof Float32Array !== 'undefined' ? Float32Array : null,
+        Float64Array: typeof Float64Array !== 'undefined' ? Float64Array : null,
+        BigInt64Array: typeof BigInt64Array !== 'undefined' ? BigInt64Array : null,
+        BigUint64Array: typeof BigUint64Array !== 'undefined' ? BigUint64Array : null,
+    }
+
+    const ERROR_CTORS = {
+        Error,
+        EvalError,
+        RangeError,
+        ReferenceError,
+        SyntaxError,
+        TypeError,
+        URIError,
+        AggregateError: typeof AggregateError !== 'undefined' ? AggregateError : null,
+    }
+
+    function bytesToBase64(bytes) {
+        let out = ''
+        const chunk = 0x8000
+        for (let i = 0; i < bytes.length; i += chunk) {
+            out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+        }
+        return btoa(out)
+    }
+
+    function base64ToBytes(b64) {
+        const bin = atob(b64)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) {
+            bytes[i] = bin.charCodeAt(i)
+        }
+        return bytes
+    }
+
+    function isErrorValue(value) {
+        if (!value || typeof value !== 'object') return false
+        if (value instanceof Error) return true
+        if (typeof Error.isError === 'function' && Error.isError(value)) return true
+        const tag = TO_STRING.call(value)
+        return tag === '[object Error]' || tag === '[object DOMException]'
+    }
+
+    function isNodeValue(value) {
+        return !!(value && typeof value === 'object' && typeof value.nodeType === 'number' && typeof value.nodeName === 'string')
+    }
+
+    function isElementValue(value) {
+        return !!(value && typeof value === 'object' && value.nodeType === 1 && typeof value.tagName === 'string')
+    }
+
+    function isWindowValue(value) {
+        if (!value || typeof value !== 'object') return false
+        try {
+            return value === GLOBAL_REF || TO_STRING.call(value) === '[object Window]' || value.window === value
+        } catch {
+            return false
+        }
+    }
+
+    function isPlainObject(value) {
+        if (!value || typeof value !== 'object') return false
+        const proto = Object.getPrototypeOf(value)
+        return proto === Object.prototype || proto === null
+    }
+
+    function encodeValue(value, visited, nextId, depth = 0) {
+        if (depth > 320) throw Error('Cannot serialize result: object reference chain is too long.')
+        if (value === undefined) return { v: 'undefined' }
+        if (value === null) return null
+        const t = typeof value
+        if (t === 'boolean' || t === 'string') return value
+        if (t === 'bigint') return { bi: value.toString() }
+        if (t === 'number') {
+            if (Number.isNaN(value)) return { v: 'NaN' }
+            if (value === Infinity) return { v: 'Infinity' }
+            if (value === -Infinity) return { v: '-Infinity' }
+            if (Object.is(value, -0)) return { v: '-0' }
+            return value
+        }
+        if (t === 'function' || t === 'symbol') return { v: 'undefined' }
+
+        if (visited.has(value)) return { ref: visited.get(value) }
+
+        const tag = TO_STRING.call(value)
+        if (tag === '[object Date]') {
+            const ms = Date.prototype.getTime.call(value)
+            return { d: Number.isNaN(ms) ? 'Invalid Date' : Date.prototype.toISOString.call(value) }
+        }
+        if (tag === '[object RegExp]') {
+            return { r: { p: value.source, f: value.flags } }
+        }
+        if (tag === '[object URL]') {
+            return { u: value.toString() }
+        }
+        if (isErrorValue(value)) {
+            const id = nextId()
+            visited.set(value, id)
+            const e = {
+                n: String(value.name ?? 'Error'),
+                m: String(value.message ?? ''),
+            }
+            if (typeof value.stack === 'string') e.s = value.stack
+            if (HOP.call(value, 'cause')) {
+                e.c = encodeValue(value.cause, visited, nextId)
+            }
+            if (Array.isArray(value.errors)) {
+                e.es = value.errors.map(item => encodeValue(item, visited, nextId))
+            }
+            return { e, id }
+        }
+        if (ArrayBuffer.isView(value)) {
+            const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            if (tag === '[object DataView]') {
+                return { dv: bytesToBase64(bytes) }
+            }
+            const kind = value.constructor && value.constructor.name ? value.constructor.name : 'Uint8Array'
+            return { ta: { k: kind, b: bytesToBase64(bytes) } }
+        }
+        if (tag === '[object ArrayBuffer]') {
+            return { ab: bytesToBase64(new Uint8Array(value)) }
+        }
+        if (Array.isArray(value)) {
+            const id = nextId()
+            visited.set(value, id)
+            const arr = new Array(value.length)
+            for (let i = 0; i < value.length; i++) {
+                arr[i] = encodeValue(value[i], visited, nextId, depth + 1)
+            }
+            return { a: arr, id }
+        }
+        if (isWindowValue(value)) return 'ref: <Window>'
+        if (isNodeValue(value)) return value.nodeType === 9 ? 'ref: <Document>' : 'ref: <Node>'
+        if (!isPlainObject(value)) {
+            try {
+                if (typeof value.toJSON === 'function' && !Object.keys(value).length) {
+                    const json = value.toJSON()
+                    if (json !== value) return encodeValue(json, visited, nextId, depth + 1)
+                }
+            } catch {}
+        }
+        const id = nextId()
+        visited.set(value, id)
+        const entries = []
+        let keys
+        try {
+            keys = Object.keys(value)
+        } catch {
+            keys = []
+        }
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i]
+            let prop
+            try {
+                prop = value[k]
+            } catch {
+                continue
+            }
+            const item = k === 'toJSON' && typeof prop === 'function' ? {} : prop
+            entries[entries.length] = [k, encodeValue(item, visited, nextId, depth + 1)]
+        }
+        return { o: entries, id }
+    }
+
+    function encode(value) {
+        let counter = 0
+        const visited = new Map()
+        return encodeValue(value, visited, () => ++counter)
+    }
+
+    function decodeValue(wire, refs) {
+        if (wire === null || typeof wire !== 'object') return wire
+        if (HOP.call(wire, 'v')) {
+            const v = wire.v
+            if (v === 'undefined') return undefined
+            if (v === 'NaN') return NaN
+            if (v === 'Infinity') return Infinity
+            if (v === '-Infinity') return -Infinity
+            if (v === '-0') return -0
+            throw new Error('Unknown special value: ' + String(v))
+        }
+        if (HOP.call(wire, 'ref')) {
+            if (!refs.has(wire.ref)) throw new Error('Invalid cyclic value reference: ' + wire.ref)
+            return refs.get(wire.ref)
+        }
+        if (HOP.call(wire, 'h')) {
+            return getHandle(wire.h)
+        }
+        if (HOP.call(wire, 'bi')) return BigInt(wire.bi)
+        if (HOP.call(wire, 'd')) return new Date(wire.d)
+        if (HOP.call(wire, 'r')) return new RegExp(wire.r.p, wire.r.f)
+        if (HOP.call(wire, 'u')) return new URL(wire.u)
+        if (HOP.call(wire, 'ab')) return base64ToBytes(wire.ab).buffer
+        if (HOP.call(wire, 'dv')) {
+            const bytes = base64ToBytes(wire.dv)
+            return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        }
+        if (HOP.call(wire, 'ta')) {
+            const Ctor = TYPED_ARRAYS[wire.ta.k]
+            if (!Ctor) throw new Error('Unsupported typed array: ' + wire.ta.k)
+            const bytes = base64ToBytes(wire.ta.b)
+            const aligned = new ArrayBuffer(bytes.byteLength)
+            new Uint8Array(aligned).set(bytes)
+            return new Ctor(aligned)
+        }
+        if (HOP.call(wire, 'e')) {
+            const spec = wire.e
+            let err
+            if (spec.n === 'AggregateError' && ERROR_CTORS.AggregateError) {
+                err = new ERROR_CTORS.AggregateError([], spec.m)
+            } else {
+                const Ctor = HOP.call(ERROR_CTORS, spec.n) && ERROR_CTORS[spec.n] ? ERROR_CTORS[spec.n] : Error
+                err = new Ctor(spec.m)
+                if (spec.n && err.name !== spec.n) err.name = spec.n
+            }
+            if (typeof spec.s === 'string') err.stack = spec.s
+            if (HOP.call(wire, 'id')) refs.set(wire.id, err)
+            if (HOP.call(spec, 'c')) {
+                Object.defineProperty(err, 'cause', {
+                    value: decodeValue(spec.c, refs),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                })
+            }
+            if (Array.isArray(spec.es)) {
+                err.errors = spec.es.map(item => decodeValue(item, refs))
+            }
+            return err
+        }
+        if (HOP.call(wire, 'a')) {
+            const arr = new Array(wire.a.length)
+            if (HOP.call(wire, 'id')) refs.set(wire.id, arr)
+            for (let i = 0; i < wire.a.length; i++) {
+                arr[i] = decodeValue(wire.a[i], refs)
+            }
+            return arr
+        }
+        if (HOP.call(wire, 'o')) {
+            const obj = {}
+            if (HOP.call(wire, 'id')) refs.set(wire.id, obj)
+            for (let i = 0; i < wire.o.length; i++) {
+                const entry = wire.o[i]
+                Object.defineProperty(obj, entry[0], {
+                    value: decodeValue(entry[1], refs),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                })
+            }
+            return obj
+        }
+        throw new Error('Unsupported serialized value')
+    }
+
+    function decode(wire) {
+        return decodeValue(wire, new Map())
+    }
+
+    function previewOf(value) {
+        if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return String(value)
+        if (isNodeValue(value)) {
+            if (value.nodeType === 9) return 'JSHandle@node'
+            try { return 'JSHandle@' + root.dom.previewNode(value) }
+            catch { return 'JSHandle@node' }
+        }
+        if (typeof value === 'function') return 'function'
+        if (value === window) return root.browserName === 'firefox' ? 'JSHandle@object' : 'Window'
+        const tag = TO_STRING.call(value).slice(8,-1)
+        if (tag === 'RegExp' || tag === 'Date') return String(value)
+        if (tag === 'Array') return 'Array(' + value.length + ')'
+        return tag || 'JSHandle@object'
+    }
+
+    function register(value) {
+        const id = 'h:' + epoch + ':' + (++next)
+        map.set(id, value)
+        const isElement = isNodeValue(value)
+        const desc = { id, isElement, preview: previewOf(value) }
+        if (isElementValue(value)) desc.tagName = String(value.tagName).toLowerCase()
+        return desc
+    }
+
+    function getHandle(id) {
+        if (typeof id !== 'string' || !map.has(id)) {
+            throw new Error('JSHandle is disposed or belongs to a different document')
+        }
+        return map.get(id)
+    }
+
+    function compileFunction(source) {
+        if (typeof source !== 'string') throw new TypeError('Expected function source')
+        const trimmed = source.trim()
+        try {
+            const fn = (0, eval)('(' + trimmed + ')')
+            if (typeof fn === 'function') return fn
+        } catch (err) {
+            if (/^\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
+                try {
+                    const methodSource = /^async\s+/.test(trimmed)
+                        ? 'async function ' + trimmed.replace(/^async\s+/, '')
+                        : 'function ' + trimmed
+                    const fn = (0, eval)('(' + methodSource + ')')
+                    if (typeof fn === 'function') return fn
+                } catch {}
+            }
+            throw err
+        }
+        throw new TypeError('Expected function')
+    }
+
+    function evaluateCompiled(source, isExpr, hasArg, arg) {
+        if (isExpr) return (0, eval)(source)
+        const fn = compileFunction(source)
+        return hasArg ? fn(arg) : fn()
+    }
+
+    async function selectNodes(probe, selector, strict, timeout, frozen) {
+        const end = performance.now() + Math.max(0, timeout || 0)
+        const inspect = () => {
+            const nodes = probe.select(selector)
+            if (strict && nodes.length > 1) {
+                throw new Error('strict mode violation: ' + selector + ' resolved to ' + nodes.length + ' elements')
+            }
+            return nodes
+        }
+        let nodes = inspect()
+        if (nodes.length > 0 || !timeout || timeout <= 0 || frozen) return nodes
+        let wake
+        const observer = new MutationObserver(() => { if (wake) wake() })
+        observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true })
+        try {
+            do {
+                await new Promise(resolve => {
+                    const timer = setTimeout(resolve, Math.min(10, Math.max(0, end - performance.now())))
+                    wake = () => { clearTimeout(timer); resolve() }
+                })
+                nodes = inspect()
+            } while (nodes.length === 0 && performance.now() < end)
+            return nodes
+        } finally {
+            observer.disconnect()
+        }
+    }
+
+    function readElementProp(el, op, arg) {
+        if (!isElementValue(el)) throw new TypeError('Handle is not an Element')
+        if (op === 'textContent') return el.textContent
+        if (op === 'innerHTML') return el.innerHTML
+        if (op === 'innerText') return el.innerText
+        if (op === 'getAttribute') return el.getAttribute(arg)
+        if (op === 'inputValue') {
+            if (!el.matches('input, textarea, select')) throw new Error('Expected form control')
+            return el.value
+        }
+        if (op === 'isChecked') {
+            if (!el.matches('input[type=checkbox],input[type=radio]')) throw new Error('Expected checkbox or radio')
+            return !!el.checked
+        }
+        if (op === 'isVisible' || op === 'isHidden') {
+            const box = el.getBoundingClientRect()
+            const visible = getComputedStyle(el).visibility === 'visible' && box.width > 0 && box.height > 0
+            return op === 'isVisible' ? visible : !visible
+        }
+        const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled=true]')
+        if (op === 'isEnabled') return !disabled
+        if (op === 'isDisabled') return disabled
+        if (op === 'isEditable') return !disabled && !el.readOnly && (el.isContentEditable || el.matches('input, textarea, select'))
+        if (op === 'boundingBox') {
+            const rect = el.getBoundingClientRect()
+            if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return null
+            return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+        }
+        throw new Error('Unsupported element read operation: ' + op)
+    }
+
+    function startWait(probe, selector, options, frozen) {
+        const clock = probe.dom.utils.builtins
+        const arg = decode(options.arg)
+        let fn
+        const signal = { done:false, cancel() {
+            if (signal.frame) clock.cancelAnimationFrame(signal.frame)
+            if (signal.timer) clock.clearTimeout(signal.timer)
+            signal.done = true
+        }}
+        const finish = (error, value) => {
+            if (signal.done) return
+            signal.result = error ? {ok:false, error:encode(value)}
+                : selector ? {ok:true} : {ok:true,handle:register(value)}
+            signal.done = true
+        }
+        const check = async () => {
+            if (signal.done) return
+            try {
+                let view = window
+                for (const i of options.path || []) {
+                    view = view.frames[i]
+                    if (!view) throw Error('Frame was detached')
+                }
+                let result = false
+                if (view !== window) {
+                    try { void view.document } catch {
+                        signal.timer = clock.setTimeout(check, 25)
+                        return
+                    }
+                }
+                if (selector) {
+                    const el = probe.strict(selector, probe.select(selector))
+                    if (el) {
+                        fn ||= compileFunction(options.fn)
+                        result = await fn(el, arg)
+                    }
+                } else {
+                    if (options.isExpr) result = await view.eval(options.fn)
+                    else {
+                        fn ||= view === window ? compileFunction(options.fn) : view.eval('(' + options.fn + ')')
+                        result = await fn(arg)
+                    }
+                }
+                if (signal.done) return
+                if (result) return finish(false, result)
+                if (frozen) throw Error('Predicate did not match at paused clock')
+                if (options.polling === 'raf') signal.frame = clock.requestAnimationFrame(check)
+                else signal.timer = clock.setTimeout(check, options.polling)
+            } catch (e) { finish(true,e) }
+        }
+        waits.set(options.key, signal)
+        check()
+        return signal
+    }
+
+    return {
+        getHandle, decode,
+        register,
+        async call(probe, method, selector, rawPayload, frozen) {
+            const payload = rawPayload ? JSON.parse(rawPayload) : {}
+            try {
+                if (method === 'handle.wait') {
+                    const signal = waits.get(payload.key) || startWait(probe,selector,payload,frozen)
+                    await Promise.resolve()
+                    if (!signal.done) return JSON.stringify({ok:true,pending:true})
+                    waits.delete(payload.key)
+                    return JSON.stringify(signal.result)
+                }
+                if (method === 'handle.cancelWait') {
+                    const state = waits.get(payload.key)
+                    state?.cancel()
+                    if (state?.result?.handle) map.delete(state.result.handle.id)
+                    waits.delete(payload.key)
+                    return JSON.stringify({ok:true})
+                }
+                if (method === 'handle.evaluate') {
+                    const hasArg = HOP.call(payload, 'arg')
+                    const arg = hasArg ? decode(payload.arg) : undefined
+                    const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.evaluateHandle') {
+                    const hasArg = HOP.call(payload, 'arg')
+                    const arg = hasArg ? decode(payload.arg) : undefined
+                    const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    return JSON.stringify({ ok: true, handle: register(result) })
+                }
+                if (method === 'handle.call') {
+                    const target = getHandle(payload.id)
+                    const hasArg = HOP.call(payload, 'arg')
+                    const arg = hasArg ? decode(payload.arg) : undefined
+                    const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
+                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.callHandle') {
+                    const target = getHandle(payload.id)
+                    const hasArg = HOP.call(payload, 'arg')
+                    const arg = hasArg ? decode(payload.arg) : undefined
+                    const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
+                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    return JSON.stringify({ ok: true, handle: register(result) })
+                }
+                if (method === 'handle.locatorEvaluate' || method === 'handle.locatorEvaluateHandle') {
+                    const strict = payload.strict !== false
+                    const timeout = typeof payload.timeout === 'number' ? payload.timeout : 3000
+                    const nodes = await selectNodes(probe, selector, strict, timeout, frozen)
+                    if (nodes.length === 0) {
+                        if (!strict) throw new Error('Failed to find element matching selector "' + selector + '"')
+                        const reason = frozen ? 'at paused clock' : 'after ' + timeout + ' ms'
+                        throw new Error('Locator ' + selector + ' matched no elements ' + reason)
+                    }
+                    const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
+                    const fn = compileFunction(payload.fn)
+                    const result = await fn(nodes[0], arg)
+                    if (method === 'handle.locatorEvaluateHandle') {
+                        return JSON.stringify({ ok: true, handle: register(result) })
+                    }
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.locatorEvaluateAll') {
+                    const nodes = probe.select(selector)
+                    const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
+                    const fn = compileFunction(payload.fn)
+                    const result = await fn(nodes, arg)
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.elementHandle') {
+                    const strict = payload.strict !== false
+                    const timeout = typeof payload.timeout === 'number' ? payload.timeout : (strict ? 3000 : 0)
+                    const nodes = await selectNodes(probe, selector, strict, timeout, frozen)
+                    if (nodes.length === 0) {
+                        if (strict) {
+                            const reason = frozen ? 'at paused clock' : 'after ' + timeout + ' ms'
+                            throw new Error('elementHandle ' + selector + ': no match ' + reason)
+                        }
+                        return JSON.stringify({ ok: true, handle: null })
+                    }
+                    return JSON.stringify({ ok: true, handle: register(nodes[0]) })
+                }
+                if (method === 'handle.elementHandles') {
+                    const nodes = probe.select(selector)
+                    return JSON.stringify({ ok: true, handles: nodes.map(node => register(node)) })
+                }
+                if (method === 'handle.querySelector') {
+                    const target = getHandle(payload.id)
+                    if (!target || typeof target.querySelector !== 'function') {
+                        throw new TypeError('Handle is not an Element')
+                    }
+                    const found = probe.select(selector, target)[0]
+                    return JSON.stringify({ ok: true, handle: found ? register(found) : null })
+                }
+                if (method === 'handle.querySelectorAll') {
+                    const target = getHandle(payload.id)
+                    if (!target || typeof target.querySelectorAll !== 'function') {
+                        throw new TypeError('Handle is not an Element')
+                    }
+                    const found = probe.select(selector, target)
+                    return JSON.stringify({ ok: true, handles: found.map(node => register(node)) })
+                }
+                if (method === 'handle.evalOnElement') {
+                    const target = getHandle(payload.id)
+                    if (!target || typeof target.querySelector !== 'function') {
+                        throw new TypeError('Handle is not an Element')
+                    }
+                    const found = probe.select(selector, target)[0]
+                    if (!found) throw new Error('Error: failed to find element matching selector "' + selector + '"')
+                    const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
+                    const fn = compileFunction(payload.fn)
+                    const result = await fn(found, arg)
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.evalOnElementAll') {
+                    const target = getHandle(payload.id)
+                    if (!target || typeof target.querySelectorAll !== 'function') {
+                        throw new TypeError('Handle is not an Element')
+                    }
+                    const found = probe.select(selector, target)
+                    const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
+                    const fn = compileFunction(payload.fn)
+                    const result = await fn(found, arg)
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.getProperty') {
+                    const target = getHandle(payload.id)
+                    const propValue = target === null || target === undefined ? undefined : target[payload.name]
+                    return JSON.stringify({ ok: true, handle: register(propValue) })
+                }
+                if (method === 'handle.getProperties') {
+                    const target = getHandle(payload.id)
+                    const properties = []
+                    if (target !== null && target !== undefined && (typeof target === 'object' || typeof target === 'function')) {
+                        for (const name of Object.keys(target)) {
+                            let propVal
+                            try { propVal = target[name] } catch { continue }
+                            properties.push([name, register(propVal)])
+                        }
+                    }
+                    return JSON.stringify({ ok: true, properties })
+                }
+                if (method === 'handle.jsonValue') {
+                    const target = getHandle(payload.id)
+                    return JSON.stringify({ ok: true, value: encode(target) })
+                }
+                if (method === 'handle.elementRead') {
+                    const target = getHandle(payload.id)
+                    const result = readElementProp(target, payload.op, payload.arg)
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.dispose') {
+                    if (Array.isArray(payload.ids)) {
+                        let count = 0
+                        for (let i = 0; i < payload.ids.length; i++) {
+                            if (map.delete(payload.ids[i])) count++
+                        }
+                        return JSON.stringify({ ok: true, disposed: count })
+                    }
+                    return JSON.stringify({ ok: true, disposed: map.delete(payload.id) })
+                }
+                if (method === 'handle.releaseAll') {
+                    const count = map.size
+                    map.clear()
+                    return JSON.stringify({ ok: true, disposed: count })
+                }
+                throw new Error('Unsupported handle method: ' + method)
+            } catch (err) {
+                return JSON.stringify({ ok: false, error: encode(err) })
+            }
+        },
+    }
+})"#
+
+priv fn is_handle_method(method: str) -> bool {
+    let allowed: Vec<str> = [
+        "handle.wait",
+        "handle.cancelWait",
+        "handle.evaluate",
+        "handle.evaluateHandle",
+        "handle.call",
+        "handle.callHandle",
+        "handle.locatorEvaluate",
+        "handle.locatorEvaluateAll",
+        "handle.locatorEvaluateHandle",
+        "handle.elementHandle",
+        "handle.elementHandles",
+        "handle.querySelector",
+        "handle.querySelectorAll",
+        "handle.evalOnElement",
+        "handle.evalOnElementAll",
+        "handle.getProperty",
+        "handle.getProperties",
+        "handle.jsonValue",
+        "handle.elementRead",
+        "handle.dispose",
+        "handle.releaseAll",
+    ]
+    allowed.contains(method)
+}
+
+priv fn validate_handle_payload(value: str) fails { BrowserError } {
+    if value.is_empty() { return }
+    let envelope = value.trim()
+    if !envelope.starts_with("{") || !envelope.ends_with("}") { fail BrowserError { message: "Expected a handle argument object" } }
+}
+
+pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !is_handle_method(method) {
+        fail BrowserError { message: "Unsupported handle method: $method" }
+    }
+    // The full argument can be much deeper than Blood's JSON cursor limit.
+    // Always pass it as a quoted value to JSON.parse in the tab.
+    validate_handle_payload(value)?
+    let probe = p.probe()?
+    let m = std.json.encode(method)
+    let s = std.json.encode(selector)
+    let v = std.json.encode(value)
+    let fast = "function(){return this.__bh?this.__bh.call(this,$m,$s,$v,${p.frozen}):\"__BH_INIT__\"}"
+    let reply = p.invoke(probe, fast)?
+    if reply != "__BH_INIT__" { return p.handle_preview(probe, method, reply)? }
+    // p.id strictly increases across all tabs and navigations in this browser.
+    let epoch = std.json.encode("d${p.id}")
+    let init = "function(){if(!this.__bh)this.__bh=($HANDLE_RUNTIME)($epoch,this);return this.__bh.call(this,$m,$s,$v,${p.frozen})}"
+    let first = p.invoke(probe, init)?
+    p.handle_preview(probe, method, first)?
+}
+
+// Only inspector descriptors distinguish a Proxy from its wrapped object.
+// Request the descriptor for ambiguous handles, then release the extra remote.
+priv fn Page.handle_preview(mut p: Page, probe: str, method: str, reply: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method != "handle.evaluateHandle" && method != "handle.callHandle" && method != "handle.locatorEvaluateHandle" { return reply.clone() }
+    let .Some(desc) = std.json.Cursor.new(reply).opt_field("handle")? else { return reply.clone() }
+    if desc.str_or("preview", "")? != "Object" { return reply.clone() }
+    let key = desc.field("id")?.as_str()?
+    let source = "function(){return this.__bh.getHandle(${std.json.encode(key)})}"
+    let raw = p.invoke_object(probe, source, false, false)?
+    let obj = remote_result(raw)?
+    let subtype = obj.str_or("subtype", "")?
+    if obj.opt_str("objectId")? is .Some(id) { p.release_remote(id)? }
+    if subtype != "proxy" { return reply.clone() }
+    let type_name = if p.engine == "chromium" { obj.str_or("description", "Proxy")? } else { "Proxy" }
+    reply.replace("\"preview\":\"Object\"", "\"preview\":${std.json.encode(type_name)}")
+}
+
+test "handle method allowlist and JSON payload validation" {
+    assert is_handle_method("handle.evaluate")
+    assert is_handle_method("handle.evaluateHandle")
+    assert is_handle_method("handle.locatorEvaluate")
+    assert is_handle_method("handle.locatorEvaluateAll")
+    assert is_handle_method("handle.locatorEvaluateHandle")
+    assert is_handle_method("handle.elementHandle")
+    assert is_handle_method("handle.elementHandles")
+    assert is_handle_method("handle.dispose")
+    assert is_handle_method("handle.releaseAll")
+    assert !is_handle_method("evaluate")
+    assert !is_handle_method("handle.unknown")
+    validate_handle_payload("")?
+    validate_handle_payload(r#"{"fn":"()=>1"}"#)?
+    let bad = try {
+        validate_handle_payload(r#"{"fn":1} trailing"#)?
+        false
+    } catch {
+        BrowserError { .. } => true
+    }
+    assert bad
+}

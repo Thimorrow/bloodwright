@@ -1,0 +1,59 @@
+{
+  "chromium": "Google Chrome for Testing 161.0.8219.4",
+  "rounds": 6,
+  "repeats": 6,
+  "report": {
+    "blood": {
+      "cold_first_page_ms": {
+        "p50": 140.8,
+        "p95": 158.1
+      },
+      "task_two_calls_ms": {
+        "p50": 33.4,
+        "p95": 35.4
+      },
+      "task_batched_ms": {
+        "p50": 33.3,
+        "p95": 35.3
+      },
+      "page_bytes": 3299,
+      "task_bytes": 272,
+      "tool_schema_bytes": 1062,
+      "tree_rss_mib": 298,
+      "server_rss_mib": 5,
+      "tasks_passed": 36
+    },
+    "playwright": {
+      "cold_first_page_ms": {
+        "p50": 337.1,
+        "p95": 411.9
+      },
+      "task_two_calls_ms": {
+        "p50": 554.8,
+        "p95": 571.8
+      },
+      "page_bytes": 5398,
+      "task_bytes": 5528,
+      "tool_schema_bytes": 21838,
+      "tree_rss_mib": 444,
+      "server_rss_mib": 134,
+      "tasks_passed": 36
+    },
+    "playwright_no_settle": {
+      "cold_first_page_ms": {
+        "p50": 313.2,
+        "p95": 356.2
+      },
+      "task_two_calls_ms": {
+        "p50": 33.3,
+        "p95": 54.9
+      },
+      "page_bytes": 5398,
+      "task_bytes": 5528,
+      "tool_schema_bytes": 21838,
+      "tree_rss_mib": 441,
+      "server_rss_mib": 134,
+      "tasks_passed": 36
+    }
+  }
+}

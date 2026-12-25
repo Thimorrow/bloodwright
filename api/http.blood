@@ -1,0 +1,1196 @@
+namespace api
+
+priv const MAX_RESPONSE_BYTES: u64 = 67108864 // 64 MiB
+priv const MAX_HEADER_BYTES: u64 = 1048576    // 1 MiB
+priv const NS_PER_MS: u64 = 1000000
+
+priv fn is_valid_header_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // RFC 9110 tchar subset (all visible ASCII except delimiters).
+        let ok = (b >= 33 && b <= 126) &&
+            b != 34 && b != 40 && b != 41 && b != 44 && b != 47 &&
+            !(b >= 58 && b <= 64) && !(b >= 91 && b <= 93) &&
+            b != 123 && b != 125
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_header_value(value: str) -> bool {
+    let bytes = std.bytes.of_str(value)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0 || b == 10 || b == 13 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_header(name: str, value: str) fails { ApiError } {
+    if !is_valid_header_name(name) {
+        fail api_code_err("invalid_header", "Invalid header name: $name")
+    }
+    if !is_valid_header_value(value) {
+        fail api_code_err("invalid_header", "Invalid header value for $name")
+    }
+}
+
+priv fn is_valid_http_method(method: str) -> bool {
+    !method.is_empty() && is_valid_header_name(method)
+}
+
+priv fn has_header(headers: [NameValue], name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return true }
+    }
+    false
+}
+
+priv fn find_header(headers: [NameValue], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+priv fn set_header_ci(mut headers: Vec<NameValue>, name: str, value: str) {
+    let i: u64 = 0
+    while i < headers.len() {
+        let hit = match headers.get_view(i) {
+            .Some(h) => std.text.eq_ignore_ascii_case(h.name, name),
+            .None => false,
+        }
+        if hit {
+            let _ = try headers.remove(i)
+            continue
+        }
+        i += 1
+    }
+    headers.push(NameValue { name: name.clone(), value: value.clone() })
+}
+
+priv fn remove_header_ci(mut headers: Vec<NameValue>, name: str) {
+    let i: u64 = 0
+    while i < headers.len() {
+        let hit = match headers.get_view(i) {
+            .Some(h) => std.text.eq_ignore_ascii_case(h.name, name),
+            .None => false,
+        }
+        if hit {
+            let _ = try headers.remove(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn effective_port(url: std.url.Url) -> u16 {
+    match url.port {
+        .Some(p) => p,
+        .None => if std.text.eq_ignore_ascii_case(url.scheme, "https") { 443 } else { 80 },
+    }
+}
+
+priv fn host_header_value(url: std.url.Url) -> str {
+    let scheme_default: u16 = if std.text.eq_ignore_ascii_case(url.scheme, "https") { 443 } else { 80 }
+    let port = effective_port(url)
+    let raw_host = url.host
+    let host_part = if raw_host.contains(":") && !raw_host.starts_with("[") {
+        "[$raw_host]"
+    } else {
+        raw_host.clone()
+    }
+    if port == scheme_default {
+        host_part
+    } else {
+        "$host_part:$port"
+    }
+}
+
+priv fn url_origin_key(url: std.url.Url) -> str {
+    let scheme = std.text.lower(url.scheme)
+    let host = normalize_host(url.host)
+    let port = effective_port(url)
+    "$scheme://$host:$port"
+}
+
+priv fn request_target(url: std.url.Url) -> str {
+    let p = if url.path.is_empty() { "/" } else { url.path.clone() }
+    match url.query {
+        .Some(q) => if q.is_empty() { p } else { "$p?$q" },
+        .None => p,
+    }
+}
+
+priv fn strip_fragment(href: str) -> str {
+    if (try href.find("#")) is .Ok(hash_idx) {
+        let prefix: view str = href[0..hash_idx]
+        return prefix.to_owned()
+    }
+    href.clone()
+}
+
+priv fn resolve_request_url(base_url: str, raw_url: str, params: [NameValue]) -> std.url.Url fails { ApiError } {
+    let resolved = if !base_url.is_empty() {
+        try { std.url.resolve(base_url, raw_url)? } catch {
+            std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid URL: $raw_url (baseURL: $base_url)")
+        }
+    } else {
+        try { std.url.parse(raw_url)? } catch {
+            std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid URL: $raw_url")
+        }
+    }
+    let scheme = std.text.lower(resolved.scheme)
+    if scheme != "http" && scheme != "https" {
+        fail api_code_err("unsupported_scheme", "Unsupported protocol: ${resolved.scheme}:")
+    }
+    if resolved.host.is_empty() {
+        fail api_code_err("invalid_url", "URL is missing host: $raw_url")
+    }
+    let href = strip_fragment(resolved.href())
+    if !params.is_empty() {
+        let query = match resolved.query {
+            .Some(q) => q.clone(),
+            .None => "",
+        }
+        let base_no_query = match try href.find("?") {
+            .Ok(qidx) => {
+                let p: view str = href[0..qidx]
+                p.to_owned()
+            },
+            .Err(_) => href.clone(),
+        }
+        for p in params {
+            if !query.is_empty() { query.push("&") }
+            std.url.encode_form(mut query, p.name)
+            query.push("=")
+            std.url.encode_form(mut query, p.value)
+        }
+        href = "$base_no_query?$query"
+    }
+    try { std.url.parse(href)? } catch {
+        std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid resolved URL: $href")
+    }
+}
+
+priv fn remaining_timeout_ns(deadline_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } fails { ApiError } {
+    match deadline_ns {
+        .None => .None,
+        .Some(deadline) => {
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                fail api_code_err("timeout", "Request timed out")
+            }
+            .Some(deadline - now)
+        },
+    }
+}
+
+priv fn parse_status_line(line: str) -> (u16, str) fails { ApiError } {
+    // Expect "HTTP/1.x NNN[ Reason-Phrase]"
+    if line.len() < 12 || !line.starts_with("HTTP/") {
+        fail api_code_err("bad_response", "Invalid HTTP status line: $line")
+    }
+    let sp1 = try { line.find(" ")? } catch {
+        std.NotFound { .. } => fail api_code_err("bad_response", "Invalid HTTP status line: $line")
+    }
+    let rest_v: view str = line[sp1 + 1..line.len()]
+    let rest = rest_v.to_owned()
+    let code_str: str = ""
+    let reason: str = ""
+    match try rest.find(" ") {
+        .Ok(sp2) => {
+            let c_v: view str = rest[0..sp2]
+            let r_v: view str = rest[sp2 + 1..rest.len()]
+            code_str = c_v.to_owned()
+            reason = r_v.to_owned()
+        },
+        .Err(_) => {
+            code_str = rest
+        },
+    }
+    if code_str.len() != 3 {
+        fail api_code_err("bad_response", "Invalid HTTP status code: $code_str")
+    }
+    let parsed_code: Option<u64> = try std.num.parse_u64(code_str)
+    let .Some(code) = parsed_code else {
+        fail api_code_err("bad_response", "Invalid HTTP status code: $code_str")
+    }
+    if code < 100 || code > 999 {
+        fail api_code_err("bad_response", "HTTP status code out of range: $code")
+    }
+    (code.to_u16(), trim_ascii_ws(reason))
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    // Returns (header_bytes_end, body_start_offset) for \r\n\r\n or \n\n.
+    let i: u64 = 0
+    while i + 1 < buf.len() {
+        if i + 3 < buf.len() && buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some((i, i + 4))
+        }
+        if buf[i] == 10 && buf[i + 1] == 10 {
+            return .Some((i, i + 2))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_response_head(buf: [u8]) -> Option<ParsedHead> fails { ApiError } {
+    let start: u64 = 0
+    loop {
+        let slice = buf[start..buf.len()]
+        let .Some((head_end, body_rel)) = find_header_end(slice) else {
+            return .None
+        }
+        let head_bytes = slice[0..head_end]
+        let head_text = try { std.text.from_utf8_slice(head_bytes)? } catch {
+            std.Malformed { .. } => fail api_code_err("bad_response", "Invalid UTF-8 in HTTP response headers")
+        }
+        let lines = head_text.split("\n")
+        if lines.is_empty() {
+            fail api_code_err("bad_response", "Empty HTTP response head")
+        }
+        let first_line = trim_ascii_ws(lines[0])
+        let (status, status_text) = parse_status_line(first_line)?
+        if status >= 100 && status <= 199 && status != 101 {
+            start += body_rel
+            continue
+        }
+        let headers: Vec<NameValue> = []
+        let i: u64 = 1
+        while i < lines.len() {
+            let line = lines[i].clone()
+            i += 1
+            if line.ends_with("\r") {
+                let lv: view str = line[0..line.len() - 1]
+                line = lv.to_owned()
+            }
+            if line.is_empty() { continue }
+            let colon = try { line.find(":")? } catch {
+                std.NotFound { .. } => fail api_code_err("bad_response", "Malformed HTTP header line: $line")
+            }
+            let nv: view str = line[0..colon]
+            let vv: view str = line[colon + 1..line.len()]
+            let name = trim_ascii_ws(nv.to_owned())
+            let value = trim_ascii_ws(vv.to_owned())
+            if !name.is_empty() {
+                headers.push(NameValue { name, value })
+            }
+        }
+        return .Some(ParsedHead {
+            status,
+            status_text,
+            headers,
+            body_offset: start + body_rel,
+        })
+    }
+}
+
+priv fn parse_content_length(headers: [NameValue]) -> Option<u64> fails { ApiError } {
+    let found: Option<u64> = .None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-length") {
+            let val = trim_ascii_ws(h.value)
+            let parsed_len: Option<u64> = try std.num.parse_u64(val)
+            let .Some(parsed) = parsed_len else {
+                fail api_code_err("bad_response", "Invalid Content-Length header: $val")
+            }
+            match found {
+                .Some(prev) => {
+                    if prev != parsed {
+                        fail api_code_err("bad_response", "Conflicting Content-Length headers")
+                    }
+                },
+                .None => found = .Some(parsed),
+            }
+        }
+    }
+    found
+}
+
+priv fn is_chunked_encoding(headers: [NameValue]) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "transfer-encoding") {
+            let lower = std.text.lower(h.value)
+            if lower.contains("chunked") { return true }
+        }
+    }
+    false
+}
+
+priv fn is_gzip_encoding(headers: [NameValue]) -> bool {
+    match find_header(headers, "content-encoding") {
+        .Some(v) => {
+            let lower = std.text.lower(trim_ascii_ws(v))
+            lower == "gzip" || lower == "x-gzip"
+        },
+        .None => false,
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> u64 fails { ApiError } {
+    let bytes = std.bytes.of_str(s)
+    if bytes.is_empty() {
+        fail api_code_err("bad_response", "Empty chunk size")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else {
+            fail api_code_err("bad_response", "Invalid hex digit in chunk size: $s")
+        }
+        if val > (std.u64.MAX >> 4) {
+            fail api_code_err("bad_response", "Chunk size overflow")
+        }
+        val = (val << 4) | d
+        i += 1
+    }
+    val
+}
+
+// Returns .Some(decoded_bytes) when complete, .None when more bytes are needed.
+priv fn try_decode_chunked(data: [u8]) -> Option<Vec<u8>> fails { ApiError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let lf = std.bytes.find_byte(data, pos, data.len(), 10)
+        if lf == data.len() { return .None }
+        let line_end = if lf > pos && data[lf - 1] == 13 { lf - 1 } else { lf }
+        let line = try { std.text.from_utf8_slice(data[pos..line_end])? } catch {
+            std.Malformed { .. } => fail api_code_err("bad_response", "Invalid UTF-8 in chunk size line")
+        }
+        let size_part = match try line.find(";") {
+            .Ok(semi) => {
+                let sv: view str = line[0..semi]
+                trim_ascii_ws(sv.to_owned())
+            },
+            .Err(_) => trim_ascii_ws(line),
+        }
+        let chunk_len = parse_hex_u64(size_part)?
+        pos = lf + 1
+        if chunk_len == 0 {
+            loop {
+                let tlf = std.bytes.find_byte(data, pos, data.len(), 10)
+                if tlf == data.len() { return .None }
+                let tlen = if tlf > pos && data[tlf - 1] == 13 { tlf - 1 - pos } else { tlf - pos }
+                pos = tlf + 1
+                if tlen == 0 {
+                    return .Some(std.bytes.Bytes.into_vec(move out))
+                }
+            }
+        }
+        if chunk_len > MAX_RESPONSE_BYTES || out.len() > MAX_RESPONSE_BYTES - chunk_len {
+            fail api_code_err("response_too_large", "Response body exceeds $MAX_RESPONSE_BYTES bytes")
+        }
+        if chunk_len >= data.len() - pos { return .None }
+        let after_data = pos + chunk_len
+        if data[after_data] == 13 {
+            if after_data + 1 >= data.len() { return .None }
+            if data[after_data + 1] != 10 {
+                fail api_code_err("bad_response", "Missing CRLF after chunk payload")
+            }
+            out.push_bytes(data[pos..after_data])
+            pos = after_data + 2
+        } else if data[after_data] == 10 {
+            out.push_bytes(data[pos..after_data])
+            pos = after_data + 1
+        } else {
+            fail api_code_err("bad_response", "Missing line terminator after chunk payload")
+        }
+    }
+}
+
+priv fn maybe_decompress_body(headers: [NameValue], move raw_body: Vec<u8>) -> Vec<u8> fails { ApiError } {
+    if raw_body.is_empty() || !is_gzip_encoding(headers) {
+        return raw_body
+    }
+    try { std.compress.gzip.decompress(raw_body.view_of(), MAX_RESPONSE_BYTES)? } catch {
+        _ => fail api_code_err("bad_response", "Failed to decompress gzip response body")
+    }
+}
+
+priv fn bodyless_status(method: str, status: u16) -> bool {
+    std.text.eq_ignore_ascii_case(method, "HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200)
+}
+
+priv fn resolve_addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { ApiError } {
+    let bare = normalize_host(host)
+    if (try std.sys.SocketAddr.parse_ip(bare, port)) is .Ok(addr) {
+        let out: Vec<std.sys.SocketAddr> = []
+        out.push(addr)
+        return out
+    }
+    let ips = try { std.sys.Dns.resolve(bare)? } catch {
+        std.sys.DnsError.InvalidHost { host: h } => fail api_code_err("dns_error", "Invalid host: $h"),
+        std.sys.DnsError.NotFound { host: h } => fail api_code_err("dns_error", "Host not found: $h"),
+        std.sys.DnsError.TemporaryFailure { host: h } => fail api_code_err("dns_error", "Temporary DNS failure: $h"),
+        std.sys.DnsError.ServerFailure { host: h } => fail api_code_err("dns_error", "DNS server failure: $h"),
+        std.sys.DnsError.OutOfMemory { host: h } => fail api_code_err("dns_error", "DNS out of memory: $h"),
+        std.sys.DnsError.Platform { host: h, code } => fail api_code_err("dns_error", "DNS error for $h ($code)"),
+    }
+    let addrs = try { std.sys.SocketAddr.from_dns(ips, port)? } catch {
+        std.Malformed { .. } => fail api_code_err("dns_error", "Invalid resolved IP address for $bare")
+    }
+    if addrs.is_empty() {
+        fail api_code_err("dns_error", "No addresses found for $bare")
+    }
+    addrs
+}
+
+priv fn connect_with_timeout(
+    addr: std.sys.SocketAddr,
+    deadline_ns: Option<u64>,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let _ = remaining_timeout_ns(deadline_ns)?
+    let start = try { std.sys.Net.connect_start(addr)? } catch {
+        std.sys.IoError { kind, path } => fail api_code_err("connect_error", "Connect failed ($path): ${kind.message()}")
+    }
+    match move start {
+        .Connected { fd } => {
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(std.sys.IoError { kind, path }) {
+                std.sys.Net.close_quiet(move fd)
+                fail api_code_err("connect_error", "Failed to set non-blocking mode ($path): ${kind.message()}")
+            }
+            fd
+        },
+        .InProgress { fd } => {
+            let poller = try { std.sys.Poll.open()? } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail api_code_err("poll_error", "Poll open failed: ${kind.message()}")
+                }
+            }
+            let reg_res = try std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: 1 },
+                std.sys.Interest.of(.Writable),
+            )
+            if reg_res.is_err() {
+                let _ = try std.sys.Poll.close(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                fail api_code_err("poll_error", "Poll register failed")
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            let timed_out = false
+            let poll_failed = false
+            loop {
+                let wait_for = match try remaining_timeout_ns(deadline_ns) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        timed_out = true
+                        break
+                    },
+                }
+                events.clear()
+                match try std.sys.Poll.wait(mut poller, mut events, wait_for) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            timed_out = true
+                            break
+                        }
+                        break
+                    },
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if kind.is_interrupted() { continue }
+                        poll_failed = true
+                        break
+                    },
+                }
+            }
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poller)
+            if timed_out {
+                std.sys.Net.close_quiet(move fd)
+                fail api_code_err("timeout", "Connect timed out")
+            }
+            if poll_failed {
+                std.sys.Net.close_quiet(move fd)
+                fail api_code_err("connect_error", "Connect poll failed")
+            }
+            match try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => fd,
+                .Err(std.sys.IoError { kind, .. }) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail api_code_err("connect_error", "Connect failed: ${kind.message()}")
+                },
+            }
+        },
+    }
+}
+
+priv fn wait_socket(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ns: Option<u64>,
+) needs { std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let _ = try { std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)? } catch {
+        std.sys.IoError { kind, .. } => fail api_code_err("poll_error", "Poll modify failed: ${kind.message()}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let wait_ns = remaining_timeout_ns(deadline_ns)?
+        events.clear()
+        let n = try { std.sys.Poll.wait(mut poller, mut events, wait_ns)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind.is_interrupted() { continue }
+                fail api_code_err("poll_error", "Poll wait failed: ${kind.message()}")
+            }
+        }
+        if n == 0 {
+            fail api_code_err("timeout", "Request timed out")
+        }
+        return
+    }
+}
+
+priv fn send_all_with_timeout(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tx: std.bytes.Bytes,
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let _ = remaining_timeout_ns(deadline_ns)?
+        match try std.sys.Net.send_from(fd, tx, sent) {
+            .Ok(n) => {
+                if n == 0 {
+                    fail api_code_err("network_error", "Connection closed while sending request")
+                }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == .WouldBlock {
+                    wait_socket(mut poller, fd, std.sys.Interest.of(.Writable), deadline_ns)?
+                    continue
+                }
+                if kind.is_interrupted() { continue }
+                fail api_code_err("network_error", "Send failed: ${kind.message()}")
+            },
+        }
+    }
+}
+
+priv fn recv_http_response(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    method: str,
+    final_url: str,
+    deadline_ns: Option<u64>,
+) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let head_opt: Option<ParsedHead> = .None
+    let eof = false
+
+    loop {
+        let _ = remaining_timeout_ns(deadline_ns)?
+        if parse_response_head(buf.view_of())? is .Some(h) {
+            head_opt = .Some(h)
+            break
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            fail api_code_err("bad_response", "HTTP response headers exceed $MAX_HEADER_BYTES bytes")
+        }
+        match try std.sys.Net.recv_upto(fd, mut buf, 65536) {
+            .Ok(n) => {
+                if n == 0 {
+                    eof = true
+                    break
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == .WouldBlock {
+                    wait_socket(mut poller, fd, std.sys.Interest.of(.Readable), deadline_ns)?
+                    continue
+                }
+                if kind.is_interrupted() { continue }
+                fail api_code_err("network_error", "Read failed: ${kind.message()}")
+            },
+        }
+    }
+
+    let .Some(head) = head_opt else {
+        fail api_code_err("connection_reset", "Connection closed before receiving HTTP response headers")
+    }
+
+    if bodyless_status(method, head.status) {
+        return HttpResponse {
+            url: final_url.clone(),
+            status: head.status,
+            status_text: head.status_text,
+            headers: head.headers,
+            body: [],
+        }
+    }
+
+    let chunked = is_chunked_encoding(head.headers.view_of())
+    let content_len: Option<u64> = if chunked { .None } else { parse_content_length(head.headers.view_of())? }
+
+    let raw_body: Vec<u8> = []
+    if chunked {
+        loop {
+            let body_slice = buf.view_of()[head.body_offset..buf.len()]
+            if try_decode_chunked(body_slice)? is .Some(decoded) {
+                raw_body = decoded
+                break
+            }
+            if eof {
+                fail api_code_err("unexpected_eof", "Unexpected EOF in chunked response body")
+            }
+            let _ = remaining_timeout_ns(deadline_ns)?
+            if buf.len() > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
+                fail api_code_err("response_too_large", "Response body exceeds $MAX_RESPONSE_BYTES bytes")
+            }
+            match try std.sys.Net.recv_upto(fd, mut buf, 65536) {
+                .Ok(n) => {
+                    if n == 0 { eof = true }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == .WouldBlock {
+                        wait_socket(mut poller, fd, std.sys.Interest.of(.Readable), deadline_ns)?
+                        continue
+                    }
+                    if kind.is_interrupted() { continue }
+                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                },
+            }
+        }
+    } else if content_len is .Some(expected) {
+        if expected > MAX_RESPONSE_BYTES {
+            fail api_code_err("response_too_large", "Content-Length exceeds $MAX_RESPONSE_BYTES bytes")
+        }
+        while buf.len() - head.body_offset < expected {
+            if eof {
+                fail api_code_err("unexpected_eof", "Unexpected EOF: received ${buf.len() - head.body_offset} of $expected bytes")
+            }
+            let _ = remaining_timeout_ns(deadline_ns)?
+            let need = expected - (buf.len() - head.body_offset)
+            let want = if need < 65536 { need } else { 65536 }
+            match try std.sys.Net.recv_upto(fd, mut buf, want) {
+                .Ok(n) => {
+                    if n == 0 { eof = true }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == .WouldBlock {
+                        wait_socket(mut poller, fd, std.sys.Interest.of(.Readable), deadline_ns)?
+                        continue
+                    }
+                    if kind.is_interrupted() { continue }
+                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                },
+            }
+        }
+        let body_bytes = std.bytes.Bytes.with_capacity(expected)
+        body_bytes.push_bytes(buf.view_of()[head.body_offset..head.body_offset + expected])
+        raw_body = std.bytes.Bytes.into_vec(move body_bytes)
+    } else {
+        while !eof {
+            let _ = remaining_timeout_ns(deadline_ns)?
+            if buf.len() - head.body_offset > MAX_RESPONSE_BYTES {
+                fail api_code_err("response_too_large", "Response body exceeds $MAX_RESPONSE_BYTES bytes")
+            }
+            match try std.sys.Net.recv_upto(fd, mut buf, 65536) {
+                .Ok(n) => {
+                    if n == 0 { eof = true }
+                },
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind == .WouldBlock {
+                        wait_socket(mut poller, fd, std.sys.Interest.of(.Readable), deadline_ns)?
+                        continue
+                    }
+                    if kind.is_interrupted() { continue }
+                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                },
+            }
+        }
+        let body_bytes = std.bytes.Bytes.new()
+        body_bytes.push_bytes(buf.view_of()[head.body_offset..buf.len()])
+        raw_body = std.bytes.Bytes.into_vec(move body_bytes)
+    }
+
+    let final_body = maybe_decompress_body(head.headers.view_of(), move raw_body)?
+    HttpResponse {
+        url: final_url.clone(),
+        status: head.status,
+        status_text: head.status_text,
+        headers: head.headers,
+        body: final_body,
+    }
+}
+
+priv fn build_http_request_bytes(
+    method: str,
+    url: std.url.Url,
+    headers: [NameValue],
+    body: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + body.len())
+    out.push_str(method)
+    out.push_byte(32)
+    out.push_str(request_target(url))
+    out.push_str(" HTTP/1.1\r\n")
+    for h in headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn connect_any_address(
+    addrs: [std.sys.SocketAddr],
+    host: str,
+    port: u16,
+    deadline_ns: Option<u64>,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let last_err = api_code_err("connect_error", "Failed to connect to $host:$port")
+    for addr in addrs {
+        match try connect_with_timeout(addr, deadline_ns) {
+            .Ok(fd) => return fd,
+            .Err(e) => {
+                if e.code == "timeout" { fail e }
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+priv fn send_http1_native(
+    method: str,
+    url: std.url.Url,
+    headers: [NameValue],
+    body: [u8],
+    deadline_ns: Option<u64>,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    let port = effective_port(url)
+    let addrs = resolve_addresses(url.host, port)?
+    let fd = connect_any_address(addrs.view_of(), url.host, port, deadline_ns)?
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail api_code_err("poll_error", "Poll open failed: ${kind.message()}")
+        }
+    }
+    let reg = try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Writable),
+    )
+    if reg.is_err() {
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail api_code_err("poll_error", "Poll register failed")
+    }
+    let tx = build_http_request_bytes(method, url, headers, body)
+    let send_res = try send_all_with_timeout(fd, mut poller, tx, deadline_ns)
+    if send_res is .Err(e) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        let _ = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let recv_res = try recv_http_response(fd, mut poller, method, url.href(), deadline_ns)
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move fd)
+    recv_res?
+}
+
+priv fn escape_curl_config_value(s: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 92 { out.push("\\\\") }
+        else if b == 34 { out.push("\\\"") }
+        else if b == 9 { out.push("\\t") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 10 { out.push("\\n") }
+        else { out.push(std.text.from_utf8_slice(bytes.view_of()[i..i + 1]) ?? "") }
+        i += 1
+    }
+    out
+}
+
+// Blood 0.0.23 stdlib does not ship a userspace TLS handshake / X.509 stack.
+// For https:// URLs only, delegate TLS framing to curl via safe argv + stdin config
+// (no shell invocation; Blood still owns redirects, cookies, headers, params,
+// status parsing, decompression, and error mapping).
+priv fn send_https_via_curl(
+    method: str,
+    url: std.url.Url,
+    headers: [NameValue],
+    body: [u8],
+    ignore_https_errors: bool,
+    deadline_ns: Option<u64>,
+) -> HttpResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let rem_ns = remaining_timeout_ns(deadline_ns)?
+    let temp_path = ""
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--globoff")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--http1.1")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--include")
+    if ignore_https_errors {
+        std.sys.arg(mut cmd, "--insecure")
+    }
+    if rem_ns is .Some(ns) {
+        let secs = (ns + 999999999) / 1000000000
+        if secs == 0 { secs = 1 }
+        std.sys.arg(mut cmd, "--max-time")
+        std.sys.arg(mut cmd, "$secs")
+    }
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+
+    let cfg = "url = \"${escape_curl_config_value(url.href())}\"\n"
+    cfg.push("request = \"${escape_curl_config_value(method)}\"\n")
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "host") ||
+            std.text.eq_ignore_ascii_case(h.name, "content-length") ||
+            std.text.eq_ignore_ascii_case(h.name, "connection") {
+            continue
+        }
+        cfg.push("header = \"${escape_curl_config_value("${h.name}: ${h.value}")}\"\n")
+    }
+    if std.text.eq_ignore_ascii_case(method, "HEAD") {
+        cfg.push("head\n")
+    }
+    if !body.is_empty() {
+        let tf = try { std.fs_ops.TempFile.create("pw-blood-api-")? } catch {
+            std.sys.IoError { kind, path } => fail api_code_err("io_error", "Failed creating temp body file ($path): ${kind.message()}")
+        }
+        temp_path = tf.path()
+        let w = try tf.write_all(body)
+        if w is .Err(std.sys.IoError { kind, path }) {
+            let _ = try tf.close()
+            let _ = try std.sys.Fs.remove(temp_path)
+            fail api_code_err("io_error", "Failed writing temp body file ($path): ${kind.message()}")
+        }
+        let _ = try tf.close()
+        cfg.push("data-binary = \"@${escape_curl_config_value(temp_path)}\"\n")
+    }
+    defer {
+        if !temp_path.is_empty() {
+            let _ = try std.sys.Fs.remove(temp_path)
+        }
+    }
+
+    let opts = std.sys.SpawnOptions.piped()
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { kind, path } => fail api_code_err("https_error", "Failed to spawn curl ($path): ${kind.message()}")
+    }
+    let write_res = try child.write_all(std.bytes.of_str(cfg).view_of())
+    child.close_stdin()
+    if write_res is .Err(std.sys.IoError { kind, .. }) {
+        child.abort()
+        fail api_code_err("https_error", "Failed writing curl config: ${kind.message()}")
+    }
+
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    loop {
+        let wait_ns = match try remaining_timeout_ns(deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => {
+                child.abort()
+                fail e
+            },
+        }
+        let chunk_timeout = match wait_ns {
+            .Some(ns) => ns,
+            .None => 60000000000u64,
+        }
+        match try child.read_stdout_within(mut stdout, chunk_timeout) {
+            .Ok(0) => {
+                if (try child.read_stderr_some(mut stderr)) is .Ok(n) && n > 0 {
+                    continue
+                }
+                break
+            },
+            .Ok(_) => {
+                if stdout.len() > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
+                    child.abort()
+                    fail api_code_err("response_too_large", "Response body exceeds $MAX_RESPONSE_BYTES bytes")
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == .TimedOut && wait_ns.is_none() { continue }
+                if kind == .TimedOut {
+                    child.abort()
+                    fail api_code_err("timeout", "HTTPS request timed out")
+                }
+                if kind.is_interrupted() { continue }
+                child.abort()
+                fail api_code_err("https_error", "Failed reading curl stdout: ${kind.message()}")
+            },
+        }
+    }
+    loop {
+        match try child.read_stderr_some(mut stderr) {
+            .Ok(n) => {
+                if n == 0 { break }
+            },
+            .Err(_) => break,
+        }
+    }
+    let exit = try { child.wait()? } catch {
+        std.sys.IoError { kind, .. } => fail api_code_err("https_error", "Failed waiting for curl: ${kind.message()}")
+    }
+    match exit {
+        .Code { code: 0 } => {},
+        .Code { code } => {
+            let msg = stderr.to_str() ?? "curl exited with status $code"
+            if code == 28 { fail api_code_err("timeout", trim_ascii_ws(msg)) }
+            fail api_code_err("https_error", trim_ascii_ws(msg))
+        },
+        .Signal { number } => fail api_code_err("https_error", "curl killed by signal $number"),
+        .Unknown => fail api_code_err("https_error", "curl exited unexpectedly"),
+    }
+
+    let .Some(head) = parse_response_head(stdout.view_of())? else {
+        fail api_code_err("bad_response", "Invalid HTTP response from curl")
+    }
+    let raw_body: Vec<u8> = []
+    if !bodyless_status(method, head.status) && head.body_offset <= stdout.len() {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(stdout.view_of()[head.body_offset..stdout.len()])
+        raw_body = std.bytes.Bytes.into_vec(move b)
+    }
+    let final_body = maybe_decompress_body(head.headers.view_of(), move raw_body)?
+    HttpResponse {
+        url: url.href(),
+        status: head.status,
+        status_text: head.status_text,
+        headers: head.headers,
+        body: final_body,
+    }
+}
+
+priv fn build_effective_headers(
+    mut ctx: ApiContext,
+    merged_headers: [NameValue],
+    url: std.url.Url,
+    body_len: u64,
+    has_body: bool,
+    now_sec: f64,
+) -> Vec<NameValue> fails { ApiError } {
+    let out: Vec<NameValue> = []
+    for h in merged_headers {
+        validate_header(h.name, h.value)?
+        set_header_ci(mut out, h.name, h.value)
+    }
+    set_header_ci(mut out, "Host", host_header_value(url))
+    if !has_header(out.view_of(), "user-agent") {
+        out.push(NameValue { name: "User-Agent", value: "Playwright-Blood/0.1" })
+    }
+    if !has_header(out.view_of(), "accept") {
+        out.push(NameValue { name: "Accept", value: "*/*" })
+    }
+    if !has_header(out.view_of(), "accept-encoding") {
+        out.push(NameValue { name: "Accept-Encoding", value: "gzip,identity" })
+    }
+    if !has_header(out.view_of(), "connection") {
+        out.push(NameValue { name: "Connection", value: "close" })
+    }
+    if !has_header(out.view_of(), "authorization") {
+        let user = url.username()
+        let pass = url.password()
+        if !user.is_empty() || !pass.is_empty() {
+            let creds = "$user:$pass"
+            let enc = std.enc.base64_str(std.bytes.of_str(creds).view_of(), .Standard)
+            out.push(NameValue { name: "Authorization", value: "Basic $enc" })
+        }
+    }
+    if !has_header(out.view_of(), "cookie") {
+        let jar_cookie = cookie_header_for_url(mut ctx, url, now_sec)
+        if !jar_cookie.is_empty() {
+            out.push(NameValue { name: "Cookie", value: jar_cookie })
+        }
+    }
+    if has_body || body_len > 0 {
+        set_header_ci(mut out, "Content-Length", "$body_len")
+    } else {
+        remove_header_ci(mut out, "content-length")
+    }
+    out
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn execute_fetch(
+    mut ctx: ApiContext,
+    req: FetchOptionsJson,
+) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let method = std.text.upper(trim_ascii_ws(req.method))
+    if !is_valid_http_method(method) {
+        fail api_code_err("invalid_method", "Invalid HTTP method: ${req.method}")
+    }
+    let body: Vec<u8> = if req.hasBody && !req.bodyBase64.is_empty() {
+        try { std.enc.base64_decode_vec(std.bytes.of_str(req.bodyBase64).view_of(), .Standard)? } catch {
+            std.Malformed { .. } => fail api_code_err("invalid_body", "Invalid base64 request body")
+        }
+    } else {
+        []
+    }
+    let has_body = req.hasBody
+    let timeout_ms = req.timeout ?? ctx.timeout_ms
+    let max_redirects = req.maxRedirects ?? ctx.max_redirects
+    let fail_on_status = req.failOnStatusCode ?? ctx.fail_on_status_code
+    let ignore_https = req.ignoreHTTPSErrors ?? ctx.ignore_https_errors
+    let deadline_ns: Option<u64> = if timeout_ms > 0 {
+        let dur_ns = if timeout_ms > std.u64.MAX / NS_PER_MS {
+            std.u64.MAX
+        } else {
+            timeout_ms * NS_PER_MS
+        }
+        let now = std.sys.Clock.now()
+        if dur_ns > std.u64.MAX - now {
+            .Some(std.u64.MAX)
+        } else {
+            .Some(now + dur_ns)
+        }
+    } else {
+        .None
+    }
+
+    let url = resolve_request_url(ctx.base_url, req.url, req.params.view_of())?
+    let user_headers: Vec<NameValue> = []
+    for h in ctx.extra_headers {
+        validate_header(h.name, h.value)?
+        set_header_ci(mut user_headers, h.name, h.value)
+    }
+    for h in req.headers {
+        validate_header(h.name, h.value)?
+        set_header_ci(mut user_headers, h.name, h.value)
+    }
+
+    let redirects: u64 = 0
+    loop {
+        let now_sec = now_unix_secs()
+        let headers = build_effective_headers(mut ctx, user_headers.view_of(), url, body.len(), has_body, now_sec)?
+        let is_https = std.text.eq_ignore_ascii_case(url.scheme, "https")
+
+        let attempt: u64 = 0
+        let resp = loop {
+            let res = if is_https {
+                try send_https_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns)
+            } else {
+                try send_http1_native(method, url, headers.view_of(), body.view_of(), deadline_ns)
+            }
+            match res {
+                .Ok(r) => break r,
+                .Err(e) => {
+                    if attempt < req.maxRetries && e.code == "connection_reset" {
+                        attempt += 1
+                        continue
+                    }
+                    fail e
+                },
+            }
+        }
+
+        let cookie_now = now_unix_secs()
+        for h in resp.headers {
+            if std.text.eq_ignore_ascii_case(h.name, "set-cookie") {
+                set_cookie_from_header(mut ctx, h.value, url, cookie_now)
+            }
+        }
+
+        if is_redirect_status(resp.status) {
+            if find_header(resp.headers.view_of(), "location") is .Some(loc) {
+                if max_redirects == 0 {
+                    if fail_on_status && (resp.status < 200 || resp.status >= 400) {
+                        fail api_code_err("http_status", "${resp.status} ${resp.status_text}: ${resp.url}")
+                    }
+                    return resp
+                }
+                if redirects >= max_redirects {
+                    fail api_code_err("max_redirects", "Max redirect count exceeded ($max_redirects)")
+                }
+                redirects += 1
+                let next_url = try { url.resolve(loc)? } catch {
+                    std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid redirect Location: $loc")
+                }
+                let next_scheme = std.text.lower(next_url.scheme)
+                if next_scheme != "http" && next_scheme != "https" {
+                    fail api_code_err("unsupported_scheme", "Redirect to unsupported scheme: ${next_url.scheme}:")
+                }
+                let next_href = strip_fragment(next_url.href())
+                next_url = try { std.url.parse(next_href)? } catch {
+                    std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid redirect Location: $loc")
+                }
+                if url_origin_key(url) != url_origin_key(next_url) {
+                    remove_header_ci(mut user_headers, "authorization")
+                    remove_header_ci(mut user_headers, "proxy-authorization")
+                    remove_header_ci(mut user_headers, "cookie")
+                }
+                if resp.status == 303 && method != "HEAD" && method != "GET" {
+                    method = "GET"
+                    body.clear()
+                    has_body = false
+                    remove_header_ci(mut user_headers, "content-type")
+                    remove_header_ci(mut user_headers, "content-length")
+                    remove_header_ci(mut user_headers, "transfer-encoding")
+                    remove_header_ci(mut user_headers, "content-encoding")
+                } else if (resp.status == 301 || resp.status == 302) && method == "POST" {
+                    method = "GET"
+                    body.clear()
+                    has_body = false
+                    remove_header_ci(mut user_headers, "content-type")
+                    remove_header_ci(mut user_headers, "content-length")
+                    remove_header_ci(mut user_headers, "transfer-encoding")
+                    remove_header_ci(mut user_headers, "content-encoding")
+                }
+                url = next_url
+                continue
+            }
+        }
+
+        if fail_on_status && (resp.status < 200 || resp.status >= 400) {
+            let preview_len = if resp.body.len() < 256 { resp.body.len() } else { 256 }
+            let preview = std.text.from_utf8_slice(resp.body.view_of()[0..preview_len]) ?? ""
+            let msg = "${resp.status} ${resp.status_text} (${resp.url})"
+            if !preview.is_empty() {
+                msg.push("\n$preview")
+            }
+            fail api_code_err("http_status", msg)
+        }
+
+        return resp
+    }
+}

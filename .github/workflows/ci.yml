@@ -83,6 +83,8 @@ jobs:
           "$CHROMIUM" --version
           node tools/runner-test.mjs
           node tools/reuse-test.mjs
+          node tools/runner-options-test.mjs
+          node --test client/test/*.test.js
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
           ./runner/runner --browser chromium examples/guest.spec.ts

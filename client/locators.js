@@ -1,0 +1,203 @@
+import { inspect } from 'node:util';
+
+// Selector expressions are data. The in-tab parser interprets them each time,
+// including after a DOM replacement. JS callbacks never cross this boundary.
+import { AsyncLocalStorage } from 'node:async_hooks';
+const defaults = {testId:'data-testid', engines:new Map()};
+const scopes = new AsyncLocalStorage();
+const config = () => scopes.getStore() ?? defaults;
+export function withSelectorScope(run) {
+  return scopes.run({...defaults, engines:new Map(defaults.engines)}, run);
+}
+export const selectors = {
+  setTestIdAttribute(name) {
+    if (typeof name !== 'string' || name.split(',').some(n => !/^[\w.:-]+$/.test(n)))
+      throw new TypeError('Expected test id attribute names');
+    config().testId = name;
+  },
+  async register(name, script) {
+    if (!/^[\w-]+$/.test(name)) throw Error('Selector engine names may only contain [a-zA-Z0-9_] characters');
+    const {engines} = config();
+    if (engines.has(name)) throw Error('Selector engine "' + name + '" has been already registered');
+    let source;
+    if (typeof script === 'function') source = '(' + script + ')()';
+    else if (typeof script === 'string') source = script;
+    else if (script?.path) source = await (await import('node:fs/promises')).readFile(script.path, 'utf8');
+    else source = script?.content;
+    if (typeof source !== 'string') throw new TypeError('Expected selector engine source');
+    engines.set(name, {name, source});
+  },
+};
+export const customEngines = () => [...config().engines.values()];
+const quoted = v => typeof v === 'string' ? "'" + v.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replaceAll('\n', '\\n') + "'" : String(v);
+const preview = (method, v, opts) => method + '(' + quoted(v) +
+  (opts && Object.keys(opts).length ? ', { ' + Object.entries(opts).map(([k, v]) => k + ': ' + quoted(v)).join(', ') + ' }' : '') + ')';
+
+function textValue(value, exact, attribute = false) {
+  if (value instanceof RegExp) {
+    if (value.unicode || value.unicodeSets) return String(value);
+    return String(value).replace(/(^|[^\\])(\\\\)*(["'\x60])/g, '$1$2\\$3').replaceAll('>>', '\\>\\>');
+  }
+  if (typeof value !== 'string') throw new TypeError('Expected string or RegExp');
+  const body = attribute ? '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"' : JSON.stringify(value);
+  return body + (exact ? 's' : 'i');
+}
+
+const child = (a, b) => a ? a + ' >> ' + b : b;
+const join = (a, b) => a ? a + '.' + b : b;
+
+export class Queries {
+  locator(selector, options) {
+    if (selector instanceof Locator) {
+      this._check(selector);
+      return this._query('internal:chain=' + JSON.stringify(selector._selector), 'locator(' + selector + ')', options);
+    }
+    if (typeof selector !== 'string') throw TypeError('Expected selector string or Locator');
+    return this._query(selector, preview('locator', selector), options);
+  }
+  _check(inner, name) {
+    if (inner?._frame !== (this._frame || this.mainFrame()))
+      throw Error(name ? 'Inner "' + name + '" locator must belong to the same frame.' : 'Locators must belong to the same frame.');
+  }
+  getByText(value, options) {
+    return this._query('internal:text=' + textValue(value, options?.exact), preview('getByText', value, options));
+  }
+  getByLabel(value, options) {
+    return this._query('internal:label=' + textValue(value, options?.exact), preview('getByLabel', value, options));
+  }
+  getByRole(role, options) {
+    if (!/^[\w-]+$/.test(role)) throw new TypeError('Invalid ARIA role');
+    let query = 'internal:role=' + role;
+    for (const key of ['checked','disabled','selected','expanded','includeHidden','level','name','description','pressed']) {
+      const value = options?.[key];
+      if (value === undefined) continue;
+      const name = key === 'includeHidden' ? 'include-hidden' : key;
+      const text = key === 'name' || key === 'description';
+      if (!text && typeof value !== 'boolean' && value !== 'mixed' && !Number.isInteger(value))
+        throw new TypeError('Invalid role option ' + key);
+      query += '[' + name + '=' + (text ? textValue(value, options?.exact, true) : String(value)) + ']';
+    }
+    return this._query(query, preview('getByRole', role, options));
+  }
+  getByTestId(value) {
+    const {testId} = config();
+    const name = testId.includes(',') ? JSON.stringify(testId) : testId;
+    let selector = 'internal:testid=[' + name + '=' + textValue(value, true, true) + ']';
+    // CSS hex escapes keep control characters literal in the legacy wire format.
+    if (testId === 'data-testid' && typeof value === 'string' && /[\x00-\x1f\x7f]/.test(value)) {
+      const escaped = value.replace(/[\x00-\x1f\x7f"\\]/g, c => '\\' + c.charCodeAt(0).toString(16) + ' ');
+      selector = '[data-testid="' + escaped + '"]';
+    }
+    return this._query(selector, preview('getByTestId', value));
+  }
+  frameLocator(selector) {
+    if (selector === undefined) return new FrameLocator(this._query('', ''), true);
+    return this.locator(selector).contentFrame();
+  }
+}
+for (const [method, key] of Object.entries({getByAltText:'alt', getByTitle:'title', getByPlaceholder:'placeholder'})) {
+  Queries.prototype[method] = function(value, options) {
+    return this._query('internal:attr=[' + key + '=' + textValue(value, options?.exact, true) + ']', preview(method, value, options));
+  };
+}
+
+export class Locator extends Queries {
+  constructor(frame, selector, display, options) {
+    super();
+    this._frame = frame;
+    this._page = frame.page();
+    this._selector = selector;
+    this._display = display;
+    this._description = null;
+    if (!options) return;
+    for (const [key, op] of [['hasText','has-text'],['hasNotText','has-not-text'],['has','has'],['hasNot','has-not']]) {
+      const value = options[key];
+      if (value === undefined) continue;
+      const isText = key.endsWith('Text');
+      if (!isText) this._check(value, key);
+      this._selector += ' >> internal:' + op + '=' + (isText ? textValue(value, false) : JSON.stringify(value._selector));
+    }
+    if (options.visible !== undefined) this._selector += ' >> visible=' + Boolean(options.visible);
+  }
+  _query(selector, display, opts) {
+    return new Locator(this._frame, child(this._selector, selector), join(this._display, display), opts);
+  }
+  page() { return this._page; }
+  toString() { return this._description || this._display; }
+  [inspect.custom]() { return this.toString(); }
+  describe(name) {
+    if (name != null && typeof name !== 'string') throw TypeError('Expected a description');
+    const copy = new Locator(this._frame, this._selector, this._display);
+    copy._description = name || null;
+    return copy;
+  }
+  description() { return this._description; }
+  filter(options) { return new Locator(this._frame, this._selector, this._display, options); }
+  visible() { return this.filter({visible:true}); }
+  _composite(op, other) {
+    this._check(other);
+    return this._query('internal:' + op + '=' + JSON.stringify(other._selector), op + '(' + other + ')');
+  }
+  and(other) { return this._composite('and', other); }
+  or(other) { return this._composite('or', other); }
+  within(other) { return other.locator(this); }
+  nth(index) {
+    if (!Number.isSafeInteger(index)) throw new TypeError('Expected integer index');
+    return this._query('nth=' + index, 'nth(' + index + ')');
+  }
+  first() { return this._query('nth=0', 'first()'); }
+  last() { return this._query('nth=-1', 'last()'); }
+  async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
+  pressSequentially(text,options) { return this.type(text,options); }
+  clear(options) { return this.fill('', options); }
+  async isHidden() { return !await this.isVisible(); }
+  setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
+  evaluate(fn, arg, options) { return this._page._locatorEvaluate(this._selector, fn, arg, options); }
+  evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._selector, fn, arg); }
+  evaluateHandle(fn, arg, options) { return this._page._locatorEvaluateHandle(this._selector, fn, arg, options); }
+  elementHandle(options) { return this._page._locatorElementHandle(this._selector, options); }
+  elementHandles() { return this._page._locatorElementHandles(this._selector); }
+  screenshot(options) { return this._page._locatorScreenshot(this._selector, options); }
+  contentFrame() { return new FrameLocator(this); }
+  _expect(state, value = '') { return this._page._expect(this._selector, state, value); }
+  _assert(options) { return this._page._assert(options, this._selector); }
+  waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._selector, fn, arg, options); }
+  waitFor({state = 'visible', timeout} = {}) {
+    if (!['visible','hidden','attached','detached'].includes(state)) throw Error('Invalid wait state ' + state);
+    return this._assert({expression:'to.be.' + state, timeout});
+  }
+}
+
+for (const method of [
+  'innerHTML','innerText','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
+  'getAttribute','boundingBox','hover','focus','blur','check','uncheck','press','type','dblclick','click','fill',
+  'textContent','inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
+  'scrollIntoViewIfNeeded','ariaSnapshot','setInputFiles',
+]) {
+  Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };
+}
+
+export class FrameLocator extends Queries {
+  constructor(locator, any = false) {
+    super();
+    this._locator = locator;
+    this._frame = locator._frame;
+    this._any = any;
+  }
+  _query(selector, display, options) {
+    const frame = this._locator;
+    const prefix = this._any ? 'internal:control=any-frame' : child(frame._selector, 'internal:control=enter-frame');
+    return new Locator(this._frame, child(prefix, selector), join(this.toString(), display), options);
+  }
+  toString() { return this._any ? 'frameLocator()' : this._locator + '.contentFrame()'; }
+  owner() {
+    if (this._any) throw Error('Cannot get the owner of frameLocator().');
+    return this._locator;
+  }
+  nth(index) {
+    if (this._any) throw Error('Selecting the nth frame is not allowed on frameLocator().');
+    return this._locator.nth(index).contentFrame();
+  }
+  first() { return this.nth(0); }
+  last() { return this.nth(-1); }
+}

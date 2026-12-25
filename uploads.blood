@@ -1,0 +1,695 @@
+namespace playwright
+
+// Native file upload and file chooser support across Chromium (CDP),
+// Firefox (Juggler), and WebKit (Inspector).
+//
+// Host file paths are resolved and validated strictly inside Blood and are sent
+// only to privileged browser protocol commands (DOM.setFileInputFiles,
+// Page.setFileInputFiles, Playwright.grantFileReadAccess + DOM.setInputFiles).
+// Host file paths are never interpolated into page JavaScript or returned.
+
+priv const UPLOAD_DEFAULT_TIMEOUT_MS: u64 = 3000
+priv const UPLOAD_MAX_TIMEOUT_MS: u64 = 600000
+priv const UPLOAD_MAX_PAYLOAD_BYTES: u64 = 52428800
+
+pub struct FileChooserEvent {
+    pub frame_id: str
+    pub multiple: bool
+    pub backend_node_id: u64
+    pub object_id: str
+    pub execution_context_id: str
+}
+
+/// Parses a native Page.fileChooserOpened event payload for the parent's
+/// event infrastructure without duplicating protocol decoding across modules.
+pub fn parse_file_chooser_event(engine: str, params: std.json.Cursor) -> FileChooserEvent
+    fails { std.json.Bad } {
+    let frame_id = params.str_or("frameId", "")?
+    let mode = params.str_or("mode", "")?
+    let multiple = params.bool_or("multiple", mode == "selectMultiple")?
+    let backend_node_id = params.u64_or("backendNodeId", 0)?
+    let execution_context_id = params.str_or("executionContextId", "")?
+    let object_id = if engine == "chromium" {
+        ""
+    } else if params.opt_field("element")? is .Some(el) {
+        el.str_or("objectId", "")?
+    } else {
+        params.str_or("objectId", "")?
+    }
+    FileChooserEvent { frame_id, multiple, backend_node_id, object_id, execution_context_id }
+}
+
+priv struct UploadPayload {
+    name: str
+    mime_type: str
+    buffer: str
+    has_last_modified: bool
+    last_modified_ms: f64
+}
+
+@derive(Copy)
+priv enum UploadKind {
+    Clear,
+    Paths,
+    Payloads,
+}
+
+priv struct UploadRequest {
+    kind: UploadKind
+    paths: Vec<str>
+    is_dir: bool
+    payloads: Vec<UploadPayload>
+    timeout_ms: u64
+    backend_node_id: u64
+    object_id: str
+    chooser_ref: str
+    release_object: bool
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn is_safe_chooser_ref(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_payload_name(name: str) -> bool {
+    if name.is_empty() || has_nul(name) { return false }
+    if name.byte(0) == 47 || name.byte(0) == 92 { return false }
+    // Reject parent-directory traversal segments.
+    let start: u64 = 0
+    for i in 0..=name.len() {
+        let at_sep = i == name.len() || name.byte(i) == 47 || name.byte(i) == 92
+        if at_sep {
+            let seg_len = i - start
+            if seg_len == 2 && name.byte(start) == 46 && name.byte(start + 1) == 46 { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+priv fn mime_type_for_name(name: str) -> str {
+    let .Some(ext) = std.path.extension_view(name) else { return "application/octet-stream" }
+    let lower = std.text.ascii_lower_str(ext.to_owned())
+    if lower == "txt" || lower == "text" || lower == "log" { return "text/plain" }
+    if lower == "html" || lower == "htm" { return "text/html" }
+    if lower == "css" { return "text/css" }
+    if lower == "csv" { return "text/csv" }
+    if lower == "js" || lower == "mjs" || lower == "cjs" { return "text/javascript" }
+    if lower == "json" { return "application/json" }
+    if lower == "xml" { return "application/xml" }
+    if lower == "svg" { return "image/svg+xml" }
+    if lower == "png" { return "image/png" }
+    if lower == "jpg" || lower == "jpeg" { return "image/jpeg" }
+    if lower == "gif" { return "image/gif" }
+    if lower == "webp" { return "image/webp" }
+    if lower == "ico" { return "image/x-icon" }
+    if lower == "pdf" { return "application/pdf" }
+    if lower == "zip" { return "application/zip" }
+    if lower == "gz" || lower == "gzip" { return "application/gzip" }
+    if lower == "tar" { return "application/x-tar" }
+    if lower == "wasm" { return "application/wasm" }
+    if lower == "md" || lower == "markdown" { return "text/markdown" }
+    if lower == "mp3" { return "audio/mpeg" }
+    if lower == "wav" { return "audio/wav" }
+    if lower == "ogg" { return "audio/ogg" }
+    if lower == "mp4" { return "video/mp4" }
+    if lower == "webm" { return "video/webm" }
+    if lower == "woff" { return "font/woff" }
+    if lower == "woff2" { return "font/woff2" }
+    if lower == "ttf" { return "font/ttf" }
+    if lower == "otf" { return "font/otf" }
+    "application/octet-stream"
+}
+
+priv fn validate_timeout(raw: u64) -> u64 fails { BrowserError } {
+    if raw > UPLOAD_MAX_TIMEOUT_MS {
+        fail BrowserError { message: "Upload timeout exceeds $UPLOAD_MAX_TIMEOUT_MS ms" }
+    }
+    raw
+}
+
+priv fn parse_payload_item(item: std.json.Cursor, mut total_bytes: u64) -> UploadPayload
+    fails { std.json.Bad, BrowserError, std.Malformed } {
+    let name = item.field("name")?.as_str()?
+    if !is_safe_payload_name(name) {
+        fail BrowserError { message: "Invalid file payload name" }
+    }
+    let buffer = item.field("buffer")?.as_str()?
+    let decoded = std.enc.base64_decode_vec(buffer, .Standard)?
+    let next_total = total_bytes + decoded.len()
+    if next_total > UPLOAD_MAX_PAYLOAD_BYTES {
+        fail BrowserError { message: "Cannot set buffer larger than 50Mb, please write it to a file and pass its path instead." }
+    }
+    total_bytes = next_total
+    let raw_mime = item.str_or("mimeType", "")?
+    let mime_type = if raw_mime.is_empty() { mime_type_for_name(name) } else { raw_mime }
+    let has_last_modified = false
+    let last_modified_ms: f64 = 0.0
+    if item.opt_f64("lastModifiedMs")? is .Some(ms) {
+        if ms < 0.0 || ms != ms {
+            fail BrowserError { message: "Invalid lastModifiedMs in file payload" }
+        }
+        has_last_modified = true
+        last_modified_ms = ms
+    }
+    UploadPayload { name, mime_type, buffer, has_last_modified, last_modified_ms }
+}
+
+priv fn resolve_upload_paths(raw_paths: Vec<str>) -> (Vec<str>, bool)
+    needs { std.sys.Fs } fails { BrowserError } {
+    let files: Vec<str> = []
+    let dir_path = ""
+    for raw in raw_paths {
+        if raw.is_empty() || has_nul(raw) {
+            fail BrowserError { message: "Invalid file path" }
+        }
+        let resolved = try { std.sys.Fs.resolve(raw)? } catch {
+            std.sys.IoError { .. } => {
+                fail BrowserError { message: "File path does not exist or is inaccessible" }
+            }
+        }
+        let st = try { std.sys.Fs.stat(resolved)? } catch {
+            std.sys.IoError { .. } => {
+                fail BrowserError { message: "File path does not exist or is inaccessible" }
+            }
+        }
+        if st.kind is .Dir {
+            if !dir_path.is_empty() {
+                fail BrowserError { message: "Multiple directories are not supported" }
+            }
+            dir_path = resolved
+        } else if st.kind is .File {
+            files.push(resolved)
+        } else {
+            fail BrowserError { message: "Path is not a regular file or directory" }
+        }
+    }
+    if !dir_path.is_empty() && !files.is_empty() {
+        fail BrowserError { message: "File paths must be all files or a single directory" }
+    }
+    if !dir_path.is_empty() {
+        let one: Vec<str> = [dir_path]
+        return (one, true)
+    }
+    (files, false)
+}
+
+priv fn parse_upload_request(value: str, with_target: bool) -> UploadRequest
+    needs { std.sys.Fs } fails { std.json.Bad, BrowserError, std.Malformed } {
+    let c = std.json.Cursor.new(value)
+    let timeout_ms = validate_timeout(c.u64_or("timeout", UPLOAD_DEFAULT_TIMEOUT_MS)?)?
+    let backend_node_id: u64 = 0
+    let object_id = ""
+    let chooser_ref = ""
+    let release_object = c.bool_or("release", false)?
+    if with_target {
+        if c.opt_field("target")? is .Some(target) {
+            backend_node_id = target.u64_or("backendNodeId", 0)?
+            object_id = target.str_or("objectId", "")?
+            chooser_ref = target.str_or("chooserRef", "")?
+        } else {
+            backend_node_id = c.u64_or("backendNodeId", 0)?
+            object_id = c.str_or("objectId", "")?
+            chooser_ref = c.str_or("chooserRef", "")?
+        }
+        if !chooser_ref.is_empty() && !is_safe_chooser_ref(chooser_ref) {
+            fail BrowserError { message: "Invalid chooser reference" }
+        }
+    }
+    let kind_str = c.str_or("kind", "")?
+    if kind_str == "clear" {
+        return UploadRequest {
+            kind: .Clear, paths: [], is_dir: false, payloads: [],
+            timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+        }
+    }
+    if kind_str == "paths" {
+        let raw_paths = c.field("paths")?.decode<Vec<str>>()?
+        if raw_paths.is_empty() {
+            return UploadRequest {
+                kind: .Clear, paths: [], is_dir: false, payloads: [],
+                timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+            }
+        }
+        let (paths, is_dir) = resolve_upload_paths(raw_paths)?
+        return UploadRequest {
+            kind: .Paths, paths, is_dir, payloads: [],
+            timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+        }
+    }
+    if kind_str == "payloads" {
+        let arr = c.field("payloads")?
+        let payloads: Vec<UploadPayload> = []
+        let total_bytes: u64 = 0
+        while arr.next_elem()? is .Some(item) {
+            payloads.push(parse_payload_item(item, mut total_bytes)?)
+        }
+        if payloads.is_empty() {
+            return UploadRequest {
+                kind: .Clear, paths: [], is_dir: false, payloads: [],
+                timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+            }
+        }
+        return UploadRequest {
+            kind: .Payloads, paths: [], is_dir: false, payloads,
+            timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+        }
+    }
+    if !kind_str.is_empty() {
+        fail BrowserError { message: "Unsupported upload kind $kind_str" }
+    }
+    // Also accept shorthand { files: [...] } payloads.
+    let .Some(files_cursor) = c.opt_field("files")? else {
+        fail BrowserError { message: "Upload request requires kind or files" }
+    }
+    let raw_paths: Vec<str> = []
+    let payloads: Vec<UploadPayload> = []
+    let saw_path = false
+    let saw_payload = false
+    let total_bytes: u64 = 0
+    while files_cursor.next_elem()? is .Some(item) {
+        let item_kind = item.kind()?
+        if item_kind is .Str {
+            if saw_payload { fail BrowserError { message: "File paths cannot be mixed with buffers" } }
+            saw_path = true
+            raw_paths.push(item.as_str()?)
+        } else if item_kind is .Object {
+            if saw_path { fail BrowserError { message: "File paths cannot be mixed with buffers" } }
+            saw_payload = true
+            payloads.push(parse_payload_item(item, mut total_bytes)?)
+        } else {
+            fail BrowserError { message: "Upload file entry must be a path string or payload object" }
+        }
+    }
+    if !saw_path && !saw_payload {
+        return UploadRequest {
+            kind: .Clear, paths: [], is_dir: false, payloads: [],
+            timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+        }
+    }
+    if saw_path {
+        let (paths, is_dir) = resolve_upload_paths(raw_paths)?
+        return UploadRequest {
+            kind: .Paths, paths, is_dir, payloads: [],
+            timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+        }
+    }
+    UploadRequest {
+        kind: .Payloads, paths: [], is_dir: false, payloads,
+        timeout_ms, backend_node_id, object_id, chooser_ref, release_object
+    }
+}
+
+priv fn encode_payloads_json(payloads: Vec<UploadPayload>) -> str {
+    let out = "["
+    let first = true
+    for item in payloads {
+        if !first { out = "$out," }
+        first = false
+        let lm = if item.has_last_modified { ",\"lastModifiedMs\":${item.last_modified_ms}" } else { "" }
+        out = "$out{\"name\":${std.json.encode(item.name)},\"mimeType\":${std.json.encode(item.mime_type)},\"buffer\":${std.json.encode(item.buffer)}$lm}"
+    }
+    "$out]"
+}
+
+priv fn Page.upload_doc(p: Page) -> Document fails { BrowserError } {
+    let .Some(doc) = p.docs.get_cloned(p.session) else {
+        fail BrowserError { message: "No active document" }
+    }
+    doc
+}
+
+priv fn Page.upload_release_quiet(mut p: Page, object_id: str)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    // Best-effort remote handle release after navigation or target close.
+    let _ = try { p.upload_release_object(object_id)? } catch {
+        BrowserError { message } => { std.sys.Stdio.eprintln("upload release skipped: $message") },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("upload release skipped: io error") },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("upload release skipped: malformed reply") },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("upload release skipped: invalid json reply") }
+    }
+}
+
+fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "firefox" {
+        let doc = p.upload_doc()?
+        let world = "\"executionContextId\":\"${doc.world}\""
+        let wrapped = std.json.encode("handle => ($function).call(handle)")
+        let reply = p.send_engine(
+            "Runtime.callFunction",
+            "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":${std.json.encode(object_id)}}],\"returnByValue\":$return_by_value,\"userGesture\":true}"
+        )?
+        return reply
+    }
+    let params = "{\"objectId\":${std.json.encode(object_id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":$return_by_value,\"awaitPromise\":$await_promise}"
+    if p.engine == "webkit" {
+        return p.send_engine("Runtime.callFunctionOn", params)?
+    }
+    p.call("Runtime.callFunctionOn", params)?
+}
+
+priv fn Page.upload_release_object(mut p: Page, object_id: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if object_id.is_empty() { return }
+    if p.engine == "firefox" {
+        let doc = p.upload_doc()?
+        let _ = p.send_engine(
+            "Runtime.disposeObject",
+            "{\"executionContextId\":\"${doc.world}\",\"objectId\":${std.json.encode(object_id)}}"
+        )?
+        return
+    }
+    if p.engine == "webkit" {
+        let _ = p.send_engine("Runtime.releaseObject", "{\"objectId\":${std.json.encode(object_id)}}")?
+        return
+    }
+    p.release_remote(object_id)?
+}
+
+// Shared JS helper injected on the page's existing probe object via p.invoke().
+// Resolves labels, enforces strictness and file-input constraints, and never
+// receives host file paths.
+priv const UPLOAD_RESOLVE_JS: str = r#"async function(selector, fileCount, isDir, isClear, timeout) {
+    const end = performance.now() + timeout
+    const select = selector.startsWith('ref:') ? () => {
+        const el = this.refs?.get(selector.slice(4))
+        if (!el?.isConnected || el.ownerDocument !== document) throw Error('Stale snapshot reference')
+        return [el]
+    } : this.select
+    const retarget = node => {
+        if (!node || node.nodeType !== 1) return null
+        if (node.tagName === 'LABEL') {
+            if (!node.control) throw Error('Label has no associated input element')
+            return node.control
+        }
+        if (!node.matches('input, button, select, textarea, meter, output, progress')) {
+            const label = node.closest('label')
+            if (label?.control) return label.control
+        }
+        return node
+    }
+    const validate = el => {
+        if (!el || !el.isConnected) return 'missing'
+        if (el.tagName !== 'INPUT') throw Error('Node is not an HTMLInputElement')
+        const type = (el.getAttribute('type') || '').toLowerCase()
+        if (type !== 'file') throw Error('Not an input[type=file] element')
+        if (!isClear) {
+            if (fileCount > 1 && !el.multiple && !el.webkitdirectory)
+                throw Error('Non-multiple file input can only accept single file')
+            if (isDir && !el.webkitdirectory)
+                throw Error('File input does not support directories, pass individual files instead')
+            if (!isDir && el.webkitdirectory)
+                throw Error('[webkitdirectory] input requires passing a path to a directory')
+        }
+        this.__bloodUploadTarget = el
+        return 'ok'
+    }
+    const inspect = () => {
+        const matches = select(selector)
+        if (matches.length > 1) throw Error('Ambiguous selector: ' + selector)
+        if (!matches.length) return 'missing'
+        return validate(retarget(matches[0]))
+    }
+    let state = inspect()
+    if (state === 'ok' || timeout <= 0) return state
+    let wake
+    const changes = new MutationObserver(() => { if (wake) wake() })
+    changes.observe(document, { subtree: true, childList: true, characterData: true, attributes: true })
+    try {
+        while (state !== 'ok' && performance.now() < end) {
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, Math.min(10, Math.max(1, end - performance.now())))
+                wake = () => { clearTimeout(timer); resolve() }
+            })
+            state = inspect()
+        }
+        return state
+    } finally {
+        changes.disconnect()
+    }
+}"#
+
+priv const UPLOAD_VALIDATE_NODE_JS: str = r#"function(fileCount, isDir, isClear) {
+    let el = this
+    if (!el || el.nodeType !== 1 || !el.isConnected) throw Error('Cannot set input files to detached input element')
+    if (el.tagName === 'LABEL') {
+        if (!el.control) throw Error('Label has no associated input element')
+        el = el.control
+    } else if (!el.matches('input, button, select, textarea, meter, output, progress')) {
+        const label = el.closest('label')
+        if (label?.control) el = label.control
+    }
+    if (!el || !el.isConnected) throw Error('Cannot set input files to detached input element')
+    if (el.tagName !== 'INPUT') throw Error('Node is not an HTMLInputElement')
+    const type = (el.getAttribute('type') || '').toLowerCase()
+    if (type !== 'file') throw Error('Not an input[type=file] element')
+    if (!isClear) {
+        if (fileCount > 1 && !el.multiple && !el.webkitdirectory)
+            throw Error('Non-multiple file input can only accept single file')
+        if (isDir && !el.webkitdirectory)
+            throw Error('File input does not support directories, pass individual files instead')
+        if (!isDir && el.webkitdirectory)
+            throw Error('[webkitdirectory] input requires passing a path to a directory')
+    }
+    return el
+}"#
+
+priv fn upload_counts(req: UploadRequest) -> (u64, bool, bool) {
+    if req.kind is .Clear { return (0, false, true) }
+    if req.kind is .Paths { return (req.paths.len(), req.is_dir, false) }
+    (req.payloads.len(), false, false)
+}
+
+priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, file_count: u64, is_dir: bool, is_clear: bool, timeout_ms: u64) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if selector.is_empty() { fail BrowserError { message: "Missing selector for setInputFiles" } }
+    let probe_id = p.probe()?
+    let call_fn = "async function(){return ($UPLOAD_RESOLVE_JS).call(this,${std.json.encode(selector)},$file_count,$is_dir,$is_clear,$timeout_ms)}"
+    let state = p.invoke(probe_id, call_fn)?
+    if state != "ok" {
+        fail BrowserError { message: "setInputFiles $selector: $state after $timeout_ms ms" }
+    }
+    let reply = p.invoke_object(probe_id, "function(){const el=this.__bloodUploadTarget;this.__bloodUploadTarget=null;return el}", false, false)?
+    let obj_id = remote_result(reply)?.field("objectId")?.as_str()?
+    if obj_id.is_empty() {
+        fail BrowserError { message: "Failed to resolve file input element" }
+    }
+    obj_id
+}
+
+priv fn Page.resolve_upload_object_from_chooser(mut p: Page, req: UploadRequest, selector: str) -> (str, bool)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let (file_count, is_dir, is_clear) = upload_counts(req)
+    let raw_obj = ""
+    let owns_obj = false
+    if req.backend_node_id > 0 {
+        if p.engine != "chromium" {
+            fail BrowserError { message: "backendNodeId chooser targets require Chromium" }
+        }
+        let reply = p.call("DOM.resolveNode", "{\"backendNodeId\":${req.backend_node_id}}")?
+        raw_obj = std.json.Cursor.new(reply).field("object")?.field("objectId")?.as_str()?
+        owns_obj = true
+    } else if !req.object_id.is_empty() {
+        raw_obj = req.object_id.clone()
+        owns_obj = false
+    } else if !req.chooser_ref.is_empty() {
+        let probe_id = p.probe()?
+        let reply = p.invoke_object(
+            probe_id,
+            "function(){const el=this.__bloodChoosers?.get(${std.json.encode(req.chooser_ref)});if(!el)throw Error('Unknown or expired file chooser reference');return el}",
+            false,
+            false
+        )?
+        raw_obj = remote_result(reply)?.field("objectId")?.as_str()?
+        owns_obj = true
+    } else if !selector.is_empty() {
+        let obj = p.resolve_upload_object_from_selector(selector, file_count, is_dir, is_clear, req.timeout_ms)?
+        return (obj, true)
+    } else {
+        fail BrowserError { message: "setChooserFiles requires a chooser target or selector" }
+    }
+    let validated_reply = try {
+        p.invoke_object(
+            raw_obj,
+            "function(){return ($UPLOAD_VALIDATE_NODE_JS).call(this,$file_count,$is_dir,$is_clear)}",
+            false,
+            false
+        )?
+    } catch {
+        e => {
+            if owns_obj { p.upload_release_quiet(raw_obj) }
+            fail e
+        }
+    }
+    let validated_id = remote_result(validated_reply)?.field("objectId")?.as_str()?
+    if owns_obj && validated_id != raw_obj {
+        p.upload_release_quiet(raw_obj)
+    }
+    (validated_id, true)
+}
+
+priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str>, is_dir: bool, timeout_ms: u64)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let encoded_paths = std.json.encode(paths)
+    let encoded_obj = std.json.encode(object_id)
+    // Directory uploads traverse asynchronously inside the browser. Register a
+    // one-shot input listener before invoking the protocol command.
+    if is_dir {
+        let wait_ms = if timeout_ms > 0 { timeout_ms } else { UPLOAD_DEFAULT_TIMEOUT_MS }
+        let arm_js = "function(){this.__bloodDirPromise=new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.removeEventListener('input',onInput);reject(Error('Timed out waiting for directory upload input event'))},$wait_ms);const onInput=()=>{clearTimeout(timer);resolve('ok')};this.addEventListener('input',onInput,{once:true})});return 'armed'}"
+        let arm_reply = p.invoke_object(object_id, arm_js, true, false)?
+        let _ = remote_result(arm_reply)?.field("value")?.as_str()?
+    }
+    if p.engine == "chromium" {
+        let _ = p.call("DOM.setFileInputFiles", "{\"objectId\":$encoded_obj,\"files\":$encoded_paths}")?
+    } else if p.engine == "firefox" {
+        let doc = p.upload_doc()?
+        if doc.frame.is_empty() {
+            fail BrowserError { message: "No active frame for Firefox file upload" }
+        }
+        let _ = p.send_engine(
+            "Page.setFileInputFiles",
+            "{\"frameId\":${std.json.encode(doc.frame)},\"objectId\":$encoded_obj,\"files\":$encoded_paths}"
+        )?
+    } else {
+        if !paths.is_empty() {
+            let _ = p.send_engine(
+                "Playwright.grantFileReadAccess",
+                "{\"pageProxyId\":${std.json.encode(p.session)},\"paths\":$encoded_paths}"
+            )?
+        }
+        let _ = p.send_engine("DOM.setInputFiles", "{\"objectId\":$encoded_obj,\"paths\":$encoded_paths}")?
+    }
+    if is_dir {
+        let await_reply = p.invoke_object(
+            object_id,
+            "async function(){const pr=this.__bloodDirPromise;this.__bloodDirPromise=null;return pr?await pr:'ok'}",
+            true,
+            true
+        )?
+        let _ = remote_result(await_reply)?.field("value")?.as_str()?
+    }
+}
+
+priv fn Page.apply_memory_payloads(mut p: Page, object_id: str, payloads: Vec<UploadPayload>)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let encoded_payloads = encode_payloads_json(payloads)
+    let js = "function(){const payloads=$encoded_payloads;const dt=new DataTransfer();for(const f of payloads){const bin=atob(f.buffer);const bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);const opts={type:f.mimeType};if(typeof f.lastModifiedMs==='number')opts.lastModified=f.lastModifiedMs;dt.items.add(new File([bytes],f.name,opts))}this.files=dt.files;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'}"
+    let reply = p.invoke_object(object_id, js, true, false)?
+    let result = remote_result(reply)?.field("value")?.as_str()?
+    if result != "ok" {
+        fail BrowserError { message: "Failed to apply file payloads: $result" }
+    }
+}
+
+priv fn Page.apply_upload(mut p: Page, object_id: str, req: UploadRequest) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if req.kind is .Clear {
+        let empty: Vec<UploadPayload> = []
+        p.apply_memory_payloads(object_id, empty)?
+        return "{\"count\":0,\"mode\":\"clear\"}"
+    }
+    if req.kind is .Paths {
+        let count = req.paths.len()
+        let mode = if req.is_dir { "directory" } else { "paths" }
+        p.apply_native_file_paths(object_id, req.paths, req.is_dir, req.timeout_ms)?
+        return "{\"count\":$count,\"mode\":\"$mode\"}"
+    }
+    let count = req.payloads.len()
+    p.apply_memory_payloads(object_id, req.payloads)?
+    "{\"count\":$count,\"mode\":\"payloads\"}"
+}
+
+priv fn Page.set_intercept_file_chooser(mut p: Page, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let enabled = if value.is_empty() {
+        fail BrowserError { message: "Missing enabled flag for upload.setInterceptFileChooser" }
+    } else {
+        std.json.Cursor.new(value).field("enabled")?.as_bool()?
+    }
+    let params = "{\"enabled\":$enabled}"
+    if p.engine == "chromium" {
+        let _ = p.call("Page.setInterceptFileChooserDialog", params)?
+    } else {
+        let _ = p.send_engine("Page.setInterceptFileChooserDialog", params)?
+    }
+    "{\"enabled\":$enabled}"
+}
+
+priv fn Page.release_chooser(mut p: Page, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    let object_id = c.str_or("objectId", "")?
+    let chooser_ref = c.str_or("chooserRef", "")?
+    if !object_id.is_empty() {
+        p.upload_release_object(object_id)?
+    }
+    if !chooser_ref.is_empty() {
+        if !is_safe_chooser_ref(chooser_ref) {
+            fail BrowserError { message: "Invalid chooser reference" }
+        }
+        let probe_id = p.probe()?
+        let _ = p.invoke(
+            probe_id,
+            "function(){if(this.__bloodChoosers)this.__bloodChoosers.delete(${std.json.encode(chooser_ref)});return 'ok'}"
+        )?
+    }
+    "{\"released\":true}"
+}
+
+/// Entry point for all `upload.*` driver methods.
+pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method == "upload.setInputFiles" {
+        let req = parse_upload_request(value, false)?
+        let (file_count, is_dir, is_clear) = upload_counts(req)
+        let obj_id = p.resolve_upload_object_from_selector(selector, file_count, is_dir, is_clear, req.timeout_ms)?
+        defer p.upload_release_quiet(obj_id)
+        return p.apply_upload(obj_id, req)?
+    }
+    if method == "upload.setChooserFiles" {
+        let req = parse_upload_request(value, true)?
+        let caller_obj = req.object_id.clone()
+        let should_release_caller = req.release_object && !caller_obj.is_empty()
+        defer {
+            if should_release_caller { p.upload_release_quiet(caller_obj) }
+        }
+        let (obj_id, owns_obj) = p.resolve_upload_object_from_chooser(req, selector)?
+        defer {
+            if owns_obj && (!should_release_caller || obj_id != caller_obj) {
+                p.upload_release_quiet(obj_id)
+            }
+        }
+        return p.apply_upload(obj_id, req)?
+    }
+    if method == "upload.setInterceptFileChooser" {
+        return p.set_intercept_file_chooser(value)?
+    }
+    if method == "upload.releaseChooser" {
+        return p.release_chooser(value)?
+    }
+    fail BrowserError { message: "Unsupported upload method $method" }
+}

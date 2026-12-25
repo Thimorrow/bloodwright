@@ -12,10 +12,31 @@ Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host
 - `--timeout MS` begrenzt den gesamten Prozess jedes Versuchs inklusive Browserstart. Standard sind 30 000 ms, mit 0 entfällt das Limit. Die Erkennung hat ein separates Limit von 30 Sekunden.
 - `--retries N` erlaubt nach einem Fehler oder einer Zeitüberschreitung bis zu N weitere Versuche.
 - `--filter TEXT` wählt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen.
+- `--grep-invert TEXT` schließt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen (wörtlicher Teilstring wie `--filter`, kein Regex).
+- `--list` listet die ausgewählten Tests ohne Ausführung auf (mit `--json` als `{"specs":[...]}`).
+- `--shard N/M` wählt einen deterministischen, ausgeglichenen Teilbereich `N` von `M` (1-basiert). Leere Shards enden mit 0, sofern vor dem Sharding Tests ausgewählt waren; Discovery-Fehler bleiben in jedem Shard sichtbar.
+- `--repeat-each N` wiederholt jeden ausgewählten Test `N`-mal (mindestens 1) mit unabhängigen Wiederholungsversuchen.
+- `--max-failures N` startet keine neuen Tests mehr, sobald `N` Tests endgültig fehlgeschlagen sind (0 deaktiviert das Limit).
+- `--forbid-only` prüft JS/TS-Dateien lexikalisch (ohne Kommentare und Strings) auf `test.only(`, `test.describe.only(`, `describe.only(` und `it.only(`.
+- `--junit PFAD` schreibt zusätzlich einen JUnit-XML-Bericht (auch bei Fehlschlägen).
 - `--fail-on-flaky-tests` wertet einen erst bei Wiederholung bestandenen Test als Fehler für den Rückgabecode.
 - `--json` schreibt den Bericht nach stdout. Die Zusammenfassung erscheint auf stderr.
 
-`stats` enthält direkt bestandene (`expected`), endgültig fehlgeschlagene (`unexpected`) und erst später bestandene Tests (`flaky`). `specs[].attempts` enthält die Nummer ab 0, den Status, die Dauer in Millisekunden, den Exit-Code und bei vorhandener Ausgabe die Streams des Versuchs. Die JSON-Struktur ist projektspezifisch.
+`stats` enthält direkt bestandene (`expected`), endgültig fehlgeschlagene (`unexpected`), erst später bestandene Tests (`flaky`) und bei mindestens einem übersprungenen Test zusätzlich `skipped` (wird bei 0 weggelassen). `specs[].attempts` enthält die Nummer ab 0, den Status (`passed`, `failed`, `timedOut`, `skipped`, `expectedFailure`, `unexpectedPass`), die Dauer in Millisekunden, den Exit-Code und bei vorhandener Ausgabe die Streams des Versuchs. Die JSON-Struktur ist projektspezifisch.
+
+## Host-Protokoll für Skip, Fixme und erwartete Fehlschläge
+
+Für JS/TS-Tests (`run`) wertet der Runner folgende Exit-Codes aus (Programme ohne Browser bleiben bei `0 = ok`, sonst Fehler):
+- `77`: `skipped` (auch für `fixme`, kein Retry, zählt nicht als `expected`)
+- `78`: `expectedFailure` (kein Retry, zählt als `expected`, stderr-Label `XFAIL`)
+- `79`: `unexpectedPass` (Retry möglich, zählt als `unexpected`)
+
+Im `--reuse-browser`-Modus (`serve`) akzeptiert der Runner zusätzlich das optionale Feld `status` in der Antwortzeile `{title, retry, ok, stdout, stderr, status?}`:
+- `"skipped"` mit `ok: true`
+- `"expectedFailure"` mit `ok: true`
+- `"unexpectedPass"` mit `ok: false`
+
+Widersprüchliche Kombinationen aus `ok` und `status` oder unbekannte Werte werden als Fehlschlag gemeldet.
 
 Der Runner endet mit 0 bei Erfolg, 1 bei einem Fehler oder einer leeren Auswahl und 2 bei ungültigen Optionen.
 

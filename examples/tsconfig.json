@@ -8,5 +8,5 @@
     "typeRoots": ["../bench/node_modules/@types"],
     "paths": { "@playwright/test": ["../client/test.d.ts"] }
   },
-  "include": ["*.spec.ts", "../bench/direct.ts", "../bench/workflows.spec.ts"]
+  "include": ["*.spec.ts", "types.ts", "../bench/direct.ts", "../bench/workflows.spec.ts"]
 }

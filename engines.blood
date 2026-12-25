@@ -2,6 +2,9 @@ namespace playwright
 
 // Firefox speaks Juggler over the pipe. WebKit routes page messages through
 // a page proxy and wraps the target's reply inside a separate notification.
+// Playwright's default. Firefox can need several seconds to open a page under load.
+priv const ENGINE_TIMEOUT: u64 = 30000000000
+
 struct Document {
     target: str
     frame: str = ""
@@ -49,21 +52,23 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) fails { std.jso
     p.docs.insert(key.clone(), doc)
 }
 
-priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
+priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let raw = p.receive(deadline)?
     let msg = std.json.Cursor.new(raw)
     let key = if p.engine == "webkit" { msg.str_or("pageProxyId", "")? } else { msg.str_or("sessionId", "")? }
     if msg.str_or("method", "")? == "Target.dispatchMessageFromTarget" {
         let inner = msg.field("params")?.field("message")?.as_str()?
+        p.relay(key, std.json.Cursor.new(inner))?
         p.record(std.json.Cursor.new(inner), key)?
         return inner
     }
+    p.relay(key, msg)?
     p.record(msg, key)?
     raw
 }
 
-fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock }
+fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -73,7 +78,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
         "{$payload$session}\0"
     } else if method.starts_with("Playwright.") {
         "{$payload}\0"
-    } else if method.starts_with("Target.") || method.starts_with("Input.") {
+    } else if method.starts_with("Target.") || method.starts_with("Input.") || method.starts_with("Dialog.") {
         "{$payload,\"pageProxyId\":\"${p.session}\"}\0"
     } else {
         let inner = std.json.encode("{$payload}")
@@ -82,7 +87,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
         "{\"id\":${p.id},\"method\":\"Target.sendMessageToTarget\",\"params\":{\"targetId\":\"$target\",\"message\":$inner},\"pageProxyId\":\"${p.session}\"}\0"
     }
     p.process.write_all(request)?
-    let deadline = std.sys.Clock.now() + 10000000000
+    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     loop {
         let raw = p.next_message(deadline)?
         let msg = std.json.Cursor.new(raw)
@@ -97,7 +102,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     }
 }
 
-fn Page.other_context(mut p: Page) -> str needs { std.sys.Clock }
+fn Page.other_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.enabled {
         if p.engine == "firefox" {
@@ -113,9 +118,9 @@ fn Page.other_context(mut p: Page) -> str needs { std.sys.Clock }
     p.send_engine("Playwright.createContext", "{}")?
 }
 
-priv fn Page.await_load(mut p: Page) needs { std.sys.Clock }
+priv fn Page.await_load(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + 10000000000
+    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     loop {
         let doc = p.document()?
         if !doc.failure.is_empty() { fail BrowserError { message: "Navigation failed: ${doc.failure}" } }
@@ -124,12 +129,12 @@ priv fn Page.await_load(mut p: Page) needs { std.sys.Clock }
     }
 }
 
-fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock }
+fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let method = if p.engine == "firefox" { "Browser.newPage" } else { "Playwright.createPage" }
     p.offered = ""
     let reply = p.send_engine(method, "{\"browserContextId\":\"$context\"}")?
-    let deadline = std.sys.Clock.now() + 10000000000
+    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     let property = if p.engine == "firefox" { "targetId" } else { "pageProxyId" }
     let created = std.json.Cursor.new(reply).field(property)?.as_str()?
     while p.offered.is_empty() { let _ = p.next_message(deadline)? }
@@ -148,12 +153,17 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock }
         doc.frame = std.json.Cursor.new(tree).field("frameTree")?.field("frame")?.field("id")?.as_str()?
         p.docs.insert(p.session.clone(), doc)
         let _ = p.send_engine("Runtime.enable", "{}")?
+        if p.interactive {
+            let _ = p.send_engine("Dialog.enable", "{}")?
+            let _ = p.send_engine("Console.enable", "{}")?
+            let _ = p.send_engine("Network.enable", "{}")?
+        }
         let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")?
     }
     p.session.clone()
 }
 
-fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock }
+fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let doc = p.document()?
     doc.loaded = false
@@ -169,6 +179,26 @@ fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock }
     }
     p.await_load()?
 }
+fn Page.reload(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        p.loaded.clear()
+        let _ = p.call("Page.reload", "{}")?
+        let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
+        while p.loaded.is_empty() {
+            let frame = p.receive(deadline)?
+            p.observe(std.json.Cursor.new(frame))?
+        }
+    } else {
+        let doc = p.document()?
+        doc.loaded = false
+        doc.failure = ""
+        p.docs.insert(p.session.clone(), doc)
+        let _ = p.send_engine("Page.reload", "{}")?
+        p.await_load()?
+    }
+}
+
 fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let ff = p.engine == "firefox"
@@ -189,15 +219,50 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
     let args = std.json.Cursor.new(params)
     if method == "Input.dispatchMouseEvent" {
         let kind = args.field("type")?.as_str()?
-        let action = if kind == "mouseMoved" { "move" } else if kind == "mousePressed" { "down" } else { "up" }
         let x = args.field("x")?.as_f64()?
         let y = args.field("y")?.as_f64()?
-        let buttons: u8 = if action == "down" { 1 } else { 0 }
+        let mods = translate_modifiers(p.engine, args.u64_or("modifiers", 0)?.to_u8())
+        if kind == "mouseWheel" {
+            let dx = args.f64_or("deltaX", 0.0)?
+            let dy = args.f64_or("deltaY", 0.0)?
+            if !ff { let _ = p.send_engine("Page.updateScrollingState", "{}")? }
+            let id = p.remote_object("({})")?
+            defer p.release_remote(id)?
+            let _ = p.invoke(id, "function(){return new Promise(r=>requestAnimationFrame(()=>r('ok')))}")?
+            if ff {
+                let fx = std.f64.floor(x).to_i64()
+                let fy = std.f64.floor(y).to_i64()
+                return p.send_engine("Page.dispatchWheelEvent", "{\"deltaX\":$dx,\"deltaY\":$dy,\"x\":$fx,\"y\":$fy,\"deltaZ\":0,\"modifiers\":$mods}")?
+            }
+            return p.send_engine("Input.dispatchWheelEvent", "{\"x\":$x,\"y\":$y,\"deltaX\":$dx,\"deltaY\":$dy,\"modifiers\":$mods}")?
+        }
+        let action = if kind == "mouseMoved" { "move" }
+            else if kind == "mousePressed" { "down" }
+            else if kind == "mouseReleased" { "up" }
+            else { fail BrowserError { message: "Unsupported mouse event type $kind" } }
+        let default_button = if action == "move" { "none" } else { "left" }
+        let button = args.str_or("button", default_button)?
+        let default_buttons: u64 = if action == "down" { button_mask(button).to_u64() } else { 0 }
+        let buttons = args.u64_or("buttons", default_buttons)?
         let count = if action == "move" { "" } else { ",\"clickCount\":${args.u64_or("clickCount", 1)?}" }
-        let pos = "\"x\":$x,\"y\":$y,\"buttons\":$buttons,\"modifiers\":0$count"
-        if ff { return p.send_engine("Page.dispatchMouseEvent", "{\"type\":\"mouse$action\",\"button\":0,$pos}")? }
-        let button = if action == "move" { "none" } else { "left" }
-        return p.send_engine(method, "{\"type\":\"$action\",\"button\":\"$button\",$pos}")?
+        if ff {
+            let fx = std.f64.floor(x).to_i64()
+            let fy = std.f64.floor(y).to_i64()
+            let ff_button = if action == "move" { 0 } else { button_number(button) }
+            return p.send_engine("Page.dispatchMouseEvent", "{\"type\":\"mouse$action\",\"button\":$ff_button,\"x\":$fx,\"y\":$fy,\"buttons\":$buttons,\"modifiers\":$mods$count}")?
+        }
+        return p.send_engine(method, "{\"type\":\"$action\",\"button\":${std.json.encode(button)},\"x\":$x,\"y\":$y,\"buttons\":$buttons,\"modifiers\":$mods$count}")?
+    }
+    if method == "Input.dispatchTouchEvent" {
+        let kind = args.field("type")?.as_str()?
+        if kind != "touchStart" { return "{}" }
+        let mods = translate_modifiers(p.engine, args.u64_or("modifiers", 0)?.to_u8())
+        let points = args.field("touchPoints")?
+        let first = points.index(0)?
+        let x = first.field("x")?.as_f64()?
+        let y = first.field("y")?.as_f64()?
+        if ff { return p.send_engine("Page.dispatchTapEvent", "{\"x\":$x,\"y\":$y,\"modifiers\":$mods}")? }
+        return p.send_engine("Input.dispatchTapEvent", "{\"x\":$x,\"y\":$y,\"modifiers\":$mods}")?
     }
     if method == "Page.captureScreenshot" {
         let size = p.eval_string("JSON.stringify({x:0,y:0,width:innerWidth,height:innerHeight})")?
@@ -222,4 +287,25 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
     let fn_text = args.field("functionDeclaration")?.as_str()?
     let wrapped = std.json.encode("handle => ($fn_text).call(handle)")
     p.send_engine("Runtime.callFunction", "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":$object}],\"returnByValue\":true,\"userGesture\":true}")?
+}
+
+fn Page.pump(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 12000000
+    try {
+        if p.engine == "chromium" {
+            let raw = p.receive(deadline)?
+            p.observe(std.json.Cursor.new(raw))?
+        } else {
+            let _ = p.next_message(deadline)?
+        }
+        true
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => false,
+        BrowserError { message } => {
+            if message != "Browser response timeout" { fail BrowserError { message } }
+            false
+        },
+        _ => ?
+    }
 }

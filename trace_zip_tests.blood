@@ -1,0 +1,301 @@
+namespace playwright
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    let b0 = data[at].to_u16()
+    let b1 = data[at + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv struct ParsedZipEntry {
+    name: str,
+    payload: Vec<u8>,
+    crc32: u32,
+    lfh_offset: u32,
+    flags: u16,
+}
+
+priv fn parse_and_verify_zip(archive: [u8]) -> Vec<ParsedZipEntry> fails { std.Malformed } {
+    let total = archive.len()
+    assert total >= 22
+
+    // EOCD is the final 22 bytes (comment length is always 0)
+    let eocd_at = total - 22
+    assert read_u32_le(archive, eocd_at) == 0x06054B50
+    assert read_u16_le(archive, eocd_at + 4) == 0
+    assert read_u16_le(archive, eocd_at + 6) == 0
+    let disk_entries = read_u16_le(archive, eocd_at + 8).to_u64()
+    let total_entries = read_u16_le(archive, eocd_at + 10).to_u64()
+    let cd_size = read_u32_le(archive, eocd_at + 12).to_u64()
+    let cd_offset = read_u32_le(archive, eocd_at + 16).to_u64()
+    assert read_u16_le(archive, eocd_at + 20) == 0
+    assert disk_entries == total_entries
+    assert cd_offset + cd_size == eocd_at
+
+    let parsed: Vec<ParsedZipEntry> = []
+    let pos = cd_offset
+    for _ in 0..total_entries {
+        assert pos + 46 <= eocd_at
+        assert read_u32_le(archive, pos) == 0x02014B50
+        assert read_u16_le(archive, pos + 4) == 20
+        assert read_u16_le(archive, pos + 6) == 20
+        let cd_flags = read_u16_le(archive, pos + 8)
+        assert cd_flags == 0x0800
+        assert read_u16_le(archive, pos + 10) == 0
+        assert read_u16_le(archive, pos + 12) == 0x0000
+        assert read_u16_le(archive, pos + 14) == 0x0021
+        let cd_crc = read_u32_le(archive, pos + 16)
+        let cd_csize = read_u32_le(archive, pos + 20)
+        let cd_usize = read_u32_le(archive, pos + 24)
+        let cd_name_len = read_u16_le(archive, pos + 28).to_u64()
+        assert read_u16_le(archive, pos + 30) == 0
+        assert read_u16_le(archive, pos + 32) == 0
+        assert read_u16_le(archive, pos + 34) == 0
+        assert read_u16_le(archive, pos + 36) == 0
+        assert read_u32_le(archive, pos + 38) == 0
+        let lfh_offset = read_u32_le(archive, pos + 42)
+        assert cd_csize == cd_usize
+
+        let cd_name_start = pos + 46
+        let cd_name_end = cd_name_start + cd_name_len
+        assert cd_name_end <= eocd_at
+        let cd_name = std.text.from_utf8_slice(archive[cd_name_start..cd_name_end])?
+        assert cd_name.len() == cd_name_len
+
+        // Verify matching Local File Header
+        let lfh_at = lfh_offset.to_u64()
+        assert lfh_at + 30 <= cd_offset
+        assert read_u32_le(archive, lfh_at) == 0x04034B50
+        assert read_u16_le(archive, lfh_at + 4) == 20
+        let lfh_flags = read_u16_le(archive, lfh_at + 6)
+        assert lfh_flags == 0x0800
+        assert read_u16_le(archive, lfh_at + 8) == 0
+        assert read_u16_le(archive, lfh_at + 10) == 0x0000
+        assert read_u16_le(archive, lfh_at + 12) == 0x0021
+        assert read_u32_le(archive, lfh_at + 14) == cd_crc
+        assert read_u32_le(archive, lfh_at + 18) == cd_csize
+        assert read_u32_le(archive, lfh_at + 22) == cd_usize
+        let lfh_name_len = read_u16_le(archive, lfh_at + 26).to_u64()
+        assert read_u16_le(archive, lfh_at + 28) == 0
+        assert lfh_name_len == cd_name_len
+
+        let lfh_name_start = lfh_at + 30
+        let lfh_name_end = lfh_name_start + lfh_name_len
+        assert lfh_name_end <= cd_offset
+        let lfh_name = std.text.from_utf8_slice(archive[lfh_name_start..lfh_name_end])?
+        assert lfh_name == cd_name
+
+        let payload_end = lfh_name_end + cd_usize.to_u64()
+        assert payload_end <= cd_offset
+        let payload: Vec<u8> = []
+        for i in lfh_name_end..payload_end {
+            payload.push(archive[i])
+        }
+        let actual_crc = zip_crc32(payload.view_of())
+        assert actual_crc == cd_crc
+        assert actual_crc == std.hash.crc32(payload.view_of())
+
+        parsed.push(ParsedZipEntry {
+            name: cd_name,
+            payload: move payload,
+            crc32: cd_crc,
+            lfh_offset: lfh_offset,
+            flags: lfh_flags,
+        })
+        pos = cd_name_end
+    }
+    assert pos == eocd_at
+    parsed
+}
+
+priv fn expect_add_bytes_fails(mut w: ZipWriter, name: str, data: [u8]) -> str {
+    try {
+        w.add_bytes(name, data)?
+        ""
+    } catch {
+        ZipError { message } => message
+    }
+}
+
+priv fn make_png_sample() -> Vec<u8> {
+    [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x05, 0xFE,
+        0xD4, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
+test "zip_crc32 matches standard vectors and std.hash.crc32" {
+    let empty: Vec<u8> = []
+    assert zip_crc32(empty.view_of()) == 0x00000000
+    assert zip_crc32(empty.view_of()) == std.hash.crc32(empty.view_of())
+
+    let check = std.bytes.of_str("123456789")
+    assert zip_crc32(check.view_of()) == 0xCBF43926
+    assert zip_crc32(check.view_of()) == std.hash.crc32(check.view_of())
+
+    let binary = make_png_sample()
+    assert zip_crc32(binary.view_of()) == std.hash.crc32(binary.view_of())
+
+    let utf8 = std.bytes.of_str("café-🐝 日本語 trace\npayload\0end")
+    assert zip_crc32(utf8.view_of()) == std.hash.crc32(utf8.view_of())
+}
+
+test "empty zip archive produces valid EOCD record" {
+    let w = ZipWriter.new()
+    assert w.entry_count() == 0
+    assert !w.has_entry("trace.trace")
+    let archive = w.finish()?
+    assert archive.len() == 22
+    let entries = parse_and_verify_zip(archive.view_of())?
+    assert entries.len() == 0
+}
+
+test "multi-entry zip archive with empty, text, PNG, and large payload" {
+    let w = ZipWriter.new()
+    let empty: Vec<u8> = []
+    let png = make_png_sample()
+    let large = std.bytes.Bytes.new()
+    for i in 0u64..70000 {
+        large.push_byte(((i * 31 + 17) & 0xFF).to_u8())
+    }
+    let large_vec = std.bytes.Bytes.into_vec(move large)
+
+    w.add_bytes("empty.bin", empty.view_of())?
+    w.add_text("trace.trace", "{\"type\":\"context-options\",\"title\":\"café 🐝\"}\n")?
+    w.add_bytes("resources/frame.png", png.view_of())?
+    w.add_bytes("resources/large.bin", large_vec.view_of())?
+
+    assert w.entry_count() == 4
+    assert w.has_entry("empty.bin")
+    assert w.has_entry("trace.trace")
+    assert w.has_entry("resources/frame.png")
+    assert w.has_entry("resources/large.bin")
+    assert !w.has_entry("missing.bin")
+
+    let archive = w.finish()?
+    let entries = parse_and_verify_zip(archive.view_of())?
+    assert entries.len() == 4
+
+    assert entries[0].name == "empty.bin"
+    assert entries[0].payload.len() == 0
+    assert entries[0].crc32 == 0
+    assert entries[0].lfh_offset == 0
+
+    assert entries[1].name == "trace.trace"
+    let expected_text = std.bytes.of_str("{\"type\":\"context-options\",\"title\":\"café 🐝\"}\n")
+    assert entries[1].payload.view_of() == expected_text.view_of()
+    assert entries[1].lfh_offset == (30 + entries[0].name.len()).to_u32()
+
+    assert entries[2].name == "resources/frame.png"
+    assert entries[2].payload.view_of() == png.view_of()
+
+    assert entries[3].name == "resources/large.bin"
+    assert entries[3].payload.len() == 70000
+    assert entries[3].payload.view_of() == large_vec.view_of()
+}
+
+test "zip writer supports UTF-8 filenames with EFS flag 0x0800" {
+    let w = ZipWriter.new()
+    let name1 = "resources/café-🐝.txt"
+    let name2 = "日本語/trace.trace"
+    assert name1.len() > 18
+    assert name2.len() > 15
+
+    w.add_text(name1, "bonjour café 🐝")?
+    w.add_text(name2, "こんにちは")?
+    assert w.has_entry(name1)
+    assert w.has_entry(name2)
+
+    let archive = w.finish()?
+    let entries = parse_and_verify_zip(archive.view_of())?
+    assert entries.len() == 2
+    assert entries[0].name == name1
+    assert entries[0].flags == 0x0800
+    assert entries[0].name.len() == name1.len()
+    assert entries[1].name == name2
+    assert entries[1].flags == 0x0800
+    assert entries[1].name.len() == name2.len()
+    assert std.text.from_utf8_slice(entries[0].payload.view_of())? == "bonjour café 🐝"
+    assert std.text.from_utf8_slice(entries[1].payload.view_of())? == "こんにちは"
+}
+
+test "zip writer rejects duplicates and invalid entry names without mutating state" {
+    let w = ZipWriter.new()
+    let payload = std.bytes.of_str("ok")
+
+    assert !expect_add_bytes_fails(mut w, "", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "/abs", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "../x", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "..", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "a/..", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "a/b/../c", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "a\\b", payload.view_of()).is_empty()
+    assert !expect_add_bytes_fails(mut w, "a\0b", payload.view_of()).is_empty()
+
+    let long_buf = std.bytes.Bytes.new()
+    for _ in 0u64..65536 {
+        long_buf.push_byte(97)
+    }
+    let long_name = std.bytes.Bytes.into_str(move long_buf)?
+    assert !expect_add_bytes_fails(mut w, long_name, payload.view_of()).is_empty()
+    assert w.entry_count() == 0
+
+    // Valid lookalike names are accepted
+    w.add_bytes("a..b/.hidden/file.txt", payload.view_of())?
+    assert w.entry_count() == 1
+    assert w.has_entry("a..b/.hidden/file.txt")
+
+    // Duplicate entry rejected
+    assert !expect_add_bytes_fails(mut w, "a..b/.hidden/file.txt", payload.view_of()).is_empty()
+    assert w.entry_count() == 1
+
+    let archive = w.finish()?
+    let entries = parse_and_verify_zip(archive.view_of())?
+    assert entries.len() == 1
+    assert entries[0].name == "a..b/.hidden/file.txt"
+}
+
+test "zip writer write_to_file creates nested directories and round-trips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pw-zip-")?
+        defer dir.close()?
+
+        let root_zip = dir.join("root.zip")?
+        let w1 = ZipWriter.new()
+        w1.add_text("hello.txt", "world")?
+        w1.write_to_file(root_zip)?
+        let raw1 = std.sys.Fs.read(root_zip)?
+        let e1 = parse_and_verify_zip(raw1.view_of())?
+        assert e1.len() == 1
+        assert e1[0].name == "hello.txt"
+        assert std.text.from_utf8_slice(e1[0].payload.view_of())? == "world"
+
+        let nested_zip = dir.join("nested/sub/trace.zip")?
+        let w2 = ZipWriter.new()
+        let png = make_png_sample()
+        w2.add_text("0-trace.trace", "event-1\n")?
+        w2.add_bytes("resources/café-🐝.png", png.view_of())?
+        w2.write_to_file(nested_zip)?
+        let raw2 = std.sys.Fs.read(nested_zip)?
+        let e2 = parse_and_verify_zip(raw2.view_of())?
+        assert e2.len() == 2
+        assert e2[0].name == "0-trace.trace"
+        assert std.text.from_utf8_slice(e2[0].payload.view_of())? == "event-1\n"
+        assert e2[1].name == "resources/café-🐝.png"
+        assert e2[1].payload.view_of() == png.view_of()
+    }
+}

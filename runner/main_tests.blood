@@ -17,7 +17,7 @@ test "defaults to one worker and one attempt with a 30 second timeout" {
 }
 
 test "worker counts outside 1 through 16 are rejected before launch" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         for value in ["0", "17"] {
             assert execute(cli.parse<Options>(["--workers", value.clone(), "spec"])?)? == 2
         }
@@ -103,17 +103,17 @@ test "parallel timeouts and launch errors preserve neighboring attempts and JSON
 priv layer SpecHost: std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         if cmd.program != "/usr/bin/env" { return std.sys.Process.run_status(cmd)? }
-        if cmd.args[3] == "list" {
+        if cmd.args[4] == "list" {
             return std.sys.Output { status: .Code(0), stdout: r#"["case ' one","skip","case retry"]"#, stderr: "" }
         }
-        let code: u8 = if cmd.args[4] == "case retry" && cmd.args[6] == "0" { 1 } else { 0 }
+        let code: u8 = if cmd.args[5] == "case retry" && cmd.args[7] == "0" { 1 } else { 0 }
         std.sys.Output { status: .Code(code), stdout: std.json.encode(cmd.args), stderr: "" }
     }
     ..
 }
 
 test "parallel JS and TS jobs preserve filtered titles, browser order and independent retries" {
-    provide { std.sys.Process.Test, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.Process.Test, std.sys.MemFs, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         for strict in [false, true] {
             let options = cli.parse<Options>(["--workers=3", "--browser=all", "--filter=case", "--retries=2",
                 "--json", "suite ' 1.ts", "suite 2.mjs", "excluded"])?
@@ -135,7 +135,7 @@ test "parallel JS and TS jobs preserve filtered titles, browser order and indepe
                         assert spec.attempts.len() == (if title == "case retry" { 2 } else { 1 })
                         for item in spec.attempts {
                             let args = std.json.decode<Vec<str>>(item.stdout)?
-                            assert args == ["node", "client/spec-host.mjs", path.clone(), "run", title.clone(),
+                            assert args == [NODE_CACHE, "node", "client/spec-host.mjs", path.clone(), "run", title.clone(),
                                 browser.clone(), "${item.retry}"]
                         }
                         i += 1
@@ -148,7 +148,7 @@ test "parallel JS and TS jobs preserve filtered titles, browser order and indepe
 }
 
 test "discovery failure stays in place without retries or browser expansion" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let options = cli.parse<Options>(["--workers=3", "--browser=all", "--retries=1", "first", "empty.ts", "last"])?
         let report = run(options)
         assert report.stats.expected == 2
@@ -241,7 +241,7 @@ exit 1"#)?
 }
 
 test "filter selects paths by substring and empty selection fails" {
-    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let options = cli.parse<Options>(["--filter", "login", "other", "login-spec"])?
         let report = run(options)
         assert report.specs.len() == 1
@@ -261,5 +261,391 @@ test "missing executable fails the run" {
             assert execute(cli.parse<Options>([dir.join("missing")?])?)? == 1
             assert std.sys.Stdio.Capture.stderr_text()?.contains("1 failed")
         }
+    }
+}
+
+test "new option defaults preserve existing behavior" {
+    let options = cli.parse<Options>(["./spec"])?
+    assert !options.list
+    assert options.shard.is_none()
+    assert options.repeat_each == 1
+    assert options.max_failures == 0
+    assert options.grep_invert.is_none()
+    assert !options.forbid_only
+    assert options.junit.is_none()
+}
+
+test "invalid repeat-each and shard values are rejected with code 2" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert execute(cli.parse<Options>(["--repeat-each=0", "spec"])?)? == 2
+        for bad in ["0/2", "3/2", "1/0", "1", "1/2/3", "/2", "1/", "-1/2", "a/b", ""] {
+            assert execute(cli.parse<Options>(["--shard", bad.clone(), "spec"])?)? == 2
+        }
+    }
+}
+
+test "shard_range produces deterministic balanced disjoint complete partitions" {
+    let counts: Vec<u64> = [0, 1, 2, 3, 5, 10, 11]
+    let totals: Vec<u64> = [1, 2, 3, 4]
+    for n in counts {
+        for m in totals {
+            let cursor: u64 = 0
+            let min_sz = n + 1
+            let max_sz: u64 = 0
+            for idx in 1..(m + 1) {
+                let (s, e) = shard_range(n, Shard { index: idx, total: m })
+                assert s == cursor
+                assert e >= s
+                let sz = e - s
+                if sz < min_sz { min_sz = sz }
+                if sz > max_sz { max_sz = sz }
+                cursor = e
+            }
+            assert cursor == n
+            assert max_sz - min_sz <= 1
+        }
+    }
+}
+
+test "shard splits jobs across shards, handles empty shard vs empty filter, and keeps discovery errors" {
+    provide { std.sys.Process.Test, std.sys.MemFs, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        // SpecHost returns 3 titles: "case ' one", "skip", "case retry"
+        let s1 = cli.parse<Options>(["--shard=1/4", "--json", "a.ts"])?
+        assert execute(s1)? == 0
+        let r1 = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r1.specs.len() == 1
+        assert r1.specs[0].title == "case ' one"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let s4 = cli.parse<Options>(["--shard=4/4", "--json", "a.ts"])?
+        assert execute(s4)? == 0
+        let r4 = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert r4.specs.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("No tests in shard 4/4.")
+
+        // Filter matching nothing globally must still fail even with --shard.
+        std.sys.Stdio.Capture.clear_stdout()
+        let no_match = cli.parse<Options>(["--shard=1/2", "--filter=does-not-exist", "--json", "a.ts"])?
+        assert execute(no_match)? == 1
+
+        // Discovery error stays present in every shard.
+        let jobs: Vec<Job> = [
+            .Run { path: "a", title: "", browser: "" },
+            .DiscoveryError { path: "bad.ts", error: "boom" },
+            .Run { path: "b", title: "", browser: "" },
+        ]
+        let (part2, before) = apply_shard(move jobs, .Some(Shard { index: 2, total: 2 }))
+        assert before == 2
+        assert part2.len() == 2
+        assert part2[0] is .DiscoveryError { .. }
+        assert part2[1] is .Run { path: "b", .. }
+    }
+}
+
+test "list mode supports text and JSON with filters, grep-invert, repeat-each and shard" {
+    provide { std.sys.Process.Test, std.sys.MemFs, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let plain = cli.parse<Options>(["--list", "--browser=chromium", "--grep-invert=skip", "a.ts"])?
+        assert execute(plain)? == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "[chromium] a.ts › case ' one\n[chromium] a.ts › case retry\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let as_json = cli.parse<Options>(["--list", "--json", "--filter=case", "--grep-invert=retry",
+            "--repeat-each=2", "a.ts"])?
+        assert execute(as_json)? == 0
+        let listed = std.json.decode<ListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert listed.specs.len() == 2
+        assert listed.specs[0].title == "case ' one"
+        assert listed.specs[1].title == "case ' one"
+    }
+}
+
+test "list mode reports discovery errors and exits 1" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let opts = cli.parse<Options>(["--list", "--json", "empty.ts"])?
+        assert execute(opts)? == 1
+        let listed = std.json.decode<ListReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert listed.specs.len() == 1
+        assert listed.specs[0].error == "No test titles returned"
+    }
+}
+
+test "grep-invert composes with filter on executables" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let opts = cli.parse<Options>(["--filter=spec", "--grep-invert=slow", "fast-spec", "slow-spec", "other"])?
+        let report = run(opts)
+        assert report.specs.len() == 1
+        assert report.specs[0].path == "fast-spec"
+    }
+}
+
+test "repeat-each executes independent copies with separate retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let exe = script(dir, "count", "echo run >> \"$0.log\"\nexit 0")?
+        let opts = cli.parse<Options>(["--repeat-each=3", "--json", exe])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(opts)? == 0
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.expected == 3
+            assert report.specs.len() == 3
+            assert std.sys.Fs.read_text(dir.join("count.log")?)? == "run\nrun\nrun\n"
+        }
+    }
+}
+
+test "max-failures stops scheduling remaining specs in serial and parallel modes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f1 = script(dir, "f1", r#"echo f1 >> "${0%/*}/calls"
+exit 1"#)?
+        let f2 = script(dir, "f2", r#"echo f2 >> "${0%/*}/calls"
+exit 1"#)?
+        let f3 = script(dir, "f3", r#"echo f3 >> "${0%/*}/calls"
+exit 0"#)?
+        let serial_opts = cli.parse<Options>(["--max-failures=1", "--json", f1.clone(), f2.clone(), f3.clone()])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(serial_opts)? == 1
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.unexpected == 1
+            assert report.specs.len() == 1
+            assert std.sys.Fs.read_text(dir.join("calls")?)? == "f1\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("max-failures (1)")
+        }
+
+        // Parallel mode with workers=1 still exercises the atomic path.
+        let p_log = dir.join("pcalls")?
+        let p1 = script(dir, "p1", "echo p1 >> \"$p_log\"\nexit 1")?
+        let p2 = script(dir, "p2", r#"while [ ! -f "${0%/*}/pcalls" ]; do sleep 0.01; done
+sleep 0.1
+echo p2 >> "${0%/*}/pcalls"
+exit 0"#)?
+        let p3 = script(dir, "p3", r#"echo p3 >> "${0%/*}/pcalls"
+exit 0"#)?
+        let par_opts = cli.parse<Options>(["--workers=2", "--max-failures=1", "--json", p1, p2, p3])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(par_opts)? == 1
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.unexpected == 1
+            assert report.specs.len() == 2
+            assert !std.sys.Fs.read_text(p_log)?.contains("p3")
+        }
+    }
+}
+
+test "find_only_call detects focused calls while ignoring comments, strings and member properties" {
+    assert find_only_call("test('ok', () => {})").is_none()
+    assert find_only_call("// test.only('comment', () => {})\nconst s = 'describe.only(1)';\nconst t = `it.only(1)`").is_none()
+    assert find_only_call("/* test.describe.only('block', () => {}) */\nfoo.test.only('obj')").is_none()
+    assert find_only_call("const x = 1;\ntest.only('focused', () => {})") == .Some(2)
+    assert find_only_call("a\nb\ntest.describe.only('g', () => {})") == .Some(3)
+    assert find_only_call("describe . only ('g', () => {})") == .Some(1)
+    assert find_only_call("\nit.only('f', () => {})") == .Some(2)
+    assert find_only_call("const s = \"escaped \\\" test.only('x')\";\ntest.only('real', () => {})") == .Some(2)
+}
+
+test "forbid-only rejects real spec files containing test.only" {
+    provide { std.sys.Host, SpecHost, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bad_path = dir.join("focused.spec.ts")?
+        std.sys.write_text(bad_path, "// header\ntest.only('boom', () => {})\n")?
+        let good_path = dir.join("clean.spec.ts")?
+        std.sys.write_text(good_path, "// test.only('ignored')\nconst x = 'it.only(1)'\ntest('ok', () => {})\n")?
+        provide { std.sys.Stdio.Capture } {
+            let bad = cli.parse<Options>(["--forbid-only", "--list", bad_path])?
+            assert execute(bad)? == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("line 2")
+            let good = cli.parse<Options>(["--forbid-only", "--list", good_path])?
+            assert execute(good)? == 0
+        }
+    }
+}
+
+priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "/usr/bin/env" { return std.sys.Process.run_status(cmd)? }
+        if cmd.args[4] == "list" {
+            return std.sys.Output {
+                status: .Code(0),
+                stdout: r#"["ok","skip","xfail","upass"]"#,
+                stderr: ""
+            }
+        }
+        let title = cmd.args[5]
+        let retry = cmd.args[7]
+        let code: u8 = if title == "skip" { 77 }
+            else if title == "xfail" { 78 }
+            else if title == "upass" { 79 }
+            else { 0 }
+        std.sys.Output {
+            status: .Code(code),
+            stdout: "out:$title:$retry\n",
+            stderr: "err:$title:$retry\n"
+        }
+    }
+    ..
+}
+
+test "host exit codes 77, 78, 79 map to skipped, expectedFailure and unexpectedPass" {
+    provide { std.sys.Process.Test, std.sys.MemFs, OutcomeHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let opts = cli.parse<Options>(["--retries=1", "--json", "outcomes.spec.ts"])?
+        assert execute(opts)? == 1
+        let raw_json = std.sys.Stdio.Capture.stdout_text()?
+        let report = std.json.decode<Report>(raw_json)?
+        assert report.stats.expected == 2
+        assert report.stats.unexpected == 1
+        assert report.stats.flaky == 0
+        assert report.stats.skipped == .Some(1)
+        assert raw_json.contains("\"skipped\":1")
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("SKIP outcomes.spec.ts [chromium] skip")
+        assert err_text.contains("XFAIL outcomes.spec.ts [chromium] xfail")
+        assert err_text.contains("2 passed, 1 failed, 0 flaky, 1 skipped")
+
+        // skip: not retried, stdio retained
+        assert report.specs[1].outcome is .Skipped
+        assert report.specs[1].attempts.len() == 1
+        assert report.specs[1].attempts[0].status is .Skipped
+        assert report.specs[1].attempts[0].exit_code == .Some(77)
+        assert report.specs[1].attempts[0].stdout == "out:skip:0\n"
+        assert report.specs[1].attempts[0].stderr == "err:skip:0\n"
+
+        // xfail: not retried, counts as expected, stdio retained
+        assert report.specs[2].outcome is .Expected
+        assert report.specs[2].attempts.len() == 1
+        assert report.specs[2].attempts[0].status is .ExpectedFailure
+        assert report.specs[2].attempts[0].exit_code == .Some(78)
+        assert report.specs[2].attempts[0].stdout == "out:xfail:0\n"
+        assert report.specs[2].attempts[0].stderr == "err:xfail:0\n"
+
+        // upass: retried, counts as unexpected failure, stdio retained
+        assert report.specs[3].outcome is .Unexpected
+        assert report.specs[3].attempts.len() == 2
+        assert report.specs[3].attempts[1].status is .UnexpectedPass
+        assert report.specs[3].attempts[1].exit_code == .Some(79)
+        assert report.specs[3].attempts[1].error == "expected to fail, but passed"
+        assert report.specs[3].attempts[1].stdout == "out:upass:1\n"
+
+        // Zero skipped omits "skipped" key from JSON stats.
+        std.sys.Stdio.Capture.clear_stdout()
+        let only_ok = cli.parse<Options>(["--filter=ok", "--json", "outcomes.spec.ts"])?
+        assert execute(only_ok)? == 0
+        let ok_json = std.sys.Stdio.Capture.stdout_text()?
+        assert !ok_json.contains("\"skipped\"")
+    }
+}
+
+test "executables exiting 77, 78, 79 remain normal failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s77 = script(dir, "e77", "exit 77")?
+        let s78 = script(dir, "e78", "exit 78")?
+        let s79 = script(dir, "e79", "exit 79")?
+        let opts = cli.parse<Options>(["--json", s77, s78, s79])?
+        provide { std.sys.Stdio.Capture } {
+            assert execute(opts)? == 1
+            let report = std.json.decode<Report>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert report.stats.unexpected == 3
+            assert report.stats.skipped.is_none()
+            for spec in report.specs {
+                assert spec.attempts[0].status is .Failed
+            }
+        }
+    }
+}
+
+test "warm HostReply decoding enforces status and ok contract" {
+    let ok_plain = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"a","stderr":""}"#)?, "t", 0)
+    assert ok_plain.ok && ok_plain.status is .Passed && ok_plain.stdout == "a"
+
+    let fail_plain = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":false,"stdout":"","stderr":"boom"}"#)?, "t", 0)
+    assert !fail_plain.ok && fail_plain.status is .Failed && fail_plain.stderr == "boom"
+
+    let skipped = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"s","stderr":"","status":"skipped"}"#)?, "t", 0)
+    assert skipped.ok && skipped.status is .Skipped && skipped.error.is_empty()
+
+    let bad_skipped = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":false,"stdout":"","stderr":"","status":"skipped"}"#)?, "t", 0)
+    assert !bad_skipped.ok && bad_skipped.status is .Failed
+
+    let xfail = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"","stderr":"e","status":"expectedFailure"}"#)?, "t", 0)
+    assert xfail.ok && xfail.status is .ExpectedFailure && xfail.error.is_empty()
+
+    let bad_xfail = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":false,"stdout":"","stderr":"","status":"expectedFailure"}"#)?, "t", 0)
+    assert !bad_xfail.ok && bad_xfail.status is .Failed
+
+    let upass = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":1,"ok":false,"stdout":"u","stderr":"","status":"unexpectedPass"}"#)?, "t", 1)
+    assert !upass.ok && upass.status is .UnexpectedPass && upass.error == "expected to fail, but passed"
+
+    let bad_upass = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"","stderr":"","status":"unexpectedPass"}"#)?, "t", 0)
+    assert !bad_upass.ok && bad_upass.status is .Failed
+
+    let unknown = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"","stderr":"","status":"weird"}"#)?, "t", 0)
+    assert !unknown.ok && unknown.status is .Failed
+
+    let mismatch = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"other","retry":0,"ok":true,"stdout":"","stderr":""}"#)?, "t", 0)
+    assert !mismatch.ok && mismatch.status is .Failed
+
+    // Teardown failure turns a skipped or expectedFailure attempt into Failed.
+    let td = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"","stderr":"","status":"skipped"}"#)?, "t", 0)
+    apply_teardown(mut td, .Some(.Code(1)))
+    assert !td.ok && td.status is .Failed && td.error == "Test host failed during teardown"
+}
+
+test "junit XML escapes special characters, strips control bytes and writes nested paths" {
+    assert format_duration_ms(0) == "0.000"
+    assert format_duration_ms(42) == "0.042"
+    assert format_duration_ms(1500) == "1.500"
+    assert xml_escape("a&b<c>d\"e'f\x1b[31m\nok") == "a&amp;b&lt;c&gt;d&quot;e&apos;f[31m\nok"
+
+    let report = Report {
+        stats: Stats { expected: 2, unexpected: 1, flaky: 1, skipped: .Some(1) },
+        specs: [
+            Spec {
+                path: "s.ts", title: "pass", browser: "chromium", outcome: .Expected,
+                attempts: [Attempt { retry: 0, status: .Passed, duration: 12, stdout: "hi\n" }]
+            },
+            Spec {
+                path: "s.ts", title: "skip", browser: "chromium", outcome: .Skipped,
+                attempts: [Attempt { retry: 0, status: .Skipped, duration: 1 }]
+            },
+            Spec {
+                path: "s.ts", title: "xfail", browser: "chromium", outcome: .Expected,
+                attempts: [Attempt { retry: 0, status: .ExpectedFailure, duration: 5 }]
+            },
+            Spec {
+                path: "s.ts", title: "flaky", browser: "chromium", outcome: .Flaky,
+                attempts: [
+                    Attempt { retry: 0, status: .Failed, duration: 3, error: "exit 1" },
+                    Attempt { retry: 1, status: .Passed, duration: 4 },
+                ]
+            },
+            Spec {
+                path: "s.ts", title: "upass <1>", browser: "chromium", outcome: .Unexpected,
+                attempts: [Attempt { retry: 0, status: .UnexpectedPass, duration: 20, error: "expected to fail, but passed", stderr: "boom\x1b!" }]
+            },
+        ]
+    }
+    let xml = encode_junit(report)
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    assert xml.contains("<testsuites tests=\"5\" failures=\"1\" errors=\"0\" skipped=\"1\" time=\"0.045\">")
+    assert xml.contains("<testsuite name=\"s.ts [chromium]\" tests=\"5\" failures=\"1\" errors=\"0\" skipped=\"1\" time=\"0.045\">")
+    assert xml.contains("<skipped/>")
+    assert xml.contains("<property name=\"expectedFailure\" value=\"true\"/>")
+    assert xml.contains("<property name=\"flaky\" value=\"true\"/>")
+    assert xml.contains("name=\"upass &lt;1&gt;\"")
+    assert xml.contains("type=\"UNEXPECTED_PASS\"")
+    assert xml.contains("<system-out>hi\n</system-out>")
+    assert !xml.contains("\x1b")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let nested = dir.join("reports/nested/junit.xml")?
+        write_junit(nested, report)?
+        assert std.sys.Fs.read_text(nested)? == xml
     }
 }

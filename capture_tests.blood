@@ -1,0 +1,251 @@
+namespace playwright
+
+fn screenshot_opt_error(raw: str, is_locator: bool, engine: str) -> str {
+    try {
+        let _ = parse_screenshot_options(raw, is_locator, engine)?
+        ""
+    } catch {
+        BrowserError { message } => message,
+        std.json.Bad { .. } => "bad json"
+    }
+}
+
+fn pdf_opt_error(raw: str) -> str {
+    try {
+        let _ = parse_pdf_options(raw)?
+        ""
+    } catch {
+        BrowserError { message } => message,
+        std.json.Bad { .. } => "bad json"
+    }
+}
+
+fn viewport_opt_error(raw: str) -> str {
+    try {
+        let _ = parse_viewport_size(raw)?
+        ""
+    } catch {
+        BrowserError { message } => message,
+        std.json.Bad { .. } => "bad json"
+    }
+}
+
+fn media_opt_error(raw: str) -> str {
+    try {
+        let _ = parse_media_options(raw)?
+        ""
+    } catch {
+        BrowserError { message } => message,
+        std.json.Bad { .. } => "bad json"
+    }
+}
+
+fn capture_fixture_url(html: str) -> str {
+    let url = "data:text/html;charset=utf-8,"
+    std.enc.push_percent(mut url, html, .Component)
+    url
+}
+
+fn approx(a: f64, b: f64) -> bool {
+    let diff = a - b
+    diff > -0.001 && diff < 0.001
+}
+
+test "screenshot option parsing, defaults, and explicit rejections" {
+    let d = parse_screenshot_options("", false, "chromium")?
+    assert d.format == "png"
+    assert d.quality.is_none()
+    assert !d.full_page
+    assert d.animations == "allow"
+    assert d.caret == "hide"
+    assert d.scale == "device"
+    assert d.mask_color == "#F0F"
+    assert d.timeout_ms == 30000
+
+    let jpg = parse_screenshot_options(r#"{"path":"out/a.JPG"}"#, false, "chromium")?
+    assert jpg.format == "jpeg"
+    assert jpg.quality == .Some(80)
+
+    let override_fmt = parse_screenshot_options(r#"{"path":"out/a.png","type":"webp","quality":55}"#, false, "chromium")?
+    assert override_fmt.format == "webp"
+    assert override_fmt.quality == .Some(55)
+
+    let masked = parse_screenshot_options(r##"{"mask":[".a",".b"],"maskColor":"#00ff00","style":"*{opacity:1}","timeout":500}"##, false, "chromium")?
+    assert masked.mask.len() == 2
+    assert masked.mask_color == "#00ff00"
+    assert masked.timeout_ms == 500
+
+    assert screenshot_opt_error(r#"{"type":"gif"}"#, false, "chromium").contains("Invalid screenshot.type")
+    assert screenshot_opt_error(r#"{"path":"out.bmp"}"#, false, "chromium").contains("unsupported screenshot")
+    assert screenshot_opt_error(r#"{"quality":50}"#, false, "chromium").contains("unsupported for png")
+    assert screenshot_opt_error(r#"{"type":"jpeg","quality":101}"#, false, "chromium").contains("0 and 100")
+    assert screenshot_opt_error(r#"{"type":"jpeg","quality":50.5}"#, false, "chromium").contains("0 and 100")
+    assert screenshot_opt_error(r#"{"clip":{"x":0,"y":0,"width":0,"height":10}}"#, false, "chromium").contains("greater than 0")
+    assert screenshot_opt_error(r#"{"clip":{"x":0,"y":0,"width":10,"height":10,"extra":1}}"#, false, "chromium").contains("Unsupported clip option")
+    assert screenshot_opt_error(r#"{"fullPage":true}"#, true, "chromium").contains("element screenshots")
+    assert screenshot_opt_error(r#"{"clip":{"x":0,"y":0,"width":10,"height":10}}"#, true, "chromium").contains("element screenshots")
+    assert screenshot_opt_error(r#"{"omitBackground":true}"#, false, "firefox").contains("Firefox")
+    assert screenshot_opt_error(r#"{"bogus":true}"#, false, "chromium").contains("Unsupported screenshot option")
+    assert screenshot_opt_error(r#"{"timeout":-1}"#, false, "chromium").contains("non-negative")
+    assert screenshot_opt_error(r#"{"mask":[""]}"#, false, "chromium").contains("Empty selector")
+    assert screenshot_opt_error(r#"{"mask":[123]}"#, false, "chromium").contains("Expected selector string")
+}
+
+test "clip trimming, enclosing rect, dataURL extraction, and PDF units" {
+    let trimmed = trim_clip(ClipRect { x: -10.0, y: 20.0, width: 100.0, height: 200.0 }, 50.0, 100.0)?
+    assert approx(trimmed.x, 0.0) && approx(trimmed.y, 20.0)
+    assert approx(trimmed.width, 50.0) && approx(trimmed.height, 80.0)
+    assert (try trim_clip(ClipRect { x: 100.0, y: 0.0, width: 20.0, height: 20.0 }, 50.0, 50.0)).is_err()
+
+    let enc = enclosing_int_rect(ClipRect { x: 1.2, y: 2.9, width: 10.1, height: 5.2 })
+    assert approx(enc.x, 1.0) && approx(enc.y, 2.0)
+    assert approx(enc.width, 11.0) && approx(enc.height, 7.0)
+
+    assert extract_data_url_payload("data:image/jpeg;base64,YWJj")? == "YWJj"
+    assert (try extract_data_url_payload("not-a-data-url")).is_err()
+
+    let pdf = parse_pdf_options(r#"{"format":"a4","landscape":true,"scale":1.5,"margin":{"top":"1in","left":"96px","bottom":"2.54cm","right":"25.4mm"}}"#)?
+    assert approx(pdf.paper_width, 8.27) && approx(pdf.paper_height, 11.7)
+    assert pdf.landscape
+    assert approx(pdf.scale, 1.5)
+    assert approx(pdf.margin_top, 1.0)
+    assert approx(pdf.margin_left, 1.0)
+    assert approx(pdf.margin_bottom, 1.000125)
+    assert approx(pdf.margin_right, 1.000125)
+
+    assert pdf_opt_error(r#"{"format":"b5"}"#).contains("Unknown paper format")
+    assert pdf_opt_error(r#"{"scale":3}"#).contains("0.1 and 2")
+    assert pdf_opt_error(r#"{"margin":{"top":"-1in"}}"#).contains("non-negative")
+    assert pdf_opt_error(r#"{"margin":{"bogus":"1in"}}"#).contains("Unsupported pdf.margin option")
+    assert pdf_opt_error(r#"{"unknown":true}"#).contains("Unsupported pdf option")
+}
+
+test "viewport and emulateMedia validation" {
+    let vp = parse_viewport_size(r#"{"width":1024,"height":768}"#)?
+    assert vp.width == 1024 && vp.height == 768
+    assert viewport_opt_error(r#"{"width":0,"height":100}"#).contains("positive integer")
+    assert viewport_opt_error(r#"{"width":100.5,"height":100}"#).contains("positive integer")
+    assert viewport_opt_error(r#"{"width":100}"#).contains("Missing required number")
+    assert viewport_opt_error(r#"{"width":100,"height":100,"x":1}"#).contains("Unsupported setViewportSize option")
+
+    let m = parse_media_options(r#"{"media":"print","colorScheme":"dark","reducedMotion":"reduce","forcedColors":"active","contrast":"more"}"#)?
+    assert m.media == .Some("print")
+    assert m.color_scheme == .Some("dark")
+    assert m.reduced_motion == .Some("reduce")
+    assert m.forced_colors == .Some("active")
+    assert m.contrast == .Some("more")
+
+    let cleared = parse_media_options(r#"{"media":null,"colorScheme":null}"#)?
+    assert cleared.media.is_none()
+    assert cleared.color_scheme.is_none()
+
+    assert media_opt_error(r#"{"media":"braille"}"#).contains("Invalid emulateMedia.media")
+    assert media_opt_error(r#"{"colorScheme":"sepia"}"#).contains("Invalid emulateMedia.colorScheme")
+    assert media_opt_error(r#"{"extra":"x"}"#).contains("Unsupported emulateMedia option")
+}
+
+test "capture screenshots, locator screenshot, pdf, viewport and emulateMedia in Chromium" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.goto(capture_fixture_url(r#"<!doctype html>
+            <style>
+              body { margin: 0; font-family: sans-serif; }
+              #box { width: 120px; height: 80px; background: #2266aa; color: white; }
+              #secret { width: 40px; height: 20px; background: #111; }
+              #tall { height: 1400px; background: linear-gradient(#eee, #ccc); }
+              @media (min-width: 900px) { #mq { content: "wide"; } }
+              @media print { #pstate::after { content: "print"; } }
+              @keyframes pulse { from { opacity: 1; } to { opacity: 0.2; } }
+              #anim { animation: pulse 1s infinite alternate; }
+            </style>
+            <input id="inp" value="caret test">
+            <div id="box">Box</div>
+            <div id="secret">Secret</div>
+            <div id="anim">Anim</div>
+            <div id="mq"></div>
+            <div id="tall">Tall</div>"#))?
+
+        // setViewportSize
+        let _ = p.capture_command("capture.setViewportSize", "", r#"{"width":960,"height":540}"#)?
+        let dims = p.eval_string("JSON.stringify([innerWidth, innerHeight, screen.width, screen.height, matchMedia('(min-width: 900px)').matches])")?
+        assert dims == "[960,540,960,540,true]"
+
+        // viewport PNG buffer
+        let png_b64 = p.capture_command("capture.screenshot", "", "{}")?
+        let png = std.enc.base64_decode_vec(png_b64, .Standard)?
+        assert png.len() > 64
+        assert png.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+
+        // JPEG + quality + nested path write
+        let jpg_path = dir.join("nested/shot.jpg")?
+        let jpg_b64 = p.capture_command("capture.screenshot", "", "{\"path\":${std.json.encode(jpg_path)},\"quality\":65}")?
+        let jpg = std.enc.base64_decode_vec(jpg_b64, .Standard)?
+        assert jpg.len() > 32
+        assert jpg.slice(0, 2) == [255, 216]
+        assert std.sys.Fs.read(jpg_path)? == jpg
+
+        // WebP buffer
+        let webp_b64 = p.capture_command("capture.screenshot", "", r#"{"type":"webp","quality":70}"#)?
+        let webp = std.enc.base64_decode_vec(webp_b64, .Standard)?
+        assert webp.len() > 32
+        assert webp.slice(0, 4) == [82, 73, 70, 70]
+        assert webp.slice(8, 12) == [87, 69, 66, 80]
+
+        // fullPage & clip & options & DOM cleanup verification
+        let full_b64 = p.capture_command("capture.screenshot", "", r##"{"fullPage":true,"clip":{"x":0,"y":0,"width":200,"height":1200},"omitBackground":true,"animations":"disabled","caret":"hide","scale":"css","style":"#box{background:red}","mask":["#secret"],"maskColor":"#00ff00"}"##)?
+        let full = std.enc.base64_decode_vec(full_b64, .Standard)?
+        assert full.len() > 32
+        assert full.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+        // Verify all temporary capture state was cleaned up
+        let clean = p.eval_string("JSON.stringify([!!window.__pwCleanupScreenshot, !!window.__pwCleanupMask, document.querySelectorAll('style').length, document.querySelector('#inp').style.getPropertyValue('caret-color')])")?
+        assert clean == "[false,false,1,\"\"]"
+
+        // Out-of-bounds clip fails cleanly
+        let clip_err = try {
+            let _ = p.capture_command("capture.screenshot", "", r#"{"clip":{"x":5000,"y":5000,"width":10,"height":10}}"#)?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert clip_err.contains("outside the resulting image")
+
+        // Locator screenshot
+        let loc_b64 = p.capture_command("capture.screenshot", "#box", r##"{"animations":"disabled","mask":["#secret"]}"##)?
+        let loc = std.enc.base64_decode_vec(loc_b64, .Standard)?
+        assert loc.len() > 32
+        assert loc.slice(0, 8) == [137, 80, 78, 71, 13, 10, 26, 10]
+
+        // Ambiguous locator screenshot fails with strict mode violation and cleans up
+        let ambig_err = try {
+            let _ = p.capture_command("capture.screenshot", "div", r#"{"style":"body{border:5px solid red}","timeout":200}"#)?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert ambig_err.contains("strict mode violation")
+        let after_fail = p.eval_string("JSON.stringify([!!window.__pwCleanupScreenshot, document.querySelectorAll('style').length])")?
+        assert after_fail == "[false,1]"
+
+        // emulateMedia apply + clear
+        let _ = p.capture_command("capture.emulateMedia", "", r#"{"media":"print","colorScheme":"dark","reducedMotion":"reduce","forcedColors":"active","contrast":"more"}"#)?
+        let media_on = p.eval_string("JSON.stringify([matchMedia('print').matches, matchMedia('(prefers-color-scheme: dark)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, matchMedia('(forced-colors: active)').matches, matchMedia('(prefers-contrast: more)').matches])")?
+        assert media_on == "[true,true,true,true,true]"
+
+        let _ = p.capture_command("capture.emulateMedia", "", r#"{"media":null,"colorScheme":"light","reducedMotion":null,"forcedColors":null,"contrast":null}"#)?
+        let media_off = p.eval_string("JSON.stringify([matchMedia('print').matches, matchMedia('(prefers-color-scheme: light)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, matchMedia('(forced-colors: active)').matches, matchMedia('(prefers-contrast: more)').matches])")?
+        assert media_off == "[false,true,false,false,false]"
+
+        // PDF generation to buffer and file
+        let pdf_path = dir.join("pdfs/out.pdf")?
+        let pdf_b64 = p.capture_command("capture.pdf", "", "{\"path\":${std.json.encode(pdf_path)},\"format\":\"A4\",\"printBackground\":true,\"landscape\":true,\"margin\":{\"top\":\"10mm\",\"bottom\":\"10mm\",\"left\":\"10mm\",\"right\":\"10mm\"}}")?
+        let pdf_bytes = std.enc.base64_decode_vec(pdf_b64, .Standard)?
+        assert pdf_bytes.len() > 100
+        assert pdf_bytes.slice(0, 5) == [37, 80, 68, 70, 45]
+        assert std.sys.Fs.read(pdf_path)? == pdf_bytes
+    }
+}

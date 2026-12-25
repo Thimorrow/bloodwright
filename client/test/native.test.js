@@ -147,3 +147,50 @@ test('Chromium intercepts network traffic before it reaches the server', {
     assert.equal(hits, 2)
   } finally { await browser.close() }
 })
+
+test('chromium prepared contexts stay isolated, focused and safe to abandon', {
+  skip: !process.env.CHROMIUM, timeout: 30000
+}, async t => {
+  const server = createServer((_, res) => res.end('<!doctype html><input autofocus>'))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port + '/'
+  const state = page => page.evaluate(() => [document.visibilityState, document.hasFocus(), localStorage.length, document.cookie])
+  const browser = await engines.chromium.launch()
+  try {
+    let expected
+    const open = []
+    for (let i = 0; i < 6; i++) {
+      const context = await browser.newContext()
+      assert.equal(context.pages().length, 0)
+      const page = await context.newPage()
+      assert.equal(await page.urlAsync(), 'about:blank')
+      await page.goto(url)
+      // The first context never uses a prepared page.
+      expected ??= await state(page)
+      assert.deepEqual(await state(page), expected)
+      await page.evaluate(i => { localStorage.setItem('n', i); document.cookie = 'n=' + i }, i)
+      await page.waitForTimeout(40)
+      assert.deepEqual((await state(page)).slice(0, 2), expected.slice(0, 2))
+      open.push(page)
+      assert.equal(browser.contexts().length, open.length)
+    }
+    for (const [i, page] of open.entries())
+      assert.equal(await page.evaluate(() => localStorage.n + document.cookie), i + 'n=' + i)
+    // Close a claimed context before and after its page is ready.
+    for (const delay of [0, 0, 60, 60]) {
+      const context = await browser.newContext()
+      if (delay) await open[0].waitForTimeout(delay)
+      await context.close()
+    }
+    const context = await browser.newContext()
+    const pages = [await context.newPage(), await context.newPage()]
+    await pages[0].goto(url)
+    await pages[0].evaluate(() => localStorage.setItem('n', 'shared'))
+    await pages[1].goto(url)
+    assert.equal(await pages[1].evaluate(() => localStorage.n), 'shared')
+  } finally {
+    await browser.close()
+  }
+})

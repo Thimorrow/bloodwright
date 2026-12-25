@@ -1,0 +1,267 @@
+namespace playwright
+
+test "keyboard layout resolves codes, shifted keys, aliases, numpad and errors" {
+    let a = resolve_key_description("a", 0)?
+    assert a.code == "KeyA" && a.key == "a" && a.text == "a" && a.key_code == 65 && a.location == 0
+
+    let shifted_a = resolve_key_description("a", MOD_SHIFT)?
+    assert shifted_a.code == "KeyA" && shifted_a.key == "a" && shifted_a.text == "a"
+
+    let code_a = resolve_key_description("KeyA", MOD_SHIFT)?
+    assert code_a.code == "KeyA" && code_a.key == "A" && code_a.text == "A" && code_a.key_code == 65
+
+    let digit = resolve_key_description("Digit1", MOD_SHIFT)?
+    assert digit.code == "Digit1" && digit.key == "!" && digit.text == "!" && digit.key_code == 49
+
+    let ctrl_a = resolve_key_description("KeyA", MOD_CONTROL)?
+    assert ctrl_a.code == "KeyA" && ctrl_a.key == "a" && ctrl_a.text == ""
+
+    let ctrl_shift_a = resolve_key_description("KeyA", MOD_CONTROL | MOD_SHIFT)?
+    assert ctrl_shift_a.code == "KeyA" && ctrl_shift_a.key == "A" && ctrl_shift_a.text == ""
+
+    let shift = resolve_key_description("Shift", 0)?
+    assert shift.code == "ShiftLeft" && shift.key == "Shift" && shift.key_code == 160 && shift.key_code_without_location == 16 && shift.location == 1
+
+    let rctrl = resolve_key_description("ControlRight", 0)?
+    assert rctrl.code == "ControlRight" && rctrl.key == "Control" && rctrl.key_code == 163 && rctrl.key_code_without_location == 17 && rctrl.location == 2
+
+    let nl = resolve_key_description("\n", 0)?
+    assert nl.code == "Enter" && nl.key == "Enter" && nl.text == "\r" && nl.key_code == 13
+
+    let np0 = resolve_key_description("Numpad0", MOD_SHIFT)?
+    assert np0.code == "Numpad0" && np0.key == "0" && np0.text == "0" && np0.key_code == 96 && np0.location == 3
+
+    let unknown = try {
+        let _ = resolve_key_description("NoSuchKey", 0)?
+        ""
+    } catch {
+        BrowserError { message } => message
+    }
+    assert unknown == "Unknown key: \"NoSuchKey\""
+
+    assert has_key_in_layout("a")
+    assert has_key_in_layout("+")
+    assert has_key_in_layout("\"")
+    assert has_key_in_layout("ControlOrMeta")
+    assert !has_key_in_layout("🐝")
+    assert !has_key_in_layout("é")
+}
+
+test "split_key_combo handles combos, literal plus and shifted plus" {
+    assert split_key_combo("a") == ["a"]
+    assert split_key_combo("+") == ["+"]
+    assert split_key_combo("Shift++") == ["Shift", "+"]
+    assert split_key_combo("Control+Shift+KeyA") == ["Control", "Shift", "KeyA"]
+}
+
+test "engine modifier masks, firefox overrides, and mac editing commands" {
+    let all = MOD_ALT | MOD_CONTROL | MOD_META | MOD_SHIFT
+    assert translate_modifiers("chromium", all) == 15
+    assert translate_modifiers("firefox", MOD_SHIFT) == 4
+    assert translate_modifiers("firefox", MOD_META) == 8
+    assert translate_modifiers("webkit", MOD_SHIFT) == 1
+    assert translate_modifiers("webkit", MOD_ALT) == 4
+    assert translate_modifiers("webkit", MOD_CONTROL) == 2
+    assert translate_modifiers("webkit", MOD_META) == 8
+
+    let vol = firefox_key_override(resolve_key_description("AudioVolumeMute", 0)?)
+    assert vol.code == "VolumeMute" && vol.key_code_without_location == 181
+
+    assert mac_editing_commands("Enter", 0, .WebKit) == ["insertNewline:"]
+    assert mac_editing_commands("Enter", 0, .Chromium) == []
+    assert mac_editing_commands("Backspace", 0, .Chromium) == ["deleteBackward"]
+    assert mac_editing_commands("KeyO", MOD_CONTROL, .WebKit) == ["insertNewlineIgnoringFieldEditor:", "moveBackward:"]
+    assert mac_editing_commands("KeyO", MOD_CONTROL, .Chromium) == ["moveBackward"]
+    assert mac_editing_commands("KeyA", MOD_META, .WebKit) == ["selectAll:"]
+}
+
+test "build_keydown_params and build_keyup_params encode valid per-engine JSON" {
+    let quote = resolve_key_description("\"", 0)?
+    let cr_down = build_keydown_params("chromium", quote, MOD_SHIFT, KeyDispatchOptions {})
+    let cr = std.json.Cursor.new(cr_down)
+    assert cr.field("type")?.as_str()? == "keyDown"
+    assert cr.field("key")?.as_str()? == "\""
+    assert cr.field("text")?.as_str()? == "\""
+    assert cr.field("code")?.as_str()? == "Quote"
+    assert cr.field("modifiers")?.as_u64()? == 8
+
+    let enter = resolve_key_description("Enter", 0)?
+    let ff_down = build_keydown_params("firefox", enter, 0, KeyDispatchOptions { auto_repeat: true })
+    let ff = std.json.Cursor.new(ff_down)
+    assert ff.field("type")?.as_str()? == "keydown"
+    assert ff.field("text")?.as_str()? == ""
+    assert ff.field("repeat")?.as_bool()? == true
+
+    let wk_down = build_keydown_params("webkit", resolve_key_description("ShiftLeft", 0)?, MOD_SHIFT, KeyDispatchOptions { is_mac: true })
+    let wk = std.json.Cursor.new(wk_down)
+    assert wk.field("type")?.as_str()? == "keyDown"
+    assert wk.field("modifiers")?.as_u64()? == 1
+    assert wk.field("windowsVirtualKeyCode")?.as_u64()? == 160
+
+    let wk_up = build_keyup_params("webkit", resolve_key_description("ArrowLeft", 0)?, 0)
+    let wku = std.json.Cursor.new(wk_up)
+    assert wku.field("type")?.as_str()? == "keyUp"
+    assert wku.field("windowsVirtualKeyCode")?.as_u64()? == 37
+}
+
+test "native Chromium keyboard, mouse, wheel, touchscreen and per-session state" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        let ctx = page.new_context()?
+        let tab1 = page.new_page(ctx)?
+        let tab2 = page.new_page(ctx)?
+
+        page.select_page(ctx, tab1)?
+        page.goto(fixture_url(r#"<style>body{margin:0;height:2000px}#pad{position:fixed;left:20px;top:20px;width:160px;height:120px;background:#eee}</style>
+            <input id="in"><div id="pad"></div><output id="out"></output>
+            <script>
+              window.events = []
+              window.addEventListener('keydown', e => {
+                events.push(['kd', e.key, e.code, e.repeat, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey])
+              })
+              window.addEventListener('keyup', e => {
+                events.push(['ku', e.key, e.code, e.shiftKey, e.ctrlKey])
+              })
+              const pad = document.getElementById('pad')
+              pad.addEventListener('mousemove', e => {
+                events.push(['mm', Math.round(e.clientX), Math.round(e.clientY), e.buttons, e.shiftKey, e.isTrusted])
+              })
+              pad.addEventListener('mousedown', e => {
+                events.push(['md', e.button, e.buttons, e.detail, e.shiftKey, e.isTrusted])
+              })
+              pad.addEventListener('mouseup', e => {
+                events.push(['mu', e.button, e.buttons, e.detail, e.shiftKey, e.isTrusted])
+              })
+              pad.addEventListener('dblclick', e => {
+                events.push(['dbl', e.button, e.isTrusted])
+              })
+              pad.addEventListener('wheel', e => {
+                events.push(['wh', Math.round(e.deltaX), Math.round(e.deltaY), e.shiftKey, e.isTrusted])
+              }, {passive:true})
+              pad.addEventListener('touchstart', e => {
+                events.push(['ts', e.touches.length, e.isTrusted])
+              }, {passive:true})
+              pad.addEventListener('touchend', e => {
+                events.push(['te', e.touches.length, e.isTrusted])
+              }, {passive:true})
+            </script>"#))?
+
+        // Keyboard focus + type (ASCII + unicode) + insertText + repeat + combo
+        let _ = page.input_command("input.mouse.click", "{\"x\":50,\"y\":10}")?
+        let _ = page.wait_for("#in", "focus", "", 1000)?
+        let _ = page.input_command("input.keyboard.type", "{\"text\":\"Hi 🐝!\"}")?
+        let _ = page.input_command("input.keyboard.insertText", "{\"text\":\" Zoë \\\"ok\\\"\"}")?
+        assert page.read_element("#in", "inputValue")? == "Hi 🐝! Zoë \"ok\""
+
+        // Repeat + Shift modifier held across keydown/keyup & mouse
+        let _ = page.eval_string("events.length = 0; 'ok'")?
+        let _ = page.input_command("input.keyboard.down", "{\"key\":\"Shift\"}")?
+        let _ = page.input_command("input.keyboard.down", "{\"key\":\"KeyA\"}")?
+        let _ = page.input_command("input.keyboard.down", "{\"key\":\"KeyA\"}")?
+        let _ = page.input_command("input.keyboard.up", "{\"key\":\"KeyA\"}")?
+        // Verify modifier state does NOT leak into tab2!
+        page.select_page(ctx, tab2)?
+        page.goto(fixture_url(r#"<script>window.mods = []; window.addEventListener('keydown', e => mods.push([e.key, e.shiftKey]))</script>"#))?
+        let _ = page.input_command("input.keyboard.press", "{\"key\":\"KeyB\"}")?
+        assert page.eval_string("JSON.stringify(mods)")? == "[[\"b\",false]]"
+
+        // Back to tab1: Shift must still be held!
+        page.select_page(ctx, tab1)?
+        let _ = page.input_command("input.mouse.move", "{\"x\":80,\"y\":60,\"steps\":2}")?
+        let _ = page.input_command("input.mouse.wheel", "{\"deltaX\":5,\"deltaY\":40}")?
+        let _ = page.input_command("input.keyboard.up", "{\"key\":\"Shift\"}")?
+        let _ = page.input_command("input.mouse.dblclick", "{\"x\":90,\"y\":70}")?
+        let _ = page.input_command("input.mouse.down", "{\"button\":\"right\"}")?
+        let _ = page.input_command("input.mouse.up", "{\"button\":\"right\"}")?
+        let _ = page.input_command("input.touchscreen.tap", "{\"x\":100,\"y\":80}")?
+
+        let log = page.eval_string("JSON.stringify(events)")?
+        assert log.contains("[\"kd\",\"A\",\"KeyA\",false,true,false,false,false]")
+        assert log.contains("[\"kd\",\"A\",\"KeyA\",true,true,false,false,false]")
+        assert log.contains("[\"ku\",\"A\",\"KeyA\",true,false]")
+        assert log.contains("[\"mm\",80,60,0,true,true]")
+        assert log.contains("[\"wh\",5,40,true,true]")
+        assert log.contains("[\"dbl\",0,true]")
+        assert log.contains("[\"md\",2,2,1,false,true]")
+        assert log.contains("[\"mu\",2,0,1,false,true]")
+        assert log.contains("[\"ts\",1,true]")
+        assert log.contains("[\"te\",0,true]")
+
+        // Select all + Backspace combo using the platform editing shortcut
+        let _ = page.wait_for("#in", "focus", "", 1000)?
+        let _ = page.input_command("input.keyboard.press", "{\"key\":\"ControlOrMeta+KeyA\"}")?
+        let _ = page.input_command("input.keyboard.press", "{\"key\":\"Backspace\"}")?
+        assert page.read_element("#in", "inputValue")? == ""
+
+        // Multiple simultaneous mouse buttons + interpolated steps + validation errors
+        let _ = page.eval_string("events.length = 0; 'ok'")?
+        let _ = page.input_command("input.mouse.move", "{\"x\":30,\"y\":30}")?
+        let _ = page.input_command("input.mouse.down", "{\"button\":\"left\"}")?
+        let _ = page.input_command("input.mouse.down", "{\"button\":\"right\"}")?
+        let _ = page.input_command("input.mouse.move", "{\"x\":90,\"y\":90,\"steps\":3}")?
+        let _ = page.input_command("input.mouse.up", "{\"button\":\"left\"}")?
+        let _ = page.input_command("input.mouse.up", "{\"button\":\"right\"}")?
+        let multi = page.eval_string("JSON.stringify(events)")?
+        assert multi.contains("[\"md\",0,1,1,false,true]")
+        assert multi.contains("[\"md\",2,3,1,false,true]")
+        assert multi.contains("[\"mm\",50,50,3,false,true]")
+        assert multi.contains("[\"mm\",70,70,3,false,true]")
+        assert multi.contains("[\"mm\",90,90,3,false,true]")
+        assert multi.contains("[\"mu\",0,2,1,false,true]")
+        // Blink resets detail to 0 on interleaved second-button release; buttons mask must be 0.
+        assert multi.contains("[\"mu\",2,0,0,false,true]")
+
+        // Invalid combo does not leave Shift stuck down
+        let bad_combo = try {
+            let _ = page.input_command("input.keyboard.press", "{\"key\":\"Shift+NoSuchKey\"}")?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_combo.contains("Unknown key")
+        let _ = page.eval_string("events.length = 0; 'ok'")?
+        let _ = page.input_command("input.keyboard.press", "{\"key\":\"KeyC\"}")?
+        assert page.eval_string("JSON.stringify(events)")?.contains("[\"kd\",\"c\",\"KeyC\",false,false,false,false,false]")
+
+        // Invalid input method and parameter errors
+        let bad_method = try {
+            let _ = page.input_command("input.nope", "{}")?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_method.contains("Unsupported input method")
+
+        let bad_btn = try {
+            let _ = page.input_command("input.mouse.down", "{\"button\":\"back\"}")?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_btn.contains("Unsupported mouse button")
+
+        let bad_steps = try {
+            let _ = page.input_command("input.mouse.move", "{\"x\":1,\"y\":1,\"steps\":0}")?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_steps.contains("steps must be at least 1")
+
+        let bad_delay = try {
+            let _ = page.input_command("input.keyboard.type", "{\"text\":\"a\",\"delay\":-1}")?
+            ""
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert bad_delay.contains("delay must be a non-negative finite number")
+
+        page.close_context(ctx)?
+    }
+}

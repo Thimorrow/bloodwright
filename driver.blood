@@ -32,41 +32,43 @@ pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.S
     }
 }
 
-priv const READ: str = r#"((select,selector,method,arg) => {
-    const matches = select(selector)
+priv const READ: str = r#"(function(selector,method,arg) {
+    const matches = this.select(selector)
     if (method === 'allInnerTexts') return JSON.stringify(matches.map(el => el.innerText))
     if (method === 'allTextContents') return JSON.stringify(matches.map(el => el.textContent))
     if (method === 'count') return String(matches.length)
-    if (!matches.length && method === 'isVisible') return 'false'
-    if (matches.length !== 1) throw Error('Expected exactly one match: ' + selector)
-    const el = matches[0]
+    const el = this.strict(selector, matches)
+    if (!el && method === 'isVisible') return 'false'
+    if (!el) throw Error('waiting for ' + this.dom.utils.asLocator('javascript', selector))
     if (method === 'textContent') return el.textContent
     if (method === 'innerHTML') return el.innerHTML
-    if (method === 'innerText') return el.innerText
-    if (method === 'getAttribute') return JSON.stringify(el.getAttribute(arg))
-    if (method === 'isChecked') {
-        if (!el.matches('input[type=checkbox],input[type=radio]')) throw Error('Expected checkbox or radio')
-        return String(el.checked)
+    if (method === 'innerText') {
+        if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') throw Error('Node is not an HTMLElement')
+        return el.innerText
     }
-    const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled=true]')
-    if (method === 'isEnabled') return String(!disabled)
-    if (method === 'isDisabled') return String(disabled)
-    if (method === 'isEditable') return String(!disabled && !el.readOnly && (el.isContentEditable || el.matches('input, textarea, select')))
+    if (method === 'getAttribute') return JSON.stringify(el.getAttribute(arg))
     if (method === 'boundingBox') {
         const {x,y,width,height} = el.getBoundingClientRect()
-        return JSON.stringify(width && height && getComputedStyle(el).visibility === 'visible' ? {x,y,width,height} : null)
+        return JSON.stringify(width && height && this.dom.utils.isElementVisible(el) ? {x,y,width,height} : null)
     }
     if (method === 'inputValue') {
-        if (!el.matches('input, textarea, select')) throw Error('Expected form control')
-        return el.value
+        const control = this.dom.retarget(el, 'follow-label')
+        if (!control.matches('input, textarea, select')) throw Error('Node is not an <input>, <textarea> or <select> element')
+        return control.value
     }
-    const box = el.getBoundingClientRect()
-    return String(getComputedStyle(el).visibility === 'visible' && box.width > 0 && box.height > 0)
+    if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),this.frameVisible(el)).matches)
+    throw Error('Unknown read ' + method)
 })"#
+
+fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = p.probe()?
+    p.invoke(id, "function(){return $READ.call(this,${std.json.encode(selector)},${std.json.encode(method)},${std.json.encode(arg)})}")?
+}
 
 pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.eval_string("$READ($SELECT,${std.json.encode(selector)},${std.json.encode(method)},\"\")")?
+    p.dom_read(selector, method, "")?
 }
 
 priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
@@ -74,27 +76,88 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     if c.method == "closeBrowser" { return "" }
     if c.method == "newContext" { return p.new_context()? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method.starts_with("trace.") { return p.trace_command(c.context, c.method, c.value)? }
+    if c.method.starts_with("storage.") { return p.storage_command(c.context, c.method, c.value)? }
     if c.method == "newPage" { return p.new_page(c.context)? }
     if c.method == "closeContext" { p.close_context(c.context)?; return "" }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     p.select_page(c.context, c.page)?
+    if c.method == "frameTree" { return p.publish_document()? }
+    if c.method == "reload" { p.reload()?; let _ = p.publish_document()?; return "" }
+    if c.method == "initScript" { return p.add_init_script(c.value)? }
+    if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
+    if c.method == "events" || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
+    let call_id = p.tracing.begin_action(TraceAction {
+        context: c.context.clone(),
+        page_id: c.page.clone(),
+        method: c.method.clone(),
+        selector: c.selector.clone(),
+        value: if c.method.starts_with("fill") || c.method == "press" || c.method.starts_with("upload.") || c.method.starts_with("handle.") || c.method.starts_with("input.") || c.method == "setContent" { "[redacted]" } else { c.value.clone() },
+    })
+    capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "before", page_id: c.page.clone() })
+    let result = try {
+        dispatch_page(mut p, c)?
+    } catch {
+        BrowserError { message } => {
+            p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: message.clone() })
+            capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() })
+            fail BrowserError { message }
+        },
+        e => {
+            p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "Driver action failed" })
+            fail e
+        }
+    }
+    if result.starts_with("~") { p.tracing.record_log(c.context, call_id, result) }
+    p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "" })
+    capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() })
+    result
+}
+
+priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if c.method == "events" { let _ = p.pump()?; return "" }
+    if c.method == "selectorEngines" {
+        let _ = p.helpers.remove(p.session)
+        p.custom_engines.insert(p.session.clone(), c.value.clone())
+        return ""
+    }
+    if c.method.starts_with("capture.") { return p.capture_command(c.method, c.selector, c.value)? }
+    if c.method.starts_with("upload.") { return p.upload_command(c.method, c.selector, c.value)? }
+    if c.method.starts_with("input.") { return p.input_command(c.method, c.value)? }
+    if c.method.starts_with("handle.") { return p.handle_command(c.method, c.selector, c.value)? }
+    if c.method == "expect" { p.expect_dom(c.selector, c.value)?; return "" }
     if c.method == "snapshot" { return p.snapshot()? }
     if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
-    if c.method == "goto" { p.goto(c.value)?; return p.eval_string("location.href")? }
+    if c.method == "goto" { p.goto(c.value)?; return p.publish_document()? }
     if c.method == "url" { return p.eval_string("location.href")? }
     if c.method == "title" { return p.eval_string("document.title")? }
     if c.method == "content" {
         return p.eval_string("(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + document.documentElement.outerHTML")?
     }
-    if c.method == "setContent" { p.set_content(c.value)?; return "" }
-    if c.method == "fill" { p.fill(c.selector, c.value)?; return "" }
+    if c.method == "setContent" { p.set_content(c.value)?; let _ = p.publish_document()?; return "" }
+    if c.method == "fill" || c.method == "fillForce" {
+        return p.control_step(c.selector, "fill", c.value, c.method == "fillForce")?
+    }
+    if c.method.starts_with("control.") || c.method.starts_with("force.") {
+        let action = c.method.replace("control.", "").replace("force.", "")
+        return p.control_step(c.selector, action, c.value, c.method.starts_with("force."))?
+    }
+    if c.method == "type" || c.method == "pressDelayed" {
+        let params = std.json.Cursor.new(c.value)
+        let keys = params.field("text")?.as_str()?
+        let delay = params.u64_or("delay", 0)?
+        let _ = p.wait_for(c.selector, "keyboard", "", 3000)?
+        if c.method == "type" { p.keyboard_type(keys, delay)? }
+        else { p.keyboard_press(keys, delay)? }
+        return ""
+    }
     if c.method == "press" { p.press(c.selector, c.value)?; return "" }
     if c.method == "dblclick" { p.dblclick(c.selector)?; return "" }
     if c.method == "evalOnSelector" || c.method == "evalOnSelectorAll" {
-        let handle = p.remote_object("({select:$SELECT})")?
-        defer p.release_remote(handle)?
+        let handle = p.probe()?
         let arg = if c.method == "evalOnSelector" { "single" } else { "all" }
-        let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single&&nodes.length!==1)throw Error('Expected exactly one match');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
+        let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single)this.strict(${std.json.encode(c.selector)},nodes);if(single&&!nodes.length)throw Error('No matching element');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
         return p.invoke(handle, source)?
     }
     if c.method == "click" { p.click(c.selector)?; return "" }
@@ -123,10 +186,22 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
         return ""
     }
     if c.method == "getAttribute" {
-        return p.eval_string("$READ($SELECT,${std.json.encode(c.selector)},'getAttribute',${std.json.encode(c.value)})")?
+        return p.dom_read(c.selector, c.method, c.value)?
     }
     let reads: Vec<str> = ["textContent","inputValue","count","isVisible","isChecked","isEnabled","isDisabled","isEditable","boundingBox","innerHTML","innerText","allInnerTexts","allTextContents"]
-    if reads.contains(c.method) { return p.read_element(c.selector, c.method)? }
+    if reads.contains(c.method) {
+        return try { p.read_element(c.selector, c.method)? } catch {
+            BrowserError { message } => {
+                if context_gone(message) {
+                    let _ = p.helpers.remove(p.session)
+                    if c.method == "count" { return "0" }
+                    if c.method == "isVisible" { return "false" }
+                }
+                fail BrowserError { message }
+            },
+            _ => ?
+        }
+    }
     fail BrowserError { message: "Unsupported method ${c.method}" }
 }
 
@@ -149,7 +224,7 @@ priv fn handle_command(mut p: Page, line: str) -> bool needs { std.sys.Stdio, st
         BrowserError { message } => { respond(request.id, false, message)?; return false },
         std.json.Bad { .. } => { respond(request.id, false, "Unexpected browser response")?; return false },
         std.Malformed { .. } => { respond(request.id, false, "Invalid browser payload")?; return false },
-        std.sys.IoError { path, .. } => { respond(request.id, false, "I/O error: $path")?; return false }
+        std.sys.IoError { kind, path } => { respond(request.id, false, "I/O error: ${kind.message()}: $path")?; return false }
     }
     respond(request.id, true, value)?
     request.method == "closeBrowser"
@@ -159,6 +234,8 @@ fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
     fails { std.sys.IoError, BrowserError, std.Malformed } {
     let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
     defer browser.close()?
+    browser.interactive = true
+    browser.under_test = std.sys.Env.var("BLOOD_UPSTREAM_URL").is_some()
     let pending = std.bytes.Bytes.new()
     let offset: u64 = 0
     loop {

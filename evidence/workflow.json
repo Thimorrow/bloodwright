@@ -1,0 +1,125 @@
+{
+  "chromium": "Google Chrome for Testing 161.0.8219.4",
+  "node": "v25.9.0",
+  "rounds": 8,
+  "repeats": 5,
+  "results": {
+    "cold launch + form": {
+      "blood": {
+        "p50": 186.8,
+        "p95": 367.3,
+        "ok": 8,
+        "runs": 8
+      },
+      "playwright": {
+        "p50": 299.7,
+        "p95": 453.5,
+        "ok": 8,
+        "runs": 8
+      }
+    },
+    "warm navigation": {
+      "blood": {
+        "p50": 49.5,
+        "p95": 72.2,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 76.9,
+        "p95": 95.6,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "warm form": {
+      "blood": {
+        "p50": 79.6,
+        "p95": 81.5,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 112,
+        "p95": 128.3,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "warm dynamic": {
+      "blood": {
+        "p50": 132.2,
+        "p95": 134.2,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 172.4,
+        "p95": 187.5,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "warm visual": {
+      "blood": {
+        "p50": 68.1,
+        "p95": 69.7,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 91.6,
+        "p95": 96.5,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "warm contexts": {
+      "blood": {
+        "p50": 87.9,
+        "p95": 120.3,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 147.4,
+        "p95": 213,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "warm failures": {
+      "blood": {
+        "p50": 128,
+        "p95": 132.9,
+        "ok": 40,
+        "runs": 40
+      },
+      "playwright": {
+        "p50": 142.7,
+        "p95": 162,
+        "ok": 40,
+        "runs": 40
+      }
+    },
+    "cold close": {
+      "blood": {
+        "p50": 13.7,
+        "p95": 16.9,
+        "ok": 8,
+        "runs": 8
+      },
+      "playwright": {
+        "p50": 12.8,
+        "p95": 14.1,
+        "ok": 8,
+        "runs": 8
+      }
+    }
+  },
+  "treeRssMiB": {
+    "blood": 341,
+    "playwright": 350
+  },
+  "errors": {}
+}
