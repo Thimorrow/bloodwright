@@ -765,8 +765,27 @@ test "one serial project worker may cross files but not repetitions or engines" 
         .Run {path:"three.ts", browser:"firefox", title:"same", repeat:1, locks: []}
     ]
     assert plan_lanes(jobs, 1).len() == 6
-    let lanes = plan_lanes(jobs, 1, true)
-    assert lanes.len() == 5
-    assert lanes[0].count == 2
-    for i in 1..5 { assert lanes[i].count == 1 }
+    let groups = worker_groups(jobs, plan_lanes(jobs, 1), 1)
+    assert groups.len() == 5
+    assert groups[0].len() == 2
+    for i in 1..5 { assert groups[i].len() == 1 }
+}
+
+test "fixture groups reuse nonadjacent files and keep a file together on parallel workers" {
+    let jobs: Vec<Job> = [
+        .Run {path:"one.ts", browser:"chromium", title:"first", worker:"a", locks:[]},
+        .Run {path:"one.ts", browser:"chromium", title:"second", worker:"a", locks:[]},
+        .Run {path:"two.ts", browser:"chromium", title:"third", worker:"b", locks:[]},
+        .Run {path:"three.ts", browser:"chromium", title:"fourth", worker:"a", locks:[]},
+        .Run {path:"four.ts", browser:"chromium", title:"fifth", worker:"a", locks:[]}
+    ]
+    let lanes = plan_lanes(jobs, 1)
+    let serial = worker_groups(jobs, lanes, 1)
+    assert serial.len() == 2 && serial[0].len() == 4 && serial[1].len() == 1
+    assert serial[0][2] == 3 && serial[0][3] == 4 && serial[1][0] == 2
+    let parallel = worker_groups(jobs, lanes, 2)
+    assert parallel.len() == 3
+    assert parallel[0].len() == 2 && parallel[0][0] == 0 && parallel[0][1] == 1
+    assert parallel[1].len() == 1 && parallel[1][0] == 2
+    assert parallel[2].len() == 2 && parallel[2][0] == 3 && parallel[2][1] == 4
 }

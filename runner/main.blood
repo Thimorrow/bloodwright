@@ -50,7 +50,7 @@ priv struct Options {
 }
 
 priv enum Job {
-    Run { path: str, title: str, browser: str, locks: Vec<str>, repeat: u64 = 0 },
+    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", repeat: u64 = 0 },
     DiscoveryError { path: str, error: str },
 }
 
@@ -539,15 +539,15 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
 @derive(Copy)
 priv struct Lane { first: u64, count: u64 }
 
-priv fn plan_lanes(jobs: Vec<Job>, workers: u64, share_files: bool = false) -> Vec<Lane> {
+priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
     let groups: Vec<Lane> = []
     let i: u64 = 0
     while i < jobs.len() {
         let end = i + 1
-        if jobs[i] is .Run { path, browser, repeat, .. } && !browser.is_empty() {
+        if jobs[i] is .Run { path, browser, repeat, worker, .. } && !browser.is_empty() {
             while end < jobs.len() {
-                let .Run { path: other, browser: engine, repeat: other_repeat, .. } = jobs[end] else { break }
-                if (!share_files && path != other) || browser != engine || repeat != other_repeat { break }
+                let .Run { path: other, browser: engine, repeat: other_repeat, worker: other_worker, .. } = jobs[end] else { break }
+                if path != other || worker != other_worker || browser != engine || repeat != other_repeat { break }
                 end += 1
             }
         }
@@ -580,16 +580,52 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64, share_files: bool = false) -> V
     lanes
 }
 
+priv fn lane_indices(lane: Lane) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in lane.first..(lane.first + lane.count) { indices.push(i) }
+    indices
+}
+
+// Group only after selection and sharding. Preserve the first-seen order
+// of fixture pools and keep each file together within a pool. With several
+// slots, fill idle ones first and then reuse the least loaded compatible one.
+priv fn worker_groups(jobs: Vec<Job>, lanes: Vec<Lane>, width: u64) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let pools = Map.new<str, Vec<u64>>()
+    for lane in lanes {
+        let .Run { browser, repeat, worker, .. } = jobs[lane.first] else {
+            groups.push(lane_indices(lane))
+            pools.clear()
+            continue
+        }
+        let key = "$browser/$repeat/$worker"
+        let slots = pools.remove(key) ?? []
+        let index = groups.len()
+        if slots.len() < width {
+            slots.push(index)
+            groups.push([])
+        } else {
+            index = slots[0]
+            for slot in slots {
+                if groups[slot].len() < groups[index].len() { index = slot }
+            }
+        }
+        for i in lane.first..(lane.first + lane.count) { groups[index].push(i) }
+        pools.insert(move key, move slots)
+    }
+    groups
+}
+
 priv fn failure_limit(options: Options) -> u64 {
     if options.fail_fast { 1 } else { options.max_failures.to_u64() }
 }
 
-priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.sync.Atomic<u64>,
+priv fn run_lane(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: std.sync.Atomic<u64>,
     next_worker: std.sync.Atomic<u64>, slot: u64) -> Vec<Spec>
     needs { std.sys.Process, std.sys.Clock } {
     let max_failures = failure_limit(options)
     if max_failures_reached(failures, max_failures) { return [] }
-    let initial = jobs[lane.first]
+    let initial = jobs[indices[0]]
     let .Run { browser, repeat, .. } = initial else {
         let spec = run_spec(initial, options)
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
@@ -601,7 +637,7 @@ priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.syn
         return [spec]
     }
     let cases: Vec<WarmCase> = []
-    for i in lane.first..(lane.first + lane.count) {
+    for i in indices {
         if jobs[i] is .Run { title, path, .. } {
             cases.push(WarmCase { path: path.clone(), title: title.clone(), attempts: [] })
         }
@@ -657,24 +693,40 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
         stopped = max_failures > 0 && specs.len() < jobs.len() && stats.unexpected >= max_failures
     } else if options.reuse_browser {
         let failures = std.sync.Atomic.new<u64>(0)
-        // One serial project worker owns its fixtures across spec files.
-        // Parallel files and independent runner invocations keep their lanes.
-        let share_files = configured && options.file_workers && options.workers == 1
-        let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() }, share_files)
+        let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
+        let groups: Vec<Vec<u64>> = []
+        if configured && options.file_workers {
+            groups = worker_groups(jobs, lanes, options.workers.to_u64())
+        } else {
+            for lane in lanes { groups.push(lane_indices(lane)) }
+        }
         let next_worker = std.sync.Atomic.new<u64>(0)
         let slots: Vec<u64> = []
         for i in 0..options.workers.to_u64() { slots.push(options.workers.to_u64() - i - 1) }
         let available = std.sync.Mutex.new(move slots)
-        let batches = std.tasks.for_n_bounded<Vec<Spec>>(lanes.len(), options.workers.to_u64()) { i =>
+        let batches = std.tasks.for_n_bounded<Vec<Spec>>(groups.len(), options.workers.to_u64()) { i =>
             // A slot stays with its lane when a failed host is replaced.
             let slot = available.with { mut pool => pool.pop() ?? 0 }
-            let batch = run_lane(jobs, lanes[i], options, failures, next_worker, slot)
+            let batch = run_lane(jobs, groups[i], options, failures, next_worker, slot)
             available.with { mut pool => pool.push(slot) }
             move batch
         }
         let _ = std.sync.Mutex.into_inner(move available)
+        // Fixture groups can span nonadjacent files. Report the original
+        // indices, including when a failure limit stopped a group early.
+        let ordered: Vec<Option<Spec>> = []
+        for _ in jobs { ordered.push(.None) }
+        let group: u64 = 0
         for batch in move batches {
+            let at: u64 = 0
             for spec in move batch {
+                ordered[groups[group][at]] = .Some(move spec)
+                at += 1
+            }
+            group += 1
+        }
+        for result in move ordered {
+            if result is .Some(spec) {
                 record(mut stats, spec)
                 specs.push(move spec)
             }
@@ -844,7 +896,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         let n = r.specs.len()
         (r, n)
     } else {
-        let (jobs, total) = collect_jobs(options, shard)
+        let (jobs, total) = if configured && options.file_workers { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {

@@ -916,7 +916,7 @@ async function listProject() {
   const write = process.stdout.write.bind(process.stdout);
   for (const stream of ['stdout', 'stderr']) {
     process[stream].write = (chunk, encoding, callback) => {
-      inline.log(stream, chunk, encoding);
+      if (inline) inline.log(stream, chunk, encoding);
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
       return true;
@@ -925,11 +925,21 @@ async function listProject() {
   const results = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
     resetRegistry();
-    inline.selectFile(path);
+    inline?.selectFile(path);
     specFile = path;
     try {
       await loadSpec();
-      results.push({path, titles:inline.titles(registry), error:''});
+      if (inline) {
+        results.push({path, titles:inline.titles(registry), error:''});
+      } else {
+        writeCatalog(project.resultsDir, specFile, registry);
+        const all = listTitles();
+        const titles = projectTitles(all).map(title => {
+          const entry = registry.get(title);
+          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
+        });
+        results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
+      }
     } catch (error) {
       results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
@@ -937,7 +947,7 @@ async function listProject() {
   write(JSON.stringify(results));
 }
 
-if (action === 'project-list' && inline) {
+if (action === 'project-list' && (inline || project)) {
   await listProject();
 } else if (action === 'serve') {
   await serve();

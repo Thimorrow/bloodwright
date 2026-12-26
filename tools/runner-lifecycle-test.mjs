@@ -240,5 +240,39 @@ try {
   const restarted = await run([],1);
   assert.deepEqual(restarted.specs.map(s => s.outcome),['unexpected','expected']);
   assert.equal(read('events'), 'start broken stop start fresh stop ');
+  // Same source, different closures. A worker fixture from the same
+  // factory must not leak process globals to another fixture instance.
+  config("testDir:'./grouped', workers:1");
+  write('grouped/shared.ts', `
+    import {test as base, expect} from '@playwright/test';
+    import {appendFileSync} from 'node:fs';
+    const mark = value => appendFileSync('events', value + ' ');
+    const make = label => base.extend({
+      backend:[async ({}, use, info) => {
+        expect(globalThis.activeBackend).toBeUndefined();
+        globalThis.activeBackend = label;
+        mark('start' + label);
+        try { await use({label, seen:0}); } finally { mark('stop' + label); }
+      }, {scope:'worker'}],
+      mode:['default', {scope:'worker', option:true}],
+    });
+    export const a = make('A'), b = make('B');
+    export {mark, expect};
+  `);
+  for (const [i, fixture, mode] of [[1,'a','red'],[2,'b','red'],[3,'a','red'],[4,'a','blue']]) {
+    write('grouped/' + i + '.spec.ts', `
+      import {${fixture} as test, mark, expect} from './shared';
+      test.use({mode:'${mode}', locale:'${i === 3 ? 'fr' : 'de'}'});
+      test('same', async ({backend, mode}, info) => {
+        expect(mode).toBe('${mode}');
+        expect(info.parallelIndex).toBe(0);
+        expect(String(info.workerIndex)).toBe(process.env.TEST_WORKER_INDEX);
+        mark('${i}.' + ++backend.seen);
+      });
+    `);
+  }
+  const grouped = await run([]);
+  assert.equal(read('events'), 'startA 1.1 3.2 stopA startB 2.1 stopB startA 4.1 stopA ');
+  assert.deepEqual(grouped.specs.map(s => s.attempts[0].workerIndex), [0,1,0,2]);
   console.log('Project lifecycle, dependency failures, reporting and server cleanup passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
