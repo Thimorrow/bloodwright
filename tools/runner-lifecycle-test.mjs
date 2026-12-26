@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as immediate, setTimeout as delay } from 'node:timers/promises';
 import { signalGroup } from '../client/project-server.mjs';
 
 // Block the event loop so Node cannot reap the exited leader. macOS answers
@@ -25,7 +25,8 @@ for (let i = 0; i < 12; i++) {
   const closed = once(exiting, 'close');
   await once(exiting.stdout, 'data');
   signalGroup(exiting, 'SIGTERM');
-  assert.doesNotThrow(() => { while (signalGroup(exiting, 0)); });
+  // Yield, because Linux keeps signalling a zombie until Node has reaped it.
+  while (signalGroup(exiting, 0)) await immediate();
   await closed;
 }
 
