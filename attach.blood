@@ -40,12 +40,37 @@ fn Attachment.new() -> Attachment { Attachment { offered: [], late: [] } }
 priv const CLASSIC_SCROLLBARS: str = "--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars"
 priv const PORT_FLAG: str = "--remote-debugging-port="
 
+priv const RESOLVER_FLAG: str = "--host-resolver-rules="
+
+// Only explicit, reserved DNS names may point to the loopback test server.
+priv fn local_resolver_rules(arg: str) -> bool {
+    if !arg.starts_with(RESOLVER_FLAG) { return false }
+    let rules = arg[RESOLVER_FLAG.len()..arg.len()].clone()
+    if rules.is_empty() || rules.ends_with(", ") { return false }
+    for rule in rules.split(", ") {
+        let parts = rule.split(" ")
+        if parts.len() != 3 || parts[0] != "MAP" || parts[2] != "127.0.0.1" { return false }
+        let host = parts[1]
+        if host.len() > 253 || !(host.ends_with(".test") || host.ends_with(".example")) { return false }
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+            for i in 0..label.len() {
+                let b = label.byte(i)
+                if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 45 { return false }
+            }
+        }
+    }
+    true
+}
+
 // Only switches which leave the sandbox and web security alone. Everything
 // else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
     if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS { return true }
+    if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
+        || arg == "--test-third-party-cookie-phaseout" || local_resolver_rules(arg) { return true }
     if !arg.starts_with(PORT_FLAG) { return false }
-    let digits = arg.replace(PORT_FLAG, "")
+    let digits = arg[PORT_FLAG.len()..arg.len()].clone()
     if digits.is_empty() || digits.len() > 5 { return false }
     let port: u64 = 0
     for i in 0..digits.len() {
@@ -116,7 +141,8 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         else { args.push(arg.clone()) }
     }
     for arg in setup.args {
-        if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS { continue }
+        if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS
+            || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
             attachment.shared = true
@@ -373,7 +399,15 @@ fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std
     fail BrowserError { message: "Unknown browser command $method" }
 }
 
-test "browser arguments accept a debugging port, site isolation, WebMCP and classic scrollbars" {
+test "browser arguments only accept explicit loopback mappings for reserved test names" {
+    assert check_browser_argument("--host-resolver-rules=MAP local.app.test 127.0.0.1, MAP docs.example 127.0.0.1")
+    for rule in ["MAP * 127.0.0.1", "MAP local.test 192.0.2.1", "MAP app.com 127.0.0.1", "MAP .test 127.0.0.1",
+        "MAP bad..test 127.0.0.1", "MAP name.test 127.0.0.1, EXCLUDE other.test", "MAP name.test 127.0.0.1 --no-sandbox"] {
+        assert !check_browser_argument("--host-resolver-rules=$rule")
+    }
+}
+
+test "browser arguments accept known Chromium options" {
     for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--enable-features=WebMCP", CLASSIC_SCROLLBARS] {
         assert check_browser_argument(arg)
     }

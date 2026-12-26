@@ -244,6 +244,9 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       scope:'worker',
       fn:async ({launchOptions, _launchBrowser}, use) => {
         const browser = await _launchBrowser(launchOptions);
+        // The worker outlives individual test.use scopes. Resolve the
+        // defaults of the current test at each manual context creation.
+        browser._contextDefaults = () => getActiveTestContext()?.info?._contextDefaults;
         try { await use(browser); }
         finally { await browser.close(); }
       },
@@ -270,20 +273,32 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         finally { await request.dispose(); }
       },
     },
-    context: {
-      scope: 'test',
+    _combinedContextOptions: {
+      scope: 'test', auto: captureLocations ? 'all-hooks-included' : false,
       fn: async ({
-        browser, contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+        contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
         javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
         colorScheme, reducedMotion, contrast, forcedColors, trace, screenshot,
       }, use, info) => {
-        const context = await browser.newContext({
+        const options = {
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
           javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
           viewport, screen, deviceScaleFactor, isMobile,
           colorScheme, reducedMotion, contrast, forcedColors,
-        });
+        };
+        if (captureLocations) info._contextDefaults = {
+          options, actionTimeout, navigationTimeout,
+          capture: context => info._captures?.start(context, trace, screenshot),
+        };
+        try { await use(options); }
+        finally { if (captureLocations) delete info._contextDefaults; }
+      },
+    },
+    context: {
+      scope: 'test',
+      fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot}, use, info) => {
+        const context = await browser.newContext(_combinedContextOptions);
         try {
           await configureReferenceClock(context);
           if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);

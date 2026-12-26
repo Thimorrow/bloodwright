@@ -281,6 +281,7 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     let _ = p.http_credentials.remove(context)
     let _ = p.context_headers.remove(context)
     let _ = p.context_emulation.remove(context)
+    let _ = p.ignore_https_errors.remove(context)
     let _ = p.script_disabled.remove(context)
     let _ = p.touch_contexts.remove(context)
     let _ = p.offline_states.remove(context)

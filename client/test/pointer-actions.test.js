@@ -30,6 +30,21 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         assert.deepEqual(await button.boundingBox(), before);
       });
 
+      await t.test('getAttribute waits for the target but not for a missing attribute', async () => {
+        await page.setContent('<select></select>');
+        const selected = page.locator('option').filter({hasText:'Tasks'}).first();
+        const [value] = await Promise.all([
+          selected.getAttribute('value', {timeout:2000}),
+          page.evaluate(() => { document.querySelector('select').add(new Option('Tasks','tasks')); }),
+        ]);
+        assert.equal(value, 'tasks');
+        assert.equal(await selected.getAttribute('absent'), null);
+        await page.evaluate(() => { document.querySelector('select').add(new Option('More','other')); });
+        assert.equal(await page.getAttribute('option','value'), 'tasks');
+        await assert.rejects(page.locator('option').getAttribute('value'), /strict mode violation/);
+        await assert.rejects(page.locator('missing').getAttribute('value', {timeout:50}), engines.errors.TimeoutError);
+      });
+
       await t.test('inputValue waits for an attached control and fill bypasses framework tracking', async () => {
         await page.setContent('<main></main>');
         const date = page.locator('input');

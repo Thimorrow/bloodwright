@@ -19,7 +19,7 @@ export function validateCaptures(use) {
 
 export function captures(info, dir) {
   const pending = [];
-  let folder;
+  let folder, traces = 0, number = 0;
   const stage = (name, contentType, file, retain) => {
     folder ??= mkdtempSync(join(dir, 'capture-'));
     const path = join(folder, file);
@@ -40,11 +40,11 @@ export function captures(info, dir) {
         const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
         if (recording) {
           const retain = !mode.startsWith('retain-') || (mode === 'retain-on-failure-and-retries' && retry > 0);
-          const path = stage('trace', 'application/zip', 'trace.zip', retain);
+          const file = ++traces === 1 ? 'trace.zip' : 'trace-' + traces + '.zip';
+          const path = stage('trace', 'application/zip', file, retain);
           await context.tracing.stop({path});
         }
         if (shot === 'on' || (failed && (shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0)))) {
-          let number = 0;
           for (const page of context.pages()) {
             if (page.isClosed()) continue;
             const path = stage('screenshot', 'image/png', 'test-' + (failed ? 'failed-' : 'finished-') + (++number) + '.png', true);

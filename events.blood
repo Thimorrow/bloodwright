@@ -131,6 +131,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     }
     if name.is_empty() { return }
     if name == "childnavigation" { p.frame_commits += 1 }
+    if name == "samedocument" && source == p.session { p.same_document_commits += 1 }
     let metadata = if name == "load" { p.execution_contexts(source) } else { "" }
     if method.starts_with("Network.") {
         // Chromium can send requestWillBeSent on the parent and the response

@@ -18,6 +18,10 @@ Die Konfiguration kann `defineConfig`, `projects`, `testDir`, `testMatch`, `test
 
 Bei konfigurierten Projekten gelten Änderungen durch `test.setTimeout()` auch im nativen Runner. Der Wert `0` hebt das Testlimit auf. Die eigene Zeitgrenze des Referenzadapters bleibt bestehen. Ändert sich `use.launchOptions` durch `test.use()`, startet die Browser-Fixture für den neuen Geltungsbereich einen frischen Browser. Die [zulässigen Startargumente](../client/README.md) gelten auch hier.
 
+Bei einem Worker teilen sich aufeinanderfolgende Dateien eines konfigurierten Projekts die Worker-Fixtures, solange Browser, Wiederholung und Fixture-Definitionen zusammenpassen. Die Hooks `beforeAll` und `afterAll` bleiben pro Datei getrennt. Nach einem Fehler startet ein neuer Worker. `fullyParallel` und `--isolate-tests` bleiben getrennte Ausführungsmodi.
+
+Mit der Fixture `browser` erben auch `browser.newContext()` und `browser.newPage()` die Kontextoptionen aus `use` und `test.use()`. Explizite Optionen beim Erstellen haben Vorrang.
+
 Für lokale Importe haben vorhandene Dateien Vorrang. Bei fehlendem JavaScript sucht der Host passende TypeScript-Quellen, etwa `./fixtures.ts` für `./fixtures.js`, sowie Dateien ohne angegebene Endung und Verzeichnisindizes. Die nächste `tsconfig.json` oder `jsconfig.json` bestimmt `baseUrl` und `paths`. Die Konfigurationsoption `tsconfig` gilt für Tests, `--tsconfig` gilt auch für das Laden der Konfiguration.
 
 ### Start, Abhängigkeiten und Aufräumen

@@ -158,6 +158,7 @@ export class Locator extends Queries {
     if (!Number.isSafeInteger(index)) throw new TypeError('Expected integer index');
     return this._query('nth=' + index, 'nth(' + index + ')');
   }
+  getAttribute(name, options) { return this._page.getAttribute(this._selector, name, {...options, strict:true}); }
   textContent(options) { return this._page.textContent(this._selector, {...options, strict:true}); }
   inputValue(options) { return this._page.inputValue(this._selector, {...options, strict:true}); }
   first() { return this._query('nth=0', 'first()'); }
@@ -247,7 +248,7 @@ export class Locator extends Queries {
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
-  'getAttribute','hover','check','uncheck','press','type','fill',
+  'hover','check','uncheck','press','type','fill',
   'count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {

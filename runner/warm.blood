@@ -36,6 +36,7 @@ struct WarmAttempt {
 }
 
 struct WarmCase {
+    path: str
     title: str
     attempts: Vec<WarmAttempt>
 }
@@ -250,17 +251,15 @@ priv fn max_failures_reached(failures: std.sync.Atomic<u64>, max_failures: u64) 
     max_failures > 0 && failures.load(.Acquire) >= max_failures
 }
 
-fn warm_cases(path: str, engine: str, titles: Vec<str>, repeat: u64, timeout: u32, retries: u32,
+fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32, retries: u32,
     max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
-    let cases: Vec<WarmCase> = []
-    for title in titles { cases.push(WarmCase { title: title.clone(), attempts: [] }) }
     let at: u64 = 0
     while at < cases.len() {
         if max_failures_reached(failures, max_failures) { break }
         let cmd = std.sys.command("/usr/bin/env")
         let worker_index = next_worker.fetch_add(1, .AcqRel)
-        cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
+        cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", cases[at].path.clone(), "serve", "", engine.clone(), "0"]
         let start = std.sys.Clock.now()
         let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
             std.sys.IoError { kind, .. } => {
@@ -276,8 +275,10 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, repeat: u64, timeout: u3
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
-            let next = if at + 1 < cases.len() { cases[at + 1].title.clone() } else { "" }
-            let extra = ",\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
+            let next = if at + 1 < cases.len() && cases[at + 1].path == cases[at].path {
+                cases[at + 1].title.clone()
+            } else { "" }
+            let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
             let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
             let last = at + 1 == cases.len()
             let stop_after = !result.ok || last || max_failures_reached(failures, max_failures)

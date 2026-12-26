@@ -48,6 +48,7 @@ pub struct Page {
     priv storage_session: str = ""
     priv storage_overrides: Map<str, Vec<StorageOverride>>
     priv context_emulation: Map<str, ContextEmulation>
+    priv ignore_https_errors: Set<str>
     priv script_disabled: Set<str>
     priv page_sizes: Map<str, PageSize>
     priv popup_sizes: Map<str, ViewportSize>
@@ -60,6 +61,7 @@ pub struct Page {
     priv context_headers: Map<str, str>
     priv page_headers: Map<str, str>
     priv navigations: u64 = 0
+    priv same_document_commits: u64 = 0
     priv file_choosers: Set<str>
     priv routing: Set<str>
     priv paused_routes: Map<str, str>
@@ -97,6 +99,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         reference_proxy = "$n"
     }
     let setup = read_browser_setup()?
+    if !reference_proxy.is_empty() && setup.args.contains("--no-proxy-server") {
+        fail std.sys.io(.Invalid, "Cannot disable the reference proxy")
+    }
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
     let cmd = std.sys.command("/bin/sh")
@@ -162,7 +167,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),
         context_emulation: Map.new<str, ContextEmulation>(),
         page_sizes: Map.new<str, PageSize>(), popup_sizes: Map.new<str, ViewportSize>(),
-        script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
+        ignore_https_errors: Set.new<str>(), script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
         offline_states: Map.new<str, bool>(),
         route_types: Map.new<str, str>(),
         http_credentials: Map.new<str, str>(), auth_attempts: Set.new<str>(), auth_requests: Map.new<str, str>(),

@@ -61,7 +61,9 @@ export interface LaunchOptions {
   driverPath?: string;
   executablePath?: string;
   /** Chromium only: `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` or
-   * `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`. */
+   * `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`.
+   * Also accepts mock keychain, basic password store, no-proxy-server, third-party cookie phaseout
+   * and explicit .test or .example host resolver mappings to 127.0.0.1. */
   args?: readonly string[];
   /** Only Chromium's headless scrollbar default can be omitted. */
   ignoreDefaultArgs?: false | readonly '--hide-scrollbars'[];
@@ -507,7 +509,7 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   isEditable(selector: string): Promise<boolean>;
   allTextContents(selector: string): Promise<string[]>;
   allInnerTexts(selector: string): Promise<string[]>;
-  getAttribute(selector: string, name: string): Promise<string | null>;
+  getAttribute(selector: string, name: string, options?: {strict?: boolean; timeout?: number}): Promise<string | null>;
   boundingBox(selector: string): Promise<{ x: number; y: number; width: number; height: number } | null>;
   hover(selector: string, options?: PointerOptions): Promise<void>;
   focus(selector: string, options?: {timeout?: number}): Promise<void>;
@@ -621,7 +623,7 @@ export interface Locator extends Queries {
   isEditable(): Promise<boolean>;
   allTextContents(): Promise<string[]>;
   allInnerTexts(): Promise<string[]>;
-  getAttribute(name: string): Promise<string | null>;
+  getAttribute(name: string, options?: {timeout?: number}): Promise<string | null>;
   boundingBox(options?: {timeout?: number}): Promise<{ x: number; y: number; width: number; height: number } | null>;
   hover(options?: PointerOptions): Promise<void>;
   focus(options?: {timeout?: number}): Promise<void>;

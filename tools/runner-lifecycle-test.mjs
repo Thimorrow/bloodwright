@@ -199,5 +199,46 @@ try {
   for (let i=0; i<40 && !gone(); ++i) await delay(25);
   assert.ok(gone(), 'An interrupted test worker survived its scheduler');
   await free(port);
+  // A backend supplied by a worker fixture should survive a file boundary,
+  // while beforeAll/afterAll and duplicate test titles stay file-local.
+  config("testDir:'./backend', workers:1");
+  write('backend/service.ts', `
+    import {test as base, expect} from '@playwright/test';
+    import {appendFileSync} from 'node:fs';
+    export const mark = value => appendFileSync('events', value + ' ');
+    export const test = base.extend({
+      service:[async ({}, use) => {
+        mark('start');
+        try { await use({seen:0}); } finally { mark('stop'); }
+      }, {scope:'worker'}],
+    });
+    export {expect};
+  `);
+  for (const n of [1,2]) write('backend/' + n + '.spec.ts', `
+    import {test, expect, mark} from './service';
+    test.beforeAll(() => mark('before${n}'));
+    test.afterAll(() => mark('after${n}'));
+    test('same', async ({service}, info) => {
+      mark('test${n}');
+      expect(info.file.endsWith('/${n}.spec.ts')).toBe(true);
+      expect(++service.seen).toBe(${n});
+    });
+  `);
+  const shared = await run([]);
+  assert.equal(read('events'), 'before1 start test1 after1 before2 test2 after2 stop ');
+  assert.deepEqual(shared.specs.map(s => s.attempts[0].workerIndex), [0,0]);
+  assert.equal(new Set(shared.specs.map(s => s.id)).size,2);
+  // After a failure, the replacement worker must start with the correct file.
+  write('backend/1.spec.ts', `
+    import {test, mark} from './service';
+    test('same',async ({service}) => { mark('broken'); throw Error('intentional'); });
+  `);
+  write('backend/2.spec.ts', `
+    import {test, expect, mark} from './service';
+    test('same',async ({service}) => { mark('fresh'); expect(service.seen).toBe(0); });
+  `);
+  const restarted = await run([],1);
+  assert.deepEqual(restarted.specs.map(s => s.outcome),['unexpected','expected']);
+  assert.equal(read('events'), 'start broken stop start fresh stop ');
   console.log('Project lifecycle, dependency failures, reporting and server cleanup passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

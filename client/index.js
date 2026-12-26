@@ -183,11 +183,15 @@ class Browser {
   }
 
   async #createContext(owned, options = {}) {
+    const defaults = this._contextDefaults?.();
+    if (defaults) options = {...defaults.options, ...options};
     const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
     try {
+      if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
+      if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
       if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
@@ -211,8 +215,16 @@ class Browser {
     }
   }
 
-  newContext(options) {
-    return this._driver.run(() => this.#createContext(false, options));
+  async newContext(options) {
+    const defaults = this._contextDefaults?.();
+    const context = await this._driver.run(() => this.#createContext(false, options));
+    // The test fixture manages its own capture. Extra contexts created by
+    // tests need a separate trace, including ones they close themselves.
+    if (defaults && defaults.options !== options) {
+      try { context._stopTestCapture = await defaults.capture(context); }
+      catch (error) { await context.close().catch(() => {}); throw error; }
+    }
+    return context;
   }
 
 
@@ -403,6 +415,16 @@ class BrowserContext {
   }
 
   close(options) {
+    if (this._captureClosing) return this._captureClosing;
+    if (this._stopTestCapture) {
+      const stop = this._stopTestCapture;
+      this._stopTestCapture = undefined;
+      this._captureClosing = stop().finally(() => this._closeAfterCapture(options));
+      return this._captureClosing;
+    }
+    return this._closeAfterCapture(options);
+  }
+  _closeAfterCapture(options) {
     if (!this.isClosed()) this._closeReason ??= options?.reason;
     this.request._abort(this._closeReason ?? 'Request context disposed.');
     if (this._recorder) return this._recorder.stop().then(() => this.#close());
@@ -933,7 +955,10 @@ class Page extends Queries {
     await this.#withNavigationTimeout(this.click, {waitUntil:'commit',timeout:remaining}, wait =>
       wait(() => {
         if (pending && pending !== this._pendingNavigation) return true;
-        const doc = pending?.request || request;
+        // The first response can redirect before the policy check or
+        // network failure. Only the last hop receives that terminal event.
+        let doc = pending?.request || request;
+        while (doc && doc.redirectedTo()) doc = doc.redirectedTo();
         return doc && (this._generation !== doc._generation || doc._download || doc.failure() ||
           [204,205].includes(doc.existingResponse()?.status()));
       }));
@@ -1095,7 +1120,24 @@ class Page extends Queries {
     return urlMatches(pattern, this.url(), this._context._baseURL);
   }
   async waitForURL(pattern, options) {
-    await this.#withNavigationTimeout(this.waitForURL, options, wait => wait(() => this.#urlMatches(pattern)));
+    // A single driver response may deliver several History API commits.
+    // Match each URL while this wait is active, even if a router replaces
+    // it before the next poll. Leave predicate errors on the caller's stack.
+    const urls = [];
+    const observe = frame => {
+      if (frame === this.mainFrame()) urls.push(frame.url());
+    };
+    this.on('framenavigated', observe);
+    try {
+      await this.#withNavigationTimeout(this.waitForURL, options, wait => {
+        let matched = this.#urlMatches(pattern);
+        return wait(() => {
+          if (!matched) matched = urls.some(url => urlMatches(pattern, url, this._context._baseURL));
+          urls.length = 0;
+          return matched;
+        });
+      });
+    } finally { this.off('framenavigated', observe); }
   }
   async waitForLoadState(state = 'load', options) {
     await this.#withNavigationTimeout(this.waitForLoadState, {...options, waitUntil:state}, async wait => {
@@ -1141,18 +1183,19 @@ class Page extends Queries {
   }
   textContent(selector, options) { return this._readControl(null, 'textContent', selector, options); }
   inputValue(selector, options) { return this._readControl(null, 'inputValue', selector, options); }
-  _readControlOnce(frame, method, selector) {
-    return frame ? this._frameRead(frame, method, selector) : this.#request(method, selector);
+  async _readControlOnce(frame, method, selector, arg = '') {
+    const value = frame ? await this._frameRead(frame, method, selector, arg) : await this.#request(method, selector, arg);
+    return method === 'getAttribute' ? JSON.parse(value) : value;
   }
-  async _readControl(frame, method, selector, options = {}) {
+  async _readControl(frame, method, selector, options = {}, arg) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
     const end = timeout ? performance.now() + timeout : Infinity;
     const target = (options.strict ?? this._context._strictSelectors) ? selector : this.locator(selector).first()._selector;
     for (;;) {
       try {
-        return await this._readControlOnce(frame, method, target);
+        return await this._readControlOnce(frame, method, target, arg);
       } catch (error) {
-        const missing = /^(?:handle\.inFrame|textContent|inputValue): (?:Error: )?waiting for /.test(error.message);
+        const missing = /^(?:handle\.inFrame|textContent|inputValue|getAttribute): (?:Error: )?waiting for /.test(error.message);
         if (this._closing || frame?.isDetached() || (!missing && !documentReplaced(error))) throw error;
         if (performance.now() >= end)
           throw new TimeoutError(method + ': Timeout ' + timeout + 'ms exceeded waiting for ' + this.locator(selector));
@@ -1185,7 +1228,7 @@ class Page extends Queries {
   async isEditable(selector) { return JSON.parse(await this.#request('isEditable', selector)); }
   async allTextContents(selector) { return JSON.parse(await this.#request('allTextContents', selector)); }
   async allInnerTexts(selector) { return JSON.parse(await this.#request('allInnerTexts', selector)); }
-  async getAttribute(selector, name) { return JSON.parse(await this.#request('getAttribute', selector, name)); }
+  getAttribute(selector, name, options) { return this._readControl(null, 'getAttribute', selector, options, name); }
   async boundingBox(selector) { return JSON.parse(await this.#request('boundingBox', selector)); }
   async #elementAction(method, selector, options = {}) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
@@ -1674,11 +1717,12 @@ class Frame extends Queries {
 // and a cross-origin document cannot be read from the top page.
 for (const method of ['innerHTML', 'innerText', 'textContent', 'inputValue', 'getAttribute',
   'isVisible', 'isEnabled', 'isDisabled', 'isChecked', 'isEditable']) {
-  Frame.prototype[method] = async function(selector, arg) {
-    if (!this._parent) return this._page[method](selector, arg);
+  Frame.prototype[method] = async function(selector, arg, options) {
+    if (!this._parent) return this._page[method](selector, arg, options);
+    if (method === 'getAttribute') return this._page._readControl(this, method, selector, options, arg);
     if (method === 'inputValue' || method === 'textContent')
       return this._page._readControl(this, method, selector, arg);
-    const value = await this._page._frameRead(this, method, selector, method === 'getAttribute' ? arg : '');
-    return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
+    const value = await this._page._frameRead(this, method, selector);
+    return method.startsWith('is') ? JSON.parse(value) : value;
   };
 }

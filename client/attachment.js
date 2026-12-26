@@ -10,9 +10,22 @@ import { fileURLToPath } from 'node:url';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, versionURL } from './cdp-endpoint.js';
 
-const allowedSwitches = new Set(['--site-per-process', '--enable-features=WebMCP',
+const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
+  '--no-proxy-server', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
   '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
+
+function localResolverRules(arg) {
+  const prefix = '--host-resolver-rules=';
+  if (!arg.startsWith(prefix)) return false;
+  return arg.slice(prefix.length).split(', ').every(rule => {
+    const parts = rule.split(' ');
+    if (parts.length !== 3 || parts[0] !== 'MAP' || parts[2] !== '127.0.0.1') return false;
+    const host = parts[1];
+    return host.length <= 253 && /\.(test|example)$/.test(host) &&
+      host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  });
+}
 
 // The driver repeats this check. It never passes on a switch which could
 // weaken the sandbox, change web security or expose the port to a network.
@@ -23,7 +36,7 @@ export function checkLaunchArgs(engine, args) {
   for (const arg of args) {
     if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
     if (arg.startsWith('--user-data-dir')) throw Error('Pass the userDataDir parameter to launchPersistentContext() instead of ' + arg);
-    if (!allowedSwitches.has(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
+    if (!allowedSwitches.has(arg) && !localResolverRules(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
       throw Error('Unsupported browser argument ' + arg);
   }
   return [...args];

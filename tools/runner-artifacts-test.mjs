@@ -114,5 +114,38 @@ try {
   `);
   for (const trace of ['off','on'])
     assert.equal(run(['--trace=' + trace,'--retries=0']).stats.expected,1);
+  // Manual contexts inherit the current project's options just like the
+  // page fixture. A later test in the same worker must see its own scope.
+  writeFileSync(join(dir,'playwright.config.ts'), `
+    export default {workers:1, use:{locale:'de-DE', reducedMotion:'reduce', trace:'on'}};
+  `);
+  writeFileSync(join(dir,'checkout.spec.ts'), `
+    import {test, expect} from '@playwright/test';
+    const settings = p => p.evaluate(() => [navigator.language, matchMedia('(prefers-reduced-motion: reduce)').matches]);
+    test('manual', async ({browser, page}) => {
+      expect(await settings(page)).toEqual(['de-DE', true]);
+      const other = await browser.newContext();
+      expect(await settings(await other.newPage())).toEqual(['de-DE', true]);
+      await Promise.all([other.close(), other.close()]);
+      expect(await settings(await browser.newPage({locale:'fr-FR'}))).toEqual(['fr-FR',true]);
+    });
+    test.describe('local override', () => {
+      test.use({locale:'it-IT', reducedMotion:'no-preference'});
+      test('independent context', async ({browser}) => {
+        const c = await browser.newContext();
+        expect(await settings(await c.newPage())).toEqual(['it-IT',false]);
+        await c.close();
+      });
+    });
+    test('restored', async ({browser}) => {
+      expect(await settings(await browser.newPage())).toEqual(['de-DE', true]);
+    });
+  `);
+  const manual = run([]);
+  const archives = manual.specs[0].attempts[0].attachments.filter(a => a.name === 'trace');
+  assert.equal(archives.length,2);
+  assert.notEqual(archives[0].path, archives[1].path);
+  for (const archive of archives) execFileSync('python3',['-c',
+    'import sys,zipfile; assert zipfile.ZipFile(sys.argv[1]).testzip() is None',archive.path]);
   console.log('Chromium project trace, screenshot, nested use, expected failure and retry retention passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

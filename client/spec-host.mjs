@@ -835,8 +835,10 @@ async function serve() {
   // Cache their registries separately, just like their Node module instances.
   const modules = new Map();
   async function switchModule(file) {
-    if (!inline || !file || file === specFile) return;
-    inline.selectFile(file);
+    if ((!inline && !project) || !file) return;
+    file = resolvePath(file);
+    if (file === specFile) return;
+    inline?.selectFile(file);
     modules.set(specFile, new Map(registry));
     resetRegistry();
     specFile = file;

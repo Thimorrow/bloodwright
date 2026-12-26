@@ -203,6 +203,11 @@ fn Page.prepare_attached_page(mut p: Page, session: str) fails { std.sys.IoError
     p.send_quietly(session, "Page.getFrameTree", "{}")?
     if p.tabs.get_cloned(session) is .Some(tab) {
         tab.initial_tree = p.id
+        // The popup starts loading before the client can prepare its page.
+        // Apply the owning context's TLS preference while it is still paused.
+        if p.ignore_https_errors.contains(tab.context) {
+            p.send_quietly(session, "Security.setIgnoreCertificateErrors", r#"{"ignore":true}"#)?
+        }
         p.tabs.insert(session.clone(), tab)
     }
     for setting in p.page_metrics(session) { p.send_quietly(session, setting.method, setting.params)? }

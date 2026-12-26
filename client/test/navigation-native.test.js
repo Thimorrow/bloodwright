@@ -61,6 +61,15 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.equal(await page.goForward(), null);
     assert.equal(await page.evaluate(() => history.state.step), 2);
 
+    // A router can canonicalize a URL in the same turn that it appeared.
+    const transition = page.evaluate(() => {
+      history.pushState(null, '', '/transient');
+      history.replaceState(null, '', '/canonical');
+    });
+    await Promise.all([transition, page.waitForURL('/transient', {timeout:1000})]);
+    assert.equal(page.url(), baseURL + '/canonical');
+    await assert.rejects(page.waitForURL('/transient', {timeout:50}), engines.errors.TimeoutError);
+
     let loaded = false;
     const navigation = page.goto('/slow#fragment').then(response => {
       loaded = true;

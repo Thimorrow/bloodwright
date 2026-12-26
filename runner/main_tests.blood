@@ -754,3 +754,19 @@ test "split capacity belongs to long suites and never to discovery errors or pro
     assert lanes[3].count == 3
     assert lanes[4].count == 3
 }
+
+test "one serial project worker may cross files but not repetitions or engines" {
+    let jobs: Vec<Job> = [
+        .Run {path:"one.ts", browser:"chromium", title:"same", locks: []},
+        .Run {path:"two.ts", browser:"chromium", title:"same", locks: []},
+        .Run {path:"two.ts", browser:"chromium", title:"same", repeat:1, locks: []},
+        .Run {path:"two.ts", browser:"firefox", title:"same", repeat:1, locks: []},
+        .DiscoveryError {path:"missing.ts",error:"missing"},
+        .Run {path:"three.ts", browser:"firefox", title:"same", repeat:1, locks: []}
+    ]
+    assert plan_lanes(jobs, 1).len() == 6
+    let lanes = plan_lanes(jobs, 1, true)
+    assert lanes.len() == 5
+    assert lanes[0].count == 2
+    for i in 1..5 { assert lanes[i].count == 1 }
+}
