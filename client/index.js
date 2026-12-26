@@ -508,9 +508,13 @@ function installActionDelay(page) {
   if (!driver.slowMo && !fixtureBrowsers) return;
   for (const name of pacedActions) {
     const action = page[name];
-    Object.defineProperty(page, name, {configurable:true, writable:true, value:async function(...args) {
-      try { return await action.apply(this, args); }
-      finally { await driver._doSlowMo(this); }
+    Object.defineProperty(page, name, {configurable:true, writable:true, value:function(...args) {
+      // An upstream fixture can install its own delay later. Without one, add no extra promise.
+      if (!driver.slowMo && !Object.hasOwn(driver, '_doSlowMo')) return action.apply(this, args);
+      return (async () => {
+        try { return await action.apply(this, args); }
+        finally { await driver._doSlowMo(this); }
+      })();
     }});
   }
 }

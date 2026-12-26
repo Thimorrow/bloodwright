@@ -31,7 +31,6 @@ const codegen = fileURLToPath(new URL('../client/codegen-cli.mjs', import.meta.u
 
 export const contextTest = test.extend({
   launchOptions: async ({}, use) => use({}),
-  proxyServer: async ({}, use) => { throw Error('The proxyServer fixture is not implemented'); },
   // Only the codegen command can be started, directly and without a shell.
   childProcess: async ({}, use) => {
     const running = [];
