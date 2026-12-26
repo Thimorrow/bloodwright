@@ -4,17 +4,17 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const targets = [
-  ['arm64','arm64','arm64','d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e'],
-  ['x64','amd64','x86_64','22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'],
+  ['arm64','arm64','arm64','668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9'],
+  ['x64','amd64','x86_64','e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94'],
 ];
 
 export function buildLinux(stage, cache) {
   mkdirSync(cache,{recursive:true});
   for (const [arch, dockerArch, cpu, hash] of targets) {
-    const name = 'blood-0.0.23-linux-' + cpu + '.tar.gz';
+    const name = 'blood-0.0.24-linux-' + cpu + '.tar.gz';
     const archive = join(cache,name);
     if (!existsSync(archive)) execFileSync('curl',['-q','-fsSL','--retry','2','--max-time','240','-o',archive,
-      'https://github.com/anomalyco/blood/releases/download/v0.0.23/' + name]);
+      'https://github.com/anomalyco/blood/releases/download/v0.0.24/' + name]);
     if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== hash)
       throw Error('Blood checksum mismatch for ' + name);
     if (arch === 'arm64') {

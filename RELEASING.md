@@ -9,7 +9,7 @@ The [Bloodwright CLI](https://www.npmjs.com/package/bloodwright) is available on
 
 ## Build the npm CLI
 
-Use Apple Silicon macOS with Blood 0.0.23, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
+Use Apple Silicon macOS with Blood 0.0.24, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
 
 ```sh
 for arch in arm64 amd64; do
@@ -20,7 +20,7 @@ node tools/npm/pack.mjs
 node tools/npm/smoke.mjs
 # Requires the pinned upstream tree from ./pw inventory for its Chromium seccomp profile.
 tools/npm/smoke-linux.sh
-npm publish --dry-run --access public artifacts/bloodwright-0.1.0.tgz
+npm publish --dry-run --access public artifacts/bloodwright-0.1.1.tgz
 ```
 
 The archive contains executables for macOS and glibc Linux on arm64 and x64. The Intel macOS cross-build requires full LTO. Linux builds use checksum-verified Blood archives and offline build containers. Browser tests require a host that permits Chromium sandboxing. Windows users need a Linux environment such as WSL2.
