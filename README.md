@@ -8,9 +8,23 @@ An experimental browser driver and test runner written in [Blood](https://github
 
 This independent project targets [Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Compatibility is partial. Microsoft does not maintain this project.
 
-Build from source with read access to the repository. See the [Apache-2.0 license](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY.md).
+See the [Apache-2.0 license](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY.md).
 
 ## Quick start
+
+[Website](https://bloodwright.thimofej.de) · [npm](https://www.npmjs.com/package/bloodwright)
+
+Use Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64). Windows requires a Linux environment such as WSL2. No Blood compiler is required.
+
+```sh
+npm install -D bloodwright
+npx bloodwright install chromium
+npx bloodwright test tests
+```
+
+Replace `tests` with your test path. Omit `chromium` to install all three browsers.
+
+### Build from source
 
 On Apple Silicon macOS, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
 

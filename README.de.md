@@ -6,7 +6,21 @@ Der Quellcode steht unter der [Apache-2.0-Lizenz](LICENSE). Beachte auch die [Hi
 
 ## Schnellstart
 
-Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 mit npm, Python 3, Git und Lesezugriff auf das Repository. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
+[Website](https://bloodwright.thimofej.de) · [npm](https://www.npmjs.com/package/bloodwright)
+
+Das Paket enthält die Programme für macOS und Linux mit glibc, jeweils für arm64 und x64. Du brauchst Node 25.9.0 oder neuer mit npm. Unter Windows ist eine Linux-Umgebung wie WSL2 nötig.
+
+```sh
+npm install -D bloodwright
+npx bloodwright install chromium
+npx bloodwright test tests
+```
+
+Ersetze `tests` durch deinen Testpfad. Ohne `chromium` installiert der zweite Befehl alle drei Browser.
+
+### Aus dem Quellcode bauen
+
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git

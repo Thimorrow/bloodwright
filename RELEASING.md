@@ -1,6 +1,6 @@
 # Release checklist
 
-There is no published npm package or automated release job. The repository is the development distribution.
+The [Bloodwright CLI](https://www.npmjs.com/package/bloodwright) is available on npm. Verify the public tarball and run a clean installation before announcing a release.
 
 1. Select the commit and check Linux CI. Run the three-engine verification and conformance commands from a fresh checkout. Check documented toolchain and browser versions.
 2. Review reported limitations, license notices, changelog, and the difference between the pinned API inventory and implemented behavior.
