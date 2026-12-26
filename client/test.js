@@ -279,13 +279,13 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       scope: 'test', auto: captureLocations ? 'all-hooks-included' : false,
       fn: async ({
         contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
-        javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
+        bypassCSP, javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
         colorScheme, reducedMotion, contrast, forcedColors, proxy, trace, screenshot,
       }, use, info) => {
         const options = {
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
-          javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
+          bypassCSP, javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
           viewport, screen, deviceScaleFactor, isMobile,
           colorScheme, reducedMotion, contrast, forcedColors, proxy,
         };
@@ -327,7 +327,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
   // A named test.use option overrides its contextOptions counterpart, even
   // when its value is false. Resolve through the pool to honor nested scopes.
   for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
-    'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
+    'bypassCSP','javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
     'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors','proxy']) {
     defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option])};
   }
@@ -336,6 +336,16 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       defs[key] = {scope:'worker',external:true};
     for (const key of ['httpsServer','proxyServer','socksPort','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
     defs.createUserDataDir = {scope:'test',external:true};
+    defs.launchPersistent = {scope:'test',fn:async ({createUserDataDir, browserType},use) => {
+      let context;
+      try {
+        await use(async options => {
+          if (context) throw Error('can only launch one persistent context');
+          context = await browserType.launchPersistentContext(await createUserDataDir(), {...options});
+          return {context, page:context.pages()[0]};
+        });
+      } finally { await context?.close(); }
+    }};
     defs.contextFactory = {scope:'test',fn:async ({browser},use) => {
       const owned = new Set();
       try {

@@ -116,8 +116,22 @@ fn BrowserSetup.connects(setup: BrowserSetup) -> bool { !setup.transport.is_empt
 fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mut cmd: std.sys.Command) -> Attachment
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let attachment = Attachment.new()
-    if setup.connects() || setup.persistent || setup.show_scrollbars || !setup.args.is_empty() {
-        if engine != "chromium" { fail std.sys.io(.Invalid, "Browser arguments, profiles and CDP endpoints require Chromium") }
+    if engine != "chromium" {
+        if setup.connects() || setup.show_scrollbars || !setup.args.is_empty() {
+            fail std.sys.io(.Invalid, "Browser arguments and CDP endpoints require Chromium")
+        }
+        if !setup.persistent { return attachment }
+        attachment.persistent = true
+        let profile = if setup.profile.is_empty() { private_profile.clone() } else { setup.profile.clone() }
+        let args: Vec<str> = []
+        for arg in cmd.args {
+            if arg == "-silent" { args.push("about:blank") }
+            else if arg == "--no-startup-window" { args.push("--user-data-dir=$profile") }
+            else if engine == "firefox" && arg == private_profile { args.push(profile.clone()) }
+            else { args.push(arg.clone()) }
+        }
+        cmd.args = args
+        return attachment
     }
     if setup.connects() {
         // The helper only copies protocol frames between this pipe and the
@@ -338,9 +352,37 @@ fn Page.observe_late_page(mut p: Page, method: str, msg: std.json.Cursor) -> boo
     false
 }
 
+// Firefox and WebKit have no ID for the default context. Commands leave it out.
+priv const DEFAULT_CONTEXT: str = "default-context"
+
+fn Page.without_default_context(p: Page, params: str) -> str {
+    // A quote inside a JSON string is escaped, so this never matches user data.
+    let field = "\"browserContextId\":${std.json.encode(p.attachment.context)}"
+    params.replace("$field,", "").replace(",$field", "").replace(field, "")
+}
+
+priv fn Page.attach_engine_default(mut p: Page, options: std.json.Cursor) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.attachment.persistent { fail BrowserError { message: "This browser has no default context" } }
+    let _ = p.contexts.insert(DEFAULT_CONTEXT.clone())
+    p.attachment.context = DEFAULT_CONTEXT
+    // The profile's first window belongs to this command, like a new page.
+    p.creating = DEFAULT_CONTEXT
+    defer { p.creating = "" }
+    p.offered = ""
+    p.enable_engine()?
+    p.configure_driver_context(DEFAULT_CONTEXT, options)?
+    p.await_offered_page()?
+    let session = p.initialize_engine_page(DEFAULT_CONTEXT)?
+    p.tracing.on_page_open(DEFAULT_CONTEXT, session)
+    let version = std.json.encode(p.browser_version()?)
+    "{\"context\":\"$DEFAULT_CONTEXT\",\"version\":$version,\"pages\":[{\"id\":${std.json.encode(session)},\"url\":\"about:blank\",\"opener\":\"\"}]}"
+}
+
 priv fn Page.attach_default_context(mut p: Page, options: std.json.Cursor) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.attachment.context.is_empty() { fail BrowserError { message: "The default context is already attached" } }
+    if p.engine != "chromium" { return p.attach_engine_default(options)? }
     let version = std.json.Cursor.new(p.call("Browser.getVersion", "{}")?)
     let product = version.field("product")?.as_str()?
     let context = std.json.Cursor.new(p.call("Target.getBrowserContexts", "{}")?).str_or("defaultBrowserContextId", "")?
@@ -397,7 +439,7 @@ fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std
     if method == "browser.connect" { p.await_transport()?; return "" }
     if method == "browser.attach" { return p.attach_default_context(std.json.Cursor.new(value))? }
     if method == "browser.settings" { p.apply_default_overrides()?; return "" }
-    if method == "browser.versionInfo" { return p.call("Browser.getVersion", "{}")? }
+    if method == "browser.versionInfo" { return "{\"userAgent\":${std.json.encode(p.default_user_agent()?)}}" }
     if method == "browser.poll" { p.drain_browser(500000)?; return "" }
     fail BrowserError { message: "Unknown browser command $method" }
 }

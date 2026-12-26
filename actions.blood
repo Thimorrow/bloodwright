@@ -35,6 +35,11 @@ const PROBE: str = r#"({
     this.candidate = null
     return current.confirm()
   },
+  release() {
+    const guard = this.guard
+    this.guard = null
+    return guard?.() ?? ''
+  },
   run(selector, action, expected, timeout, frozen) {
     const pointer = ['click','check','uncheck','hover'].includes(action)
     const usesOptions = pointer || action === 'focus' || action === 'blur'
@@ -260,7 +265,8 @@ const PROBE: str = r#"({
         if (obstacle) { ++alignment; return obstacle }
         const control = el.closest('button,input,a[href]')
         const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
-        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount})
+        const guarded = !force && !trial && !probe.scriptsDisabled && action !== 'hover'
+        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded})
         let size = box
         let entered = false
         function check() {
@@ -281,7 +287,30 @@ const PROBE: str = r#"({
             }
             return hitError()
         }
+        // The page can still cover or replace the target after the last check.
+        // Look again when the press arrives and hide a stray one from the page.
+        function guard() {
+            const types = ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick','contextmenu']
+            let miss
+            const observe = e => {
+                if (!e.isTrusted) return
+                if (miss === undefined) {
+                    const result = target.isConnected ? dom.expectHitTarget({x:e.clientX,y:e.clientY}, target) : 'replaced'
+                    miss = result === 'done' ? '' : result === 'replaced' ? result : obstruction(result)
+                }
+                if (!miss) return
+                e.preventDefault()
+                e.stopImmediatePropagation()
+            }
+            probe.release()
+            for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
+            probe.guard = () => {
+                for (const type of types) win.removeEventListener(type, observe, {capture:true})
+                return miss ?? ''
+            }
+        }
         function confirmed() {
+            if (guarded) guard()
             if (checking && !trial) probe.verifyChecked = () => {
                 if (!checkbox.isConnected) throw Error('Element is not attached to the DOM')
                 if (dom.elementState(checkbox,'checked').matches !== goal)
@@ -395,11 +424,11 @@ fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock
     p.invoke_with_gesture(id, function, true)?
 }
 
-fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: bool, unless_after: Option<u64> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let gesture = if p.engine == "webkit" { ",\"emulateUserGesture\":$user_gesture" } else { ",\"userGesture\":$user_gesture" }
     let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true$gesture}"
-    let reply = p.call("Runtime.callFunctionOn", params)?
+    let reply = p.call("Runtime.callFunctionOn", params, unless_after)?
     remote_result(reply)?.field("value")?.as_str()?
 }
 
@@ -441,6 +470,7 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
         p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, point.u64_or("steps", 1)?)?
     }
     if p.scripts_disabled() { sleep_ms(32) }
+    p.guard = PressGuard { place: p.place(), probe: id.clone() }
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
@@ -507,18 +537,26 @@ pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, 
 
 pub fn Page.click(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.click_count(selector, 1)?
+    p.click_until(selector, "left", 1, 3000)?
 }
 
 pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.click_count(selector, 2)?
+    p.click_until(selector, "left", 2, 3000)?
 }
 
-priv fn Page.click_count(mut p: Page, selector: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.click_until(mut p: Page, selector: str, button: str, times: u64, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let point = p.wait_for(selector, "click", "", 3000)?
-    p.commit_click(point, times, 0)?
+    let started = std.sys.Clock.now()
+    let remaining = timeout_ms
+    loop {
+        let point = p.wait_for(selector, "click", "{\"button\":${std.json.encode(button)}}", remaining)?
+        let missed = p.commit_click(point, times, 0)?
+        if missed.is_empty() { return }
+        let elapsed = (std.sys.Clock.now() - started) / 1000000
+        if elapsed >= timeout_ms { fail BrowserError { message: "click $selector: $missed after $timeout_ms ms" } }
+        remaining = timeout_ms - elapsed
+    }
 }
 
 // A short wait lets the driver accept navigation and DOM updates between
@@ -555,7 +593,8 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str) -> str 
     if point == "ok" { return "" }
     if !point.starts_with("{") { return point }
     if action == "hover" || std.json.Cursor.new(point).bool_or("trial", false)? { return "" }
-    p.commit_click(point, std.json.Cursor.new(point).u64_or("clickCount", 1)?, deadline)?
+    let missed = p.commit_click(point, std.json.Cursor.new(point).u64_or("clickCount", 1)?, deadline)?
+    if !missed.is_empty() { return missed }
     if action == "check" || action == "uncheck" {
         p.verify_checked(selector)?
     }
@@ -581,10 +620,40 @@ priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, s
     let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify?.() ?? ''}")?
 }
 
-fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
+// Presses the button. The reply names the reason when the press missed the
+// target. The page has not seen that press, so the caller can try again.
+fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let before = p.navigations
     let same_document = p.same_document_commits
+    let guarded = std.json.Cursor.new(point).bool_or("guarded", false)?
+    try { p.press_button(point, times, deadline)? } catch {
+        e => {
+            if guarded {
+                try { let _ = p.release_press(before)? } catch {
+                    _ => { std.sys.Stdio.eprintln("Failed to stop watching a press which did not finish") }
+                }
+            }
+            fail e
+        }
+    }
+    let missed = if guarded { p.release_press(before)? } else { "" }
+    if !missed.is_empty() { return missed }
+    // Form submission is queued after mouse-up. One empty 12 ms pump
+    // can precede requestWillBeSent, even when the browser has already
+    // scheduled a navigation. A same-document commit also completes
+    // this wait, e.g. when a router handles the form without a page load.
+    if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
+        let until = std.sys.Clock.now() + 50000000
+        while before == p.navigations && same_document == p.same_document_commits && std.sys.Clock.now() < until {
+            let _ = p.pump()?
+        }
+    }
+    ""
+}
+
+priv fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let button = std.json.Cursor.new(point).str_or("button", "left")?
     for count in 1..=times {
         // A slow renderer can acknowledge the probe after the client's
@@ -600,16 +669,6 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) needs {
                 fail BrowserError { message }
             },
             _ => ?
-        }
-    }
-    // Form submission is queued after mouse-up. One empty 12 ms pump
-    // can precede requestWillBeSent, even when the browser has already
-    // scheduled a navigation. A same-document commit also completes
-    // this wait, e.g. when a router handles the form without a page load.
-    if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
-        let until = std.sys.Clock.now() + 50000000
-        while before == p.navigations && same_document == p.same_document_commits && std.sys.Clock.now() < until {
-            let _ = p.pump()?
         }
     }
 }

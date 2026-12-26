@@ -33,9 +33,10 @@ function localResolverRules(arg) {
 export function checkLaunchArgs(engine, args) {
   if (args === undefined || (Array.isArray(args) && !args.length)) return undefined;
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw TypeError('args must be an array of strings');
+  const page = args.find(arg => !arg.startsWith('-'));
+  if (page !== undefined) throw Error('Arguments can not specify page to be opened: ' + page);
   if (engine !== 'chromium') throw Error('Launch args are only supported in Chromium');
   for (const arg of args) {
-    if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
     if (arg.startsWith('--user-data-dir')) throw Error('Pass the userDataDir parameter to launchPersistentContext() instead of ' + arg);
     if (!allowedSwitches.has(arg) && !localResolverRules(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
       throw Error('Unsupported browser argument ' + arg);
@@ -152,7 +153,6 @@ async function within(browser, timeout, label, operation, limit = timeout) {
 
 export async function launchPersistent(Browser, type, userDataDir, options = {}) {
   const engine = type.name();
-  if (engine !== 'chromium') throw Error('launchPersistentContext is only supported in Chromium');
   const timeout = checkTimeout(options.timeout);
   const args = checkLaunchArgs(engine, options.args) ?? [];
   const visible = showScrollbars(engine, options.ignoreDefaultArgs);
@@ -161,10 +161,17 @@ export async function launchPersistent(Browser, type, userDataDir, options = {})
   const profile = checkProfile(userDataDir);
   const browser = new Browser(type, {...options, proxy, engine, setup:{args, profile, persistent:true, showScrollbars:visible, proxy:driverProxy(proxy)}});
   return within(browser, timeout, 'launchPersistentContext', async () => {
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeCreateBrowser?.();
     await browser._driver.ready();
     const context = await browser._attachContext(options);
     adoptPages(browser, context);
     await watchBrowser(browser, args);
+    if (engine === 'webkit' && options.locale) {
+      // Like Playwright: WebKit cannot change the locale of an existing page.
+      const [first] = context.pages();
+      await context.newPage();
+      await first.close();
+    }
     return context;
   });
 }

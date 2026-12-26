@@ -1,5 +1,15 @@
 namespace playwright
 
+// The client answers a driver event with exactly one line.
+fn read_client_reply(purpose: str) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, BrowserError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while $purpose" } }
+        if bytes.len() > 16777216 { fail BrowserError { message: "Client reply too large while $purpose" } }
+        if bytes.view_of()[bytes.len()-1] == 10 { return bytes }
+    }
+}
+
 // A modal dialog blocks the command that triggered it. Use a separate reply
 // for the decision, just like Fetch pauses, without consuming the command id.
 fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
@@ -12,12 +22,7 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
         let initial = params.str_or("defaultPrompt", params.str_or("defaultValue", "")?)?
         let id = "dialog-${p.id}"
         std.sys.Stdio.write_out("{\"event\":\"dialog\",\"id\":\"$id\",\"page\":${std.json.encode(source)},\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)},\"initial\":${std.json.encode(initial)}}\n")?
-        let bytes = std.bytes.Bytes.new()
-        loop {
-            if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while handling dialog" } }
-            if bytes.len() > 16777216 { fail BrowserError { message: "Dialog reply too large" } }
-            if bytes.view_of()[bytes.len()-1] == 10 { break }
-        }
+        let bytes = read_client_reply("handling dialog")?
         let reply = std.json.Cursor.new(bytes)
         if reply.field("id")?.as_str()? != id { fail BrowserError { message: "Mismatched dialog reply" } }
         accept = reply.field("accept")?.as_bool()?

@@ -8,6 +8,29 @@ namespace playwright
 /// Where commands run: a protocol session, an execution world and its key.
 struct FramePlace { session: str = "", world: str = "", scope: str = "" }
 
+/// The document and probe which watch the next press.
+struct PressGuard { place: FramePlace = FramePlace {}, probe: str = "" }
+
+// Stop watching. The reply is empty unless the press missed its target. A
+// navigation since the count in `before` means that the press arrived.
+fn Page.release_press(mut p: Page, before: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let guard = p.guard.clone()
+    let here = p.place()
+    // The click closed its own page.
+    if !p.tabs.contains(if p.hops.is_empty() { here.session.clone() } else { p.hops[0].session.clone() }) { return "" }
+    defer p.go_to(here)
+    p.go_to(guard.place)
+    try { p.invoke_with_gesture(guard.probe, "function(){return this.release()}", false, .Some(before))? } catch {
+        BrowserError { message } => {
+            // The click navigated or removed the document, so it arrived.
+            if !frame_gone(message) && message != "Target page, context or browser has been closed" { fail BrowserError { message } }
+            ""
+        },
+        _ => ?
+    }
+}
+
 fn Page.place(p: Page) -> FramePlace {
     FramePlace { session: p.session.clone(), world: p.world.clone(), scope: p.scope.clone() }
 }
@@ -312,10 +335,12 @@ fn Page.frame_action(mut p: Page, probe: str, local: str, options: str) -> str n
         }
     }
     // Always confirm, to remove the listeners of this attempt.
+    p.guard = PressGuard { place: p.place(), probe: probe.clone() }
     let checked = p.invoke(probe, "function(){return this.confirm()}")?
-    if !target.starts_with("{") || !checked.starts_with("{") { return if target.starts_with("{") { checked } else { target } }
-    if checked != local || p.outer_point(local, options)? != target { return "moving" }
-    target
+    let state = if !target.starts_with("{") { target.clone() } else if !checked.starts_with("{") { checked.clone() }
+        else if checked != local || p.outer_point(local, options)? != target { "moving" } else { return target }
+    if checked.starts_with("{") { let _ = p.release_press(p.navigations)? }
+    state
 }
 
 // A handle command names its frame directly. Compute the visibility of the

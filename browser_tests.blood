@@ -146,6 +146,30 @@ test "hover replaces and relocates the target before the first press" {
     }
 }
 
+// Page handlers on the window run before the driver's own check of the press.
+test "a target replaced between the last check and the press gets no click" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<div style="height:100px"><button>Move</button></div><output></output>
+            <script>
+              const first = document.querySelector('button'), events = []
+              addEventListener('pointerdown', () => {
+                const next = first.cloneNode(true)
+                next.style.marginLeft = '200px'
+                next.className = 'new'
+                first.replaceWith(next)
+              }, {capture:true, once:true})
+              document.addEventListener('click', e => {
+                events.push(e.target.className || e.target.tagName)
+                document.querySelector('output').textContent = events.join(',')
+              }, true)
+            </script>"#))?
+        page.click("button")?
+        page.expect_text("output", "new")?
+    }
+}
+
 test "stability waits for two frames even when the pointer is already there" {
     provide { std.sys.Host } {
         let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?

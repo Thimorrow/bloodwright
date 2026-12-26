@@ -12,6 +12,8 @@ struct Document {
     loaded: bool = false
     failure: str = ""
     navigation_request: str = ""
+    // WebKit starts new targets paused, but not the window of a profile.
+    paused: bool = false
 }
 
 fn Page.document(p: Page) -> Document fails { BrowserError } {
@@ -48,16 +50,18 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         let target = info.field("targetId")?.as_str()?
         // A cross-process navigation. The page keeps its target until the commit.
         if info.bool_or("isProvisional", false)? { return p.prepare_target(session, target)? }
-        p.docs.insert(session.clone(), Document { target: target.clone() })
+        p.docs.insert(session.clone(), Document { target: target.clone(), paused: info.bool_or("isPaused", false)? })
         if p.openers.remove(key) is .Some(created) {
             if p.add_popup(session, std.json.Cursor.new(created), target)? { p.prepare_popup(session, target)? }
-        } else if !p.add_popup(session, info, target)? { p.offered = session }
+        // WebKit names the context and opener only in pageProxyCreated.
+        } else if p.engine == "webkit" || !p.add_popup(session, info, target)? { p.offered = session }
         return
     }
     if method == "Playwright.pageProxyCreated" {
         let opener = args.str_or("openerId", "")?
-        if !opener.is_empty() || args.str_or("browserContextId", "")? != p.creating {
-            let context = std.json.encode(args.str_or("browserContextId", "")?)
+        let owner = p.owner_context(args.str_or("browserContextId", "")?)
+        if !opener.is_empty() || owner != p.creating {
+            let context = std.json.encode(owner)
             p.openers.insert(args.field("pageProxyId")?.as_str()?, "{\"openerId\":${std.json.encode(opener)},\"browserContextId\":$context}")
         }
         return
@@ -146,7 +150,8 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
-    let payload = "\"id\":$expected,\"method\":\"$method\",\"params\":$params"
+    let payload = if p.attachment.context.is_empty() { "\"id\":$expected,\"method\":\"$method\",\"params\":$params" }
+        else { "\"id\":$expected,\"method\":\"$method\",\"params\":${p.without_default_context(params)}" }
     let request = if p.engine == "firefox" {
         let session = if method.starts_with("Browser.") { "" } else { ",\"sessionId\":\"${p.session}\"" }
         "{$payload$session}\0"
@@ -192,11 +197,15 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     }
 }
 
-fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.enable_engine(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.enabled {
         if p.engine == "firefox" {
-            let _ = p.send_engine("Browser.enable", r#"{"attachToDefaultContext":false,"userPrefs":[]}"#)?
+            let options = "{\"attachToDefaultContext\":${p.attachment.persistent},\"userPrefs\":[]}"
+            // With a profile the reply arrives only after its first window has
+            // opened, which is too late for the settings of that window.
+            if p.attachment.persistent { p.send_quietly("", "Browser.enable", options)? }
+            else { let _ = p.send_engine("Browser.enable", options)? }
             if !p.reference_proxy.is_empty() {
                 let proxy = "{\"type\":\"http\",\"host\":\"127.0.0.1\",\"port\":${p.reference_proxy},\"bypass\":[\"localhost\",\"127.0.0.1\",\"::1\",\"[::1]\"]}"
                 let _ = p.send_engine("Browser.setBrowserProxy", proxy)?
@@ -206,6 +215,11 @@ fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.
         }
         p.enabled = true
     }
+}
+
+fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.enable_engine()?
     if p.engine == "firefox" {
         let reply = p.send_engine("Browser.createBrowserContext", r#"{"removeOnDetach":true}"#)?
         if !own_proxy.server.is_empty() {
@@ -265,15 +279,26 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
     defer { p.creating = "" }
     p.offered = ""
     let reply = p.send_engine(method, "{\"browserContextId\":\"$context\"}")?
-    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     let property = if p.engine == "firefox" { "targetId" } else { "pageProxyId" }
     let created = std.json.Cursor.new(reply).field(property)?.as_str()?
-    while p.offered.is_empty() { let _ = p.next_message(deadline)? }
-    p.session = p.offered.clone()
+    p.await_offered_page()?
     let target = p.document()?.target
     if (p.engine == "firefox" && target != created) || (p.engine == "webkit" && p.session != created) {
         fail BrowserError { message: "Unexpected target during page creation" }
     }
+    p.initialize_engine_page(context)?
+}
+
+fn Page.await_offered_page(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
+    while p.offered.is_empty() { let _ = p.next_message(deadline)? }
+    p.session = p.offered.clone()
+}
+
+fn Page.initialize_engine_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = p.document()?.target
     p.tabs.insert(p.session.clone(), Tab { context: context.clone(), target: target.clone() })
     if p.engine == "firefox" {
         p.start_video(p.session.clone())?
@@ -301,7 +326,7 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
         p.apply_http_auth(context, p.session.clone(), false)?
         let clock = p.clock_source(p.session)
         if !p.page_is_mobile(p.session) || !clock.is_empty() { p.install_init_scripts([])? }
-        let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")?
+        if p.document()?.paused { let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")? }
         // WebKit creates the initial about:blank world before the bootstrap
         // script is registered. Subsequent documents run it automatically.
         let bootstrap = p.webkit_bootstrap(p.session, [])

@@ -82,6 +82,7 @@ pub struct Page {
     priv scope: str = ""
     // Outer documents of the frame selected by the current command.
     priv hops: Vec<FramePlace> = []
+    priv guard: PressGuard = PressGuard {}
     priv framed_runs: Map<str, FramePlace>
     priv frame_commits: u64 = 0
     priv frozen: bool = false
@@ -322,8 +323,10 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     }
 }
 
-// One command in flight. Match replies by id.
-fn Page.call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+// One command in flight. Match replies by id. Chromium answers no command on a
+// page whose navigation waits for the server. With the earlier navigation count
+// in `unless_after`, give up on such a page as if the document were gone.
+fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { return p.other_call(method, params)? }
     p.id += 1
@@ -332,9 +335,28 @@ fn Page.call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock
     let session = if p.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":${std.json.encode(p.session)}" }
     let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$session}\0"
     p.process.write_all(request)?
-    let deadline = std.sys.Clock.now() + 10000000000
+    let started = std.sys.Clock.now()
+    let deadline = started + 10000000000
     loop {
-        let frame = p.receive(deadline)?
+        if unless_after is .Some(before) && before != p.navigations && std.sys.Clock.now() > started + 50000000 {
+            let _ = p.quiet.insert(expected)
+            fail BrowserError { message: "Execution context was destroyed" }
+        }
+        if p.debugger_paused() {
+            // The time spent in a debugger does not count as a missing reply.
+            deadline = std.sys.Clock.now() + 10000000000
+            if p.serve_debugger()? {
+                let _ = p.quiet.insert(expected)
+                fail BrowserError { message: "Target page, context or browser has been closed" }
+            }
+        }
+        let frame = if p.debugger_paused() || unless_after.is_some() {
+            let .Some(raw) = p.receive_paused()? else {
+                if std.sys.Clock.now() < deadline { continue }
+                fail BrowserError { message: "Browser response timeout" }
+            }
+            raw
+        } else { p.receive(deadline)? }
         let msg = std.json.Cursor.new(frame)
         if msg.u64_or("id", 0)? != expected {
             p.observe(msg)?

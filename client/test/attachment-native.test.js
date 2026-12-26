@@ -10,6 +10,7 @@ import { createServer as createSocketServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import * as engines from '../index.js';
 import { chromium, firefox, webkit } from '../index.js';
 
 const root = mkdtempSync(join(realpathSync(tmpdir()), 'blood-attachment-'));
@@ -65,7 +66,7 @@ test('launch args reject arbitrary feature switches and unsafe flags', async () 
   await assert.rejects(chromium.launch({args:'--site-per-process'}), /array of strings/);
   await assert.rejects(firefox.launch({args:['--site-per-process']}), /only supported in Chromium/);
   await assert.rejects(webkit.connectOverCDP('http://127.0.0.1:1'), /only supported in Chromium/);
-  await assert.rejects(firefox.launchPersistentContext(''), /only supported in Chromium/);
+  await assert.rejects(firefox.launchPersistentContext('', {args:['--site-per-process']}), /only supported in Chromium/);
 });
 
 test('the driver refuses unsafe args without the client check', {skip:!process.env.CHROMIUM}, async () => {
@@ -227,41 +228,90 @@ test('unresponsive and crashed pages do not block a new CDP client', native, asy
   assert.equal(await page.title(), 'ready');
 });
 
-test('persistent contexts keep state in their profile and apply options to the first page', native, async t => {
-  const agents = [];
-  const url = await serve(t, (req, res) => { agents.push(req.headers['user-agent']); res.setHeader('content-type', 'text/html'); res.end('<title>stored</title>'); });
-  const profile = join(root, 'profile', 'nested');
-  const context = await chromium.launchPersistentContext(profile, {userAgent:'Blood profile test', locale:'fr-FR', baseURL:url, extraHTTPHeaders:{'x-test':'1'}});
-  t.after(() => context.close());
-  const [page] = context.pages();
-  assert.equal(page.url(), 'about:blank');
-  await page.goto('/first');
-  assert.equal(agents[0], 'Blood profile test');
-  assert.equal(await page.evaluate(() => navigator.language), 'fr-FR');
-  await page.evaluate(() => { localStorage.saved = 'kept'; });
-  await page.goto('/again');
-  let closed = 0;
-  context.on('close', () => closed++);
-  await context.close();
-  await context.close();
-  assert.equal(closed, 1);
-  assert.equal(context.browser().isConnected(), false);
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  const options = {skip:!process.env[name.toUpperCase()], timeout:60000};
 
-  const again = await chromium.launchPersistentContext(profile);
-  t.after(() => again.close());
-  await again.pages()[0].goto(url + '/second');
-  assert.equal(await again.pages()[0].evaluate(() => localStorage.saved), 'kept');
-  const isolated = await again.browser().newPage();
-  await isolated.goto(url + '/isolated');
-  assert.equal(await isolated.evaluate(() => localStorage.saved), undefined);
-  await again.browser().close();
-  assert.equal(again.pages().length, 0);
+  test(name + ' persistent contexts keep state in their profile and apply options to the first page', options, async t => {
+    const requests = [];
+    const url = await serve(t, (req, res) => {
+      requests.push(req.headers);
+      if (req.url === '/file') res.setHeader('content-disposition', 'attachment; filename=saved.txt');
+      res.setHeader('content-type', 'text/html');
+      res.end('<title>stored</title><a id=file href=/file>file</a><a id=popup href=/popup target=_blank>popup</a>');
+    });
+    const profile = join(root, name, 'nested');
+    const context = await engines[name].launchPersistentContext(profile, {userAgent:'Blood profile test', locale:'fr-FR', baseURL:url,
+      viewport:{width:640, height:480}, extraHTTPHeaders:{'x-test':'1'}});
+    t.after(() => context.close());
+    assert.equal(context.pages().length, 1);
+    const [page] = context.pages();
+    assert.equal(page.url(), 'about:blank');
+    await page.goto('/first');
+    assert.equal(requests[0]['user-agent'], 'Blood profile test');
+    assert.equal(requests[0]['x-test'], '1');
+    assert.deepEqual(await page.evaluate(() => [navigator.language, innerWidth, innerHeight]), ['fr-FR', 640, 480]);
+    await page.evaluate(() => { localStorage.saved = 'kept'; document.cookie = 'page=1; max-age=3600'; });
+    await context.addCookies([{name:'added', value:'2', url, expires:Date.now() / 1000 + 3600}]);
+    await page.goto('/again');
+    const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('#popup')]);
+    await popup.waitForLoadState();
+    assert.equal(popup.context(), context);
+    assert.equal(await popup.evaluate(() => localStorage.saved), 'kept');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#file')]);
+    assert.match(readFileSync(await download.path(), 'utf8'), /stored/);
+    let closed = 0;
+    context.on('close', () => closed++);
+    await context.close();
+    await context.close();
+    assert.equal(closed, 1);
+    assert.equal(context.browser().isConnected(), false);
 
-  const unnamed = await chromium.launchPersistentContext('');
-  await unnamed.pages()[0].goto(url + '/third');
-  assert.equal(await unnamed.pages()[0].evaluate(() => localStorage.saved), undefined);
-  await unnamed.close();
-});
+    const again = await engines[name].launchPersistentContext(profile, {baseURL:url});
+    t.after(() => again.close());
+    const [reopened] = again.pages();
+    await reopened.goto('/second');
+    assert.equal(await reopened.evaluate(() => localStorage.saved), 'kept');
+    assert.deepEqual((await again.cookies()).map(cookie => cookie.name).sort(), ['added', 'page']);
+    // An isolated context of the same browser shares nothing with the profile.
+    const isolated = await again.browser().newPage();
+    await isolated.goto(url + '/isolated');
+    assert.equal(await isolated.evaluate(() => localStorage.saved), undefined);
+    assert.deepEqual(await isolated.context().cookies(), []);
+    assert.equal(again.pages().length, 1);
+    await again.clearCookies();
+    assert.deepEqual(await again.cookies(), []);
+    await again.browser().close();
+    assert.equal(again.pages().length, 0);
+
+    const unnamed = await engines[name].launchPersistentContext('');
+    await unnamed.pages()[0].goto(url + '/third');
+    assert.equal(await unnamed.pages()[0].evaluate(() => localStorage.saved), undefined);
+    await unnamed.close();
+  });
+
+  test(name + ' leaves no driver files or process behind when a persistent launch fails', options, async t => {
+    // Browsers of other processes share the system's temporary directory.
+    const own = mkdtempSync(join(root, 'failed-launch-'));
+    const previous = process.env.TMPDIR;
+    process.env.TMPDIR = own;
+    t.after(() => {
+      if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+      rmSync(own, {recursive:true, force:true, maxRetries:5});
+    });
+    const files = () => readdirSync(own).filter(entry => entry.includes('blood-browser'));
+    const profile = join(own, name);
+    await assert.rejects(engines[name].launchPersistentContext(profile, {timezoneId:'Not/AZone'}), /Invalid timezone/);
+    await assert.rejects(engines[name].launchPersistentContext(profile, {executablePath:'/usr/bin/false'}));
+    await eventually(() => files().length === 0);
+    assert.equal(execFileSync('/bin/ps', ['-axo', 'args'], {encoding:'utf8', maxBuffer:1 << 26}).includes(profile), false);
+    // The profile is usable again after both failures.
+    const context = await engines[name].launchPersistentContext(profile);
+    assert.equal(files().length, 1);
+    assert.equal(await context.pages()[0].evaluate(() => 1 + 1), 2);
+    await context.close();
+    await eventually(() => files().length === 0);
+  });
+}
 
 test('an ephemeral debugging port is written to a persistent profile', native, async t => {
   const profile = mkdtempSync(join(root, 'port-'));

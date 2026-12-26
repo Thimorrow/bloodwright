@@ -97,7 +97,12 @@ test('CLI session survives between processes and cleans up', async t => {
   assert.match((await cli('list')).stdout, /user-data-dir: .*by-user/);
   assert.match((await cli('delete-data')).stdout, /No user data found/);
   assert.ok(existsSync(join(dir, 'by-user')));
-  assert.match((await cli('open', '--persistent', '--browser=firefox')).stderr, /only supported in Chromium/);
+  if (process.env.FIREFOX) {
+    const firefox = await cli('open', url, '--persistent', '--browser=firefox');
+    assert.equal(firefox.code, 0, firefox.stderr);
+    assert.match((await cli('eval', 'navigator.userAgent')).stdout, /Firefox/);
+    assert.match((await cli('delete-data')).stdout, /Deleted user data/);
+  }
   assert.match((await cli('list')).stdout, /no browsers/);
   await writeFile(join(dir, '.playwright', 'cli.config.json'), '{"browser":{"contextOptions":{"viewport":{"width":640,"height":480}}}}');
   const {pid} = JSON.parse((await cli('--json', 'open')).stdout);

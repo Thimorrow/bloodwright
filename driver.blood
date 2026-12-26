@@ -83,7 +83,7 @@ pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs {
     p.dom_read(selector, method, "")?
 }
 
-priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "webkit" { return WEBKIT_VERSION }
     let product = if p.engine == "firefox" {

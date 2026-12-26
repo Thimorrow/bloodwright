@@ -24,8 +24,8 @@ add('core', 'open', 'Open the browser', {url:['string?', 'The URL to navigate to
   config:['string?', 'Path to the configuration file, defaults to .playwright/cli.config.json'],
   headed:['boolean?', 'Run browser in headed mode (not supported yet)'],
   'idle-timeout':['number?', 'Close the session after this many milliseconds without a command. Defaults to one hour. Pass 0 to disable'],
-  persistent:['boolean?', 'Reuse a temporary Chromium profile for this session'],
-  profile:['string?', 'Path to a Chromium profile in the system temporary directory'],
+  persistent:['boolean?', 'Reuse a temporary browser profile for this session'],
+  profile:['string?', 'Path to a browser profile in the system temporary directory'],
 });
 add('core', 'close', 'Close the browser');
 add('core', 'goto', 'Navigate to a URL', {url:['string', 'The URL to navigate to']});

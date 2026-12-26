@@ -51,7 +51,8 @@ export class CDPSession {
       throwIfAborted(signal);
       if (this.#closed) throw describe(Error(CLOSED));
       const token = String(++this.#next);
-      const value = JSON.stringify({token, method, params});
+      // Reject unserializable parameters here, not when the driver asks.
+      const request = JSON.parse(JSON.stringify({token, method, params}));
       let timer;
       const settle = (done, result) => {
         if (!this.#pending.delete(token)) return;
@@ -66,16 +67,16 @@ export class CDPSession {
       this.#pending.set(token, {method, resolve:result => settle(resolve, result), reject:fail});
       signal?.addEventListener('abort', aborted, {once:true});
       if (timeout) timer = setTimeout(() => fail(new TimeoutError('Timeout ' + timeout + 'ms exceeded.')), timeout);
-      this.#driver.run(() => this.#pending.has(token) ? this.#driver.send('cdp.send', {selector:this.#id, value}) : '')
+      this.#driver.inspect(this.#id, request, () => this.#pending.has(token))
         .then(() => pump(this.#driver), fail);
     });
   }
 
   async detach() {
-    await this.#driver.run(async () => {
-      if (this.#closed) throw Error('cdpSession.detach: ' + CLOSED);
-      await this.#driver.send('cdp.detach', {selector:this.#id});
-    });
+    // The driver reports the session as closed before it confirms the command.
+    let open = false;
+    await this.#driver.inspect(this.#id, undefined, () => open = !this.#closed);
+    if (!open) throw Error('cdpSession.detach: ' + CLOSED);
     this._didClose();
   }
 

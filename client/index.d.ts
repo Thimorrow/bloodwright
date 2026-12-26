@@ -92,7 +92,7 @@ export interface BrowserType {
   name(): string;
   executablePath(): string;
   launch(options?: LaunchOptions): Promise<Browser>;
-  /** Chromium only. The profile must be inside the temporary directory. An empty path uses a new one. */
+  /** The profile must be inside the temporary directory. An empty path uses a new one. */
   launchPersistentContext(userDataDir: string, options?: PersistentContextOptions): Promise<BrowserContext>;
   /** Chromium only. The endpoint must be a loopback address with an explicit port. */
   connectOverCDP(endpointURL: string, options?: ConnectOverCDPOptions): Promise<Browser>;
@@ -135,6 +135,8 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   geolocation?: Geolocation;
   permissions?: readonly string[];
   javaScriptEnabled?: boolean;
+  /** Ignore the Content-Security-Policy of every page in this context. */
+  bypassCSP?: boolean;
   extraHTTPHeaders?: Record<string,string>;
   ignoreHTTPSErrors?: boolean;
   locale?: string;
