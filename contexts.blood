@@ -52,7 +52,7 @@ pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio
         return p.spare.context.clone()
     }
     if p.interactive && p.engine == "chromium" && p.contexts.is_empty() && p.created == 0 {
-        p.send_quietly("", "Target.setDiscoverTargets", r#"{"discover":true,"filter":[{"type":"page"}]}"#)?
+        p.send_quietly("", "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}, {"exclude":true}]}"#)?
     }
     let reply = if p.engine != "chromium" { p.other_context()? } else { p.call("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)? }
     let id = std.json.Cursor.new(reply).field("browserContextId")?.as_str()?
@@ -124,6 +124,9 @@ pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys
 priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.docs.remove(session)
     let _ = p.webkit_settings.remove(session)
+    let _ = p.webkit_headers.remove(session)
+    let _ = p.routing.remove(session)
+    let _ = p.file_choosers.remove(session)
     let _ = p.tabs.remove(session)
     let _ = p.helpers.remove(session)
     let _ = p.inputs.remove(session)
@@ -131,9 +134,11 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.custom_engines.remove(session)
     let _ = p.bound.remove(session)
     let stale: Vec<str> = []
+    for key in p.paused_routes.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.worlds.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.isolated.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in stale {
+        let _ = p.paused_routes.remove(key)
         let _ = p.worlds.remove(key)
         let _ = p.isolated.remove(key)
         let _ = p.helpers.remove(key)

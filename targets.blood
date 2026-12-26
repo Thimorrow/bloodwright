@@ -14,7 +14,7 @@ fn Page.send_quietly(mut p: Page, session: str, method: str, params: str) fails 
 // WebKit wraps commands for a page target. The inner reply arrives separately.
 struct WebKitCommand { method: str, params: str = "{}" }
 
-priv fn Page.send_target(mut p: Page, session: str, target: str, command: WebKitCommand) fails { std.sys.IoError } {
+fn Page.send_target(mut p: Page, session: str, target: str, command: WebKitCommand) fails { std.sys.IoError } {
     p.id += 1
     let inner = std.json.encode("{\"id\":${p.id},\"method\":\"${command.method}\",\"params\":${command.params}}")
     p.send_quietly(session, "Target.sendMessageToTarget", "{\"targetId\":${std.json.encode(target)},\"message\":$inner}")?
@@ -26,6 +26,15 @@ fn Page.prepare_target(mut p: Page, session: str, target: str) fails { std.sys.I
         p.send_target(session, target, WebKitCommand { method: method.clone() })?
     }
     for setting in p.webkit_page_settings(session) { p.send_target(session, target, setting)? }
+    if p.webkit_headers.get_cloned(session) is .Some(headers) {
+        p.send_target(session, target, WebKitCommand { method: "Network.setExtraHTTPHeaders", params: headers })?
+    }
+    if p.file_choosers.contains(session) {
+        p.send_target(session, target, WebKitCommand { method: "Page.setInterceptFileChooserDialog", params: r#"{"enabled":true}"# })?
+    }
+    if p.routing.contains(session) {
+        for cmd in webkit_interception(true) { p.send_target(session, target, cmd)? }
+    }
     if p.bound.contains(session) { p.send_target(session, target, WebKitCommand { method: "Runtime.addBinding", params: BINDING })? }
     if p.scripts.get_cloned(session) is .Some(scripts) {
         p.send_target(session, target, WebKitCommand { method: "Page.setBootstrapScript", params: "{\"source\":${std.json.encode(std.text.join(scripts, "\n;\n"))}}" })?
@@ -64,24 +73,21 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     true
 }
 
-// Chromium: find popups through discovery and attach without blocking the opener.
-fn Page.observe_target(mut p: Page, method: str, params: std.json.Cursor)
+// Observe the initial popup request before the renderer is allowed to run.
+// Explicitly created tabs keep the session used by new_page.
+fn Page.observe_target(mut p: Page, params: std.json.Cursor)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let info = params.field("targetInfo")?
-    if info.str_or("type", "")? != "page" || info.opt_str("openerId")?.is_none() { return }
-    let target = info.field("targetId")?.as_str()?
-    if method == "Target.targetCreated" {
-        if p.contexts.contains(info.str_or("browserContextId", "")?) {
-            p.send_quietly("", "Target.attachToTarget", "{\"targetId\":${std.json.encode(target)},\"flatten\":true}")?
-        }
-        return
-    }
+    if info.str_or("type", "")? != "page" || !params.bool_or("waitingForDebugger", false)? { return }
     let session = params.field("sessionId")?.as_str()?
-    if !p.add_popup(session, info, target)? { return }
-    for domain in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
-        p.send_quietly(session, domain, "{}")?
+    let target = info.field("targetId")?.as_str()?
+    if p.add_popup(session, info, target)? {
+        for domain in ["Network.enable", "Page.enable", "Runtime.enable", "Log.enable"] {
+            p.send_quietly(session, domain, "{}")?
+        }
+        p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
     }
-    p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
 }
 
 // Main-world contexts by frame. Needed for frames that the top document cannot access.
@@ -152,4 +158,64 @@ fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio
         p.session = session
     } else { fail BrowserError { message: "Frame has no execution context" } }
     p.scope = key
+}
+
+// A frame can run in a separate renderer. Resolve its local action point in
+// that world but send trusted mouse events through the top-level page.
+fn Page.frame_step(mut p: Page, path: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let home = p.session.clone()
+    defer { p.session = home; p.world = ""; p.scope = "" }
+    p.enter_frame(path)?
+    let probe = p.probe()?
+    p.invoke(probe, function)?
+}
+
+priv const FRAME_POINT: str = r#"function(path, point) {
+    const owner = (__OWNER__)(path)
+    owner.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
+    let {x,y} = point, el = owner
+    while (el) {
+        const rect = el.getBoundingClientRect()
+        x += rect.left + el.clientLeft
+        y += rect.top + el.clientTop
+        if (this.dom.expectHitTarget({x,y}, el) !== 'done') return 'covered'
+        el = el.ownerDocument.defaultView.frameElement
+    }
+    return JSON.stringify({x,y})
+}"#
+
+fn Page.frame_click(mut p: Page, selector: str, path: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let end = std.sys.Clock.now() + 3000000000
+    let translate = FRAME_POINT.replace("__OWNER__", OWNER)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end { fail BrowserError { message: "Timeout 3000ms exceeded clicking frame element" } }
+        let remaining = (end - now) / 1000000
+        let function = "function(){return this.run(${std.json.encode(selector)},'click','',$remaining,${p.frozen})}"
+        let local = p.frame_step(path, function)?
+        if !local.starts_with("{") { fail BrowserError { message: "Frame click: $local" } }
+        let probe = p.probe()?
+        let transform = "function(){return ($translate).call(this,${std.json.encode(path)},JSON.parse(${std.json.encode(local)}))}"
+        let coordinates = p.invoke(probe, transform)?
+        if coordinates != "covered" {
+            let pt = std.json.Cursor.new(coordinates)
+            p.mouse_move(pt.field("x")?.as_f64()?, pt.field("y")?.as_f64()?, 1)?
+        }
+        let checked = p.frame_step(path, "function(){return this.confirm()}")?
+        if coordinates != "covered" && checked == local && coordinates == p.invoke(probe, transform)? {
+            p.mouse_down("left", 1)?
+            p.mouse_up("left", 1)?
+            return
+        }
+    }
+}
+
+// Only cross the protocol boundary for an owner with an opaque document.
+fn Page.opaque_owner(mut p: Page, selector: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let probe = p.probe()?
+    let source = "function(){const owner=this.strict(${std.json.encode(selector)},this.select(${std.json.encode(selector)}));if (!owner?.contentWindow || owner.contentDocument) return '';const index=Array.prototype.indexOf.call(window.frames,owner.contentWindow);return index < 0 ? '' : String(index)}"
+    p.invoke(probe, source)?
 }

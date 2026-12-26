@@ -121,6 +121,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         }
         if (t === 'function' || t === 'symbol') return { v: 'undefined' }
 
+        if (isWindowValue(value)) return 'ref: <Window>'
         if (visited.has(value)) return { ref: visited.get(value) }
 
         const tag = TO_STRING.call(value)
@@ -170,7 +171,6 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
             }
             return { a: arr, id }
         }
-        if (isWindowValue(value)) return 'ref: <Window>'
         if (isNodeValue(value)) return value.nodeType === 9 ? 'ref: <Document>' : 'ref: <Node>'
         if (!isPlainObject(value)) {
             try {
@@ -329,11 +329,11 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         return map.get(id)
     }
 
-    function compileFunction(source) {
+    function compileFunction(source, evaluate = eval) {
         if (typeof source !== 'string') throw new TypeError('Expected function source')
         const trimmed = source.trim()
         try {
-            const fn = (0, eval)('(' + trimmed + ')')
+            const fn = evaluate('(' + trimmed + ')')
             if (typeof fn === 'function') return fn
         } catch (err) {
             if (/^\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
@@ -341,7 +341,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const methodSource = /^async\s+/.test(trimmed)
                         ? 'async function ' + trimmed.replace(/^async\s+/, '')
                         : 'function ' + trimmed
-                    const fn = (0, eval)('(' + methodSource + ')')
+                    const fn = evaluate('(' + methodSource + ')')
                     if (typeof fn === 'function') return fn
                 } catch {}
             }
@@ -384,35 +384,125 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         }
     }
 
-    function readElementProp(el, op, arg) {
+    function readElementProp(probe, el, op, arg) {
+        if (op === 'textContent') {
+            if (!isNodeValue(el)) throw new TypeError('Handle is not a Node')
+            return el.textContent
+        }
         if (!isElementValue(el)) throw new TypeError('Handle is not an Element')
-        if (op === 'textContent') return el.textContent
         if (op === 'innerHTML') return el.innerHTML
-        if (op === 'innerText') return el.innerText
+        if (op === 'innerText') {
+            if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') throw new Error('Node is not an HTMLElement')
+            return el.innerText
+        }
         if (op === 'getAttribute') return el.getAttribute(arg)
         if (op === 'inputValue') {
-            if (!el.matches('input, textarea, select')) throw new Error('Expected form control')
-            return el.value
+            const control = probe.dom.retarget(el, 'follow-label')
+            if (!control || !control.isConnected) throw new Error('Element is not attached to the DOM')
+            if (!control.matches('input, textarea, select')) throw new Error('Node is not an <input>, <textarea> or <select> element')
+            return control.value
         }
         if (op === 'isChecked') {
-            if (!el.matches('input[type=checkbox],input[type=radio]')) throw new Error('Expected checkbox or radio')
-            return !!el.checked
+            return probe.dom.elementState(el, 'checked').matches
         }
         if (op === 'isVisible' || op === 'isHidden') {
-            const box = el.getBoundingClientRect()
-            const visible = getComputedStyle(el).visibility === 'visible' && box.width > 0 && box.height > 0
-            return op === 'isVisible' ? visible : !visible
+            return probe.dom.elementState(el, op === 'isVisible' ? 'visible' : 'hidden', probe.frameVisible(el)).matches
         }
-        const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled=true]')
-        if (op === 'isEnabled') return !disabled
-        if (op === 'isDisabled') return disabled
-        if (op === 'isEditable') return !disabled && !el.readOnly && (el.isContentEditable || el.matches('input, textarea, select'))
+        if (op === 'isEnabled' || op === 'isDisabled') {
+            return probe.dom.elementState(el, op === 'isEnabled' ? 'enabled' : 'disabled').matches
+        }
+        if (op === 'isEditable') {
+            return probe.dom.elementState(el, 'editable').matches
+        }
         if (op === 'boundingBox') {
             const rect = el.getBoundingClientRect()
-            if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return null
+            if (!rect.width || !rect.height || !probe.dom.utils.isElementVisible(el)) return null
             return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
         }
         throw new Error('Unsupported element read operation: ' + op)
+    }
+
+    function startElementStateWait(probe, options, frozen) {
+        const clock = probe.dom.utils.builtins
+        const state = options.state
+        const signal = {
+            done: false,
+            frame: 0,
+            timer: 0,
+            observer: null,
+            cancel() {
+                if (signal.frame) { clock.cancelAnimationFrame(signal.frame); signal.frame = 0 }
+                if (signal.timer) { clock.clearTimeout(signal.timer); signal.timer = 0 }
+                if (signal.observer) { signal.observer.disconnect(); signal.observer = null }
+                signal.done = true
+            },
+        }
+        const finish = (error, value) => {
+            if (signal.done) return
+            signal.cancel()
+            signal.result = error ? { ok: false, error: encode(value) } : { ok: true }
+        }
+        let target
+        try {
+            target = getHandle(options.id)
+        } catch (e) {
+            finish(true, e)
+            return signal
+        }
+        const schedule = () => {
+            if (signal.done) return
+            if (state === 'stable') {
+                signal.frame = clock.requestAnimationFrame(() => {
+                    signal.frame = 0
+                    check()
+                })
+                return
+            }
+            if (!signal.observer && target && target.ownerDocument) {
+                signal.observer = new MutationObserver(() => {
+                    if (signal.done) return
+                    if (signal.timer) { clock.clearTimeout(signal.timer); signal.timer = 0 }
+                    check()
+                })
+                try {
+                    signal.observer.observe(target.ownerDocument, {
+                        subtree: true, childList: true, characterData: true, attributes: true,
+                    })
+                } catch {
+                    signal.observer = null
+                }
+            }
+            if (!signal.timer) {
+                signal.timer = clock.setTimeout(() => {
+                    signal.timer = 0
+                    check()
+                }, 20)
+            }
+        }
+        const check = async () => {
+            if (signal.done) return
+            try {
+                let matched = false
+                if (state === 'stable') {
+                    const result = await probe.dom.checkElementStates(target, ['stable'], probe.frameVisible(target))
+                    if (signal.done) return
+                    if (result === 'error:notconnected') throw new Error('Element is not attached to the DOM')
+                    matched = !result
+                } else {
+                    const result = probe.dom.elementState(target, state, probe.frameVisible(target))
+                    if (result.received === 'error:notconnected') throw new Error('Element is not attached to the DOM')
+                    matched = result.matches
+                }
+                if (matched) return finish(false)
+                if (frozen) throw new Error('Element did not reach state "' + state + '" at paused clock')
+                schedule()
+            } catch (e) {
+                finish(true, e)
+            }
+        }
+        waits.set(options.key, signal)
+        check()
+        return signal
     }
 
     function startWait(probe, selector, options, frozen) {
@@ -507,7 +597,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 }
                 const run = {}
                 // Waits keep their own state and check the frame on every poll.
-                const waiting = method === 'handle.wait' || method === 'handle.cancelWait'
+                const waiting = method === 'handle.wait' || method === 'handle.waitForElementState' || method === 'handle.cancelWait'
                 if (payload.path && !waiting) {
                     let view = window
                     for (const i of payload.path) view = view?.frames[i]
@@ -528,6 +618,13 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const signal = waits.get(payload.key) || startWait(probe,selector,payload,frozen)
                     await Promise.resolve()
                     if (!signal.done) return JSON.stringify({ok:true,pending:true})
+                    waits.delete(payload.key)
+                    return JSON.stringify(signal.result)
+                }
+                if (method === 'handle.waitForElementState') {
+                    const signal = waits.get(payload.key) || startElementStateWait(probe, payload, frozen)
+                    await Promise.resolve()
+                    if (!signal.done) return JSON.stringify({ ok: true, pending: true })
                     waits.delete(payload.key)
                     return JSON.stringify(signal.result)
                 }
@@ -570,6 +667,9 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 if (method === 'handle.locatorEvaluate' || method === 'handle.locatorEvaluateHandle') {
                     const strict = payload.strict !== false
                     const timeout = typeof payload.timeout === 'number' ? payload.timeout : 3000
+                    // Compile the supplied callback in the protocol call, before
+                    // awaiting the locator and entering a normal page task.
+                    const fn = compileFunction(payload.fn)
                     const nodes = await selectNodes(probe, selector, strict, timeout, frozen)
                     if (nodes.length === 0) {
                         if (!strict) throw new Error('Failed to find element matching selector "' + selector + '"')
@@ -577,8 +677,11 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                         throw new Error('Locator ' + selector + ' matched no elements ' + reason)
                     }
                     const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
-                    const fn = compileFunction(payload.fn)
-                    const result = await fn(nodes[0], arg)
+                    // The callback's document and globals belong to the matched
+                    // frame, even when the selector starts in the main page.
+                    const view = nodes[0].ownerDocument?.defaultView
+                    const callback = view && view !== window ? compileFunction(payload.fn, view.eval) : fn
+                    const result = await callback(nodes[0], arg)
                     if (method === 'handle.locatorEvaluateHandle') {
                         return JSON.stringify({ ok: true, handle: register(result) })
                     }
@@ -630,7 +733,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                         throw new TypeError('Handle is not an Element')
                     }
                     const found = probe.select(selector, target)[0]
-                    if (!found) throw new Error('Error: failed to find element matching selector "' + selector + '"')
+                    if (!found) throw new Error('Failed to find element matching selector "' + selector + '"')
                     const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
                     const fn = compileFunction(payload.fn)
                     const result = await fn(found, arg)
@@ -670,7 +773,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 }
                 if (method === 'handle.elementRead') {
                     const target = getHandle(payload.id)
-                    const result = readElementProp(target, payload.op, payload.arg)
+                    const result = readElementProp(probe, target, payload.op, payload.arg)
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
                 if (method === 'handle.dispose') {
@@ -699,6 +802,8 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
 priv fn is_handle_method(method: str) -> bool {
     let allowed: Vec<str> = [
         "handle.wait",
+        "handle.waitForElementState",
+        "handle.scrollIntoViewIfNeeded",
         "handle.poll",
         "handle.adopt",
         "handle.cancelWait",
@@ -738,6 +843,7 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
         fail BrowserError { message: "Unsupported handle method: $method" }
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
+    if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }
     if (method != "handle.evaluate" && method != "handle.poll") || !selector.starts_with("frame:") {
         return p.run_handle(method, selector, value)?
     }
@@ -759,6 +865,57 @@ priv fn Page.leave_frame(mut p: Page, home: str) {
     p.session = home.clone()
     p.world = ""
     p.scope = ""
+}
+
+priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    validate_handle_payload(value)?
+    let id = std.json.Cursor.new(value).field("id")?.as_str()?
+    let probe = p.probe()?
+    let source = "function(){return this.__bh?this.__bh.getHandle(${std.json.encode(id)}):(()=>{throw Error('JSHandle is disposed or belongs to a different document')})()}"
+    let raw = try {
+        p.invoke_object(probe, source, false, false)?
+    } catch {
+        BrowserError { message } => {
+            return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode(message)}}}}"
+        },
+        _ => ?
+    }
+    let obj_cursor = try {
+        remote_result(raw)?
+    } catch {
+        BrowserError { message } => {
+            return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode(message)}}}}"
+        },
+        _ => ?
+    }
+    let .Some(object_id) = obj_cursor.opt_str("objectId")? else {
+        return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"TypeError\",\"m\":\"Handle is not an Element\"}}}"
+    }
+    defer p.release_remote(object_id)?
+    let scrolled = try {
+        if p.engine == "firefox" {
+            let frame_id = p.document()?.frame
+            let _ = p.send_engine("Page.scrollIntoViewIfNeeded", "{\"frameId\":${std.json.encode(frame_id)},\"objectId\":${std.json.encode(object_id)}}")?
+        } else if p.engine == "webkit" {
+            let _ = p.send_engine("DOM.scrollIntoViewIfNeeded", "{\"objectId\":${std.json.encode(object_id)}}")?
+        } else {
+            let _ = p.call("DOM.scrollIntoViewIfNeeded", "{\"objectId\":${std.json.encode(object_id)}}")?
+        }
+        ""
+    } catch {
+        BrowserError { message } => message,
+        _ => ?
+    }
+    if scrolled.is_empty() { return "{\"ok\":true}" }
+    if scrolled.contains("Node is detached from document") || scrolled.contains("Element is not attached to the DOM") {
+        return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":\"Element is not attached to the DOM\"}}}"
+    }
+    if scrolled.contains("Node does not have a layout object") {
+        return "{\"ok\":true,\"retry\":\"element is not visible\"}"
+    }
+    "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode(scrolled)}}}}"
 }
 
 // Give a value from a console message the handle ID that the client chose.

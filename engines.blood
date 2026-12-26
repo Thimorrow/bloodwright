@@ -11,6 +11,7 @@ struct Document {
     world: str = ""
     loaded: bool = false
     failure: str = ""
+    navigation_request: str = ""
 }
 
 fn Page.document(p: Page) -> Document fails { BrowserError } {
@@ -44,7 +45,12 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         return
     }
     let .Some(doc) = p.docs.get_cloned(key) else { return }
-    if method == "Target.didCommitProvisionalTarget" {
+    if method == "Network.requestWillBeSent" && p.engine == "webkit" {
+        if args.str_or("type", "")? != "Document" || args.str_or("frameId", "")? != doc.frame { return }
+        doc.navigation_request = args.field("requestId")?.as_str()?
+    } else if method == "Network.loadingFailed" && !doc.navigation_request.is_empty() && args.str_or("requestId", "")? == doc.navigation_request {
+        doc.failure = args.str_or("errorText", "Navigation failed")?
+    } else if method == "Target.didCommitProvisionalTarget" {
         doc.target = args.field("newTargetId")?.as_str()?
         let _ = p.helpers.remove(key)
         if key == p.session { p.epoch += 1 }
@@ -79,11 +85,19 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
         p.record_world(key, std.json.Cursor.new(inner))?
         p.relay(key, std.json.Cursor.new(inner))?
         p.record(std.json.Cursor.new(inner), key)?
+        let event = std.json.Cursor.new(inner)
+        if event.str_or("method", "")? == "Network.requestIntercepted" {
+            p.intercept(key, event.field("params")?, msg.field("params")?.field("targetId")?.as_str()?)?
+        }
         return inner
     }
     p.record_world(key, msg)?
     p.relay(key, msg)?
     p.record(msg, key)?
+    if p.engine == "firefox" && msg.str_or("method", "")? == "Network.requestWillBeSent" {
+        let event = msg.field("params")?
+        if event.bool_or("isIntercepted", false)? { p.intercept(key, event, "")? }
+    }
     raw
 }
 
@@ -97,7 +111,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
         "{$payload$session}\0"
     } else if method.starts_with("Playwright.") {
         "{$payload}\0"
-    } else if method.starts_with("Target.") || method.starts_with("Input.") || method.starts_with("Dialog.") {
+    } else if method == "Emulation.setActiveAndFocused" || method.starts_with("Target.") || method.starts_with("Input.") || method.starts_with("Dialog.") {
         "{$payload,\"pageProxyId\":\"${p.session}\"}\0"
     } else {
         let inner = std.json.encode("{$payload}")
@@ -190,6 +204,7 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
     if p.engine == "firefox" {
         p.await_load()?
     } else {
+        let _ = p.send_engine("Emulation.setActiveAndFocused", r#"{"active":true}"#)?
         let _ = p.send_engine("Page.enable", "{}")?
         let tree = p.send_engine("Page.getResourceTree", "{}")?
         let doc = p.document()?

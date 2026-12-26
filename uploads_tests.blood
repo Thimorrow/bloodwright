@@ -66,15 +66,18 @@ test "upload payload parsing handles clear, paths, memory payloads, MIME inferen
         }
         assert two_dirs.contains("Multiple directories")
 
-        // Reject missing path
+        // Reject missing path with ENOENT and path name
+        let missing_path = dir.join("nope.txt")?
         let missing = try {
-            let _ = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(dir.join("nope.txt")?)}]}", false)?
+            let _ = parse_upload_request("{\"kind\":\"paths\",\"paths\":[${std.json.encode(missing_path)}]}", false)?
             "unexpected ok"
         } catch {
             BrowserError { message } => message,
             _ => ?
         }
+        assert missing.contains("ENOENT: no such file or directory")
         assert missing.contains("does not exist")
+        assert missing.contains("nope.txt")
 
         // Reject mixed paths and payloads in shorthand
         let mixed_kind = try {
@@ -136,6 +139,9 @@ test "upload_command validates MIME table and path safety" {
     assert !is_safe_payload_name("")
     assert is_safe_chooser_ref("fc_12-ab")
     assert !is_safe_chooser_ref("fc/12")
+    assert is_safe_handle_id("fc:12:")
+    assert !is_safe_handle_id("h:12:")
+    assert !is_safe_handle_id("fc:bad;id")
 }
 
 test "upload_command end-to-end files, memory payloads, events, labels, clearing and invalid targets" {
@@ -198,7 +204,7 @@ test "upload_command end-to-end files, memory payloads, events, labels, clearing
         assert ev_clear.contains("input:single:0")
         assert ev_clear.contains("change:single:0")
 
-        // FileChooser setChooserFiles via real Chromium backendNodeId
+        // FileChooser setChooserFiles via real Chromium backendNodeId and resolveChooserElement
         let doc_reply = page.call("DOM.getDocument", r#"{"depth":1}"#)?
         let root_id = std.json.Cursor.new(doc_reply).field("root")?.field("nodeId")?.as_u64()?
         let q_reply = page.call("DOM.querySelector", "{\"nodeId\":$root_id,\"selector\":\"#single\"}")?
@@ -208,8 +214,37 @@ test "upload_command end-to-end files, memory payloads, events, labels, clearing
         let rfc = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}],\"target\":{\"backendNodeId\":$backend_id}}")?
         assert rfc.contains("\"count\":1")
         assert page.eval_string("window.__read('single')")?.contains("hello.txt")
+        let rel_el = page.upload_command("upload.resolveChooserElement", "", "{\"id\":\"fc:99:\",\"target\":{\"backendNodeId\":$backend_id}}")?
+        assert rel_el.contains("\"id\":\"fc:99:\"")
+        assert rel_el.contains("\"isElement\":true")
+        let el_name = page.handle_command("handle.call", "", r#"{"id":"fc:99:","fn":"el => el.files[0].name"}"#)?
+        assert el_name.contains("hello.txt")
         let _ = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"clear\",\"target\":{\"backendNodeId\":$backend_id}}")?
         assert page.eval_string("window.__read('single')")? == "[]"
+
+        // Detached file input validation succeeds for file chooser target (FC-008)
+        let detached_reply = page.call("Runtime.evaluate", r#"{"expression":"const i = document.createElement('input'); i.type = 'file'; window.__detached = i; i"}"#)?
+        let detached_obj = remote_result(detached_reply)?.field("objectId")?.as_str()?
+        defer {
+            let _ = try { page.upload_command("upload.releaseChooser", "", "{\"objectId\":${std.json.encode(detached_obj)}}")? } catch {
+                BrowserError { message } => {
+                    std.sys.Stdio.eprintln("detached test release skipped: $message")
+                    ""
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("detached test release skipped")
+                    ""
+                }
+            }
+        }
+        let rd_fc = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}],\"target\":{\"objectId\":${std.json.encode(detached_obj)}}}")?
+        assert rd_fc.contains("\"count\":1")
+        // Verify release:false did not release the caller-owned objectId by reading it back.
+        let detached_name = page.eval_string("window.__detached.files[0].name")?
+        assert detached_name == "hello.txt"
+        let rd_clear = page.upload_command("upload.setChooserFiles", "", "{\"kind\":\"clear\",\"target\":{\"objectId\":${std.json.encode(detached_obj)}}}")?
+        assert rd_clear.contains("\"count\":0")
+        assert page.eval_string("String(window.__detached.files.length)")? == "0"
 
         // Label for= retargeting
         let rl = page.upload_command("upload.setInputFiles", "#lbl-for", "{\"kind\":\"paths\",\"paths\":[${std.json.encode(f1)}]}")?

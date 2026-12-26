@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { installInput } from '../input.js';
+import { Locator } from '../locators.js';
+import * as engines from '../index.js';
+
+test('drag options stay data and invalid calls never start a gesture', async () => {
+  const calls = [];
+  const page = installInput({ _timeout: 420 }, async (method, selector, value) => {
+    calls.push([method, selector, JSON.parse(value)]);
+  });
+  const frame = { page: () => page };
+  const source = new Locator(frame, 'text="a\\\"b"');
+  const target = new Locator(frame, 'css=.target');
+  for (const options of [{ steps: 0 }, { steps: 1.5 }, { timeout: -1 }, { sourcePosition: null },
+    { targetPosition: { x: 2, y: Infinity } }, { force: 'yes' }, { scroll: false }])
+    await assert.rejects(page.dragAndDrop('a', 'b', options));
+  await assert.rejects(source.dragTo(new Locator({ page: () => page }, 'b')), /same frame/);
+  await assert.rejects(source.dragTo('b'), /Locator/);
+  assert.equal(calls.length, 0);
+  assert.equal(await source.dragTo(target, { steps: 3, strict: false }), undefined);
+  assert.deepEqual(calls, [['input.dragAndDrop', '', {
+    source: source._selector, target: 'css=.target', timeout: 420, steps: 3, strict: true,
+  }]]);
+});
+
+const boxes = `<!doctype html><style>
+  body { margin: 0 } div { width: 100px; height: 100px } #b { width: 300px }
+  </style><div id="a"></div><div id="b"></div>`;
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' trusted drag gestures', { skip: !process.env[name.toUpperCase()], timeout: 30000 }, async t => {
+    const browser = await engines[name].launch();
+    try {
+      const page = await browser.newPage();
+      const drag = [
+        options => page.dragAndDrop('#a', '#b', options),
+        options => page.locator('#a').dragTo(page.locator('#b'), options),
+      ];
+      for (const [index, method] of ['dragAndDrop', 'dragTo'].entries()) {
+        await t.test(method + ' sends the requested moves between press and release', async () => {
+          await page.setContent(boxes);
+          await page.evaluate(() => {
+            window.events = [];
+            for (const type of ['mousemove', 'mousedown', 'mouseup'])
+              document.addEventListener(type, e => window.events.push([e.type, e.clientX, e.clientY, e.buttons, e.isTrusted]));
+          });
+          await drag[index]({ trial: true });
+          assert.deepEqual(await page.evaluate(() => window.events), []);
+          await drag[index]({ steps: 4 });
+          assert.deepEqual(await page.evaluate(() => window.events), [
+            ['mousemove', 50, 50, 0, true], ['mousedown', 50, 50, 1, true],
+            ['mousemove', 75, 75, 1, true], ['mousemove', 100, 100, 1, true],
+            ['mousemove', 125, 125, 1, true], ['mousemove', 150, 150, 1, true],
+            ['mouseup', 150, 150, 0, true],
+          ]);
+        });
+        await t.test(method + ' preserves native DataTransfer and drag cancellation', async () => {
+          await page.setContent(boxes);
+          await page.evaluate(() => {
+            const a = document.querySelector('#a'), b = document.querySelector('#b');
+            a.draggable = true;
+            window.events = [];
+            for (const type of ['dragstart', 'dragenter', 'dragover', 'drop', 'dragend'])
+              document.addEventListener(type, e => window.events.push([type, e.isTrusted]));
+            a.ondragstart = e => e.dataTransfer.setData('text/plain', 'from the source');
+            b.ondragover = e => e.preventDefault();
+            b.ondrop = e => {
+              e.preventDefault();
+              b.textContent = e.dataTransfer.getData('text/plain');
+            };
+          });
+          await drag[index]();
+          await page.expectText('#b', 'from the source');
+          assert.deepEqual(await page.evaluate(() => window.events),
+            ['dragstart', 'dragenter', 'dragover', 'drop', 'dragend'].map(type => [type, true]));
+          await page.evaluate(() => {
+            document.querySelector('#a').ondragstart = e => e.preventDefault();
+            window.events = [];
+          });
+          await drag[index]();
+          assert.deepEqual(await page.evaluate(() => window.events), [['dragstart', true]]);
+        });
+      }
+      await t.test('Escape cancels a trusted drag before mouse release', async () => {
+        await page.setContent(boxes);
+        await page.evaluate(() => {
+          const a = document.querySelector('#a'), b = document.querySelector('#b');
+          a.draggable = true;
+          window.events = [];
+          a.ondragstart = e => e.dataTransfer.setData('text/plain', 'cancel me');
+          b.ondragover = e => e.preventDefault();
+          for (const type of ['dragstart', 'drop', 'dragend', 'mouseup'])
+            document.addEventListener(type, e => window.events.push([type, e.isTrusted]));
+        });
+        await page.hover('#a');
+        await page.mouse.down();
+        await page.hover('#b');
+        await page.keyboard.press('Escape');
+        await page.mouse.up();
+        assert.deepEqual(await page.evaluate(() => window.events),
+          [['dragstart', true], ['dragend', true], ['mouseup', true]]);
+      });
+      await t.test('padding box offsets and late target resolution', async () => {
+        await page.setContent(boxes + '<style>div { border: 5px solid }</style>');
+        await page.evaluate(() => {
+          document.querySelector('#b').remove();
+          window.events = [];
+          document.querySelector('#a').onmousedown = e => {
+            window.events.push([e.offsetX, e.offsetY]);
+            const b = document.createElement('div');
+            b.id = 'b';
+            b.onmouseup = up => window.events.push([up.offsetX, up.offsetY]);
+            document.body.append(b);
+          };
+        });
+        await drag[0]({ sourcePosition: { x: 34, y: 7 }, targetPosition: { x: 10, y: 20 } });
+        assert.deepEqual(await page.evaluate(() => window.events), [[34, 7], [10, 20]]);
+      });
+      await t.test('strict destination failure and timeout release the mouse', async () => {
+        await page.setContent(boxes);
+        await page.evaluate(() => {
+          window.buttons = [];
+          document.onmousemove = e => window.buttons.push(e.buttons);
+        });
+        await assert.rejects(page.locator('#a').dragTo(page.locator('div')), /strict mode violation/);
+        await page.mouse.move(200, 80);
+        await assert.rejects(page.dragAndDrop('#a', '#missing', { timeout: 150 }), /target/);
+        await page.mouse.move(201, 80);
+        assert.deepEqual(await page.evaluate(() => window.buttons), [0, 0, 0, 0]);
+      });
+    } finally {
+      await browser.close();
+    }
+  });
+}

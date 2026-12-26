@@ -141,19 +141,45 @@ export class Driver {
   }
 
   async #handleRoute(event, pending) {
-    let timer, result;
+    const page = this.pages.get(event.page);
+    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    const decision = this.#inRoute.run(true, () => resolveRoute(this.routes.get(event.page) || [], event, page));
+    let timer, deferred = false;
     try {
-      result = await Promise.race([
-        this.#inRoute.run(true, () => resolveRoute(this.routes.get(event.page) || [], event)),
+      // Pollable commands can return to the queue while the browser keeps a
+      // request paused. A synchronous navigation still needs a direct reply.
+      if (page && (pending.method === 'events' || pending.method.startsWith('handle.'))) {
+        const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
+        if (ready) return write(ready);
+        deferred = true;
+        write({action:'defer'});
+      }
+      const result = await Promise.race([
+        decision,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Route callback timed out')), 5000);
+          timer = setTimeout(() => reject(new Error('Route callback timed out')), deferred ? 30000 : 5000);
+          timer.unref();
         }),
       ]);
+      if (!deferred) return write(result);
+      await this.#resumeRoute(page, event.id, result);
     } catch (error) {
-      pending.routeError = error;
-      result = {action:'abort'};
+      if (!deferred) {
+        pending.routeError = error;
+        return write({action:'abort'});
+      }
+      if (!page.isClosed() && !page._closing) {
+        page._eventFailure = error;
+        await this.#resumeRoute(page, event.id, {action:'abort'}).catch(() => {});
+      }
     } finally { clearTimeout(timer); }
-    this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+  }
+
+  #resumeRoute(page, id, result) {
+    return this.run(() => {
+      if (page._closing || page.isClosed()) return;
+      return this.send('network.resume', {context:page._context._id, page:page._id, value:JSON.stringify({id, ...result})});
+    });
   }
 
   #fail(error) {

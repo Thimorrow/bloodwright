@@ -44,7 +44,10 @@ test('page and locator calls send all six fields and convert string results', as
   const { browser, dir, requests } = await setup(t);
   const page = await browser.newPage();
   const path = join(dir, 'a b.png');
-  assert.equal(await page.goto('https://example.org'), 'https://example.org/final');
+  const response = await page.goto('https://example.org');
+  assert.equal(response.url(), 'https://example.org/final');
+  assert.equal(response.status(), 200);
+  assert.equal(await response.request().response(), response);
   assert.equal(await page.urlAsync(), 'https://example.org/final');
   assert.equal(await page.title(), '/my browser');
   const field = page.locator('#field');

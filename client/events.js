@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { inspect } from 'node:util';
+import { TimeoutError } from './errors.js';
+import { matchesURL } from './network.js';
 import { remoteValue } from './handles.js';
 
 export function installEvents(target, change = () => {}) {
@@ -9,7 +11,7 @@ export function installEvents(target, change = () => {}) {
   target.listenerCount = events.listenerCount.bind(events);
   target.listeners = events.listeners.bind(events);
   target._eventNames = () => events.eventNames();
-  for (const method of ['on','once','addListener','removeListener','off']) {
+  for (const method of ['on','once','addListener','removeListener','off','prependListener','prependOnceListener']) {
     target[method] = (name, listener) => {
       events[method](name, listener);
       change(name);
@@ -24,28 +26,47 @@ export function installEvents(target, change = () => {}) {
     }
     return target;
   };
-  target.waitForEvent = (name, opts = {}) => {
+  function wait(name, opts, label, api) {
     if (typeof opts === 'function') opts = {predicate:opts};
-    const timeout = opts.timeout ?? target._timeout ?? 30000;
+    const timeout = opts.timeout ?? target._timeout ?? target._context?._timeout ?? 30000;
+    const failure = new TimeoutError('Timeout ' + timeout + 'ms exceeded while waiting for ' + label);
+    Error.captureStackTrace(failure, api);
     return new Promise((resolve, reject) => {
-      let timer;
+      let timer, doneWaiting = false;
       function settle(done, value) {
+        if (doneWaiting) return;
+        doneWaiting = true;
         clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', aborted);
         target.off(name, receive);
         events.off('close', closed);
         done(value);
       }
       async function receive(value) {
         try {
-          if (!opts.predicate || await opts.predicate(value)) settle(resolve, value);
+          const accepted = opts.predicate ? opts.predicate(value) : true;
+          if (accepted?.then ? await accepted : accepted) settle(resolve, value);
         } catch (e) { settle(reject,e); }
       }
       function closed() { settle(reject, Error('Target page, context or browser has been closed')); }
-      if (timeout) timer = setTimeout(() => settle(reject, Error('Timeout ' + timeout + 'ms exceeded while waiting for event "' + name + '"')), timeout);
+      function aborted() { settle(reject, Object.assign(Error('Operation aborted',{cause:opts.signal.reason}),{name:'AbortError'})); }
+      if (opts.signal?.aborted) return aborted();
+      opts.signal?.addEventListener('abort', aborted, {once:true});
+      if (timeout) timer = setTimeout(() => settle(reject, failure), timeout);
       if (name !== 'close') events.on('close', closed);
       target.on(name, receive);
     });
-  };
+  }
+  target.waitForEvent = (name, opts = {}) => wait(name, opts, 'event "' + name + '"', target.waitForEvent);
+  if (target._context) {
+    for (const [method,name] of [['waitForRequest','request'],['waitForResponse','response']]) {
+      target[method] = (pattern,opts = {}) => {
+        const predicate = typeof pattern === 'function' ? pattern : item => matchesURL(pattern,item.url());
+        const text = typeof pattern === 'string' ? JSON.stringify(pattern.length > 50 ? pattern.slice(0,49) + '…' : pattern) : String(pattern);
+        return wait(name,{...opts,predicate},name + (typeof pattern === 'function' ? '' : ' ' + text),target[method]);
+      };
+    }
+  }
 }
 
 class Dialog {
@@ -142,7 +163,7 @@ class ConsoleMessage {
 const localEvents = new Set(['close','crash','disconnected']);
 export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
-  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() ||
+  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;
@@ -225,6 +246,7 @@ export function installPageEvents(page, request) {
   };
   page._closed = () => {
     page._beginClose();
+    page._networkClosed();
     page._remotes.clear();
     page._emit('close', page);
     page._context._emit('pageclose', page);
@@ -243,16 +265,24 @@ export function installPageEvents(page, request) {
       return;
     }
     if (signal.event === 'filechooser') {
-      page._emit('filechooser',page._createFileChooser(signal));
+      const chooser = page._createFileChooser(signal);
+      if (signal.objectId && !signal.multiple) {
+        request('upload.chooserMultiple','',JSON.stringify(signal)).then(
+          value => { chooser._setMultiple(value === 'true'); page._emit('filechooser',chooser); },
+          () => page._emit('filechooser',chooser)
+        ).catch(err => { page._eventFailure = err; });
+      } else page._emit('filechooser',chooser);
       return;
     }
     const {name,data} = signal;
+    if (name.startsWith('request') || name.startsWith('response')) return page._networkSignal(signal);
+    if (name === 'frameattached' || name === 'framedetached') return page._frameSignal(name,data);
     if (name === 'dialogclosed') {
       const dialog = page._dialog;
       page._dialog = undefined;
       if (dialog) broadcast(name,dialog);
     } else if (name === 'binding') {
-      page._takeBindingCalls();
+      page._bindingDispatch = page._takeBindingCalls();
     } else if (name === 'console') {
       if (data.message) webkitMessage(data.message);
       // Chromium replays messages of removed contexts when Runtime is enabled.
@@ -270,6 +300,7 @@ export function installPageEvents(page, request) {
       page._navigations++;
       if (name === 'navigation') {
         page._generation++;
+        page._networkNavigated(data);
         page._remotes.clear();
         page._loaded = false;
         messages.navigated();

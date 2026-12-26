@@ -1,20 +1,98 @@
 namespace playwright
 
-// A request pause may arrive before the reply to navigation or evaluation.
-// Route replies have their own protocol ID so they cannot consume that reply.
-fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor)
+// Firefox sends content policy causes, Chromium and WebKit send resource types.
+fn resource_type(event: std.json.Cursor) -> str fails { std.json.Bad } {
+    if event.str_or("internalCause", "")? == "TYPE_INTERNAL_EVENTSOURCE" { return "eventsource" }
+    let kind = event.str_or("cause", event.str_or("type", event.str_or("resourceType", "")?)?)?
+    match kind {
+        "TYPE_DOCUMENT" | "TYPE_SUBDOCUMENT" | "TYPE_REFRESH" => "document",
+        "TYPE_XMLHTTPREQUEST" => "xhr",
+        "TYPE_IMAGESET" => "image",
+        "TYPE_CSP_REPORT" => "cspreport",
+        "TYPE_WEB_MANIFEST" => "manifest",
+        "TYPE_SCRIPT" | "TYPE_IMAGE" | "TYPE_STYLESHEET" | "TYPE_FONT" | "TYPE_MEDIA" | "TYPE_FETCH" | "TYPE_BEACON" | "TYPE_WEBSOCKET" => std.text.ascii_lower_str(kind.replace("TYPE_", "")),
+        _ => if kind.is_empty() || kind.starts_with("TYPE_") { "other" } else { std.text.ascii_lower_str(kind) }
+    }
+}
+
+fn Page.response_body(mut p: Page, id: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    let params = "{\"requestId\":${std.json.encode(id)}}"
+    let result = if p.engine == "chromium" { p.call("Network.getResponseBody", params)? }
+        else { p.send_engine("Network.getResponseBody", params)? }
+    let body = std.json.Cursor.new(result)
+    if body.bool_or("evicted", false)? { fail BrowserError { message: "Response body was evicted" } }
+    if p.engine == "firefox" { return "b${body.field("base64body")?.as_str()?}" }
+    let encoding = if body.bool_or("base64Encoded", false)? { "b" } else { "t" }
+    "$encoding${body.field("body")?.as_str()?}"
+}
+
+@derive(std.Json)
+priv struct Header { name: str, value: str }
+
+priv fn header_object(headers: Vec<Header>) -> str {
+    let entries: Vec<str> = []
+    for h in headers { entries.push("${std.json.encode(h.name)}:${std.json.encode(h.value)}") }
+    "{${std.text.join(entries, ",")}}"
+}
+
+fn Page.set_http_headers(mut p: Page, value: str) needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    let headers = std.json.decode<Vec<Header>>(value)?
+    let encoded = if p.engine == "firefox" { std.json.encode(headers) } else { header_object(headers) }
+    let params = "{\"headers\":$encoded}"
+    if p.engine == "chromium" { let _ = p.call("Network.setExtraHTTPHeaders", params)? }
+    else {
+        let _ = p.send_engine("Network.setExtraHTTPHeaders", params)?
+        if p.engine == "webkit" { p.webkit_headers.insert(p.session.clone(), params) }
+    }
+}
+
+fn webkit_interception(enabled: bool) -> Vec<WebKitCommand> {
+    let commands: Vec<WebKitCommand> = [
+        WebKitCommand { method: "Network.setInterceptionEnabled", params: "{\"enabled\":$enabled}" },
+        WebKitCommand { method: "Network.setResourceCachingDisabled", params: "{\"disabled\":$enabled}" }
+    ]
+    let method = if enabled { "Network.addInterception" } else { "Network.removeInterception" }
+    commands.push(WebKitCommand { method, params: r#"{"url":".*","stage":"request","isRegex":true}"# })
+    commands
+}
+
+fn Page.set_routes(mut p: Page, globs: str) needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    let enabled = !std.json.decode<Vec<str>>(globs)?.is_empty()
+    if enabled == p.routing.contains(p.session) { return }
+    // Match in the client. The three protocols use different glob syntaxes.
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Network.setRequestInterception", "{\"enabled\":$enabled,\"bypassServiceWorker\":false}")?
+        let _ = p.send_engine("Page.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
+    } else if p.engine == "webkit" {
+        for cmd in webkit_interception(enabled) { let _ = p.send_engine(cmd.method, cmd.params)? }
+    } else {
+        let _ = p.call("Network.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
+        let _ = p.call(if enabled { "Fetch.enable" } else { "Fetch.disable" }, "{}")?
+    }
+    if enabled { let _ = p.routing.insert(p.session.clone()) }
+    else { let _ = p.routing.remove(p.session) }
+}
+
+// A pause may arrive in the middle of any command. The reply uses its own ID.
+fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError, BrowserError } {
     let request_id = event.field("requestId")?.as_str()?
-    let req = event.field("request")?
+    let req = event.opt_field("request")? ?? event
     let url = req.field("url")?.as_str()?
     let verb = req.field("method")?.as_str()?
-    let resource = event.str_or("resourceType", "")?
-    let post = req.str_or("postData", "")?
+    let resource = resource_type(event)?
     let key = std.json.encode(request_id)
     let session = std.json.encode(source)
-    let message = "{\"event\":\"route\",\"id\":$key,\"page\":$session,\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"post\":${std.json.encode(post)}}\n"
-    std.sys.Stdio.write_out(message)?
-    // The client queues all page commands until the current operation finishes.
+    let net = std.json.encode(event.str_or("networkId", request_id)?)
+    let raw = try { std.text.from_utf8_slice(req.raw()?)? } catch {
+        std.Malformed { .. } => fail BrowserError { message: "Invalid browser request" },
+        _ => ?
+    }
+    let redirect = event.opt_str("redirectedRequestId")?.is_some() || event.opt_str("redirectedFrom")?.is_some()
+    std.sys.Stdio.write_out("{\"event\":\"route\",\"id\":$key,\"networkId\":$net,\"redirect\":$redirect,\"page\":$session,\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"request\":$raw}\n")?
     let bytes = std.bytes.Bytes.new()
     loop {
         if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while routing" } }
@@ -23,35 +101,96 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor)
     }
     let reply = std.json.Cursor.new(bytes)
     if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
-    let action = reply.field("action")?.as_str()?
-    let method = if action == "fulfill" { "Fetch.fulfillRequest" } else if action == "continue" { "Fetch.continueRequest" } else { "Fetch.failRequest" }
-    let extra = if action == "fulfill" {
-        let status = reply.field("status")?.as_u64()?
-        let body = reply.field("body")?.as_str()?
-        let headers = reply.field("headers")?.decode<Vec<Header>>()?
-        ",\"responseCode\":$status,\"responseHeaders\":${std.json.encode(headers)},\"body\":${std.json.encode(body)}"
-    } else if action == "continue" { "" } else { ",\"errorReason\":\"Failed\"" }
-    p.id += 1
-    let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"sessionId\":$session,\"params\":{\"requestId\":$key$extra}}\0"
-    p.process.write_all(cmd)?
+    if reply.field("action")?.as_str()? == "defer" {
+        // A handler may keep the route while other page actions run.
+        // Store the original target so a renderer swap cannot reroute the reply.
+        p.paused_routes.insert("$source $request_id", target.clone())
+        return
+    }
+    p.route_reply(source, target, request_id, reply)?
 }
 
-@derive(std.Json)
-priv struct Header { name: str, value: str }
-
-@derive(std.Json)
-priv struct RequestPattern { urlPattern: str }
-
-fn Page.set_routes(mut p: Page, globs: str) needs { std.sys.Stdio, std.sys.Clock }
-    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
-    if p.engine != "chromium" { fail BrowserError { message: "Network routing currently requires Chromium" } }
-    let patterns: Vec<RequestPattern> = []
-    for pattern in std.json.decode<Vec<str>>(globs)? {
-        patterns.push(RequestPattern { urlPattern: pattern.replace("**", "*") })
+fn Page.resume_route(mut p: Page, source: str, payload: str)
+    fails { std.json.Bad, std.sys.IoError, BrowserError } {
+    let reply = std.json.Cursor.new(payload)
+    let id = reply.field("id")?.as_str()?
+    let key = "$source $id"
+    let .Some(target) = p.paused_routes.get_cloned(key) else {
+        fail BrowserError { message: "No pending route for this request" }
     }
-    if patterns.is_empty() {
-        let _ = p.call("Fetch.disable", "{}")?
+    let _ = p.paused_routes.remove(key)
+    p.route_reply(source, target, id, reply)?
+}
+
+priv fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: std.json.Cursor)
+    fails { std.json.Bad, std.sys.IoError } {
+    let key = std.json.encode(id)
+    let action = reply.field("action")?.as_str()?
+    let wk = p.engine == "webkit"
+    let ff = p.engine == "firefox"
+    let method = ""
+    let extra = ""
+    if action == "fulfill" {
+        let status = reply.field("status")?.as_u64()?
+        let reason = std.json.encode(reply.field("statusText")?.as_str()?)
+        let body = std.json.encode(reply.field("body")?.as_str()?)
+        let headers = reply.field("headers")?.decode<Vec<Header>>()?
+        if wk {
+            method = "Network.interceptRequestWithResponse"
+            let mime = std.json.encode(reply.field("mimeType")?.as_str()?)
+            extra = ",\"status\":$status,\"statusText\":$reason,\"headers\":${header_object(headers)},\"mimeType\":$mime,\"base64Encoded\":true,\"content\":$body"
+        } else if ff {
+            method = "Network.fulfillInterceptedRequest"
+            extra = ",\"status\":$status,\"statusText\":$reason,\"headers\":${std.json.encode(headers)},\"base64body\":$body"
+        } else {
+            method = "Fetch.fulfillRequest"
+            extra = ",\"responseCode\":$status,\"responseHeaders\":${std.json.encode(headers)},\"body\":$body"
+        }
+    } else if action == "continue" {
+        method = if wk { "Network.interceptWithRequest" } else if ff { "Network.resumeInterceptedRequest" } else { "Fetch.continueRequest" }
+        for field in ["url", "method", "postData"] {
+            if reply.opt_str(field)? is .Some(value) { extra.push(",\"$field\":${std.json.encode(value)}") }
+        }
+        if reply.opt_field("headers")? is .Some(list) {
+            let headers = list.decode<Vec<Header>>()?
+            let encoded = if wk { header_object(headers) } else { std.json.encode(headers) }
+            extra.push(",\"headers\":$encoded")
+        }
     } else {
-        let _ = p.call("Fetch.enable", "{\"patterns\":${std.json.encode(patterns)}}")?
+        method = if wk { "Network.interceptRequestWithError" } else if ff { "Network.abortInterceptedRequest" } else { "Fetch.failRequest" }
+        let field = if wk { "errorType" } else if ff { "errorCode" } else { "errorReason" }
+        let reason = reply.str_or("reason", if wk { "General" } else if ff { "failed" } else { "Failed" })?
+        extra = ",\"$field\":${std.json.encode(reason)}"
     }
+    let params = "{\"requestId\":$key$extra}"
+    if wk { p.send_target(source, target, WebKitCommand { method, params })? }
+    else { p.send_quietly(source, method, params)? }
+}
+
+// Chromium sometimes evicts a static response from the inspector. Read it
+// through the browser cache in the original frame and close the stream.
+fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    let c = std.json.Cursor.new(value)
+    let url = c.field("url")?.as_str()?
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "[]" }
+    let frame = std.json.encode(c.field("frameId")?.as_str()?)
+    let params = "{\"url\":${std.json.encode(url)},\"frameId\":$frame,\"options\":{\"disableCache\":false,\"includeCredentials\":true}}"
+    let raw = p.call("Network.loadNetworkResource", params)?
+    let .Some(stream) = std.json.Cursor.new(raw).field("resource")?.opt_str("stream")? else { return "[]" }
+    let handle = "{\"handle\":${std.json.encode(stream)}}"
+    defer { let _ = p.call("IO.close", handle)? }
+    let chunks: Vec<str> = []
+    let size: u64 = 0
+    loop {
+        let reply = p.call("IO.read", handle)?
+        let data = std.json.Cursor.new(reply)
+        let prefix = if data.bool_or("base64Encoded", false)? { "b" } else { "t" }
+        let bytes = data.field("data")?.as_str()?
+        size += bytes.len()
+        if size > 67108864 { fail BrowserError { message: "Static response exceeds 64 MiB" } }
+        chunks.push("$prefix$bytes")
+        if data.bool_or("eof", false)? { break }
+    }
+    std.json.encode(chunks)
 }

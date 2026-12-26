@@ -23,7 +23,7 @@ function assertOptionalPositiveInt(options, key) {
   if (options === undefined || options[key] === undefined)
     return {};
   const value = options[key];
-  if (!Number.isInteger(value) || value < 1)
+  if (!Number.isSafeInteger(value) || value < 1)
     throw new RangeError(`${key} must be a positive integer`);
   return { [key]: value };
 }
@@ -45,6 +45,35 @@ function assertOptionsObject(options, name) {
 export function installInput(page, request) {
   const send = async (method, payload) => {
     await request(method, '', JSON.stringify(payload));
+  };
+
+  page.dragAndDrop = async (source, target, options = {}) => {
+    assertString(source, 'source');
+    assertString(target, 'target');
+    assertOptionsObject(options, 'dragAndDrop');
+    const timeout = options.timeout ?? page._timeout ?? page._context?._timeout ?? 3000;
+    assertFiniteNumber(timeout, 'timeout');
+    if (timeout < 0 || !Number.isSafeInteger(Math.ceil(timeout)))
+      throw new RangeError('timeout must be a non-negative safe number of milliseconds');
+    const payload = { source, target, timeout: Math.ceil(timeout), ...assertOptionalPositiveInt(options, 'steps') };
+    for (const key of ['sourcePosition', 'targetPosition']) {
+      const point = options[key];
+      if (point === undefined) continue;
+      assertFiniteNumber(point?.x, key + '.x');
+      assertFiniteNumber(point?.y, key + '.y');
+      payload[key] = { x: point.x, y: point.y };
+    }
+    for (const key of ['strict', 'trial', 'force']) {
+      if (options[key] === undefined) continue;
+      if (typeof options[key] !== 'boolean') throw new TypeError(key + ' must be a boolean');
+      payload[key] = options[key];
+    }
+    if (options.scroll !== undefined) {
+      if (!['auto', 'none'].includes(options.scroll)) throw new TypeError('scroll must be auto or none');
+      payload.scroll = options.scroll;
+    }
+    if (options.signal !== undefined) throw new Error('dragAndDrop does not support AbortSignal');
+    await send('input.dragAndDrop', payload);
   };
 
   page.keyboard = {

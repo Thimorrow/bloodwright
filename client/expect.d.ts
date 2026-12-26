@@ -62,7 +62,7 @@ interface ValueMatchers<R> {
   toHaveProperty(path: string | readonly string[], expected?: unknown): R;
   toThrow(expected?: unknown): R;
   toThrowError(expected?: unknown): R;
-  toBeOK(): R;
+  toBeOK(): Promise<void>;
 }
 
 type Custom<M, R> = { [K in keyof M]: M[K] extends (value: any, ...args: infer A) => infer Result
@@ -82,6 +82,7 @@ export interface Expect<M = {}> {
   anything(): any;
   objectContaining(expected: object): any;
   arrayContaining(expected: readonly unknown[]): any;
+  arrayOf(expected: unknown): any;
   stringContaining(expected: string): any;
   stringMatching(expected: Text): any;
   closeTo(expected: number, digits?: number): any;

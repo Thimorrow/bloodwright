@@ -1,10 +1,12 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { inspect } from 'node:util';
 import { registerHooks } from 'node:module';
-import { resolve as resolvePath } from 'node:path';
+import { resolve as resolvePath, dirname, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   registry,
@@ -33,12 +35,21 @@ const EXIT_UNEXPECTED_PASS = 79;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
 const specFile = path ? resolvePath(path) : '';
+// Upstream CommonJS specs also use these when checking the user's stack frame.
+if (process.env.BLOOD_UPSTREAM_REFERENCE && specFile) {
+  globalThis.__filename = specFile;
+  globalThis.__dirname = dirname(specFile);
+}
 
 // Resolve the standard import only inside this child. Never change the user's
 // project, node_modules tree, or the upstream reference process.
 registerHooks({
   resolve(specifier, context, next) {
     if (process.env.BLOOD_UPSTREAM_URL && context.parentURL?.includes('/.reference/playwright/tests/')) {
+      if ((specifier === '../config/browserTest' || specifier === './pageTest') && context.parentURL === pathToFileURL(path).href)
+        return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
+      if (specifier === 'formidable')
+        return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
       if (specifier === '../config/utils')
         return {url:new URL('../config/utils.ts',context.parentURL).href,shortCircuit:true};
       if (specifier === '../../packages/playwright-core/lib/coreBundle' || specifier === '../../packages/playwright-core/lib/utilsBundle') {
@@ -46,8 +57,6 @@ registerHooks({
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
       }
     }
-    if (process.env.BLOOD_UPSTREAM_URL && specifier === './pageTest' && context.parentURL === pathToFileURL(path).href)
-      return { url: new URL('./test.js', import.meta.url).href, shortCircuit: true };
     if (specifier === '@playwright/test' || specifier === 'playwright/test')
       return { url: new URL('./test.js', import.meta.url).href, shortCircuit: true };
     if (specifier === 'playwright' || specifier === 'playwright-core')
@@ -77,6 +86,7 @@ class WorkerSession {
     const upstream = buildUpstreamFixtures(engineName);
     if (upstream) {
       this.fixtureRunner.setExternal('playwright', engines);
+      this.fixtureRunner.setExternal('browserType', engines[engineName]);
       this.fixtureRunner.setExternal('trace', 'off');
       for (const [key, value] of Object.entries(upstream)) {
         this.fixtureRunner.setExternal(key, value);
@@ -152,6 +162,8 @@ class WorkerSession {
       try { await this.servers.stop(); } catch (e) { errors.push(e); }
       this.servers = undefined;
     }
+    for (const dir of this.outputDirs || []) rmSync(dir,{recursive:true,force:true});
+    this.outputDirs = [];
     return errors;
   }
 
@@ -178,6 +190,26 @@ class WorkerSession {
       file: specFile,
       browserName: this.engineName,
     });
+    // Allocate on first use. Each worker and retry owns a unique directory.
+    // Only the conformance harness produces disposable, temporary files.
+    let output;
+    Object.defineProperty(info, 'outputDir', {get: () => info.outputPath()});
+    info.outputPath = (...segments) => {
+      if (!output) {
+        if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+          output = mkdtempSync(resolvePath(tmpdir(), 'blood-reference-'));
+          (this.outputDirs ??= []).push(output);
+        } else {
+          const root = resolvePath('test-results');
+          mkdirSync(root, {recursive:true});
+          const label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
+          output = mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
+        }
+      }
+      const file = resolvePath(output, ...segments);
+      if (file !== output && !file.startsWith(output + sep)) throw Error('Path must be inside the test output directory');
+      return file;
+    };
     if (getDeclaredFail(entry)) {
       info.annotations.push({ type: 'fail' });
     }

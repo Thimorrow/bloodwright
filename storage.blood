@@ -245,6 +245,12 @@ priv fn cookie_matches_any_url(cookie: Cookie, urls: Vec<ParsedUrl>) -> bool {
     false
 }
 
+// Some engines enumerate expired records until a request prunes the jar.
+// A session cookie has no expiry, represented by -1 in the public API.
+priv fn cookie_is_live(cookie: Cookie, now_seconds: f64) -> bool {
+    cookie.expires == -1.0 || cookie.expires > now_seconds
+}
+
 priv fn has_clear_filter(filter: ClearFilter) -> bool {
     filter.has_name || filter.has_domain || filter.has_path
 }
@@ -652,7 +658,7 @@ priv fn Page.require_context(p: Page, context: str) fails { BrowserError } {
 // Core context storage operations
 // ---------------------------------------------------------------------------
 
-priv fn Page.get_raw_cookies(mut p: Page, context: str) -> Vec<Cookie>
+priv fn Page.get_live_cookies(mut p: Page, context: str) -> Vec<Cookie>
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
@@ -665,8 +671,10 @@ priv fn Page.get_raw_cookies(mut p: Page, context: str) -> Vec<Cookie>
     }
     let out: Vec<Cookie> = []
     let list = std.json.Cursor.new(reply).field("cookies")?
+    let now_seconds = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
     while list.next_elem()? is .Some(item) {
-        out.push(parse_engine_cookie(item, p.engine)?)
+        let cookie = parse_engine_cookie(item, p.engine)?
+        if cookie_is_live(cookie, now_seconds) { out.push(cookie) }
     }
     out
 }
@@ -709,7 +717,7 @@ priv fn Page.storage_cookies(mut p: Page, context: str, value: str) -> str
             urls.push(parse_url(item.as_str()?)?)
         }
     }
-    let all = p.get_raw_cookies(context)?
+    let all = p.get_live_cookies(context)?
     let matched: Vec<Cookie> = []
     for c in all {
         if cookie_matches_any_url(c, urls) { matched.push(c.clone()) }
@@ -732,7 +740,7 @@ priv fn Page.storage_clear_cookies(mut p: Page, context: str, value: str)
         p.clear_all_cookies(context)?
         return
     }
-    let current = p.get_raw_cookies(context)?
+    let current = p.get_live_cookies(context)?
     let expiring: Vec<Cookie> = []
     for c in current {
         if cookie_matches_clear_filter(c, filter) {
@@ -1049,7 +1057,7 @@ priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
             }
         }
     }
-    let cookies = p.get_raw_cookies(context)?
+    let cookies = p.get_live_cookies(context)?
     let collected = Set.new<str>()
     let origin_states: Vec<OriginState> = []
 

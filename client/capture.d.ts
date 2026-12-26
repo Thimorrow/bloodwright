@@ -1,4 +1,5 @@
 import type { Buffer } from 'node:buffer';
+import type { Locator } from './index.js';
 
 export interface ViewportSize {
   width: number;
@@ -17,20 +18,9 @@ export interface CaptureLocatorRef {
   page?(): unknown;
 }
 
-export interface ScreenshotOptions {
-  path?: string;
-  type?: 'png' | 'jpeg' | 'webp';
-  quality?: number;
+export interface ScreenshotOptions extends LocatorScreenshotOptions {
   fullPage?: boolean;
   clip?: ClipRect;
-  omitBackground?: boolean;
-  animations?: 'allow' | 'disabled';
-  caret?: 'hide' | 'initial';
-  scale?: 'css' | 'device';
-  style?: string;
-  mask?: CaptureLocatorRef[];
-  maskColor?: string;
-  timeout?: number;
 }
 
 export interface LocatorScreenshotOptions {
@@ -41,9 +31,12 @@ export interface LocatorScreenshotOptions {
   animations?: 'allow' | 'disabled';
   caret?: 'hide' | 'initial';
   scale?: 'css' | 'device';
+  /** Temporary stylesheet applied to the page, same-origin frames and open shadow roots. */
   style?: string;
-  mask?: CaptureLocatorRef[];
+  /** Masks are painted in each target's document, including nested same-origin frames. */
+  mask?: readonly (Locator | CaptureLocatorRef)[];
   maskColor?: string;
+  /** Milliseconds to wait for a visible, stable element when capturing a locator or handle. */
   timeout?: number;
 }
 

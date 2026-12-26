@@ -213,6 +213,14 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       } else {
         await assert.rejects(page.pdf(), /Chromium/);
       }
+
+      const { checkFrameScreenshots, checkElementScreenshotWaits } = await import('./capture-frames.js');
+      await t.test('masks and crops in nested frames, then restores the document', async () => {
+        await checkFrameScreenshots(await browser.newPage());
+      });
+      await t.test('waits for a visible and stable element and cleans up on timeout', async () => {
+        await checkElementScreenshotWaits(await browser.newPage());
+      });
     } finally {
       await browser.close();
     }

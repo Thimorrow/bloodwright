@@ -82,22 +82,31 @@ priv const CAPTURE_PREPARE_JS: str = r#"async function(cfg) {
     if (needCleanup) {
         const collectRoots = (root, roots = []) => {
             roots.push(root)
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
-            do {
+            const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+            while (walker.nextNode()) {
                 const node = walker.currentNode
-                const sr = node instanceof Element ? node.shadowRoot : null
-                if (sr) collectRoots(sr, roots)
-            } while (walker.nextNode())
+                if (node.shadowRoot) collectRoots(node.shadowRoot, roots)
+                if (node.localName === 'iframe' || node.localName === 'frame') {
+                    const child = node.contentDocument
+                    if (child?.documentElement) collectRoots(child, roots)
+                }
+            }
             return roots
         }
         const roots = collectRoots(document)
         const cleanups = []
+        window.__pwCleanupScreenshot = () => {
+            for (let i = cleanups.length - 1; i >= 0; i--) {
+                try { cleanups[i]() } catch {}
+            }
+            delete window.__pwCleanupScreenshot
+        }
         if (cfg.style) {
             for (const root of roots) {
-                const tag = document.createElement('style')
+                const tag = (root.ownerDocument || root).createElement('style')
                 tag.textContent = cfg.style
-                if (root === document) document.documentElement.append(tag)
-                else root.append(tag)
+                const container = root.documentElement || root
+                container.append(tag)
                 cleanups.push(() => tag.remove())
             }
         }
@@ -122,9 +131,10 @@ priv const CAPTURE_PREPARE_JS: str = r#"async function(cfg) {
         if (cfg.disableAnimations) {
             const resume = new Set()
             const handle = root => {
+                const view = (root.ownerDocument || root).defaultView
                 for (const anim of root.getAnimations()) {
                     if (!anim.effect || anim.playbackRate === 0 || resume.has(anim)) continue
-                    if (typeof ScrollTimeline !== 'undefined' && anim.timeline instanceof ScrollTimeline) continue
+                    if (view?.ScrollTimeline && anim.timeline instanceof view.ScrollTimeline) continue
                     const endTime = anim.effect.getComputedTiming().endTime
                     if (Number.isFinite(endTime)) {
                         try { anim.finish() } catch {}
@@ -149,12 +159,6 @@ priv const CAPTURE_PREPARE_JS: str = r#"async function(cfg) {
                 }
             })
         }
-        window.__pwCleanupScreenshot = () => {
-            for (let i = cleanups.length - 1; i >= 0; i--) {
-                try { cleanups[i]() } catch {}
-            }
-            delete window.__pwCleanupScreenshot
-        }
     }
     try { await document.fonts.ready } catch {}
     return 'ok'
@@ -165,54 +169,73 @@ priv const CAPTURE_MASK_JS: str = r#"function(select, selectors, color, fullPage
         try { window.__pwCleanupMask() } catch {}
     }
     if (!selectors.length) return 'ok'
+    // Resolve everything before inserting overlays. A later selector may fail
+    // or match a node that was added by an earlier mask.
+    const targets = new Set(selectors.flatMap(sel => select(sel)))
     const overlays = []
+    window.__pwCleanupMask = () => {
+        for (const div of overlays) div.remove()
+        delete window.__pwCleanupMask
+    }
     const isFixed = el => {
         for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
             if (getComputedStyle(cur).position === 'fixed') return true
         }
         return false
     }
-    const sx = window.scrollX || 0
-    const sy = window.scrollY || 0
-    for (const sel of selectors) {
-        for (const el of select(sel)) {
-            const rect = el.getBoundingClientRect()
-            if (rect.width <= 0 || rect.height <= 0) continue
-            const div = document.createElement('div')
-            const useFixed = !fullPage || isFixed(el)
-            div.style.position = useFixed ? 'fixed' : 'absolute'
-            div.style.left = (rect.left + (useFixed ? 0 : sx)) + 'px'
-            div.style.top = (rect.top + (useFixed ? 0 : sy)) + 'px'
-            div.style.width = rect.width + 'px'
-            div.style.height = rect.height + 'px'
-            div.style.backgroundColor = color
-            div.style.pointerEvents = 'none'
-            div.style.zIndex = '2147483647'
-            div.style.margin = '0'
-            div.style.padding = '0'
-            div.style.border = 'none'
-            document.documentElement.appendChild(div)
-            overlays.push(div)
-        }
-    }
-    window.__pwCleanupMask = () => {
-        for (const div of overlays) div.remove()
-        delete window.__pwCleanupMask
+    for (const el of targets) {
+        const rect = el.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) continue
+        // Paint inside the target's frame so its scroll, transform and
+        // clipping apply to the mask in exactly the same way as the target.
+        const doc = el.ownerDocument
+        const div = doc.createElement('div')
+        const useFixed = doc !== document || !fullPage || isFixed(el)
+        const style = div.style
+        style.setProperty('all', 'initial', 'important')
+        style.setProperty('position', useFixed ? 'fixed' : 'absolute', 'important')
+        style.setProperty('left', (rect.left + (useFixed ? 0 : window.scrollX)) + 'px', 'important')
+        style.setProperty('top', (rect.top + (useFixed ? 0 : window.scrollY)) + 'px', 'important')
+        style.setProperty('width', rect.width + 'px', 'important')
+        style.setProperty('height', rect.height + 'px', 'important')
+        style.setProperty('background-color', color || '#F0F', 'important')
+        style.setProperty('pointer-events', 'none', 'important')
+        style.setProperty('z-index', '2147483647', 'important')
+        overlays.push(div)
+        doc.documentElement.appendChild(div)
     }
     return 'ok'
 }"#
 
-priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(select, selector, timeoutMs) {
+priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(probe, selector, timeoutMs) {
+    const { select, frameVisible } = probe
     const end = performance.now() + timeoutMs
+    // Protocol clips are relative to the top page. Include each frame's
+    // content origin in both the stability check and the final crop.
+    const pageRect = el => {
+        const { x, y, width, height } = el.getBoundingClientRect()
+        const rect = { x, y, width, height }
+        let view = el.ownerDocument.defaultView
+        while (view && view !== window) {
+            const frame = view.frameElement
+            if (!frame) throw Error('Element is not attached to the DOM')
+            const bounds = frame.getBoundingClientRect()
+            const css = frame.ownerDocument.defaultView.getComputedStyle(frame)
+            rect.x += bounds.x + frame.clientLeft + parseFloat(css.paddingLeft)
+            rect.y += bounds.y + frame.clientTop + parseFloat(css.paddingTop)
+            view = frame.ownerDocument.defaultView
+        }
+        return rect
+    }
     const inspect = () => {
         const matches = select(selector)
         if (matches.length > 1)
             throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
         if (!matches.length) return { reason: 'missing' }
         const el = matches[0]
-        if (getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
+        if (!frameVisible(el) || getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-        const r = el.getBoundingClientRect()
+        const r = pageRect(el)
         if (r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
         return { el, r }
     }
@@ -227,20 +250,18 @@ priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(select, selector, ti
                 const raf = requestAnimationFrame(() => { clearTimeout(t); finish() })
                 const t = setTimeout(() => { cancelAnimationFrame(raf); finish() }, left)
             })
+            if (performance.now() >= end) return { reason: 'element is not stable' }
             const matches = select(selector)
             if (matches.length > 1)
                 throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
             if (!matches.length || matches[0] !== candidate.el || !candidate.el.isConnected)
                 return { reason: 'replaced' }
-            if (getComputedStyle(candidate.el).visibility !== 'visible')
+            if (!frameVisible(candidate.el) || getComputedStyle(candidate.el).visibility !== 'visible')
                 return { reason: 'hidden' }
-            const now = candidate.el.getBoundingClientRect()
+            const now = pageRect(candidate.el)
             if (now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
-            if (Math.abs(prev.x - now.x) > 0.5 || Math.abs(prev.y - now.y) > 0.5 ||
-                Math.abs(prev.width - now.width) > 0.5 || Math.abs(prev.height - now.height) > 0.5) {
-                prev = now
-                return { reason: 'moving' }
-            }
+            if (prev.x !== now.x || prev.y !== now.y || prev.width !== now.width || prev.height !== now.height)
+                return { reason: 'element is not stable' }
             prev = now
         }
         return {
@@ -261,7 +282,10 @@ priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(select, selector, ti
             lastReason = res.reason
         }
         const left = end - performance.now()
-        if (left <= 0) throw Error('Element screenshot ' + selector + ': ' + lastReason + ' after ' + timeoutMs + ' ms')
+        if (left <= 0) {
+            const reason = lastReason === 'empty box' || lastReason === 'hidden' ? 'element is not visible' : lastReason
+            return JSON.stringify({ timeout: reason })
+        }
         await new Promise(resolve => {
             let wake
             const mo = new MutationObserver(() => wake())
@@ -568,9 +592,12 @@ priv fn Page.measure_full_page(mut p: Page) -> (f64, f64) needs { std.sys.Clock,
 priv fn Page.wait_element_rect(mut p: Page, selector: str, timeout_ms: u64) -> ElementMeasure
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let fn_src = "async function(){return ($CAPTURE_WAIT_ELEMENT_JS)(this.select,${std.json.encode(selector)},$timeout_ms)}"
+    let fn_src = "async function(){return ($CAPTURE_WAIT_ELEMENT_JS)(this,${std.json.encode(selector)},$timeout_ms)}"
     let json = p.eval_async(fn_src)?
     let c = std.json.Cursor.new(json)
+    if c.opt_field("timeout")? is .Some(reason) {
+        fail BrowserError { message: "Timeout ${timeout_ms}ms exceeded waiting for $selector: ${reason.as_str()?}" }
+    }
     ElementMeasure {
         rect: ClipRect {
             x: c.field("x")?.as_f64()?,
@@ -658,8 +685,8 @@ priv fn Page.capture_screenshot(mut p: Page, selector: str, value: str) -> str
     let disable_animations = opts.animations == "disabled"
     let sync_animations = p.engine == "webkit"
     let cfg = "{\"style\":${std.json.encode(opts.style)},\"hideCaret\":$hide_caret,\"disableAnimations\":$disable_animations,\"syncAnimations\":$sync_animations}"
-    let _ = p.eval_async("async function(){return ($CAPTURE_PREPARE_JS)($cfg)}")?
     let data = try {
+        let _ = p.eval_async("async function(){return ($CAPTURE_PREPARE_JS)($cfg)}")?
         let rect = ClipRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
         let is_doc_rect = false
         let fits_viewport = true

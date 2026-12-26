@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { ElementHandle } from './handles.js';
 
 // Keep aligned with driver.blood's 16 MiB single-line request cap.
 const MAX_DRIVER_LINE_BYTES = 16 * 1024 * 1024;
@@ -143,6 +144,7 @@ function normalizeChooserTarget(info) {
   if (!info || typeof info !== 'object')
     throw new TypeError('FileChooser info must be an object');
   const target = {};
+  if (info.world) target.world = info.world;
   if (typeof info.backendNodeId === 'number' && Number.isInteger(info.backendNodeId) && info.backendNodeId > 0)
     target.backendNodeId = info.backendNodeId;
   if (typeof info.objectId === 'string' && info.objectId.length > 0)
@@ -152,6 +154,96 @@ function normalizeChooserTarget(info) {
   if (!target.backendNodeId && !target.objectId && !target.chooserRef && typeof info.selector !== 'string')
     throw new TypeError('FileChooser requires backendNodeId, objectId, chooserRef, or selector');
   return target;
+}
+
+function withDefaultTimeout(page, options) {
+  if (options && options.timeout !== undefined) return options;
+  const fallback = page?._timeout ?? page?._context?._timeout;
+  if (fallback === undefined) return options || {};
+  return { ...(options || {}), timeout: fallback };
+}
+
+const kEnsureHandle = Symbol('ensureChooserHandle');
+
+class ChooserElementHandle {
+  #chooser;
+  #page;
+  #request;
+  #target;
+  #selector;
+  #resolved = null;
+  #resolving = null;
+  #disposed = false;
+
+  constructor(chooser, page, request, target, selector) {
+    this.#chooser = chooser;
+    this.#page = page;
+    this.#request = request;
+    this.#target = target;
+    this.#selector = selector;
+  }
+
+  asElement() {
+    return this;
+  }
+
+  toString() {
+    return this.#resolved ? this.#resolved.toString() : 'JSHandle@node';
+  }
+
+  async [kEnsureHandle]() {
+    if (this.#disposed)
+      throw new Error('JSHandle is disposed');
+    if (this.#resolved) return this.#resolved;
+    if (!this.#resolving) {
+      this.#resolving = this.#request(
+        'upload.resolveChooserElement',
+        this.#selector,
+        JSON.stringify({ target: this.#target })
+      ).then(raw => {
+        const desc = JSON.parse(raw);
+        this.#resolved = new ElementHandle(this.#page, this.#request, desc);
+        return this.#resolved;
+      }, err => {
+        this.#resolving = null;
+        throw err;
+      });
+    }
+    return this.#resolving;
+  }
+
+  async setInputFiles(files, options = {}) {
+    if (this.#disposed)
+      throw new Error('JSHandle is disposed');
+    return this.#chooser.setFiles(files, options);
+  }
+
+  async dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    if (this.#resolved) {
+      await this.#resolved.dispose();
+    }
+  }
+
+  async [Symbol.asyncDispose]() {
+    await this.dispose();
+  }
+}
+
+for (const name of [
+  'evaluate', 'evaluateHandle', 'getProperty', 'getProperties', 'jsonValue',
+  'contentFrame', 'ownerFrame', '$', '$$', '$eval', '$$eval',
+  'textContent', 'innerHTML', 'innerText', 'getAttribute', 'inputValue',
+  'isChecked', 'isDisabled', 'isEditable', 'isEnabled', 'isHidden', 'isVisible',
+  'boundingBox', 'press', 'type', 'fill', 'focus', 'click', 'dblclick',
+  'hover', 'check', 'uncheck', 'setChecked', 'selectOption', 'selectText',
+  'dispatchEvent', 'scrollIntoViewIfNeeded', 'waitForElementState', 'screenshot',
+]) {
+  ChooserElementHandle.prototype[name] = async function(...args) {
+    const handle = await this[kEnsureHandle]();
+    return handle[name](...args);
+  };
 }
 
 export class FileChooser {
@@ -171,17 +263,27 @@ export class FileChooser {
     this.#isMultiple = Boolean(
       info.isMultiple ?? info.multiple ?? info.mode === 'selectMultiple'
     );
-    this.#element = info.element ?? null;
+    if (info.element !== undefined) {
+      this.#element = info.element;
+    } else if (this.#target.objectId && typeof page?._remoteHandle === 'function') {
+      this.#element = page._remoteHandle(
+        { objectId: this.#target.objectId, subtype: 'node' },
+        'JSHandle@node'
+      );
+    } else {
+      this.#element = new ChooserElementHandle(this, page, request, this.#target, this.#selector);
+    }
   }
 
   page() { return this.#page; }
   element() { return this.#element; }
   isMultiple() { return this.#isMultiple; }
+  _setMultiple(value) { this.#isMultiple = value; }
 
   async setFiles(files, options = {}) {
     if (this.#disposed)
       throw new Error('FileChooser has already been disposed');
-    const body = normalizeUploadPayload(files, options);
+    const body = normalizeUploadPayload(files, withDefaultTimeout(this.#page, options));
     body.target = this.#target;
     if (options.release === true) body.release = true;
     await this.#request('upload.setChooserFiles', this.#selector, JSON.stringify(body));
@@ -191,6 +293,9 @@ export class FileChooser {
   async dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    if (this.#element && typeof this.#element.dispose === 'function') {
+      await this.#element.dispose().catch(() => {});
+    }
     if (this.#target.objectId || this.#target.chooserRef) {
       await this.#request(
         'upload.releaseChooser',
@@ -198,6 +303,7 @@ export class FileChooser {
         JSON.stringify({
           objectId: this.#target.objectId || '',
           chooserRef: this.#target.chooserRef || '',
+          world: this.#target.world,
         })
       );
     }
@@ -222,8 +328,9 @@ export function installUploads(page, request) {
   async function setInputFiles(selector, files, options = {}) {
     if (typeof selector !== 'string' || !selector.length)
       throw new TypeError('setInputFiles requires a non-empty selector');
-    const body = normalizeUploadPayload(files, options);
+    const body = normalizeUploadPayload(files, withDefaultTimeout(page, options));
     await request('upload.setInputFiles', selector, JSON.stringify(body));
+    await page._bindingDispatch;
   }
 
   async function setFileChooserIntercept(enabled) {

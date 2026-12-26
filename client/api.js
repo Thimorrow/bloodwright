@@ -602,3 +602,42 @@ export const request = {
     }
   },
 };
+
+// Use the browser context's cookie jar for API calls, including cookies set by
+// redirects. Apply only changes made during this request back to the browser.
+export function browserRequests(context) {
+  let disposed = false;
+  function checkOpen() {
+    if (disposed || context.isClosed()) throw Error('APIRequestContext is disposed');
+  }
+  const key = cookie => JSON.stringify([cookie.domain, cookie.path, cookie.name]);
+  const api = {
+    async fetch(input, options = {}) {
+      checkOpen();
+      const cookies = await context.cookies();
+      const headers = Object.fromEntries((context._headers || []).map(h => [h.name,h.value]));
+      const worker = await request.newContext({baseURL:context._baseURL,storageState:{cookies},extraHTTPHeaders:headers,timeout:context._timeout});
+      try {
+        const response = await worker.fetch(input, options);
+        const before = new Map(cookies.map(c => [key(c),normalizeCookie(c)]));
+        const after = await worker.storageState();
+        const changed = [];
+        for (const cookie of after.cookies) {
+          const old = before.get(key(cookie));
+          if (!old || JSON.stringify(old) !== JSON.stringify(normalizeCookie(cookie))) changed.push(cookie);
+          before.delete(key(cookie));
+        }
+        checkOpen();
+        if (changed.length) await context.addCookies(changed);
+        for (const {domain,path,name} of before.values()) await context.clearCookies({domain,path,name});
+        return response;
+      } finally { await worker.dispose(); }
+    },
+    async storageState(options) { checkOpen(); return context.storageState(options); },
+    async dispose() { disposed = true; },
+    async [Symbol.asyncDispose]() { await this.dispose(); },
+  };
+  for (const method of ['GET','HEAD','POST','PUT','PATCH','DELETE'])
+    api[method.toLowerCase()] = (url,options) => api.fetch(url,{...options,method});
+  return api;
+}

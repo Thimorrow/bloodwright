@@ -138,6 +138,24 @@ test "cookie rewrite validation and engine encoding parity" {
     }
 }
 
+test "cookie reads exclude expired timestamps but preserve sessions and fractional seconds" {
+    let webkit = parse_engine_cookie(std.json.Cursor.new(r#"{"expires":1800000000125}"#), "webkit")?
+    let firefox = parse_engine_cookie(std.json.Cursor.new(r#"{"expires":1800000000.125}"#), "firefox")?
+    let chromium = parse_engine_cookie(std.json.Cursor.new(r#"{"expires":1800000000.125}"#), "chromium")?
+    for cookie in [webkit, firefox, chromium] {
+        assert cookie.expires == 1800000000.125
+        assert cookie_is_live(cookie, 1800000000.0)
+        assert !cookie_is_live(cookie, 1800000000.125)
+        assert !cookie_is_live(cookie, 1800000001.0)
+    }
+    for engine in ["webkit", "firefox", "chromium"] {
+        let session = parse_engine_cookie(std.json.Cursor.new(r#"{"expires":-1}"#), engine)?
+        assert cookie_is_live(session, 1800000000.0)
+        let expired = parse_engine_cookie(std.json.Cursor.new(r#"{"expires":0}"#), engine)?
+        assert !cookie_is_live(expired, 1800000000.0)
+    }
+}
+
 test "permission mappings and geolocation validation across engines" {
     let cr = map_permissions_chromium(["geolocation", "camera", "microphone", "clipboard-read", "accelerometer", "gyroscope"], false)?
     assert cr.contains("geolocation")

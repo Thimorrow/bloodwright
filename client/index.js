@@ -1,4 +1,5 @@
 import { installEvents, installPageEvents } from './events.js';
+import { waitForSelector } from './selector-wait.js';
 import { installHandles, ElementHandle, serializeArgument } from './handles.js';
 import { installInput } from './input.js';
 import { installTracing } from './tracing.js';
@@ -11,6 +12,9 @@ import { installCapture } from './capture.js';
 import { installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { rule } from './routes.js';
+import { installNetwork, headerList, matchesURL as urlMatches } from './network.js';
+import { TimeoutError } from './errors.js';
+import { browserRequests } from './api.js';
 import { Driver } from './driver.js';
 
 function browserType(engine) {
@@ -46,20 +50,25 @@ class Browser {
   isClosed() { return this.#closed; }
   isConnected() { return !this.#closed; }
 
-  async #createContext(owned) {
+  async #createContext(owned, options = {}) {
+    const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
+    const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
     const id = await this._driver.send('newContext');
     const context = new BrowserContext(this, id, owned);
+    context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
+    context._headers = headers;
+    context._baseURL = baseURL;
     this._contexts.add(context);
     return context;
   }
 
-  newContext() {
-    return this._driver.run(() => this.#createContext(false));
+  newContext(options) {
+    return this._driver.run(() => this.#createContext(false, options));
   }
 
-  newPage() {
+  newPage(options) {
     return this._driver.run(async () => {
-      const context = await this.#createContext(true);
+      const context = await this.#createContext(true, options);
       try {
         return await context._createPage();
       } catch (error) {
@@ -84,6 +93,7 @@ class BrowserContext {
     this._driver = browser._driver;
     this._id = id;
     this._owned = owned;
+    this.request = browserRequests(this);
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.run(() => {
       if (this.isClosed()) throw Error('Context is closed');
       return this._driver.send(method, {context:this._id, value});
@@ -92,6 +102,15 @@ class BrowserContext {
 
   browser() { return this._browser; }
   pages() { return [...this._pages]; }
+  setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
+  async setExtraHTTPHeaders(headers) {
+    const next = headerList(headers);
+    return this._driver.run(async () => {
+      if (this.isClosed()) throw Error('Context is closed');
+      for (const page of this._pages) await page._applyHeaders(next);
+      this._headers = next;
+    });
+  }
   isClosed() { return !this._browser._contexts.has(this); }
 
   newPage() {
@@ -105,7 +124,11 @@ class BrowserContext {
   async _createPage() {
     if (this.isClosed())
       throw new Error('Context is closed');
-    return this._addPage(await this._driver.send('newPage', { context: this._id }));
+    const id = await this._driver.send('newPage', { context: this._id });
+    const page = this._addPage(id);
+    if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:id});
+    if (this._headers) await page._applyHeaders(this._headers);
+    return page;
   }
 
   _addPage(id, opener = null) {
@@ -145,6 +168,7 @@ class Page extends Queries {
   constructor(context, id, opener) {
     super();
     this._context = context;
+    this.request = context.request;
     this._opener = opener;
     this._navigations = 0;
     this._generation = 0;
@@ -158,6 +182,7 @@ class Page extends Queries {
     installCapture(this, request);
     installUploads(this, request);
     installBindings(this);
+    installNetwork(this, request);
     installPageEvents(this, request);
   }
 
@@ -179,6 +204,7 @@ class Page extends Queries {
       await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
       this.#engines = custom;
     }
+    if (this._framesDirty && method === 'frameTree') this._framesDirty = false;
     if (this._remotes.size) {
       // Only handle references can trigger adoption. Ignore IDs in user text and script source.
       const ids = new Set();
@@ -193,7 +219,17 @@ class Page extends Queries {
         this._remotes.delete(id);
       }
     }
-    return this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
+    if (method === 'goto' || method === 'reload') {
+      const before = this._documentRequest;
+      await this._driver.send(method, {context:this._context._id, page:this._id, selector, value});
+      return this._documentRequest === before ? null : this._documentRequest?.existingResponse() ?? null;
+    }
+    const result = await this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
+    if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
+      this._framesDirty = false;
+      await this._driver.send('frameTree', {context:this._context._id, page:this._id});
+    }
+    return result;
   }
 
   #request(method, selector, value) {
@@ -203,11 +239,12 @@ class Page extends Queries {
   #updateRoutes(change) {
     return this._driver.run(async () => {
       const routes = change(this._driver.routes.get(this._id) || []);
-      await this.#send('setRoutes', '', JSON.stringify(routes.map(r => r.pattern)));
+      await this.#send('setRoutes', '', JSON.stringify(routes.length ? ['**'] : []));
       this._driver.routes.set(this._id, routes);
+      this._listen();
     });
   }
-  route(pattern, handler) { return this.#updateRoutes(rules => [...rules, rule(pattern, handler)]); }
+  route(pattern, handler, options) { return this.#updateRoutes(rules => [...rules, rule(pattern, handler, options)]); }
   unroute(pattern, handler) {
     return this.#updateRoutes(rules => rules.filter(r => r.pattern !== pattern || (handler && r.handler !== handler)));
   }
@@ -215,11 +252,26 @@ class Page extends Queries {
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
   _enableBindings() { return this.#request('enableBindings'); }
-  goto(url) { return this.#request('goto', '', url); }
+  goto(url) {
+    if (this._context._baseURL) url = new URL(url,this._context._baseURL).href;
+    return this.#request('goto', '', url);
+  }
   addScriptTag(options) { return addTag(this,'script',options); }
   addStyleTag(options) { return addTag(this,'style',options); }
   async setContent(html) { await this.#request('setContent', '', html); }
-  async reload() { await this.#request('reload'); return null; }
+  reload() { return this.#request('reload'); }
+  async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
+    const merged = new Map();
+    for (const field of [...(contextHeaders || []), ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
+    await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
+  }
+  async setExtraHTTPHeaders(headers) {
+    const next = headerList(headers);
+    return this._driver.run(async () => {
+      await this._applyHeaders(this._context._headers,next);
+      this._headers = next;
+    });
+  }
   async addInitScript(fn, arg) {
     let source;
     if (typeof fn === 'function') source = '(' + fn + ')(' + (JSON.stringify(arg) ?? 'undefined') + ')';
@@ -247,8 +299,30 @@ class Page extends Queries {
     if (typeof text !== 'string') throw TypeError('Expected text');
     await this.#request('type',selector,JSON.stringify({text,delay}));
   }
+  _frameClick(selector, path) { return this.#request('frame.click', selector, path.join('.')); }
   async dblclick(selector) { await this.#request('dblclick', selector); }
-  async click(selector) { await this.#request('click', selector); }
+  async click(selector, {noWaitAfter = false,timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
+    const end = performance.now() + checkedTimeout(timeout);
+    for (;;) {
+      const slice = timeout ? Math.min(100, Math.max(1, Math.ceil(end - performance.now()))) : 100;
+      const before = this._documentRequest;
+      const retry = await this.#request('click', selector, slice === 100 ? '' : String(slice));
+      if (!retry) {
+        if (noWaitAfter || this._documentRequest === before) return;
+        break;
+      }
+      if (timeout && performance.now() >= end)
+        throw new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting for ' + selector + ': ' + retry);
+    }
+    let timer;
+    const pending = this._documentRequest.response();
+    if (!timeout) return void await pending;
+    try {
+      await Promise.race([pending,new Promise((_,reject) => {
+        timer = setTimeout(() => reject(new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting for navigation')), Math.max(1, end - performance.now()));
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = checkedTimeout(value); }
   async #control(method, selector, payload, options) {
@@ -296,35 +370,38 @@ class Page extends Queries {
     const payload = containsHandles(encoded) ? {type,encoded} : {type,init};
     await this.#control('control.dispatchEvent', selector, JSON.stringify(payload), options);
   }
-  ariaSnapshot(selector, options = {}) {
-    if (typeof selector !== 'string') { options = selector || {}; selector = 'body'; }
-    return this.#control('control.ariaSnapshot', selector, JSON.stringify(options), options);
-  }
-  async waitForSelector(selector, {state = 'visible', timeout = this._timeout ?? 3000, strict = false} = {}) {
-    if (!['attached','visible','hidden','detached'].includes(state)) throw Error('Unsupported wait state: ' + state);
-    const start = performance.now();
-    const entire = this.locator(selector);
-    const target = strict ? entire : entire.first();
-    for (;;) {
-      const current = state === 'attached' || state === 'detached' ? await target.count() > 0 : await target.isVisible();
-      if (state === 'hidden' || state === 'detached') {
-        if (!current) return null;
-      } else if (current) {
-        const handle = await this.$(selector);
-        if (handle) return handle;
-      }
-      if (timeout && performance.now() - start >= timeout)
-        throw Error('Timeout ' + timeout + 'ms exceeded\nCall log:\n  - waiting for ' + entire + ' to be ' + state);
-      await this.waitForTimeout(20);
+  #nextAriaFrame = 0;
+  ariaSnapshot(selector, options) { return this.#ariaSnapshot('ariaSnapshot', selector, options); }
+  ariaSnapshotJSON(selector, options) { return this.#ariaSnapshot('ariaSnapshotJSON', selector, options); }
+  async #ariaSnapshot(method, selector, options = {}) {
+    if (typeof selector !== 'string') {
+      options = selector || {};
+      selector = 'body, frameset, :root:not(html) >> nth=0';
     }
+    const payload = JSON.stringify({...options, nextFrame:this.#nextAriaFrame});
+    const result = await this.#control('control.' + method, selector, payload, options);
+    if (options.mode !== 'ai') return method === 'ariaSnapshotJSON' ? JSON.parse(result) : result;
+    const {snapshot, nextFrame} = JSON.parse(result);
+    this.#nextAriaFrame = Math.max(this.#nextAriaFrame, nextFrame);
+    return snapshot;
   }
+  getByRef(ref) {
+    if (typeof ref !== 'string' || !/^(?:f\d+)?e\d+$/.test(ref)) throw TypeError('Invalid ARIA snapshot reference');
+    return this.locator('aria-ref=' + ref);
+  }
+  async _normalizeAriaSnapshotRef(ref) {
+    const {selector, display} = JSON.parse(await this.#control('control.ariaSnapshotRef', ref, '{}'));
+    return this._query(selector, display);
+  }
+  _selectorVisible(handle) { return this.isVisible('handle:' + serializeArgument(handle, this).h); }
+  waitForSelector(selector, options) { return waitForSelector(this, this, selector, options); }
   async waitForTimeout(ms) { await new Promise(resolve => setTimeout(resolve, ms)); }
   async waitForURL(pattern, {timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
     const start = performance.now();
     for (;;) {
       try {
         const url = await this.urlAsync();
-        if (urlMatches(url, pattern)) { this.mainFrame()._url = url; return; }
+        if (urlMatches(pattern,url)) { this.mainFrame()._url = url; return; }
       } catch (e) {
         if (!/context|navigat|injected script/i.test(e.message) || this.isClosed()) throw e;
       }
@@ -332,13 +409,34 @@ class Page extends Queries {
       await this.waitForTimeout(15);
     }
   }
+  async waitForLoadState(state = 'load', {timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
+    if (!['load','commit','domcontentloaded','networkidle'].includes(state))
+      throw Error('state: expected one of (load|domcontentloaded|networkidle|commit)');
+    const start = performance.now();
+    const failure = new TimeoutError('Timeout ' + timeout + 'ms exceeded.');
+    Error.captureStackTrace(failure, this.waitForLoadState);
+    for (;;) {
+      if (timeout > 0 && performance.now() - start >= timeout) throw failure;
+      const ready = await this.evaluate(() => [document.readyState,location.href]).catch(e => {
+        if (!/navigation|destroyed|context with id/.test(e.message)) throw e;
+      });
+      if (ready && (!this._opener || ready[1] !== 'about:blank' || !this._documentRequest?._initialPopup || !!this._documentRequest.failure())) {
+        this.mainFrame()._url = ready[1];
+        if (state === 'commit' || (state === 'domcontentloaded' && ready[0] !== 'loading') ||
+            (state === 'load' && ready[0] === 'complete') || (state === 'networkidle' && this._networkIdle())) return;
+      }
+      await this.waitForTimeout(15);
+    }
+  }
   async waitForNavigation({url, timeout = this._navigationTimeout ?? this._timeout ?? 30000} = {}) {
     const start = performance.now();
     const before = this._navigations;
+    const previous = this._documentRequest;
     for (;;) {
       // The round trip delivers pending events. It fails while the document is replaced.
       await this.urlAsync().catch(e => { if (this.isClosed()) throw e; });
-      if (this._navigations !== before && this._loaded && (url === undefined || urlMatches(this.url(), url))) return null;
+      if (this._navigations !== before && this._loaded && (url === undefined || urlMatches(url,this.url())))
+        return previous === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
       if (timeout > 0 && performance.now() - start >= timeout) throw Error('Timeout ' + timeout + 'ms exceeded waiting for navigation');
       await this.waitForTimeout(15);
     }
@@ -385,19 +483,26 @@ class Page extends Queries {
   frame(options) {
     if (typeof options === 'string') options = {name:options};
     return this.frames().find(frame => (options.name === undefined || frame.name() === options.name) &&
-      (options.url === undefined || urlMatches(frame.url(),options.url))) || null;
+      (options.url === undefined || urlMatches(options.url,frame.url()))) || null;
   }
   _refreshDocument() { return this.#request('frameTree'); }
   _document({url,frames}) {
+    this._framesDirty = false;
     const all = [this.mainFrame()];
     all[0]._url = url;
     for (const {parent,index,name,url} of frames) {
       const prefix = all[parent]._prefix + 'iframe, frame >> nth=' + index + ' >> internal:control=enter-frame >> ';
-      const frame = new Frame(this,prefix,all[parent],name,url);
+      const frame = this._children?.find(f=>f._prefix === prefix && f._parent === all[parent] && f._name === name && f._url === url)
+        ?? new Frame(this,prefix,all[parent],name,url);
       frame._path = [...all[parent]._path,index];
       all.push(frame);
     }
     this._children = all.slice(1);
+    this._networkFrames.clear();
+    for (const [id,path] of this._framePaths) {
+      const frame = path.reduce((parent,i) => parent?.childFrames()[i],this.mainFrame());
+      if (frame) this._networkFrames.set(id,frame);
+    }
   }
   async _assert(options, selector = ':root') {
     await this.#request('expect', selector, JSON.stringify({isNot: false, ...options}));
@@ -473,14 +578,6 @@ function checkedTimeout(value) {
   return value;
 }
 
-function urlMatches(url, pattern) {
-  if (typeof pattern === 'function') return pattern(new URL(url));
-  if (pattern instanceof RegExp) return new RegExp(pattern).test(url);
-  if (!pattern.includes('*')) return url === pattern;
-  const regex = pattern.split('**').map(s => s.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*');
-  return new RegExp('^' + regex + '$').test(url);
-}
-
 class Frame extends Queries {
   _path = [];
   constructor(page, prefix = '', parent = null, name = '', url = 'about:blank') {
@@ -496,7 +593,14 @@ class Frame extends Queries {
   url() { return this._url; }
   name() { return this._name; }
   parentFrame() { return this._parent; }
-  $(selector) { return this._page.$(this._prefix + selector); }
+  click(selector, options) {
+    if (!this._parent) return this._page.click(selector, options);
+    if (this.isDetached()) return Promise.reject(Error('Frame was detached'));
+    return this._page._frameClick(selector, this._path);
+  }
+  hover(selector) { return this._page.hover(this._prefix + selector); }
+  fill(selector, value, options) { return this._page.fill(this._prefix + selector, value, options); }
+  $(selector, options) { return this._page.$(this._prefix + selector, options); }
   $$(selector) { return this._page.$$(this._prefix + selector); }
   $eval(selector, ...args) { return this._page.$eval(this._prefix + selector,...args); }
   $$eval(selector, ...args) { return this._page.$$eval(this._prefix + selector,...args); }
@@ -516,14 +620,13 @@ class Frame extends Queries {
   async setContent(html, options) {
     if (!this._parent) return this._page.setContent(html, options);
     if (this.isDetached()) throw Error('Frame was detached');
-    return this._page.evaluate(({path,html}) => {
-      const target = path.reduce((w,i) => w.frames[i], window);
-      const doc = target.document;
+    return this.evaluate(html => {
+      const doc = document;
       return new Promise(resolve => {
-        doc.open(); target.addEventListener('load', () => resolve(), {once:true});
+        doc.open(); window.addEventListener('load', () => resolve(), {once:true});
         doc.write(html); doc.close();
       });
-    }, {path:this._path, html});
+    }, html);
   }
   async evaluate(fn, arg) {
     if (arguments.length > 2) throw Error('Too many arguments');

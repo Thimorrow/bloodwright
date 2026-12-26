@@ -83,6 +83,16 @@ priv fn is_safe_chooser_ref(s: str) -> bool {
     true
 }
 
+priv fn is_safe_handle_id(s: str) -> bool {
+    if !s.starts_with("fc:") || s.len() <= 3 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45 || b == 58 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
 priv fn is_safe_payload_name(name: str) -> bool {
     if name.is_empty() || has_nul(name) { return false }
     if name.byte(0) == 47 || name.byte(0) == 92 { return false }
@@ -158,7 +168,7 @@ priv fn parse_payload_item(item: std.json.Cursor, mut total_bytes: u64) -> Uploa
     let has_last_modified = false
     let last_modified_ms: f64 = 0.0
     if item.opt_f64("lastModifiedMs")? is .Some(ms) {
-        if ms < 0.0 || ms != ms {
+        if ms < 0.0 || ms != ms || ms - ms != 0.0 {
             fail BrowserError { message: "Invalid lastModifiedMs in file payload" }
         }
         has_last_modified = true
@@ -176,13 +186,19 @@ priv fn resolve_upload_paths(raw_paths: Vec<str>) -> (Vec<str>, bool)
             fail BrowserError { message: "Invalid file path" }
         }
         let resolved = try { std.sys.Fs.resolve(raw)? } catch {
-            std.sys.IoError { .. } => {
-                fail BrowserError { message: "File path does not exist or is inaccessible" }
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    fail BrowserError { message: "ENOENT: no such file or directory, file path does not exist: $raw" }
+                }
+                fail BrowserError { message: "File path does not exist or is inaccessible: ${kind.message()}: $raw" }
             }
         }
         let st = try { std.sys.Fs.stat(resolved)? } catch {
-            std.sys.IoError { .. } => {
-                fail BrowserError { message: "File path does not exist or is inaccessible" }
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    fail BrowserError { message: "ENOENT: no such file or directory, file path does not exist: $raw" }
+                }
+                fail BrowserError { message: "File path does not exist or is inaccessible: ${kind.message()}: $raw" }
             }
         }
         if st.kind is .Dir {
@@ -328,6 +344,16 @@ priv fn Page.upload_doc(p: Page) -> Document fails { BrowserError } {
     let .Some(doc) = p.docs.get_cloned(p.session) else {
         fail BrowserError { message: "No active document" }
     }
+    if p.engine == "firefox" && !p.world.is_empty() {
+        let prefix = "${p.session} "
+        for key in p.worlds.keys_view() {
+            if key.starts_with(prefix) && p.worlds.get_view(key) is .Some(world) && world == p.world {
+                doc.frame = key[prefix.len()..key.len()].clone()
+                doc.world = std.json.decode<str>(p.world) ?? ""
+                break
+            }
+        }
+    }
     doc
 }
 
@@ -347,7 +373,8 @@ fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_valu
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let doc = p.upload_doc()?
-        let world = "\"executionContextId\":\"${doc.world}\""
+        let context = if p.world.is_empty() { std.json.encode(doc.world) } else { p.world.clone() }
+        let world = "\"executionContextId\":$context"
         let wrapped = std.json.encode("handle => ($function).call(handle)")
         let reply = p.send_engine(
             "Runtime.callFunction",
@@ -386,16 +413,19 @@ priv fn Page.upload_release_object(mut p: Page, object_id: str)
 // receives host file paths.
 priv const UPLOAD_RESOLVE_JS: str = r#"async function(selector, fileCount, isDir, isClear, timeout) {
     const end = performance.now() + timeout
-    const select = selector.startsWith('ref:') ? () => {
-        const el = this.refs?.get(selector.slice(4))
-        if (!el?.isConnected || el.ownerDocument !== document) throw Error('Stale snapshot reference')
-        return [el]
-    } : this.select
     const retarget = node => {
         if (!node || node.nodeType !== 1) return null
         if (node.tagName === 'LABEL') {
             if (!node.control) throw Error('Label has no associated input element')
             return node.control
+        }
+        if (this.dom && typeof this.dom.retarget === 'function') {
+            const target = this.dom.retarget(node, 'follow-label')
+            if (target && target.tagName === 'LABEL') {
+                if (!target.control) throw Error('Label has no associated input element')
+                return target.control
+            }
+            return target
         }
         if (!node.matches('input, button, select, textarea, meter, output, progress')) {
             const label = node.closest('label')
@@ -420,10 +450,12 @@ priv const UPLOAD_RESOLVE_JS: str = r#"async function(selector, fileCount, isDir
         return 'ok'
     }
     const inspect = () => {
-        const matches = select(selector)
-        if (matches.length > 1) throw Error('Ambiguous selector: ' + selector)
+        const matches = this.select(selector)
         if (!matches.length) return 'missing'
-        return validate(retarget(matches[0]))
+        const first = typeof this.strict === 'function'
+            ? this.strict(selector, matches)
+            : (() => { if (matches.length > 1) throw Error('Ambiguous selector: ' + selector); return matches[0] })()
+        return validate(retarget(first))
     }
     let state = inspect()
     if (state === 'ok' || timeout <= 0) return state
@@ -446,7 +478,7 @@ priv const UPLOAD_RESOLVE_JS: str = r#"async function(selector, fileCount, isDir
 
 priv const UPLOAD_VALIDATE_NODE_JS: str = r#"function(fileCount, isDir, isClear) {
     let el = this
-    if (!el || el.nodeType !== 1 || !el.isConnected) throw Error('Cannot set input files to detached input element')
+    if (!el || el.nodeType !== 1) throw Error('Node is not an HTMLInputElement')
     if (el.tagName === 'LABEL') {
         if (!el.control) throw Error('Label has no associated input element')
         el = el.control
@@ -454,7 +486,10 @@ priv const UPLOAD_VALIDATE_NODE_JS: str = r#"function(fileCount, isDir, isClear)
         const label = el.closest('label')
         if (label?.control) el = label.control
     }
-    if (!el || !el.isConnected) throw Error('Cannot set input files to detached input element')
+    if (!el || el.nodeType !== 1) throw Error('Node is not an HTMLInputElement')
+    if (!el.ownerDocument || !el.ownerDocument.defaultView) {
+        throw Error('Cannot set input files to detached input element')
+    }
     if (el.tagName !== 'INPUT') throw Error('Node is not an HTMLInputElement')
     const type = (el.getAttribute('type') || '').toLowerCase()
     if (type !== 'file') throw Error('Not an input[type=file] element')
@@ -542,7 +577,25 @@ priv fn Page.resolve_upload_object_from_chooser(mut p: Page, req: UploadRequest,
     if owns_obj && validated_id != raw_obj {
         p.upload_release_quiet(raw_obj)
     }
-    (validated_id, true)
+    let owns_validated = owns_obj || validated_id != raw_obj
+    (validated_id, owns_validated)
+}
+
+priv fn Page.cancel_dir_wait_quiet(mut p: Page, object_id: str)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = try {
+        let _ = p.invoke_object(
+            object_id,
+            "function(){const cancel=this.__bloodDirCancel;this.__bloodDirCancel=null;this.__bloodDirPromise=null;if(cancel)cancel();return 'ok'}",
+            true,
+            false
+        )?
+    } catch {
+        BrowserError { message } => { std.sys.Stdio.eprintln("upload dir wait cleanup skipped: $message") },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("upload dir wait cleanup skipped: io error") },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("upload dir wait cleanup skipped: malformed reply") },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("upload dir wait cleanup skipped: invalid json reply") }
+    }
 }
 
 priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str>, is_dir: bool, timeout_ms: u64)
@@ -553,35 +606,41 @@ priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str
     // Directory uploads traverse asynchronously inside the browser. Register a
     // one-shot input listener before invoking the protocol command.
     if is_dir {
-        let wait_ms = if timeout_ms > 0 { timeout_ms } else { UPLOAD_DEFAULT_TIMEOUT_MS }
-        let arm_js = "function(){this.__bloodDirPromise=new Promise((resolve,reject)=>{const timer=setTimeout(()=>{this.removeEventListener('input',onInput);reject(Error('Timed out waiting for directory upload input event'))},$wait_ms);const onInput=()=>{clearTimeout(timer);resolve('ok')};this.addEventListener('input',onInput,{once:true})});return 'armed'}"
+        let arm_js = "function(){let timer;const pr=new Promise((resolve,reject)=>{const onInput=()=>{if(timer)clearTimeout(timer);this.__bloodDirCancel=null;resolve('ok')};this.addEventListener('input',onInput,{once:true});this.__bloodDirCancel=()=>{if(timer)clearTimeout(timer);this.removeEventListener('input',onInput);resolve('cancelled')};if($timeout_ms>0){timer=setTimeout(()=>{this.removeEventListener('input',onInput);this.__bloodDirCancel=null;reject(Error('Timed out waiting for directory upload input event'))},$timeout_ms)}});pr.catch(()=>{});this.__bloodDirPromise=pr;return 'armed'}"
         let arm_reply = p.invoke_object(object_id, arm_js, true, false)?
         let _ = remote_result(arm_reply)?.field("value")?.as_str()?
     }
-    if p.engine == "chromium" {
-        let _ = p.call("DOM.setFileInputFiles", "{\"objectId\":$encoded_obj,\"files\":$encoded_paths}")?
-    } else if p.engine == "firefox" {
-        let doc = p.upload_doc()?
-        if doc.frame.is_empty() {
-            fail BrowserError { message: "No active frame for Firefox file upload" }
-        }
-        let _ = p.send_engine(
-            "Page.setFileInputFiles",
-            "{\"frameId\":${std.json.encode(doc.frame)},\"objectId\":$encoded_obj,\"files\":$encoded_paths}"
-        )?
-    } else {
-        if !paths.is_empty() {
+    try {
+        if p.engine == "chromium" {
+            let _ = p.call("DOM.setFileInputFiles", "{\"objectId\":$encoded_obj,\"files\":$encoded_paths}")?
+        } else if p.engine == "firefox" {
+            let doc = p.upload_doc()?
+            if doc.frame.is_empty() {
+                fail BrowserError { message: "No active frame for Firefox file upload" }
+            }
             let _ = p.send_engine(
-                "Playwright.grantFileReadAccess",
-                "{\"pageProxyId\":${std.json.encode(p.session)},\"paths\":$encoded_paths}"
+                "Page.setFileInputFiles",
+                "{\"frameId\":${std.json.encode(doc.frame)},\"objectId\":$encoded_obj,\"files\":$encoded_paths}"
             )?
+        } else {
+            if !paths.is_empty() {
+                let _ = p.send_engine(
+                    "Playwright.grantFileReadAccess",
+                    "{\"pageProxyId\":${std.json.encode(p.session)},\"paths\":$encoded_paths}"
+                )?
+            }
+            let _ = p.send_engine("DOM.setInputFiles", "{\"objectId\":$encoded_obj,\"paths\":$encoded_paths}")?
         }
-        let _ = p.send_engine("DOM.setInputFiles", "{\"objectId\":$encoded_obj,\"paths\":$encoded_paths}")?
+    } catch {
+        e => {
+            if is_dir { p.cancel_dir_wait_quiet(object_id) }
+            fail e
+        }
     }
     if is_dir {
         let await_reply = p.invoke_object(
             object_id,
-            "async function(){const pr=this.__bloodDirPromise;this.__bloodDirPromise=null;return pr?await pr:'ok'}",
+            "async function(){const pr=this.__bloodDirPromise;try{return pr?await pr:'ok'}finally{this.__bloodDirPromise=null;this.__bloodDirCancel=null}}",
             true,
             true
         )?
@@ -634,6 +693,8 @@ priv fn Page.set_intercept_file_chooser(mut p: Page, value: str) -> str
     } else {
         let _ = p.send_engine("Page.setInterceptFileChooserDialog", params)?
     }
+    if enabled { let _ = p.file_choosers.insert(p.session.clone()) }
+    else { let _ = p.file_choosers.remove(p.session) }
     "{\"enabled\":$enabled}"
 }
 
@@ -659,6 +720,46 @@ priv fn Page.release_chooser(mut p: Page, value: str) -> str
     "{\"released\":true}"
 }
 
+priv fn Page.resolve_chooser_element(mut p: Page, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(value)
+    let timeout_ms = validate_timeout(c.u64_or("timeout", UPLOAD_DEFAULT_TIMEOUT_MS)?)?
+    let backend_node_id: u64 = 0
+    let object_id = ""
+    let chooser_ref = ""
+    if c.opt_field("target")? is .Some(target) {
+        backend_node_id = target.u64_or("backendNodeId", 0)?
+        object_id = target.str_or("objectId", "")?
+        chooser_ref = target.str_or("chooserRef", "")?
+    } else {
+        backend_node_id = c.u64_or("backendNodeId", 0)?
+        object_id = c.str_or("objectId", "")?
+        chooser_ref = c.str_or("chooserRef", "")?
+    }
+    if !chooser_ref.is_empty() && !is_safe_chooser_ref(chooser_ref) {
+        fail BrowserError { message: "Invalid chooser reference" }
+    }
+    let handle_id = c.str_or("id", "")?
+    if handle_id.is_empty() {
+        p.id += 1
+        handle_id = "fc:${p.id}:"
+    } else if !is_safe_handle_id(handle_id) {
+        fail BrowserError { message: "Invalid chooser element handle id" }
+    }
+    let req = UploadRequest {
+        kind: .Clear, paths: [], is_dir: false, payloads: [],
+        timeout_ms, backend_node_id, object_id, chooser_ref, release_object: false
+    }
+    let (resolved_id, owns_obj) = p.resolve_upload_object_from_chooser(req, selector)?
+    defer {
+        if owns_obj { p.upload_release_quiet(resolved_id) }
+    }
+    let adopt_payload = "{\"id\":${std.json.encode(handle_id)},\"objectId\":${std.json.encode(resolved_id)}}"
+    let _ = p.handle_command("handle.adopt", "", adopt_payload)?
+    "{\"id\":${std.json.encode(handle_id)},\"isElement\":true,\"tagName\":\"input\",\"preview\":\"JSHandle@node\"}"
+}
+
 /// Entry point for all `upload.*` driver methods.
 pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
@@ -671,6 +772,10 @@ pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) 
         return p.apply_upload(obj_id, req)?
     }
     if method == "upload.setChooserFiles" {
+        if p.engine == "firefox" && std.json.Cursor.new(value).opt_field("target")? is .Some(target) && target.opt_str("world")? is .Some(world) {
+            p.world = std.json.encode(world)
+        }
+        defer { p.world = "" }
         let req = parse_upload_request(value, true)?
         let caller_obj = req.object_id.clone()
         let should_release_caller = req.release_object && !caller_obj.is_empty()
@@ -685,10 +790,23 @@ pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) 
         }
         return p.apply_upload(obj_id, req)?
     }
+    if method == "upload.chooserMultiple" {
+        let c = std.json.Cursor.new(value)
+        let object = c.field("objectId")?.as_str()?
+        let world = c.str_or("world", "")?
+        if !world.is_empty() { p.world = std.json.encode(world) }
+        defer { p.world = "" }
+        return p.invoke(object, "function(){return String(this.multiple || this.webkitdirectory)}")?
+    }
+    if method == "upload.resolveChooserElement" {
+        return p.resolve_chooser_element(selector, value)?
+    }
     if method == "upload.setInterceptFileChooser" {
         return p.set_intercept_file_chooser(value)?
     }
     if method == "upload.releaseChooser" {
+        if p.engine == "firefox" && std.json.Cursor.new(value).opt_str("world")? is .Some(world) { p.world = std.json.encode(world) }
+        defer { p.world = "" }
         return p.release_chooser(value)?
     }
     fail BrowserError { message: "Unsupported upload method $method" }

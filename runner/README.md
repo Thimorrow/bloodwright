@@ -4,6 +4,10 @@ Aus dem Projektordner startet `./pw test --browser all --workers 3 examples/gues
 
 Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host-Prozess verweist dieser Import auf die lokale Teilimplementierung. TypeScript wird durch Node ausgeführt. Nur Syntax, die Node direkt entfernen kann, wird unterstützt. Es gibt keinen TS-Compiler im Runner. Die Beispielkonfiguration für die statische Prüfung steht in [examples/tsconfig.json](../examples/tsconfig.json).
 
+## Dateien pro Versuch
+
+`testInfo.outputPath('seite.png')` liefert einen absoluten Pfad unter `test-results/`. Beim ersten Zugriff entsteht ein eigener Ordner für diesen Versuch. Dieselbe Datei lässt sich in mehreren Workern und bei Wiederholungen unabhängig schreiben. `testInfo.outputDir` bezeichnet den Ordner. Eigene Tests behalten ihre Dateien. Die Microsoft-Vergleichstests verwenden temporäre Ordner, die der Host beim regulären Beenden entfernt.
+
 ## Optionen
 
 - `--browser chromium|firefox|webkit|all` wählt die Browser für JS und TS. Standard ist Chromium.

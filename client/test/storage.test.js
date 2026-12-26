@@ -252,3 +252,161 @@ test('Chromium client integration: cookies, storageState, permissions and geoloc
   await c1.clearPermissions();
   assert.notEqual(await p1.evaluate(() => navigator.permissions.query({ name: 'geolocation' }).then(s => s.state)), 'granted');
 });
+
+test('cookie URL normalization is shared by addition, lookup and storage import', async () => {
+  const { context, calls } = mockContext();
+  const url = 'http://user:password@LOCALHOST:80/old/%2e%2e/café/file?q=a#b';
+  const cookie = Object.freeze({ name: 'marker', value: '', url });
+  const normalized = 'http://localhost/caf%C3%A9/file';
+  await context.addCookies([cookie]);
+  assert.deepEqual(JSON.parse(calls.at(-1)[1]), [{ ...cookie, url: normalized }]);
+  await context.cookies([url]);
+  assert.deepEqual(JSON.parse(calls.at(-1)[1]), [normalized]);
+  await context.setStorageState({ cookies: [cookie] });
+  assert.deepEqual(JSON.parse(calls.at(-1)[1]).cookies, [{ ...cookie, url: normalized }]);
+
+  for (const expires of [-2, NaN, Infinity, 253402300800])
+    await assert.rejects(context.addCookies([cookie, { ...cookie, expires }]), /valid expires/);
+  await assert.rejects(context.addCookies(new Array(1)), /Cookie must be an object/);
+  await assert.rejects(context.cookies([url, null]), /string/);
+  await assert.rejects(context.addCookies([cookie, { ...cookie, url: 'http://[bad' }]), /Invalid URL/);
+  await assert.rejects(context.setStorageState({ cookies: [{ ...cookie, secure: 'false' }] }), /boolean/);
+  assert.equal(calls.length, 3);
+});
+
+test('clearCookies snapshots filters and leaves caller regex state untouched', async () => {
+  const { context } = mockContext();
+  const base = { value: 'v', domain: 'localhost', path: '/' };
+  await context.addCookies([{ ...base, name: 'first' }, { ...base, name: 'second' }]);
+  const name = /^first$/g;
+  name.lastIndex = 2;
+  const filter = { name, path: '/' };
+  const clearing = context.clearCookies(filter);
+  filter.path = '/different';
+  await clearing;
+  assert.deepEqual((await context.cookies()).map(c => c.name), ['second']);
+  assert.equal(name.lastIndex, 2);
+});
+
+test('Chromium clears matching partitioned and ordinary cookies while preserving other names', {
+  skip: !process.env.CHROMIUM,
+  timeout: 30000,
+}, async t => {
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const cookie = { name: 'remove', value: 'plain', domain: '127.0.0.1', path: '/', secure: true, sameSite: 'None' };
+  const partitionKey = 'https://127.0.0.1';
+  await context.addCookies([
+    cookie,
+    { ...cookie, value: 'partitioned', partitionKey },
+    { ...cookie, name: 'keep', partitionKey },
+  ]);
+  const before = await context.cookies();
+  assert.equal(before.length, 3);
+  const keep = before.find(c => c.name === 'keep');
+  assert.equal(keep.partitionKey, partitionKey);
+  await context.clearCookies({ name: 'remove' });
+  assert.deepEqual(await context.cookies(), [keep]);
+});
+
+for (const engine of ['chromium', 'firefox', 'webkit']) {
+  test(`${engine} isolates loopback cookies and round-trips browser and HTTP cookies`, {
+    skip: !process.env[engine.toUpperCase()],
+    timeout: 30000,
+  }, async t => {
+    const headers = new Map();
+    const server = createServer((req, res) => {
+      headers.set(req.url, req.headers.cookie ?? '');
+      if (req.url === '/seed')
+        res.setHeader('Set-Cookie', ['hidden=server; HttpOnly; Path=/; SameSite=Strict', 'empty=; Path=/']);
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<!doctype html><title>Cookies</title>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const browser = await engines[engine].launch();
+    t.after(() => browser.close());
+    const first = await browser.newContext();
+    const other = await browser.newContext();
+    const expires = Math.floor(Date.now() / 1000) + 3600;
+    await first.addCookies([{ name: 'user', value: 'first', url, expires }]);
+    await other.addCookies([{ name: 'user', value: 'other', url, expires: -1 }]);
+    const page = await first.newPage();
+    const secondPage = await other.newPage();
+    await page.goto(url + '/seed');
+    await secondPage.goto(url + '/other');
+    assert.equal(headers.get('/seed'), 'user=first');
+    assert.equal(headers.get('/other'), 'user=other');
+    await page.evaluate(() => { document.cookie = 'local=John Doe; SameSite=Lax'; });
+    const cookies = await first.cookies();
+    assert.deepEqual(cookies.map(c => c.name).sort(), ['empty', 'hidden', 'local', 'user']);
+    assert.equal(cookies.find(c => c.name === 'user').expires, expires);
+    assert.equal(cookies.find(c => c.name === 'empty').value, '');
+    assert.equal(cookies.find(c => c.name === 'local').expires, -1);
+    const hidden = cookies.find(c => c.name === 'hidden');
+    assert.equal(hidden.httpOnly, true);
+    assert.equal(hidden.sameSite, 'Strict');
+    assert.equal(await secondPage.evaluate(() => document.cookie), 'user=other');
+    await first.clearCookies();
+    assert.deepEqual(await first.cookies(), []);
+    assert.equal(await page.evaluate(() => document.cookie), '');
+    await first.addCookies(cookies);
+    assert.deepEqual(new Set(await first.cookies()), new Set(cookies));
+    assert.deepEqual(await page.evaluate(() => document.cookie.split('; ').sort()),
+      ['empty=', 'local=John Doe', 'user=first']);
+    assert.deepEqual((await other.cookies()).map(c => [c.value, c.expires]), [['other', -1]]);
+  });
+
+  test(`${engine} canonicalizes cookie paths, filters precisely and excludes expired state`, {
+    skip: !process.env[engine.toUpperCase()],
+    timeout: 30000,
+  }, async t => {
+    const browser = await engines[engine].launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const domain = '127.0.0.1';
+    const url = 'http://' + domain;
+    const root = { name: 'same', value: 'root', domain, path: '/' };
+    await context.addCookies([{ name: 'limit', value: 'v', url: 'https://' + domain,
+      sameSite: 'None', expires: 253402300799 }]);
+    const [secure] = await context.cookies(url);
+    assert.equal(secure.secure, true);
+    assert.equal(secure.sameSite, 'None');
+    assert.ok(secure.expires > Date.now() / 1000 && secure.expires <= 253402300799);
+    await context.clearCookies({ domain });
+    assert.deepEqual(await context.cookies(), []);
+    await context.addCookies([
+      root,
+      { name: 'same', value: 'nested', url: url + '/old/../api/file' },
+      { ...root, name: 'temp1', value: 'one' },
+      { ...root, name: 'temp2', value: 'two' },
+      { ...root, name: 'expired', expires: 1 },
+    ]);
+    const values = async urls => (await context.cookies(urls)).map(c => c.value).sort();
+    assert.deepEqual(await values([url + '/api', url + '/api/file']), ['nested', 'one', 'root', 'two']);
+    assert.deepEqual(await values(url + '/api/../apiv2'), ['one', 'root', 'two']);
+    await context.clearCookies({ name: 'same', domain, path: '/api' });
+    assert.deepEqual(await values(), ['one', 'root', 'two']);
+    await context.clearCookies({ name: /^temp/g, path: '/', domain: /^127\./ });
+    assert.deepEqual(await values(), ['root']);
+    await context.addCookies([{ ...root, name: '', value: 'nameless' }]);
+    await context.clearCookies({ name: '' });
+    assert.deepEqual(await values(), ['root']);
+    const state = await context.storageState();
+    await context.addCookies([{ ...root, expires: 0 }]);
+    assert.deepEqual(await values(), []);
+    await context.setStorageState(state);
+    assert.deepEqual(await context.cookies(), state.cookies);
+
+    // Do not issue a navigation that could flush stale cookies before enumeration.
+    const expires = Math.floor(Date.now() / 1000) + 2;
+    await context.addCookies([{ ...root, name: 'brief', value: 'live', expires }]);
+    assert.deepEqual(await values(), ['live', 'root']);
+    await new Promise(resolve => setTimeout(resolve, expires * 1000 - Date.now() + 50));
+    assert.deepEqual(await values(), ['root']);
+    assert.deepEqual((await context.storageState()).cookies, state.cookies);
+  });
+}

@@ -81,12 +81,23 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     if c.method == "newPage" { return p.new_page(c.context)? }
     if c.method == "closeContext" { p.close_context(c.context)?; return "" }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
+    if c.method == "network.resume" {
+        let _ = p.validate_tab(c.context, c.page)?
+        p.resume_route(c.page, c.value)?
+        return ""
+    }
+    // Draining a shared event pipe must not focus background tabs.
+    if c.method == "events" {
+        let _ = p.validate_tab(c.context, c.page)?
+        let _ = p.pump()?
+        return ""
+    }
     p.select_page(c.context, c.page)?
     if c.method == "frameTree" { return p.publish_document()? }
     if c.method == "reload" { p.reload()?; let _ = p.publish_document()?; return "" }
     if c.method == "initScript" { return p.add_init_script(c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
-    if c.method == "events" || c.method == "handle.poll" || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
+    if c.method.starts_with("network.") || c.method == "handle.poll" || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
     let call_id = p.tracing.begin_action(TraceAction {
         context: c.context.clone(),
         page_id: c.page.clone(),
@@ -116,7 +127,6 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
 
 priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if c.method == "events" { let _ = p.pump()?; return "" }
     if c.method == "enableBindings" { p.enable_bindings()?; return "" }
     if c.method == "selectorEngines" {
         let _ = p.helpers.remove(p.session)
@@ -129,6 +139,16 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if c.method.starts_with("handle.") { return p.handle_command(c.method, c.selector, c.value)? }
     if c.method == "expect" { p.expect_dom(c.selector, c.value)?; return "" }
     if c.method == "snapshot" { return p.snapshot()? }
+    if c.method == "network.ignoreHTTPSErrors" {
+        let context = std.json.encode(c.context)
+        if p.engine == "chromium" { let _ = p.call("Security.setIgnoreCertificateErrors", r#"{"ignore":true}"#)? }
+        else if p.engine == "firefox" { let _ = p.send_engine("Browser.setIgnoreHTTPSErrors", "{\"browserContextId\":$context,\"ignoreHTTPSErrors\":true}")? }
+        else { let _ = p.send_engine("Playwright.setIgnoreCertificateErrors", "{\"browserContextId\":$context,\"ignore\":true}")? }
+        return ""
+    }
+    if c.method == "network.staticBody" { return p.static_body(c.value)? }
+    if c.method == "network.body" { return p.response_body(c.value)? }
+    if c.method == "network.headers" { p.set_http_headers(c.value)?; return "" }
     if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
     if c.method == "goto" { p.goto(c.value)?; return p.publish_document()? }
     if c.method == "url" { return p.eval_string("location.href")? }
@@ -161,7 +181,11 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single)this.strict(${std.json.encode(c.selector)},nodes);if(single&&!nodes.length)throw Error('No matching element');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
         return p.invoke(handle, source)?
     }
-    if c.method == "click" { p.click(c.selector)?; return "" }
+    if c.method == "frame.click" { p.frame_click(c.selector, c.value)?; return "" }
+    if c.method == "click" {
+        let timeout = if c.value.is_empty() { 100 } else { std.json.Cursor.new(c.value).as_u64()? }
+        return p.click_step(c.selector, timeout)?
+    }
     let assertions: Vec<str> = ["count", "value", "visible", "hidden", "checked", "enabled", "disabled"]
     if c.method.starts_with("assert.") && assertions.contains(c.method.replace("assert.", "")) {
         let _ = p.wait_for(c.selector, c.method.replace("assert.", ""), c.value, 3000)?

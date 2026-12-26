@@ -1,0 +1,171 @@
+namespace playwright
+
+// A probe spans all same-origin frames, while Playwright allocates references
+// per document. Translate the injected helper's ids before exposing them.
+// Keep the full lookup, including nodes removed by AI distillation.
+const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
+    const {dom} = this
+    if (!el) {
+        if (action === 'ariaSnapshotRef') throw Error('No element matching ' + selector)
+        // The parent cannot inspect an opaque document. Resolve its owner
+        // strictly, then pass the remaining locator to that execution context.
+        if (arg.mode !== 'ai' && selector.includes('internal:control=enter-frame')) {
+            const {parts, capture} = dom.parseSelector(selector)
+            const index = parts.findIndex(p => p.name === 'internal:control' && p.body === 'enter-frame')
+            if (index > 0 && capture === undefined) {
+                const owner = dom.querySelector({parts:parts.slice(0,index)}, document, true)
+                if (owner?.contentWindow && !owner.contentDocument) {
+                    const path = Array.prototype.indexOf.call(window.frames, owner.contentWindow)
+                    const tail = parts.slice(index+1).map(p => p.name + '=' + p.source).join(' >> ')
+                    if (path >= 0) return '@aria-frame:' + JSON.stringify({path:String(path), tail})
+                }
+            }
+        }
+        return '~waiting for ' + dom.utils.asLocator('javascript', selector)
+    }
+    if (action === 'ariaSnapshotRef') {
+        const path = []
+        for (let node = el; node; node = node.ownerDocument.defaultView.frameElement)
+            path.unshift(dom.generateSelectorSimple(node))
+        const selector = path.join(' >> internal:control=enter-frame >> ')
+        return JSON.stringify({selector, display:dom.utils.asLocator('javascript', selector)})
+    }
+    const {mode = 'default', depth, boxes, doNotRenderActive} = arg
+    const options = {mode, depth, boxes, doNotRenderActive}
+    if (mode !== 'ai') {
+        if (action === 'ariaSnapshotJSON') return JSON.stringify(dom.ariaSnapshotJSON(el, options).json)
+        return dom.ariaSnapshot(el, options)
+    }
+    const state = this.ariaFrames ??= {next:arg.nextFrame ?? 0, docs:new WeakMap()}
+    const frame = doc => {
+        if (!state.docs.has(doc)) {
+            const seq = state.next++
+            state.docs.set(doc, {prefix:seq ? 'f' + seq : '', next:1, refs:new WeakMap()})
+        }
+        return state.docs.get(doc)
+    }
+    frame(document)
+    const info = new Map()
+    const opaque = new Map()
+    const capture = (root, depth) => {
+        const scope = frame(root.ownerDocument)
+        const {json, iframeDepths} = dom.ariaSnapshotJSON(root, {...options, depth})
+        const refs = new Map()
+        const children = new Map()
+        for (const [id, entry] of dom._lastAriaSnapshotForQuery.info) {
+            const element = entry.element
+            let record = scope.refs.get(element)
+            if (record?.id !== id) {
+                record = {id, ref:scope.prefix + 'e' + scope.next++}
+                scope.refs.set(element, record)
+            }
+            refs.set(id, record.ref)
+            info.set(record.ref, entry)
+            if (!Object.hasOwn(iframeDepths, id)) continue
+            const doc = element.contentDocument
+            if (!doc && element.contentWindow && !arg.child) {
+                const path = []
+                for (let view = element.contentWindow; view !== window; view = view.parent)
+                    path.unshift(Array.prototype.indexOf.call(view.parent.frames, view))
+                if (path.every(index => index >= 0)) {
+                    opaque.set(id, {path:path.join('.'), nextFrame:Number(frame(element).prefix.slice(1)),
+                        depth:depth ? depth - iframeDepths[id] - 1 : undefined})
+                }
+            }
+            if (!doc || (doc.URL === 'about:blank' && element.loading === 'lazy' && element.hasAttribute('src'))) continue
+            const child = doc.body || doc.querySelector(':root:not(html)')
+            if (!child) continue
+            // Allocate sibling ids before descending into nested documents.
+            frame(doc)
+            children.set(id, child)
+        }
+        const stitch = node => {
+            if (typeof node === 'string') return
+            const id = node.ref
+            if (id) node.ref = refs.get(id)
+            if (opaque.has(id)) opaque.get(id).node = node
+            const child = children.get(id)
+            if (child) {
+                const remaining = depth ? depth - iframeDepths[id] - 1 : undefined
+                const nested = capture(child, remaining)
+                node.baseURI = child.ownerDocument.baseURI
+                if (nested.length) {
+                    delete node.text
+                    node.children = nested
+                }
+            } else node.children?.forEach(stitch)
+        }
+        json.forEach(stitch)
+        return json
+    }
+    const json = capture(el, depth)
+    dom._lastAriaSnapshotForQuery = {info}
+    if (arg.child) return JSON.stringify({json, baseURI:document.baseURI})
+    const frames = [...opaque.values()].filter(item => item.node)
+    const render = children => {
+        for (const [i, child] of children.entries()) {
+            if (!child) continue
+            const node = frames[i].node
+            node.baseURI = child.baseURI
+            if (child.json.length) {
+                delete node.text
+                node.children = child.json
+            }
+        }
+        const snapshot = action === 'ariaSnapshotJSON' ? json :
+            dom.ariaSnapshot.call({ariaSnapshotJSON:() => ({json})}, el, options)
+        return JSON.stringify({snapshot, nextFrame:state.next})
+    }
+    if (!frames.length) return render([])
+    this.finishAria = render
+    return '@aria-children:' + JSON.stringify(frames.map(({path,depth,nextFrame}) =>
+        JSON.stringify({path,depth,nextFrame,mode,boxes,doNotRenderActive,child:true})))
+})"#
+
+fn Page.aria_in_frame(mut p: Page, raw: str, action: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let request = std.json.Cursor.new(raw)
+    let home = p.session.clone()
+    let world = p.world.clone()
+    let scope = p.scope.clone()
+    let result = try {
+        p.enter_frame(request.field("path")?.as_str()?)?
+        p.control_step(request.field("tail")?.as_str()?, action, value, false)?
+    } catch {
+        e => {
+            p.session = home
+            p.world = world
+            p.scope = scope
+            fail e
+        }
+    }
+    p.session = home
+    p.world = world
+    p.scope = scope
+    result
+}
+
+// Opaque children have their own execution context. Capture each locally,
+// then let the parent renderer embed the resulting tree in document order.
+fn Page.aria_children(mut p: Page, raw: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let children: Vec<str> = []
+    for frame in std.json.decode<Vec<str>>(raw)? {
+        let path = std.json.Cursor.new(frame).field("path")?.as_str()?
+        let capture = "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',JSON.parse(${std.json.encode(frame)}),'body')}"
+        let child = try { p.frame_step(path, capture)? } catch {
+            BrowserError { message } => {
+                // Keep the owner in the tree if the child has no live document.
+                if !context_gone(message) && !message.contains("Frame was detached") && !message.contains("Frame has no execution context") && !message.contains("Inspected target navigated or closed") {
+                    fail BrowserError { message }
+                }
+                "null"
+            },
+            _ => ?
+        }
+        children.push(child)
+    }
+    let id = p.probe()?
+    let data = std.json.encode(children)
+    p.invoke(id, "function(){const render=this.finishAria;delete this.finishAria;return render($data.map(s=>JSON.parse(s)))}")?
+}

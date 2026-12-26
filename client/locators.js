@@ -1,8 +1,10 @@
+import { pollAssertion } from './expect.js';
 import { inspect } from 'node:util';
 
-// Selector expressions are data. The in-tab parser interprets them each time,
-// including after a DOM replacement. JS callbacks never cross this boundary.
+// Selector expressions are data. Only explicitly registered engines provide code.
 import { AsyncLocalStorage } from 'node:async_hooks';
+const reserved = new Set(['css', 'xpath', '_react', '_vue', 'text', 'id', 'data-testid',
+  'data-test-id', 'data-test', 'nth', 'visible', 'role', 'aria-ref', 'aria-template', 'zs']);
 const defaults = {testId:'data-testid', engines:new Map()};
 const scopes = new AsyncLocalStorage();
 const config = () => scopes.getStore() ?? defaults;
@@ -16,7 +18,8 @@ export const selectors = {
     config().testId = name;
   },
   async register(name, script) {
-    if (!/^[\w-]+$/.test(name)) throw Error('Selector engine names may only contain [a-zA-Z0-9_] characters');
+    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw Error('Selector engine name may only contain [a-zA-Z0-9_] characters');
+    if (reserved.has(name)) throw Error('"' + name + '" is a predefined selector engine');
     const {engines} = config();
     if (engines.has(name)) throw Error('Selector engine "' + name + '" has been already registered');
     let source;
@@ -25,7 +28,8 @@ export const selectors = {
     else if (script?.path) source = await (await import('node:fs/promises')).readFile(script.path, 'utf8');
     else source = script?.content;
     if (typeof source !== 'string') throw new TypeError('Expected selector engine source');
-    engines.set(name, {name, source});
+    // A bare object literal would otherwise be evaluated as a statement block.
+    engines.set(name, {name, source:'(' + source + '\n)'});
   },
 };
 export const customEngines = () => [...config().engines.values()];
@@ -109,6 +113,8 @@ export class Locator extends Queries {
     this._selector = selector;
     this._display = display;
     this._description = null;
+    if (/^aria-ref=(?:f\d+)?e\d+$/.test(selector))
+      this.normalize = () => this._page._normalizeAriaSnapshotRef(selector);
     if (!options) return;
     for (const [key, op] of [['hasText','has-text'],['hasNotText','has-not-text'],['has','has'],['hasNot','has-not']]) {
       const value = options[key];
@@ -149,6 +155,11 @@ export class Locator extends Queries {
   last() { return this._query('nth=-1', 'last()'); }
   async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
   pressSequentially(text,options) { return this.type(text,options); }
+  async dragTo(target, options) {
+    if (!(target instanceof Locator)) throw new TypeError('Expected a target Locator');
+    this._check(target);
+    await this._page.dragAndDrop(this._selector, target._selector, {...options, strict:true});
+  }
   clear(options) { return this.fill('', options); }
   async isHidden() { return !await this.isVisible(); }
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
@@ -161,18 +172,28 @@ export class Locator extends Queries {
   contentFrame() { return new FrameLocator(this); }
   _expect(state, value = '') { return this._page._expect(this._selector, state, value); }
   _assert(options) { return this._page._assert(options, this._selector); }
+  async innerText(options) {
+    try {
+      return await this._page.innerText(this._selector, options);
+    } catch (error) {
+      if (!this._selector.includes('internal:control=') || !/^innerText: (Error: )?waiting for /.test(error.message)) throw error;
+      await this.waitFor({state:'attached', timeout:options?.timeout ?? this._page._timeout ?? 3000});
+      return this._page.innerText(this._selector, options);
+    }
+  }
   waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._selector, fn, arg, options); }
-  waitFor({state = 'visible', timeout} = {}) {
+  waitFor({state = 'visible', timeout = this._page._timeout ?? this._page.context()._timeout ?? 3000} = {}) {
     if (!['visible','hidden','attached','detached'].includes(state)) throw Error('Invalid wait state ' + state);
-    return this._assert({expression:'to.be.' + state, timeout});
+    if (!Number.isSafeInteger(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
+    return pollAssertion(this, {expression:'to.be.' + state, timeout});
   }
 }
 
 for (const method of [
-  'innerHTML','innerText','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
+  'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
   'getAttribute','boundingBox','hover','focus','blur','check','uncheck','press','type','dblclick','click','fill',
   'textContent','inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
-  'scrollIntoViewIfNeeded','ariaSnapshot','setInputFiles',
+  'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
   Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };
 }

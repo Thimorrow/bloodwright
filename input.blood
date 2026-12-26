@@ -8,6 +8,7 @@ struct InputState {
     mouse_x: f64 = 0.0
     mouse_y: f64 = 0.0
     last_button: str = "none"
+    drag_data: str = ""
     buttons: u8 = 0
 }
 
@@ -175,6 +176,12 @@ pub fn Page.keyboard_down(mut p: Page, key: str) needs { std.sys.Clock, std.sys.
     let state = p.input_state()
     let current_mods = compute_modifiers(state.pressed_keys)
     let desc = resolve_key_description(key, current_mods)?
+    if desc.code == "Escape" && !state.drag_data.is_empty() {
+        p.send_drag("dragCancel", state, current_mods)?
+        state.drag_data = ""
+        p.save_input_state(state)
+        return
+    }
     let auto_repeat = has_code(state.pressed_keys, desc.code)
     let next_keys = state.pressed_keys.clone()
     if !auto_repeat { next_keys.push(desc.code.clone()) }
@@ -251,6 +258,11 @@ pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys
 
 pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.mouse_move_until(x, y, steps, 0)?
+}
+
+fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target_x = normalize_f64(x, "x")?
     let target_y = normalize_f64(y, "y")?
     if steps == 0 { fail BrowserError { message: "steps must be at least 1" } }
@@ -262,13 +274,27 @@ pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.
     let mods = compute_modifiers(state.pressed_keys)
     let force: f64 = if buttons > 0 { 0.5 } else { 0.0 }
     for i in 1..=steps {
+        if deadline_ms > 0 && std.sys.Clock.now() / 1000000 >= deadline_ms {
+            // A release during an active drag can drop on an intermediate element.
+            if i > 1 && (p.engine != "chromium" || !state.drag_data.is_empty()) {
+                p.keyboard_press("Escape", 0)?
+            }
+            fail BrowserError { message: "dragAndDrop timed out during mouse movement" }
+        }
         let t = i.to_f64() / steps.to_f64()
         let mx = if i == steps { target_x } else { normalize_f64(from_x + (target_x - from_x) * t, "x")? }
         let my = if i == steps { target_y } else { normalize_f64(from_y + (target_y - from_y) * t, "y")? }
         let params = "{\"type\":\"mouseMoved\",\"button\":${std.json.encode(last_button)},\"buttons\":$buttons,\"x\":$mx,\"y\":$my,\"modifiers\":$mods,\"force\":$force}"
-        let _ = p.call("Input.dispatchMouseEvent", params)?
         state.mouse_x = mx
         state.mouse_y = my
+        if !state.drag_data.is_empty() {
+            p.send_drag("dragOver", state, mods)?
+        } else if p.engine == "chromium" && last_button == "left" {
+            state.drag_data = p.intercept_drag_move(params)?
+            if !state.drag_data.is_empty() { p.send_drag("dragEnter", state, mods)? }
+        } else {
+            let _ = p.call("Input.dispatchMouseEvent", params)?
+        }
         p.save_input_state(state.clone())
     }
 }
@@ -300,7 +326,12 @@ pub fn Page.mouse_up(mut p: Page, button: str, click_count: u64) needs { std.sys
     let y = state.mouse_y
     let mods = compute_modifiers(state.pressed_keys)
     let params = "{\"type\":\"mouseReleased\",\"button\":${std.json.encode(btn)},\"buttons\":$next_buttons,\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"clickCount\":$click_count}"
-    let _ = p.call("Input.dispatchMouseEvent", params)?
+    if btn == "left" && !state.drag_data.is_empty() {
+        p.send_drag("drop", state, mods)?
+        state.drag_data = ""
+    } else {
+        let _ = p.call("Input.dispatchMouseEvent", params)?
+    }
     state.last_button = "none"
     state.buttons = next_buttons
     p.save_input_state(state)
@@ -364,6 +395,10 @@ pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { s
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let payload = if value.is_empty() { "{}" } else { value }
     let c = std.json.Cursor.new(payload)
+    if method == "input.dragAndDrop" {
+        p.drag_and_drop(payload, parse_positive_u64(c, "steps", 1)?)?
+        return ""
+    }
     if method == "input.keyboard.down" {
         p.keyboard_down(c.field("key")?.as_str()?)?
         return ""

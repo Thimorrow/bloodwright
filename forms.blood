@@ -2,12 +2,13 @@ namespace playwright
 
 // Each slice is atomic for readiness and action. Waiting briefly yields the
 // transport so another page command can enable this control or add its options.
-priv const CONTROL: str = r#"(async function(selector, action, arg, force, frozen) {
+priv const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ariaSnapshot) {
     const {dom} = this
     const clock = dom.utils.builtins
     const end = clock.performance.now() + 35
     const inspect = () => {
         let el = this.strict(selector,this.select(selector))
+        if (ariaSnapshot) return ariaSnapshot.call(this, el, action, arg, selector)
         if (!el) return '~waiting for ' + dom.utils.asLocator('javascript', selector)
         if (action === 'dispatchEvent') {
             const init = arg.encoded ? this.__bh.decode(arg.encoded) : arg.init
@@ -17,7 +18,6 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
             dom.dispatchEvent(el, arg.type, init)
             return ''
         }
-        if (action === 'ariaSnapshot') return dom.ariaSnapshot(el, {mode:'default',...arg})
         if (action === 'scroll') {
             el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})
             return ''
@@ -65,9 +65,27 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
 fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let arg = if action == "fill" { std.json.encode(value) } else { "JSON.parse(${std.json.encode(value)})" }
-    let source = "function(){return $CONTROL.call(this,${std.json.encode(selector)},${std.json.encode(action)},$arg,$force,${p.frozen})}"
-    let id = p.probe()?
-    let status = p.invoke(id, source)?
+    let aria = if action.starts_with("ariaSnapshot") { ARIA_SNAPSHOT } else { "null" }
+    let source = "function(){return $CONTROL.call(this,${std.json.encode(selector)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria)}"
+    let status = try {
+        let id = p.probe()?
+        p.invoke(id, source)?
+    } catch {
+        BrowserError { message } => {
+            if !action.starts_with("ariaSnapshot") || !(context_gone(message) || message.contains("Inspected target navigated or closed")) {
+                fail BrowserError { message }
+            }
+            let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+            return "~document changed during ARIA snapshot"
+        },
+        _ => ?
+    }
+    if action.starts_with("ariaSnapshot") && status.starts_with("@aria-children:") {
+        return p.aria_children(status[15..status.len()].clone())?
+    }
+    if action.starts_with("ariaSnapshot") && status.starts_with("@aria-frame:") {
+        return p.aria_in_frame(status[12..status.len()].clone(), action, value)?
+    }
     if action == "fill" && status == "insert" {
         if value.is_empty() { p.press_key("Delete")? }
         else { p.keyboard_insert_text(value)? }

@@ -52,11 +52,30 @@ function validateGeolocation(geolocation) {
   return { latitude, longitude, accuracy };
 }
 
-function validateCookieInput(cookie) {
+// Use the same WHATWG host and pathname for rewrites and queries. Credentials,
+// query strings and fragments never participate in cookie matching.
+function cookieURL(value) {
+  if (typeof value !== 'string')
+    throw new TypeError('Cookie URL must be a string');
+  const url = new URL(value);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    throw new Error(`Unsupported cookie URL scheme: ${url.protocol}`);
+  return url.origin + url.pathname;
+}
+
+function normalizeCookieInput(cookie) {
   if (!cookie || typeof cookie !== 'object')
     throw new TypeError('Cookie must be an object');
   if (typeof cookie.name !== 'string' || typeof cookie.value !== 'string')
     throw new TypeError('Cookie name and value must be strings');
+  for (const key of ['url', 'domain', 'path', 'partitionKey']) {
+    if (cookie[key] !== undefined && typeof cookie[key] !== 'string')
+      throw new TypeError(`Cookie ${key} must be a string`);
+  }
+  for (const key of ['httpOnly', 'secure']) {
+    if (cookie[key] !== undefined && typeof cookie[key] !== 'boolean')
+      throw new TypeError(`Cookie ${key} must be a boolean`);
+  }
   const hasUrl = cookie.url !== undefined && cookie.url !== '';
   const hasDomain = cookie.domain !== undefined && cookie.domain !== '';
   const hasPath = cookie.path !== undefined && cookie.path !== '';
@@ -66,14 +85,10 @@ function validateCookieInput(cookie) {
     throw new Error('Cookie should have either url or domain');
   if (hasUrl && hasPath)
     throw new Error('Cookie should have either url or path');
-  if (cookie.expires !== undefined) {
-    if (typeof cookie.expires !== 'number' || !Number.isFinite(cookie.expires))
-      throw new Error('Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed');
-    if (cookie.expires < 0 && cookie.expires !== -1)
-      throw new Error('Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed');
-    if (cookie.expires > MAX_COOKIE_EXPIRES_SECONDS)
-      throw new Error('Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed');
-  }
+  const { expires } = cookie;
+  if (expires !== undefined && expires !== -1 &&
+      (!Number.isFinite(expires) || expires < 0 || expires > MAX_COOKIE_EXPIRES_SECONDS))
+    throw new Error('Cookie should have a valid expires, only -1 or a non-negative unix timestamp in seconds is allowed');
   if (cookie.sameSite !== undefined && cookie.sameSite !== 'Strict' && cookie.sameSite !== 'Lax' && cookie.sameSite !== 'None')
     throw new Error(`Cookie sameSite must be Strict, Lax, or None, got: ${cookie.sameSite}`);
   if (hasUrl) {
@@ -81,7 +96,9 @@ function validateCookieInput(cookie) {
       throw new Error(`Blank page can not have cookie "${cookie.name}"`);
     if (cookie.url.startsWith('data:'))
       throw new Error(`Data URL page can not have cookie "${cookie.name}"`);
+    return { ...cookie, url: cookieURL(cookie.url) };
   }
+  return cookie;
 }
 
 function matchesFilterValue(actual, expected) {
@@ -94,21 +111,23 @@ function matchesFilterValue(actual, expected) {
   return actual === expected;
 }
 
-function isPlainStringOrUndefined(value) {
-  return value === undefined || typeof value === 'string';
-}
-
-function validateClearFilter(options) {
+function normalizeClearFilter(options) {
   if (options === undefined || options === null)
     return {};
   if (typeof options !== 'object')
     throw new TypeError('clearCookies options must be an object');
+  // Snapshot before awaiting the driver. Matching must not change the caller's
+  // RegExp.lastIndex or pick up mutations to the filter while reading cookies.
+  const filter = {};
   for (const key of ['name', 'domain', 'path']) {
     const val = options[key];
-    if (val !== undefined && typeof val !== 'string' && !(val instanceof RegExp))
+    if (val === undefined)
+      continue;
+    if (typeof val !== 'string' && !(val instanceof RegExp))
       throw new TypeError(`clearCookies ${key} filter must be a string or RegExp`);
+    filter[key] = val instanceof RegExp ? new RegExp(val.source, val.flags) : val;
   }
-  return options;
+  return filter;
 }
 
 function normalizeStateInput(state) {
@@ -120,8 +139,7 @@ function normalizeStateInput(state) {
     throw new TypeError('storageState.cookies must be an array');
   if (!Array.isArray(origins))
     throw new TypeError('storageState.origins must be an array');
-  for (const cookie of cookies)
-    validateCookieInput(cookie);
+  const normalizedCookies = Array.from(cookies, normalizeCookieInput);
   const normalizedOrigins = origins.map(entry => {
     if (!entry || typeof entry !== 'object' || typeof entry.origin !== 'string')
       throw new TypeError('Each storageState origin entry must have an origin string');
@@ -137,7 +155,7 @@ function normalizeStateInput(state) {
     }
     return { origin: parsed.origin, localStorage };
   });
-  return { cookies, origins: normalizedOrigins };
+  return { cookies: normalizedCookies, origins: normalizedOrigins };
 }
 
 export function installStorage(context, request) {
@@ -159,7 +177,7 @@ export function installStorage(context, request) {
       list = urls;
     else
       throw new TypeError('urls must be a string or an array of strings');
-    const raw = await request('storage.cookies', JSON.stringify(list));
+    const raw = await request('storage.cookies', JSON.stringify(Array.from(list, cookieURL)));
     return JSON.parse(raw);
   };
 
@@ -167,29 +185,14 @@ export function installStorage(context, request) {
     assertOpen(this);
     if (!Array.isArray(cookies))
       throw new TypeError('cookies must be an array');
-    for (const cookie of cookies)
-      validateCookieInput(cookie);
-    await request('storage.addCookies', JSON.stringify(cookies));
+    await request('storage.addCookies', JSON.stringify(Array.from(cookies, normalizeCookieInput)));
   };
 
   context.clearCookies = async function clearCookies(options) {
     assertOpen(this);
-    const filter = validateClearFilter(options);
-    const hasFilter = filter.name !== undefined || filter.domain !== undefined || filter.path !== undefined;
-    if (!hasFilter) {
-      await request('storage.clearCookies', '{}');
-      return;
-    }
-    const allStrings =
-      isPlainStringOrUndefined(filter.name) &&
-      isPlainStringOrUndefined(filter.domain) &&
-      isPlainStringOrUndefined(filter.path);
-    if (allStrings) {
-      const payload = {};
-      if (filter.name !== undefined) payload.name = filter.name;
-      if (filter.domain !== undefined) payload.domain = filter.domain;
-      if (filter.path !== undefined) payload.path = filter.path;
-      await request('storage.clearCookies', JSON.stringify(payload));
+    const filter = normalizeClearFilter(options);
+    if (Object.values(filter).every(value => typeof value === 'string')) {
+      await request('storage.clearCookies', JSON.stringify(filter));
       return;
     }
     // RegExp filter path: fetch cookies, match with JS RegExp (resetting lastIndex),

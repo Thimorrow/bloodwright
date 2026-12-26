@@ -22,6 +22,12 @@ try {
 
 Der Treiberpfad kommt aus `driverPath`, `BLOOD_DRIVER` oder `./form-test`. Für den Browser wählt `executablePath` das Programm. Alternativ funktionieren `CHROMIUM`, `FIREFOX` und `WEBKIT`. Firefox und WebKit benötigen die Playwright-Builds mit ihren jeweiligen Protokollen. Die drei Browser verwenden getrennte Prozesse. Eine über `browser.newPage()` erstellte Seite besitzt ihren Kontext und schließt ihn beim Schließen der Seite mit.
 
+## Selektoren und Frames
+
+`page.$(selector, { strict: true })` liefert bei keinem Treffer `null` und meldet mehrere Treffer als Fehler. `waitForSelector` auf einer Seite oder einem Element unterstützt `attached`, `visible`, `hidden` und `detached`. Beim Warten auf ein Element in einem Frame wird dessen Inhalt nach einem Austausch erneut durchsucht. Der Ausgangspunkt eines ElementHandles bleibt an sein Dokument gebunden.
+
+`frameLocator()` durchsucht Frames desselben Ursprungs. Treffer in mehreren Frames sind mehrdeutig, auch bei `count()`. Über `selectors.register` registrierte Funktionen und Objektliterale werden als Code im Browser ausgeführt. Nur vertrauenswürdige Quellen verwenden.
+
 ## Ereignisse und Seitenfunktionen
 
 `page.exposeFunction` stellt dem Tab einen Callback zur Verfügung. Dieser kann selbst `page.evaluate` aufrufen. `page.exposeBinding` übergibt zusätzlich Seite, Kontext und aufrufenden Frame. Registriere nur Funktionen, die der geladene Seiteninhalt aufrufen darf.
@@ -39,13 +45,29 @@ console.log(await message.args()[0].jsonValue()); // 5
 
 Ein über `page.waitForEvent('popup')` erhaltenes Fenster lässt sich als eigene Seite steuern. Mit `await popup.opener()` erhältst du die öffnende Seite, solange diese noch offen ist.
 
+## HTTP und Browserkontexte
+
+`page.goto()` und `page.reload()` liefern die Antwort auf die Hauptanfrage oder `null`, etwa bei einem Sprung zu einem Anker. Bestehende Aufrufer, die bisher eine URL als Rückgabewert erhielten, verwenden jetzt `page.url()`. `urlAsync()` fragt die URL im Browser ab.
+
+```js
+await page.route('**/save', route => route.fulfill({ status: 201, json: { saved: true } }));
+const [response] = await Promise.all([
+  page.waitForResponse('**/save'),
+  page.getByRole('button', { name: 'Speichern' }).click(),
+]);
+console.log(response.status(), await response.json());
+```
+
+Die neueste passende Route läuft zuerst. `fallback()` gibt die Anfrage mit optionalen Änderungen an die nächste Route weiter. `continue()` sendet sie an den Server, `abort()` bricht sie ab. `waitForRequest()` und `waitForResponse()` akzeptieren auch reguläre Ausdrücke, Prädikate, ein Zeitlimit und ein Abbruchsignal.
+
+`page.request` und `context.request` verwenden dieselbe HTTP-Schnittstelle. Vor einem Aufruf liest sie die Cookies des Kontexts und überträgt anschließend Änderungen zurück. Gleichzeitig laufende Anfragen haben keine gemeinsame Transaktion.
+
 ## Grenzen
 
-- Der Client reiht Befehle pro Browser ein. Bei der lokalen Schnittstelle sind Methoden und Felder nicht durchgehend kompatibel. `goto` liefert die Ziel-URL und `urlAsync()` liest die aktuelle URL. Es fehlt das übliche Response-Objekt.
-- CSS, verschachtelte Locators, Text, Labels und eine Auswahl impliziter Rollen sind unterstützt. Die Berechnung zugänglicher Namen ist vereinfacht. Für Text werden literale Strings unterstützt. Regelmäßige Ausdrücke und vollständige Shadow-DOM-Suche fehlen.
-- `evaluate` unterstützt einen Parameter mit verschachtelten Werten und JSHandles. Die Handles sind an ihr Dokument gebunden. Bei einem Dokumentwechsel können laufende Auswertungen abbrechen. Die Unterstützung für Frames anderer Herkunft ist auf Teile von `frame.evaluate` beschränkt.
-- Freigegebene Funktionen sind auf die Seite und Frames desselben Ursprungs beschränkt. Popups erben diese Funktionen nicht. Die Registrierung liefert noch kein Objekt zum Abmelden. `waitForNavigation()` wartet auf die Hauptseite und liefert `null`.
-- `route`, `unroute` und `unrouteAll` unterstützen einfache URL-Muster in Chromium. Der Callback entscheidet sich innerhalb von fünf Sekunden für `fulfill`, `abort` oder `continue`. Währenddessen sind keine weiteren Treiberbefehle möglich. Der Treiber verarbeitet Ereignisse während laufender Befehle. Es fehlt eine dauerhaft aktive Ereignisschleife für Hintergrundanfragen. HAR, WebSocket-Routing und Streaming fehlen.
+- Der Treiber verarbeitet Befehle pro Browser nacheinander. Längere DOM-Prüfungen geben die Verbindung zwischen Versuchen frei. `waitForNavigation()` beobachtet die Hauptseite. Bei Hintergrundanfragen liest der Client die Ereignisse regelmäßig aus der Browserverbindung.
+- Aufrufe des Treibers direkt aus einem Route-Callback sind noch nicht unterstützt. Bei synchroner Navigation muss die Entscheidung innerhalb von fünf Sekunden vorliegen. Bei einer laufenden Auswertung oder Ereignisabfrage kann eine Anfrage bis zu 30 Sekunden offen bleiben. HAR, WebSocket-Routing und Streaming fehlen.
+- `evaluate` unterstützt einen Parameter mit verschachtelten Werten und JSHandles. Die Handles sind an ihr Dokument gebunden. Bei einem Dokumentwechsel können laufende Auswertungen abbrechen. Frames anderer Herkunft unterstützen ausgewählte Aktionen und ARIA-Snapshots. Verschachtelte Frames anderer Herkunft, transformierte Screenshot-Ausschnitte und Referenzen über Prozessgrenzen hinweg sind nur teilweise abgedeckt.
+- Freigegebene Funktionen sind auf die Seite und Frames desselben Ursprungs beschränkt. Popups erben diese Funktionen nicht. Die Registrierung liefert noch kein Objekt zum Abmelden.
 - Die JS-Dateien sind eine Bindung für TypeScript und die Laufzeit für Test-Callbacks. Die Browserprotokolle, Eingabesteuerung, Prozessverwaltung und Testplanung laufen in Blood. Die DOM-Prüfungen laufen als JavaScript im Tab.
 
 `./pw verify` prüft die Bindung mit einem simulierten Treiber und mit drei echten Browsern. Eine TS-Spec mit dem Standardimport steht in [guest.spec.ts](../examples/guest.spec.ts).

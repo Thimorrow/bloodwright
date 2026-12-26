@@ -35,7 +35,16 @@ lines.on('line', line => {
       break;
     case 'newContext': reply.value = 'c' + ++contexts; break;
     case 'newPage': reply.value = 'p' + ++pages; break;
-    case 'goto': reply.value = value + '/final'; break;
+    case 'goto': {
+      reply.value = value + '/final';
+      const signal = (name, data) => process.stdout.write(JSON.stringify({
+        event:'signal',page,name,data:{requestId:id,...data},resource:'document',mainFrame:true
+      }) + '\n');
+      signal('request',{request:{url:reply.value,method:'GET'}});
+      signal('response',{response:{status:200,statusText:'OK'}});
+      signal('requestfinished',{});
+      break;
+    }
     case 'url': reply.value = 'https://example.org/final'; break;
     case 'setContent': content = value; break;
     case 'content': reply.value = content; break;

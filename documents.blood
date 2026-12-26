@@ -19,7 +19,13 @@ priv const FRAME_TREE: str = r#"(() => {
 
 fn Page.publish_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let raw = p.eval_string(FRAME_TREE)?
+    // WebKit initializes a document with callFunctionOn. Use the same
+    // evaluation path as page.evaluate for the first frame-tree read.
+    let raw = if p.engine == "webkit" {
+        let handle = p.remote_object("({})")?
+        defer p.release_remote(handle)?
+        p.invoke(handle, "function(){return $FRAME_TREE}")?
+    } else { p.eval_string(FRAME_TREE)? }
     let url = std.json.Cursor.new(raw).field("url")?.as_str()?
     std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(raw)}}\n")?
     url

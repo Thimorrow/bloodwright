@@ -67,7 +67,9 @@ const PROBE: str = r#"({
         if (action === 'text') return el.textContent === expected ? 'ok' : 'text mismatch'
         const reason = blocked(el)
         if (reason) return reason
-        el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})
+        // Avoid moving a visible frame between mousedown and dragstart.
+        const alignment = action === 'hover' ? 'nearest' : 'center'
+        el.scrollIntoView({block:alignment, inline:alignment, behavior:'instant'})
         const box = el.getBoundingClientRect()
         if (!box.width || !box.height) return 'empty box'
         const local = {x:box.x + box.width / 2, y:box.y + box.height / 2}
@@ -86,7 +88,9 @@ const PROBE: str = r#"({
         const hit = () => dom.expectHitTarget(local,el) === 'done' &&
             parents.every(({frame,point}) => dom.expectHitTarget(point,frame) === 'done')
         if (!hit()) return 'covered'
-        const point = JSON.stringify({x,y})
+        const control = el.closest('button,input,a[href]')
+        const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
+        const point = JSON.stringify({x,y,navigable})
         function check() {
             if (lookup() !== el || !el.isConnected) return 'replaced'
             const reason = blocked(el)
@@ -217,6 +221,18 @@ priv fn Page.probe_action(mut p: Page, function: str) -> str needs { std.sys.Clo
 
 fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if (action == "focus" || action == "blur") && p.scope.is_empty() {
+        let parts = selector.split(" >> internal:control=enter-frame >> ")
+        if parts.len() == 2 {
+            let path = p.opaque_owner(parts[0])?
+            if !path.is_empty() {
+                let home = p.session.clone()
+                defer { p.session = home; p.world = ""; p.scope = "" }
+                p.enter_frame(path)?
+                return p.wait_for(parts[1], action, expected, timeout_ms)?
+            }
+        }
+    }
     let started = std.sys.Clock.now()
     let remaining = timeout_ms
     loop {
@@ -258,10 +274,43 @@ pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.
 
 priv fn Page.click_count(mut p: Page, selector: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let _ = p.wait_for(selector, "click", "", 3000)?
+    let point = p.wait_for(selector, "click", "", 3000)?
+    p.commit_click(point, times)?
+}
+
+// A short wait lets the driver accept navigation and DOM updates between
+// attempts. Only retry before mouse-down, never after dispatching a click.
+fn Page.click_step(mut p: Page, selector: str, timeout: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let point = try { p.wait_for(selector, "click", "", timeout)? } catch {
+        BrowserError { message } => {
+            if message.starts_with("click $selector: ") && message.ends_with(" after $timeout ms") { return message }
+            if context_gone(message) {
+                let _ = p.helpers.remove(p.session)
+                return "Document changed before click"
+            }
+            fail BrowserError { message }
+        },
+        _ => ?
+    }
+    p.commit_click(point, 1)?
+    ""
+}
+
+priv fn Page.commit_click(mut p: Page, point: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let before = p.navigations
     for count in 1..=times {
         p.mouse_down("left", count)?
         p.mouse_up("left", count)?
+    }
+    // A submit or link can enqueue its navigation after the input reply.
+    // Drain pending events until the request starts or the pipe is idle.
+    if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
+        let until = std.sys.Clock.now() + 50000000
+        while before == p.navigations && std.sys.Clock.now() < until {
+            if !p.pump()? { break }
+        }
     }
 }
 

@@ -24,3 +24,5 @@ Die optionale Datei `status.json` ordnet IDs aus `items` frei gewählte, nicht l
 ```
 
 Fehlende Angaben bleiben `unverified`. Bei unbekannten IDs bricht das Werkzeug mit einer Fehlermeldung ab. Es prüft die Implementierung in Blood nicht.
+
+Im Projekt bedeutet `partial`, dass mindestens ein Teil der Funktion implementiert ist. Die Zuordnung wird von Hand gepflegt. `passed-with-local-fixtures` bedeutet, dass alle Fälle der Datei mit den lokalen Fixtures auf allen drei Engines bestanden haben. Bei `checked-with-upstream-exceptions` hat die Referenz mindestens einen Fall übersprungen oder als erwarteten Fehler markiert. Details stehen in [evidence/conformance.json](../evidence/conformance.json).

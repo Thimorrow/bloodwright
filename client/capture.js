@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { TimeoutError } from './errors.js';
 
 const SCREENSHOT_KEYS = new Set([
   'path', 'type', 'quality', 'fullPage', 'clip', 'omitBackground',
@@ -66,6 +67,9 @@ function normalizeScreenshotOptions(page, options, isLocator) {
   }
   if (payload.path !== undefined && typeof payload.path !== 'string')
     throw new TypeError('Expected string for screenshot.path');
+  // JSON would turn NaN and Infinity into null, silently restoring the default.
+  if (payload.timeout !== undefined && (!Number.isFinite(payload.timeout) || payload.timeout < 0))
+    throw new TypeError('Expected non-negative finite screenshot.timeout');
   if (payload.type === undefined && payload.path !== undefined && !/\.(png|jpe?g|webp)$/i.test(payload.path))
     throw new Error(`path: unsupported screenshot file extension in ${payload.path}`);
   return payload;
@@ -139,8 +143,14 @@ export function installCapture(page, request) {
     if (typeof selector !== 'string' || !selector.length)
       throw new TypeError('Expected non-empty selector string');
     const payload = normalizeScreenshotOptions(page, options, true);
-    const base64 = await request('capture.screenshot', selector, JSON.stringify(payload));
-    return Buffer.from(base64, 'base64');
+    try {
+      const base64 = await request('capture.screenshot', selector, JSON.stringify(payload));
+      return Buffer.from(base64, 'base64');
+    } catch (error) {
+      if (/^capture\.screenshot: Timeout \d+ms exceeded waiting for /.test(error.message))
+        throw new TimeoutError(error.message);
+      throw error;
+    }
   };
 
   page.pdf = async function pdf(options = {}) {

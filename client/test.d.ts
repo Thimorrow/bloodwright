@@ -2,8 +2,8 @@ import type { Buffer } from 'node:buffer';
 import type { Browser, BrowserContext, Page } from './index.js';
 import type { Fixtures } from './fixtures.js';
 
-export { chromium, firefox, webkit } from './index.js';
-export type { LaunchOptions, Browser, BrowserContext, Request, Route, RouteHandler, Page, Locator, Frame, ConsoleMessage, BindingSource } from './index.js';
+export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
+export type { LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, BindingSource } from './index.js';
 export { expect } from './expect.js';
 export type { Expect } from './expect.js';
 export type { FixtureOptions, Fixtures, TestFixture, TestFixtureValue, WorkerFixture, WorkerFixtureValue } from './fixtures.js';
@@ -77,6 +77,8 @@ export interface TestInfo {
   annotations: TestAnnotation[];
   tags: string[];
   attachments: TestAttachment[];
+  readonly outputDir: string;
+  outputPath(...segments: string[]): string;
   attach(name: string, options?: Omit<TestAttachment, 'name'>): void;
   setTimeout(timeout: number): void;
   skip(condition?: boolean, description?: string): void;

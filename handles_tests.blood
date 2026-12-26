@@ -80,3 +80,72 @@ test "handle_command rejects cross-page handles, stale navigation handles, and b
         p.close_context(ctx2)?
     }
 }
+
+test "handle element reads, evalOnElement error text, waitForElementState, and scrollIntoViewIfNeeded" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let ctx = p.new_context()?
+        let _ = p.new_page(ctx)?
+        p.goto(handle_fixture_url(
+            r#"<div id="host"></div><div id="plain">hi</div><svg id="svg">text</svg><select id="sel"><option id="opt-en">A</option><optgroup label="g" disabled><option id="opt-dis">B</option></optgroup></select><div id="hidden" style="display:none">later</div><div id="container" style="width:120px;height:120px;overflow:scroll"><div style="margin-top:400px"><div style="height:40px;width:60px"><div id="contents" style="display:contents">ok</div></div></div></div><script>document.getElementById('host').attachShadow({mode:'open'}).innerHTML='<div>shadow-text</div>';</script>"#
+        ))?
+
+        // ShadowRoot textContent & :scope query.
+        let sr = p.handle_command("handle.evaluateHandle", "", r#"{"fn":"() => document.getElementById('host').shadowRoot","isExpr":false}"#)?
+        let sr_id = std.json.Cursor.new(sr).field("handle")?.field("id")?.as_str()?
+        let sr_text = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(sr_id)},\"op\":\"textContent\"}")?
+        assert std.json.Cursor.new(sr_text).field("value")?.as_str()? == "shadow-text"
+        let sr_scope = p.handle_command("handle.querySelectorAll", ":scope div", "{\"id\":${std.json.encode(sr_id)}}")?
+        assert sr_scope.contains("\"handles\":[]")
+
+        // Exact upstream error messages for inputValue, innerText on SVG, isChecked, and $eval.
+        let plain = p.handle_command("handle.elementHandle", "#plain", r#"{"strict":false,"timeout":0}"#)?
+        let plain_id = std.json.Cursor.new(plain).field("handle")?.field("id")?.as_str()?
+        let iv_err = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(plain_id)},\"op\":\"inputValue\"}")?
+        assert iv_err.contains("Node is not an <input>, <textarea> or <select> element")
+        let chk_err = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(plain_id)},\"op\":\"isChecked\"}")?
+        assert chk_err.contains("Not a checkbox or radio button")
+        let ev_err = p.handle_command("handle.evalOnElement", ".missing", "{\"id\":${std.json.encode(plain_id)},\"fn\":\"el => el.textContent\"}")?
+        assert ev_err.contains(r#"Failed to find element matching selector \".missing\""#)
+
+        let svg = p.handle_command("handle.elementHandle", "#svg", r#"{"strict":false,"timeout":0}"#)?
+        let svg_id = std.json.Cursor.new(svg).field("handle")?.field("id")?.as_str()?
+        let svg_err = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(svg_id)},\"op\":\"innerText\"}")?
+        assert svg_err.contains("Node is not an HTMLElement")
+
+        // Disabled optgroup inheritance for option elements.
+        let opt_en = p.handle_command("handle.elementHandle", "#opt-en", r#"{"strict":false,"timeout":0}"#)?
+        let opt_en_id = std.json.Cursor.new(opt_en).field("handle")?.field("id")?.as_str()?
+        let en_val = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(opt_en_id)},\"op\":\"isEnabled\"}")?
+        assert std.json.Cursor.new(en_val).field("value")?.as_bool()? == true
+        let opt_dis = p.handle_command("handle.elementHandle", "#opt-dis", r#"{"strict":false,"timeout":0}"#)?
+        let opt_dis_id = std.json.Cursor.new(opt_dis).field("handle")?.field("id")?.as_str()?
+        let dis_val = p.handle_command("handle.elementRead", "", "{\"id\":${std.json.encode(opt_dis_id)},\"op\":\"isDisabled\"}")?
+        assert std.json.Cursor.new(dis_val).field("value")?.as_bool()? == true
+
+        // waitForElementState resolves immediately for matching state and stays pending otherwise.
+        let vis = p.handle_command("handle.waitForElementState", "", "{\"key\":\"ws1\",\"id\":${std.json.encode(plain_id)},\"state\":\"visible\"}")?
+        assert std.json.Cursor.new(vis).field("ok")?.as_bool()? == true
+        assert !vis.contains("pending")
+
+        let hid = p.handle_command("handle.elementHandle", "#hidden", r#"{"strict":false,"timeout":0}"#)?
+        let hid_id = std.json.Cursor.new(hid).field("handle")?.field("id")?.as_str()?
+        let pending = p.handle_command("handle.waitForElementState", "", "{\"key\":\"ws2\",\"id\":${std.json.encode(hid_id)},\"state\":\"visible\"}")?
+        assert std.json.Cursor.new(pending).field("pending")?.as_bool()? == true
+        let _ = p.handle_command("handle.cancelWait", "", r#"{"key":"ws2"}"#)?
+
+        // scrollIntoViewIfNeeded reports retry on display:none and scrolls display:contents.
+        let no_layout = p.handle_command("handle.scrollIntoViewIfNeeded", "", "{\"id\":${std.json.encode(hid_id)}}")?
+        assert no_layout.contains("element is not visible")
+        let contents = p.handle_command("handle.elementHandle", "#contents", r#"{"strict":false,"timeout":0}"#)?
+        let contents_id = std.json.Cursor.new(contents).field("handle")?.field("id")?.as_str()?
+        let scrolled = p.handle_command("handle.scrollIntoViewIfNeeded", "", "{\"id\":${std.json.encode(contents_id)}}")?
+        assert std.json.Cursor.new(scrolled).field("ok")?.as_bool()? == true
+        assert !scrolled.contains("retry")
+        let scroll_top = p.handle_command("handle.evaluate", "", r#"{"fn":"() => document.getElementById('container').scrollTop","isExpr":false}"#)?
+        assert std.json.Cursor.new(scroll_top).field("value")?.as_f64()? > 200.0
+
+        p.close_context(ctx)?
+    }
+}

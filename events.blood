@@ -63,7 +63,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
     let page = std.json.encode(source)
     if method == "Page.fileChooserOpened" {
         let chooser = parse_file_chooser_event(p.engine, params)?
-        let target = "\"backendNodeId\":${chooser.backend_node_id},\"objectId\":${std.json.encode(chooser.object_id)}"
+        let target = "\"world\":${std.json.encode(chooser.execution_context_id)},\"backendNodeId\":${chooser.backend_node_id},\"objectId\":${std.json.encode(chooser.object_id)}"
         std.sys.Stdio.write_out("{\"event\":\"filechooser\",\"page\":$page,\"multiple\":${chooser.multiple},$target}\n")?
         return
     }
@@ -74,19 +74,29 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         "Runtime.bindingCalled" | "Page.bindingCalled" => "binding",
         "Runtime.exceptionThrown" | "Page.uncaughtError" => "pageerror",
         "Page.javascriptDialogClosed" | "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => "dialogclosed",
+        "Page.frameAttached" => "frameattached",
+        "Page.frameDetached" => "framedetached",
         "Page.eventFired" => if main { params.str_or("name", "")? } else { "" },
         "Page.frameNavigated" | "Page.navigationCommitted" => if main { "navigation" } else { "" },
         "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => if main { "samedocument" } else { "" },
         "Network.requestWillBeSent" => "request",
         "Network.responseReceived" => "response",
+        "Network.requestWillBeSentExtraInfo" => "requestheaders",
+        "Network.responseReceivedExtraInfo" => "responseheaders",
         "Network.loadingFinished" | "Network.requestFinished" => "requestfinished",
         "Network.loadingFailed" | "Network.requestFailed" => "requestfailed",
         _ => ""
     }
     if name.is_empty() { return }
+    let metadata = if name == "request" {
+        let kind = resource_type(params)?
+        if kind == "document" && source == p.session { p.navigations += 1 }
+        let resource = std.json.encode(kind)
+        ",\"mainFrame\":$main,\"resource\":$resource"
+    } else { "" }
     let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
         std.Malformed { .. } => fail BrowserError { message: "Invalid browser event" },
         _ => ?
     }
-    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":${std.json.encode(name)},\"page\":$page,\"data\":$raw}\n")?
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":${std.json.encode(name)}$metadata,\"page\":$page,\"data\":$raw}\n")?
 }

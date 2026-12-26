@@ -1,3 +1,4 @@
+import { strictQuery, waitForSelector } from './selector-wait.js';
 import { TimeoutError, throwIfAborted } from './errors.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -419,6 +420,38 @@ export class JSHandle {
   }
 }
 
+let nextStateWait = 0;
+const VALID_ELEMENT_STATES = new Set(['visible', 'hidden', 'stable', 'enabled', 'disabled', 'editable']);
+
+async function waitForHandleState(handle, state, options = {}) {
+  const { signal } = options;
+  throwIfAborted(signal);
+  const page = handle[kPage];
+  const timeout = validateTimeout(options.timeout, page._timeout ?? page.context?.()?._timeout ?? 30000);
+  const start = performance.now();
+  const key = 'ws:' + ++nextStateWait;
+  const payload = JSON.stringify({ key, id: handle[kHandleState].id, state });
+  let finished = false;
+  try {
+    while (true) {
+      throwIfAborted(signal);
+      if (timeout && performance.now() - start >= timeout) {
+        throw new TimeoutError('Timeout ' + timeout + 'ms exceeded');
+      }
+      const env = parseEnvelope(await handle[kRequest]('handle.waitForElementState', '', payload));
+      if (!env.pending) {
+        finished = true;
+        return;
+      }
+      await delay(timeout ? Math.max(1, Math.min(20, timeout - (performance.now() - start))) : 20);
+    }
+  } finally {
+    if (!finished && !isPageClosed(page)) {
+      await handle[kRequest]('handle.cancelWait', '', JSON.stringify({ key })).catch(() => {});
+    }
+  }
+}
+
 export class ElementHandle extends JSHandle {
   async contentFrame() {
     const index = await this.evaluate(el => Array.from(el.ownerDocument.querySelectorAll('iframe, frame')).indexOf(el));
@@ -437,6 +470,10 @@ export class ElementHandle extends JSHandle {
   }
   asElement() {
     return this;
+  }
+
+  waitForSelector(selector, options) {
+    return waitForSelector(this, this[kPage], selector, options);
   }
 
   async $(selector) {
@@ -460,8 +497,14 @@ export class ElementHandle extends JSHandle {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const { fn } = encodeFunctionOrExpression(pageFunction, false);
     const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
-    const env = await run(this[kRequest], 'handle.evalOnElement', selector, payload);
-    return parseResult(env.value);
+    try {
+      const env = await run(this[kRequest], 'handle.evalOnElement', selector, payload);
+      return parseResult(env.value);
+    } catch (error) {
+      if (error.message === 'Error: failed to find element matching selector "' + selector + '"')
+        error.message = 'Failed to find element matching selector "' + selector + '"';
+      throw error;
+    }
   }
 
   async $$eval(selector, pageFunction, arg) {
@@ -497,10 +540,48 @@ export class ElementHandle extends JSHandle {
   isHidden() { return this.#read('isHidden'); }
   isVisible() { return this.#read('isVisible'); }
   boundingBox() { return this.#read('boundingBox'); }
+
+  async waitForElementState(state, options = {}) {
+    assertAlive(this);
+    if (!VALID_ELEMENT_STATES.has(state)) {
+      throw new Error('Unsupported element state: ' + state);
+    }
+    await waitForHandleState(this, state, options);
+  }
+
+  async scrollIntoViewIfNeeded(options = {}) {
+    assertAlive(this);
+    const { signal } = options;
+    throwIfAborted(signal);
+    const page = this[kPage];
+    const timeout = validateTimeout(options.timeout, page._timeout ?? page.context?.()?._timeout ?? 30000);
+    const start = performance.now();
+    let lastLog = '';
+    const timeoutError = () => new TimeoutError(
+      'elementHandle.scrollIntoViewIfNeeded: Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - retrying scroll into view action' + (lastLog ? '\n  - ' + lastLog : '')
+    );
+    while (true) {
+      throwIfAborted(signal);
+      const elapsed = performance.now() - start;
+      if (timeout && elapsed >= timeout) throw timeoutError();
+      const remaining = timeout ? Math.max(1, timeout - elapsed) : 0;
+      try {
+        await waitForHandleState(this, 'stable', { timeout: remaining, signal });
+      } catch (err) {
+        if (err instanceof TimeoutError) throw timeoutError();
+        throw err;
+      }
+      const env = parseEnvelope(await this[kRequest]('handle.scrollIntoViewIfNeeded', '', JSON.stringify({ id: this[kHandleState].id })));
+      if (!env.retry) return;
+      lastLog = env.retry;
+      if (timeout && performance.now() - start >= timeout) throw timeoutError();
+      await delay(timeout ? Math.max(1, Math.min(20, timeout - (performance.now() - start))) : 20);
+    }
+  }
 }
 
 for (const name of ['press','type','fill','focus','click','dblclick','hover','check','uncheck','setChecked',
-                    'setInputFiles','selectOption','selectText','dispatchEvent','scrollIntoViewIfNeeded']) {
+                    'setInputFiles','selectOption','selectText','dispatchEvent']) {
   ElementHandle.prototype[name] = async function(...args) {
     assertAlive(this);
     return this[kPage][name]('handle:' + this[kHandleState].id,...args);
@@ -585,8 +666,9 @@ export function installHandles(page, request) {
       return wrapHandle(page, request, env.handle);
     },
 
-    async $(selector) {
-      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    async $(selector, {strict = false} = {}) {
+      if (typeof selector !== 'string') throw new TypeError('selector: expected string, got ' + typeof selector);
+      if (strict) return strictQuery(page, selector);
       const env = parseEnvelope(await request('handle.elementHandle', selector, JSON.stringify({ strict: false, timeout: 0 })));
       return wrapHandle(page, request, env.handle);
     },

@@ -6,24 +6,119 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
     const {dom} = this
     const {expression, isNot} = options
     const many = expression === 'to.have.count' || expression.endsWith('.array')
+    const isArrayDiff = expression === 'to.have.text.array' || expression === 'to.contain.text.array' || expression === 'to.have.values' || expression === 'to.have.class.array' || expression === 'to.contain.class.array'
     const clock = dom.utils.builtins
     const end = clock.performance.now() + timeout
+    const makeMatcher = (e) => {
+        const norm = (s) => {
+            if (typeof s !== 'string') return s
+            if (e.normalizeWhiteSpace) s = s.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ')
+            if (e.ignoreCase) s = s.toLocaleLowerCase()
+            return s
+        }
+        if (e.regexSource !== undefined) {
+            const flags = new Set((e.regexFlags || '').split(''))
+            if (e.ignoreCase === false) flags.delete('i')
+            if (e.ignoreCase === true) flags.add('i')
+            const re = new RegExp(e.regexSource, [...flags].join(''))
+            return {
+                match: (s) => { re.lastIndex = 0; return re.test(String(s)) },
+                label: '/' + e.regexSource + '/' + (e.regexFlags || '')
+            }
+        }
+        const target = norm(e.string)
+        return {
+            match: (s) => {
+                const n = norm(String(s))
+                return e.matchSubstring ? n.includes(target) : n === target
+            },
+            label: JSON.stringify(e.string)
+        }
+    }
+    const buildDiff = (expectedText, received) => {
+        const matchers = (expectedText || []).map(makeMatcher)
+        const rec = Array.isArray(received) ? received.map(String) : []
+        const m = matchers.length
+        const n = rec.length
+        if (m * n > 10000 || m + n > 200) {
+            const lines = []
+            for (let i = 0; i < Math.min(m, 60); i++) lines.push({k: '-', t: matchers[i].label})
+            for (let j = 0; j < Math.min(n, 60); j++) lines.push({k: '+', t: JSON.stringify(rec[j])})
+            return {del: m, add: n, lines}
+        }
+        const dp = Array.from({length: m + 1}, () => new Int32Array(n + 1))
+        for (let i = m - 1; i >= 0; i--) {
+            for (let j = n - 1; j >= 0; j--) {
+                if (matchers[i].match(rec[j])) dp[i][j] = 1 + dp[i + 1][j + 1]
+                else dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1])
+            }
+        }
+        const lines = []
+        let i = 0, j = 0, del = 0, add = 0
+        while (i < m && j < n) {
+            if (matchers[i].match(rec[j])) {
+                lines.push({k: '=', t: JSON.stringify(rec[j])})
+                i++; j++
+            } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+                lines.push({k: '-', t: matchers[i].label})
+                del++; i++
+            } else {
+                lines.push({k: '+', t: JSON.stringify(rec[j])})
+                add++; j++
+            }
+        }
+        while (i < m) { lines.push({k: '-', t: matchers[i].label}); del++; i++ }
+        while (j < n) { lines.push({k: '+', t: JSON.stringify(rec[j])}); add++; j++ }
+        return {del, add, lines: lines.slice(0, 120)}
+    }
+    const formatLocator = () => {
+        if (options.locator) return options.locator
+        try { return dom.utils.asLocator('javascript', selector) } catch { return selector }
+    }
     const check = async () => {
         const elements = this.select(selector)
         const element = many ? elements[0] : this.strict(selector, elements)
+        const locator = formatLocator()
         if (!element && !many) {
-            if (['to.be.hidden','to.be.detached'].includes(expression)) return isNot ? 'no matching element' : ''
-            if (['to.be.visible','to.be.attached','to.be.in.viewport'].includes(expression) && isNot) return ''
-            return 'no matching element'
+            if (['to.be.hidden', 'to.be.detached'].includes(expression)) {
+                if (!isNot) return ''
+                return JSON.stringify({ok: false, found: false, count: 0, locator, preview: '', hasReceived: false, received: null})
+            }
+            if (['to.be.visible', 'to.be.attached', 'to.be.in.viewport'].includes(expression) && isNot) return ''
+            return JSON.stringify({ok: false, found: false, count: 0, locator, preview: '', hasReceived: false, received: null})
         }
         const result = await dom.expect(element, options, elements, this.frameVisible(element))
         if (result.matches !== isNot) return ''
-        try { return (JSON.stringify(result.received) || 'mismatch').slice(0,4000) }
-        catch { return 'mismatch' }
+        const raw = result.received?.value
+        const hasReceived = raw !== undefined
+        let preview = ''
+        if (!many && element) {
+            try { preview = dom.previewNode(element) } catch { preview = '' }
+        }
+        let receivedJson = null
+        if (hasReceived) {
+            if (typeof raw === 'string') receivedJson = raw.slice(0, 4000)
+            else if (Array.isArray(raw)) receivedJson = raw.slice(0, 200).map(v => typeof v === 'string' ? v.slice(0, 1000) : v)
+            else receivedJson = raw
+        }
+        const obs = {
+            ok: false,
+            found: many ? true : !!element,
+            count: elements.length,
+            locator,
+            preview,
+            hasReceived,
+            received: receivedJson,
+        }
+        if (isArrayDiff && !isNot && options.expectedText) {
+            obs.diff = buildDiff(options.expectedText, raw)
+        }
+        try { return JSON.stringify(obs) }
+        catch { return JSON.stringify({ok: false, found: many ? true : !!element, count: elements.length, locator, preview, hasReceived: false, received: null}) }
     }
     let wake
     const observer = new MutationObserver(() => wake?.())
-    observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
+    observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true})
     try {
         let delay = 8
         for (;;) {
@@ -39,16 +134,303 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
     } finally { observer.disconnect() }
 })"#
 
+priv fn default_matcher_name(expression: str) -> str {
+    if expression == "to.be.visible" { return "toBeVisible" }
+    if expression == "to.be.hidden" { return "toBeHidden" }
+    if expression == "to.be.attached" { return "toBeAttached" }
+    if expression == "to.be.detached" { return "toBeDetached" }
+    if expression == "to.be.checked" { return "toBeChecked" }
+    if expression == "to.be.enabled" { return "toBeEnabled" }
+    if expression == "to.be.disabled" { return "toBeDisabled" }
+    if expression == "to.be.editable" { return "toBeEditable" }
+    if expression == "to.be.readonly" { return "toBeEditable" }
+    if expression == "to.be.focused" { return "toBeFocused" }
+    if expression == "to.be.empty" { return "toBeEmpty" }
+    if expression == "to.be.in.viewport" { return "toBeInViewport" }
+    if expression == "to.have.text" || expression == "to.have.text.array" { return "toHaveText" }
+    if expression == "to.contain.text" || expression == "to.contain.text.array" { return "toContainText" }
+    if expression == "to.have.id" { return "toHaveId" }
+    if expression == "to.have.class" || expression == "to.have.class.array" { return "toHaveClass" }
+    if expression == "to.contain.class" || expression == "to.contain.class.array" { return "toContainClass" }
+    if expression == "to.have.value" { return "toHaveValue" }
+    if expression == "to.have.values" { return "toHaveValues" }
+    if expression == "to.have.role" { return "toHaveRole" }
+    if expression == "to.have.accessible.name" { return "toHaveAccessibleName" }
+    if expression == "to.have.accessible.description" { return "toHaveAccessibleDescription" }
+    if expression == "to.have.accessible.error.message" { return "toHaveAccessibleErrorMessage" }
+    if expression == "to.have.title" { return "toHaveTitle" }
+    if expression == "to.have.url" { return "toHaveURL" }
+    if expression == "to.have.attribute" || expression == "to.have.attribute.value" { return "toHaveAttribute" }
+    if expression == "to.have.css" { return "toHaveCSS" }
+    if expression == "to.have.property" { return "toHaveJSProperty" }
+    if expression == "to.have.count" { return "toHaveCount" }
+    if expression == "to.match.aria" { return "toMatchAriaSnapshot" }
+    expression.clone()
+}
+
+priv fn boolean_expected_label(opts: std.json.Cursor, expression: str) -> str fails { std.json.Bad } {
+    if expression == "to.be.checked" {
+        if opts.opt_field("expectedValue")? is .Some(ev) && ev.kind()? == .Object {
+            if ev.bool_or("indeterminate", false)? { return "indeterminate" }
+            if ev.opt_field("checked")? is .Some(ch) && ch.kind()? == .Bool && !ch.as_bool()? {
+                return "unchecked"
+            }
+        }
+        return "checked"
+    }
+    if expression == "to.be.visible" { return "visible" }
+    if expression == "to.be.hidden" { return "hidden" }
+    if expression == "to.be.attached" { return "attached" }
+    if expression == "to.be.detached" { return "detached" }
+    if expression == "to.be.enabled" { return "enabled" }
+    if expression == "to.be.disabled" { return "disabled" }
+    if expression == "to.be.editable" { return "editable" }
+    if expression == "to.be.readonly" { return "readonly" }
+    if expression == "to.be.focused" { return "focused" }
+    if expression == "to.be.empty" { return "empty" }
+    if expression == "to.be.in.viewport" { return "in viewport" }
+    expression.clone()
+}
+
+priv fn render_json_value(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    let k = v.kind()?
+    if k == .Str { return std.json.encode(v.as_str()?) }
+    if k == .Bool { return if v.as_bool()? { "true" } else { "false" } }
+    if k == .Null { return "null" }
+    if k == .Number {
+        let f = v.as_f64()?
+        return "$f"
+    }
+    if k == .Array {
+        let items: Vec<str> = []
+        let arr = v
+        while arr.next_elem()? is .Some(el) {
+            items.push(render_json_value(el)?)
+        }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    "<object>"
+}
+
+priv fn render_expected_text_label(et: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    if et.opt_field("regexSource")? is .Some(rs) && rs.kind()? == .Str {
+        let source = rs.as_str()?
+        let flags = et.str_or("regexFlags", "")?
+        return ("pattern", "/$source/$flags")
+    }
+    let s = et.str_or("string", "")?
+    let kind = if et.bool_or("matchSubstring", false)? { "substring" } else { "exact" }
+    (kind, std.json.encode(s))
+}
+
+priv fn render_expected_array_label(opts: std.json.Cursor) -> str fails { std.json.Bad } {
+    if opts.opt_field("expectedText")? is .Some(arr) && arr.kind()? == .Array {
+        let items: Vec<str> = []
+        let it = arr
+        while it.next_elem()? is .Some(el) {
+            let (_, label) = render_expected_text_label(el)?
+            items.push(label)
+        }
+        return "[${std.text.join(items, ", ")}]"
+    }
+    "[]"
+}
+
+priv fn format_expect_failure(opts: std.json.Cursor, selector: str, raw_obs: str, timeout: u64) -> str fails { std.json.Bad } {
+    let expression = opts.field("expression")?.as_str()?
+    let is_not = opts.bool_or("isNot", false)?
+    let many = expression == "to.have.count" || expression.ends_with(".array")
+    let is_bool = expression.starts_with("to.be.")
+    let not_prefix = if is_not { "not " } else { "" }
+    let matcher_name = opts.str_or("matcher", "")?
+    if matcher_name.is_empty() { matcher_name = default_matcher_name(expression) }
+    let call_arg = if opts.opt_field("callArg")? is .Some(ca) && ca.kind()? == .Str {
+        ca.as_str()?
+    } else if is_bool {
+        if expression == "to.be.checked" {
+            if opts.opt_field("expectedValue")? is .Some(ev) && ev.kind()? == .Object {
+                if ev.bool_or("indeterminate", false)? { "{ indeterminate: true }" }
+                else if ev.opt_field("checked")? is .Some(ch) && ch.kind()? == .Bool && !ch.as_bool()? { "{ checked: false }" }
+                else { "" }
+            } else { "" }
+        } else { "" }
+    } else { "expected" }
+
+    if raw_obs.is_empty() {
+        return "Timeout ${timeout}ms waiting for $selector $expression. Received: empty"
+    }
+    let obs = std.json.Cursor.new(raw_obs)
+    let obs_kind = try { obs.kind()? } catch { std.json.Bad { .. } => return "Timeout ${timeout}ms waiting for $selector $expression. Received: $raw_obs" }
+    if obs_kind != .Object {
+        return "Timeout ${timeout}ms waiting for $selector $expression. Received: $raw_obs"
+    }
+    let locator = obs.str_or("locator", selector)?
+    let found = obs.bool_or("found", false)?
+    let count = obs.u64_or("count", 0)?
+    let preview = obs.str_or("preview", "")?
+    let has_received = obs.bool_or("hasReceived", false)?
+    let received_str = if has_received && obs.opt_field("received")? is .Some(rec) {
+        if rec.kind()? == .Str { rec.as_str()? } else { "" }
+    } else { "" }
+    let received_display = if has_received && obs.opt_field("received")? is .Some(rec) {
+        render_json_value(rec)?
+    } else { "" }
+
+    let header_prefix = if is_not { "not." } else { "" }
+    let header = "expect(locator).$header_prefix$matcher_name($call_arg) failed"
+    let lines: Vec<str> = []
+    lines.push(header)
+    lines.push("")
+
+    if is_bool {
+        let expected_word = boolean_expected_label(opts, expression)?
+        if found {
+            lines.push("Locator:  $locator")
+            lines.push("Expected: $not_prefix$expected_word")
+            if has_received {
+                lines.push("Received: $received_str")
+            }
+            lines.push("Timeout:  ${timeout}ms")
+        } else {
+            lines.push("Locator: $locator")
+            lines.push("Expected: $not_prefix$expected_word")
+            lines.push("Timeout: ${timeout}ms")
+            lines.push("Error: element(s) not found")
+        }
+    } else if expression == "to.have.text.array" || expression == "to.contain.text.array" || expression == "to.have.values" || expression == "to.have.class.array" || expression == "to.contain.class.array" {
+        if is_not {
+            let exp_arr = render_expected_array_label(opts)?
+            lines.push("Locator:  $locator")
+            lines.push("Expected: not $exp_arr")
+            if has_received {
+                lines.push("Received: $received_display")
+            }
+            lines.push("Timeout:  ${timeout}ms")
+        } else if obs.opt_field("diff")? is .Some(diff) && diff.kind()? == .Object {
+            let del_count = diff.u64_or("del", 0)?
+            let add_count = diff.u64_or("add", 0)?
+            lines.push("Locator: $locator")
+            lines.push("Timeout: ${timeout}ms")
+            lines.push("- Expected  - $del_count")
+            lines.push("+ Received  + $add_count")
+            lines.push("")
+            lines.push("  Array [")
+            if diff.opt_field("lines")? is .Some(dl) && dl.kind()? == .Array {
+                let it = dl
+                while it.next_elem()? is .Some(entry) {
+                    let k = entry.str_or("k", "=")?
+                    let t = entry.str_or("t", "")?
+                    if k == "-" { lines.push("-   $t,") }
+                    else if k == "+" { lines.push("+   $t,") }
+                    else { lines.push("    $t,") }
+                }
+            }
+            lines.push("  ]")
+        } else {
+            let exp_arr = render_expected_array_label(opts)?
+            lines.push("Locator: $locator")
+            lines.push("Expected: $exp_arr")
+            if has_received { lines.push("Received: $received_display") }
+            lines.push("Timeout: ${timeout}ms")
+        }
+    } else if expression == "to.have.count" {
+        let exp_num = opts.u64_or("expectedNumber", 0)?
+        lines.push("Locator:  $locator")
+        lines.push("Expected: $not_prefix$exp_num")
+        lines.push("Received: $count")
+        lines.push("Timeout:  ${timeout}ms")
+    } else if opts.opt_field("expectedText")? is .Some(et_arr) && et_arr.kind()? == .Array {
+        let first_kind = "exact"
+        let first_label = ""
+        let it = et_arr
+        if it.next_elem()? is .Some(first_et) {
+            let (fk, fl) = render_expected_text_label(first_et)?
+            first_kind = fk
+            first_label = fl
+        }
+        lines.push("Locator: $locator")
+        if first_kind == "pattern" {
+            lines.push("Expected pattern: $not_prefix$first_label")
+            if found && has_received {
+                let pad = if is_not { " " } else { "  " }
+                lines.push("Received string:$pad$received_display")
+            }
+        } else if first_kind == "substring" {
+            lines.push("Expected substring: $not_prefix$first_label")
+            if found && has_received {
+                let pad = if is_not { " " } else { "    " }
+                lines.push("Received string:$pad$received_display")
+            }
+        } else {
+            lines.push("Expected: $not_prefix$first_label")
+            if found && has_received {
+                lines.push("Received: $received_display")
+            }
+        }
+        lines.push("Timeout: ${timeout}ms")
+        if !found {
+            lines.push("Error: element(s) not found")
+        }
+    } else if expression == "to.have.attribute" {
+        let arg = opts.str_or("expressionArg", "")?
+        lines.push("Locator: $locator")
+        lines.push("Expected: ${not_prefix}attribute \"$arg\"")
+        if found && has_received {
+            lines.push("Received: $received_str")
+        }
+        lines.push("Timeout: ${timeout}ms")
+        if !found { lines.push("Error: element(s) not found") }
+    } else {
+        lines.push("Locator: $locator")
+        if found && has_received {
+            lines.push("Received: $received_display")
+        }
+        lines.push("Timeout: ${timeout}ms")
+        if !found && !many { lines.push("Error: element(s) not found") }
+    }
+
+    lines.push("")
+    lines.push("Call log:")
+    lines.push("  - Expect \"$not_prefix$matcher_name\" $locator with timeout ${timeout}ms")
+    lines.push("  - waiting for $locator")
+    if many {
+        let noun = if count == 1 { "element" } else { "elements" }
+        lines.push("  - locator resolved to $count $noun")
+    } else if found {
+        if !preview.is_empty() {
+            lines.push("  - locator resolved to $preview")
+        }
+        if has_received {
+            lines.push("  - unexpected value $received_display")
+        }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
 fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let parts = selector.split(" >> internal:control=enter-frame >> ")
+    if parts.len() == 2 && p.scope.is_empty() {
+        let path = p.opaque_owner(parts[0])?
+        if !path.is_empty() {
+            let home = p.session.clone()
+            defer { p.session = home; p.world = ""; p.scope = "" }
+            p.enter_frame(path)?
+            return p.expect_dom(parts[1], payload)?
+        }
+    }
     let opts = std.json.Cursor.new(payload)
     let expression = opts.field("expression")?.as_str()?
     let timeout = opts.u64_or("timeout", 5000)?
+    let total_timeout = opts.u64_or("totalTimeout", timeout)?
+    let has_slice = opts.opt_field("sliceMs")? is .Some(sm) && sm.kind()? == .Number && sm.as_u64()? > 0
+    let slice_ms = if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
     let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
     let start = std.sys.Clock.now()
+    let last_outcome: str = ""
     loop {
         let elapsed = (std.sys.Clock.now() - start) / 1000000
-        let slice: u64 = 1000
+        let slice: u64 = slice_ms
         if timeout > 0 {
             if elapsed >= timeout { slice = 0 }
             else if timeout - elapsed < slice { slice = timeout - elapsed }
@@ -61,13 +443,33 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
             BrowserError { message } => {
                 if !context_gone(message) { fail BrowserError { message } }
                 let _ = p.helpers.remove(p.session)
-                "document changed"
+                ""
             },
             _ => ?
         }
-        if outcome.is_empty() { return }
-        if p.frozen || (timeout != 0 && (std.sys.Clock.now() - start) / 1000000 >= timeout) {
-            fail BrowserError { message: "Timeout ${timeout}ms waiting for $selector $expression. Received: $outcome" }
+        if outcome.is_empty() {
+            // Either the assertion passed, or context_gone reset the helper mid-navigation.
+            if !p.helpers.contains(p.session) {
+                let now_elapsed = (std.sys.Clock.now() - start) / 1000000
+                if p.frozen || (timeout != 0 && now_elapsed >= timeout) {
+                    let message = format_expect_failure(opts, selector, last_outcome, total_timeout)?
+                    fail BrowserError { message }
+                }
+                if has_slice {
+                    fail BrowserError { message: "__blood_expect_retry__:$last_outcome" }
+                }
+                continue
+            }
+            return
+        }
+        last_outcome = outcome
+        let now_elapsed = (std.sys.Clock.now() - start) / 1000000
+        if has_slice && !p.frozen && (timeout == 0 || now_elapsed < timeout) {
+            fail BrowserError { message: "__blood_expect_retry__:$last_outcome" }
+        }
+        if p.frozen || (timeout != 0 && now_elapsed >= timeout) {
+            let message = format_expect_failure(opts, selector, last_outcome, total_timeout)?
+            fail BrowserError { message }
         }
     }
 }

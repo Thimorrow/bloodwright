@@ -137,3 +137,43 @@ test('FileChooser rejects invalid targets and release:true marks chooser dispose
   assert.equal(calls.length, 1);
   assert.equal(calls[0].value.release, true);
 });
+
+test('FileChooser.element() lazily resolves backendNodeId and forwards page default timeout', async () => {
+  const calls = [];
+  const request = async (method, selector, value) => {
+    calls.push({ method, selector, value: value ? JSON.parse(value) : null });
+    if (method === 'upload.resolveChooserElement') {
+      return JSON.stringify({ id: 'fc:1:', isElement: true, tagName: 'input', preview: 'JSHandle@node' });
+    }
+    if (method === 'handle.call') {
+      return JSON.stringify({ ok: true, value: 'ok' });
+    }
+    return '{"count":1,"mode":"paths"}';
+  };
+  const page = { _timeout: 450 };
+  installUploads(page, request);
+
+  await page.setInputFiles('#f', 'a.txt');
+  assert.equal(calls[0].value.timeout, 450);
+
+  const chooser = page._createFileChooser({ backendNodeId: 12, mode: 'selectSingle' });
+  const el = chooser.element();
+  assert.equal(el, chooser.element());
+  assert.equal(el.asElement(), el);
+  assert.equal(await el.evaluate(n => n.tagName), 'ok');
+  assert.equal(calls[1].method, 'upload.resolveChooserElement');
+  assert.deepEqual(calls[1].value, { target: { backendNodeId: 12 } });
+  assert.equal(calls[2].method, 'handle.call');
+
+  const remoteCalls = [];
+  const remotePage = {
+    _remoteHandle(remote, preview) {
+      remoteCalls.push({ remote, preview });
+      return { kind: 'remote', remote };
+    },
+  };
+  installUploads(remotePage, request);
+  const remoteChooser = remotePage._createFileChooser({ objectId: 'wk-5', multiple: true });
+  assert.equal(remoteChooser.element().kind, 'remote');
+  assert.deepEqual(remoteCalls, [{ remote: { objectId: 'wk-5', subtype: 'node' }, preview: 'JSHandle@node' }]);
+});

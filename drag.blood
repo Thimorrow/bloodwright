@@ -1,0 +1,151 @@
+namespace playwright
+
+// Resolve each endpoint when it is needed. A mousedown handler can create or
+// replace the destination. The browser helper only measures and hit-tests.
+priv const DRAG_POINT: str = r#"(async function(options, endpoint, frozen) {
+    const selector = options[endpoint]
+    const position = options[endpoint + 'Position']
+    const lookup = () => {
+        const matches = this.select(selector)
+        return options.strict ? this.strict(selector, matches) : matches[0]
+    }
+    const el = lookup()
+    if (!el) return 'element not found'
+    if (options.scroll !== 'none')
+        el.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'})
+    if (!options.force && !frozen) {
+        const state = await this.dom.checkElementStates(el, ['visible','stable','non-inert'], this.frameVisible(el))
+        if (state) return state.missingState ? 'element is not ' + state.missingState : 'element detached'
+    }
+    const measure = () => {
+        if (!el.isConnected || lookup() !== el) return 'element replaced'
+        const rect = el.getBoundingClientRect()
+        if (!rect.width || !rect.height) return 'element has no size'
+        let view = el.ownerDocument.defaultView
+        let x = position ? rect.left + el.clientLeft + position.x :
+            (Math.max(0, rect.left) + Math.min(view.innerWidth, rect.right)) / 2
+        let y = position ? rect.top + el.clientTop + position.y :
+            (Math.max(0, rect.top) + Math.min(view.innerHeight, rect.bottom)) / 2
+        let node = el
+        for (;;) {
+            if (!(x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight))
+                return 'point outside the viewport'
+            if (!options.force && this.dom.expectHitTarget({x,y}, node) !== 'done')
+                return 'element is covered'
+            if (view === window) break
+            node = view.frameElement
+            if (!node) return 'detached frame'
+            const box = node.getBoundingClientRect()
+            x += box.x + node.clientLeft
+            y += box.y + node.clientTop
+            view = node.ownerDocument.defaultView
+        }
+        return JSON.stringify({x,y})
+    }
+    const point = measure()
+    if (endpoint === 'source' && !options.trial && !options.force && point.startsWith('{'))
+        this.confirmDragSource = () => measure() === point ? point : 'source changed on hover'
+    return point
+})"#
+
+priv struct DragOptions {
+    payload: str
+    deadline_ms: u64
+    trial: bool
+    force: bool
+}
+
+priv fn Page.drag_point(mut p: Page, options: DragOptions, endpoint: str) -> (f64, f64)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let source = "function(){return $DRAG_POINT.call(this,JSON.parse(${std.json.encode(options.payload)}),${std.json.encode(endpoint)},${p.frozen})}"
+    loop {
+        let id = p.probe()?
+        let status = p.invoke(id, source)?
+        if options.deadline_ms > 0 && std.sys.Clock.now() / 1000000 >= options.deadline_ms {
+            fail BrowserError { message: "dragAndDrop timed out waiting for $endpoint: $status" }
+        }
+        if status.starts_with("{") {
+            let point = std.json.Cursor.new(status)
+            let x = point.field("x")?.as_f64()?
+            let y = point.field("y")?.as_f64()?
+            if endpoint == "source" && !options.trial {
+                p.mouse_move(x, y, 1)?
+                if !options.force {
+                    status = p.invoke(id, "function(){const check=this.confirmDragSource; delete this.confirmDragSource; return check()}")?
+                }
+            }
+            if status.starts_with("{") { return (x, y) }
+        }
+        if p.frozen {
+            fail BrowserError { message: "dragAndDrop $endpoint: $status at paused clock" }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+fn Page.drag_and_drop(mut p: Page, payload: str, steps: u64)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let timeout = c.u64_or("timeout", 3000)?
+    if timeout > 9007199254740991 { fail BrowserError { message: "Invalid dragAndDrop timeout" } }
+    let options = DragOptions {
+        payload: payload.clone(), deadline_ms: if timeout == 0 { 0 } else { std.sys.Clock.now() / 1000000 + timeout },
+        trial: c.bool_or("trial", false)?, force: c.bool_or("force", false)?
+    }
+    let _ = p.drag_point(options, "source")?
+    if options.trial {
+        let _ = p.drag_point(options, "target")?
+        return
+    }
+    p.mouse_down("left", 1)?
+    // Release even on a detached target, invalid selector or timeout.
+    defer p.mouse_up("left", 1)?
+    let (x, y) = p.drag_point(options, "target")?
+    p.mouse_move_until(x, y, steps, options.deadline_ms)?
+}
+
+// Chromium normally sends dragover immediately with dragenter. Intercept its
+// native drag data so the first move only enters, later moves go over the
+// target, and the button release (or Escape) owns the terminal event.
+priv fn Page.stop_drag_interception(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Input.setInterceptDrags", r#"{"enabled":false}"#)?
+}
+
+fn Page.intercept_drag_move(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Input.setInterceptDrags", r#"{"enabled":true}"#)?
+    defer p.stop_drag_interception()?
+    let data = ""
+    let deadline = std.sys.Clock.now() + 10000000000
+    // Drag interception may arrive on either side of the mouse acknowledgement.
+    // A renderer round trip after movement also covers ordinary non-drag moves.
+    for method in ["Input.dispatchMouseEvent", "Runtime.evaluate"] {
+        let args = if method == "Runtime.evaluate" { r#"{"expression":"void 0"}"# } else { params }
+        p.id += 1
+        let expected = p.id
+        p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$args,\"sessionId\":${std.json.encode(p.session)}}\0")?
+        loop {
+            let frame = p.receive(deadline)?
+            let msg = std.json.Cursor.new(frame)
+            if msg.u64_or("id", 0)? == expected {
+                if msg.opt_field("error")? is .Some(err) {
+                    fail BrowserError { message: "$method: ${err.field("message")?.as_str()?}" }
+                }
+                break
+            }
+            if msg.str_or("method", "")? == "Input.dragIntercepted" && msg.str_or("sessionId", "")? == p.session {
+                data = std.text.from_utf8_slice(msg.field("params")?.field("data")?.raw()?)?
+            } else { p.observe(msg)? }
+        }
+        if !data.is_empty() { break }
+    }
+    data
+}
+
+fn Page.send_drag(mut p: Page, kind: str, state: InputState, mods: u8) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":${state.mouse_x},\"y\":${state.mouse_y},\"data\":${state.drag_data},\"modifiers\":$mods}")?
+}

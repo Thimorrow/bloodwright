@@ -24,6 +24,11 @@ pub struct Page {
     priv spare: Spare = Spare {}
     priv created: u64 = 0
     priv contexts: Set<str>
+    priv webkit_headers: Map<str, str>
+    priv navigations: u64 = 0
+    priv file_choosers: Set<str>
+    priv routing: Set<str>
+    priv paused_routes: Map<str, str>
     priv webkit_settings: Map<str, Vec<WebKitCommand>>
     priv quiet: Set<u64>
     priv bound: Set<str>
@@ -91,6 +96,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         custom_engines: Map.new<str, str>(),
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
+        webkit_headers: Map.new<str, str>(), routing: Set.new<str>(), paused_routes: Map.new<str, str>(), file_choosers: Set.new<str>(),
         webkit_settings: Map.new<str, Vec<WebKitCommand>>(),
         quiet: Set.new<u64>(), bound: Set.new<str>(),
         worlds: Map.new<str, str>(), isolated: Map.new<str, str>(), openers: Map.new<str, str>(),
@@ -146,12 +152,12 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
 
     if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
     if p.quiet.remove(msg.u64_or("id", 0)?) { return }
-    if p.interactive && (method == "Target.targetCreated" || method == "Target.attachedToTarget") {
-        return p.observe_target(method, msg.field("params")?)?
+    if p.interactive && method == "Target.attachedToTarget" {
+        return p.observe_target(msg.field("params")?)?
     }
     p.record_world(source, msg)?
     p.relay(source, msg)?
-    if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?)? }
+    if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?, "")? }
     if msg.opt_field("error")? is .Some(err) {
         fail BrowserError { message: err.str_or("message", "Route command failed")? }
     }

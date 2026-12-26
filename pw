@@ -52,9 +52,11 @@ case "${1:-help}" in
         build_blood
         ./run.sh check
         (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
+        (cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
+        node tools/browser-dom.mjs --check
         python3 tools/test_upstream_inventory.py
         bench/node_modules/.bin/tsc -p examples
-        node --test client/test/*.test.js
+        node --test --test-concurrency=2 client/test/*.test.js
         node tools/runner-test.mjs
         node tools/reuse-test.mjs
         node tools/runner-options-test.mjs
@@ -62,7 +64,7 @@ case "${1:-help}" in
         python3 tools/agent-test.py
         python3 tools/mcp-test.py
         ./runner/runner --browser all --workers 2 --reuse-browser bench/workflows.spec.ts
-        ./runner/runner --browser all examples/guest.spec.ts
+        ./runner/runner --browser all examples/guest.spec.ts examples/import.spec.ts
         node tools/upstream-test.mjs ;;
     conformance)
         mkdir -p .reference

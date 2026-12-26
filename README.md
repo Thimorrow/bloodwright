@@ -42,6 +42,8 @@ test('save a guest', async ({ page }) => {
 });
 ```
 
+[The import example](examples/import.spec.ts) runs a local server, uploads a UTF-8 file, checks session isolation and retries a failed request. Run it with `./pw test --browser all examples/import.spec.ts`. Both examples run unchanged under Microsoft Playwright Test during `./pw verify`.
+
 Only run trusted tests. Importing a test module executes its top-level code, including during discovery.
 
 ## Check the implementation
@@ -54,13 +56,13 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | `./pw bench suite` | Compare the same six tests with one and two workers |
 | `./pw build` | Compile the driver and runner |
 | `./run.sh` | Run a local Chromium form using Blood without Node |
-| `./pw verify` | Run tests, type checks, and compare the example with upstream |
+| `./pw verify` | Run tests, type checks, and compare both examples with upstream |
 | `./pw conformance` | Run three unmodified upstream locator spec files using local fixtures |
-| `./pw conformance --extended` | Run 35 complete upstream files on Chromium, Firefox and WebKit, including evaluation, console and page errors |
+| `./pw conformance --extended` | Run 71 complete upstream files on each engine, including network traffic, cookies, file uploads, drag and drop, frames and ARIA snapshots |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
-The default conformance run covers [11 cases on each of three engines](evidence/locators.json). This is a small part of the upstream suite. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
+The default conformance run covers [11 cases on each of three engines](evidence/locators.json). The [extended results](evidence/conformance.json) cover 1,552 cases per engine, with skipped cases and expected failures listed separately. Both runs use local fixtures and unchanged upstream test bodies. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
 
 ## Performance
 

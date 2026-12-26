@@ -1,4 +1,5 @@
 import type { Buffer } from 'node:buffer';
+import type { ElementHandle } from './handles.js';
 import type { Page } from './index.js';
 
 export interface FilePayload {
@@ -32,7 +33,7 @@ export interface UploadRequestFn {
 export declare class FileChooser {
   constructor(page: Page, request: UploadRequestFn, info: FileChooserEventInfo);
   page(): Page;
-  element(): unknown;
+  element(): ElementHandle;
   isMultiple(): boolean;
   setFiles(files: InputFiles, options?: SetInputFilesOptions & { release?: boolean }): Promise<void>;
   dispose(): Promise<void>;

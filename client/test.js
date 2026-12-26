@@ -1,7 +1,8 @@
+import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { FixturePool, parseFixtureDependencies } from './fixtures.js';
 
-export { chromium, firefox, webkit } from './index.js';
+export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
 export { expect } from './expect.js';
 
 export async function rafraf(target, count = 1) {
@@ -210,9 +211,19 @@ export function createBaseFixturePool() {
     },
   };
   if (process.env.BLOOD_UPSTREAM_URL) {
-    for (const key of ['channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
+    for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
     for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit']) defs[key] = {scope:'worker',external:true};
+    defs.contextFactory = {scope:'test',fn:async ({browser},use) => {
+      const owned = new Set();
+      try {
+        await use(async options => {
+          const context = await browser.newContext(options);
+          owned.add(context);
+          return context;
+        });
+      } finally { for (const context of owned) await context.close(); }
+    }};
     defs.asset = {scope:'worker',external:true};
     defs.browserMajorVersion = {scope:'worker',external:true};
     defs.playwright = { scope: 'worker', external: true };
@@ -245,9 +256,12 @@ export function buildUpstreamFixtures(engine) {
     // Keep raw value when URL parsing fails.
   }
   return {
+    toImpl: object => object,
     asset: name => decodeURIComponent(new URL('../.reference/playwright/tests/assets/' + name,import.meta.url).pathname),
     browserMajorVersion: parseInt(JSON.parse(process.env.BLOOD_UPSTREAM_VERSIONS || '{}')[engine] || '0'),
-    channel: undefined,
+    get macVersion() { return process.platform === 'darwin' ? parseInt(execFileSync('/usr/bin/sw_vers',['-productVersion'],{encoding:'utf8'})) : 0; },
+    defaultSameSiteCookieValue: engine === 'chromium' || (engine === 'webkit' && process.platform === 'linux') ? 'Lax' : 'None',
+    channel: undefined, electronMajorVersion: undefined,
     isBidi: false, isWebView: false, isMobile: false, isAndroidWebView: false,
     isChromium: engine === 'chromium', isWebKit: engine === 'webkit', isFirefox: engine === 'firefox',
     isBrowserTest: true,

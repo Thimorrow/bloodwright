@@ -62,12 +62,20 @@ jobs:
           blood lint
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
+      - name: Check, lint and test the HTTP client
+        working-directory: api
+        run: |
+          blood check
+          blood lint
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+
       - name: Build release binaries
         run: ./pw build
 
       - name: Type-check examples and run client mock tests
         run: |
           npm ci --prefix bench --ignore-scripts --no-audit --no-fund
+          node tools/browser-dom.mjs --check
           bench/node_modules/.bin/tsc -p examples
           node --test client/test/client.test.js
 
@@ -85,7 +93,7 @@ jobs:
           node tools/runner-test.mjs
           node tools/reuse-test.mjs
           node tools/runner-options-test.mjs
-          node --test client/test/*.test.js
+          node --test --test-concurrency=2 client/test/*.test.js
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
-          ./runner/runner --browser chromium examples/guest.spec.ts
+          ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts

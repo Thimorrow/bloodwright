@@ -4,12 +4,18 @@ namespace playwright
 // source from template text. Reject unknown syntax rather than dropping it.
 priv struct AriaLine { indent: u64, body: str }
 
-priv fn aria_text(text: str) -> str {
+priv fn aria_normalize(text: str) -> str {
     let words: Vec<str> = []
-    for word in text.replace("\t", " ").replace("\r", " ").split(" ") {
+    // Strip U+200B and U+00AD and collapse non-breaking spaces (U+00A0).
+    let cleaned = text.replace("​", "").replace("­", "").replace(" ", " ")
+    for word in cleaned.replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") {
         if !word.is_empty() { words.push(word.clone()) }
     }
-    let normalized = std.text.join(words, " ")
+    std.text.join(words, " ")
+}
+
+priv fn aria_text(text: str) -> str {
+    let normalized = aria_normalize(text)
     "{\"raw\":${std.json.encode(text)},\"normalized\":${std.json.encode(normalized)}}"
 }
 
@@ -49,7 +55,7 @@ priv fn aria_node(lines: Vec<AriaLine>, start: u64, depth: u64) -> (str, u64)
         if i >= tail.len() { fail BrowserError { message: "Missing closing delimiter in '$s'" } }
         let name = if q == 47 {
             "{\"pattern\":${std.json.encode(tail[1..i])}}"
-        } else { std.json.encode(aria_scalar(tail[0..i+1].clone())?) }
+        } else { std.json.encode(aria_normalize(aria_scalar(tail[0..i+1].clone())?)) }
         node.push(",\"name\":$name")
         tail = tail[i+1..tail.len()].trim()
     }
@@ -60,12 +66,12 @@ priv fn aria_node(lines: Vec<AriaLine>, start: u64, depth: u64) -> (str, u64)
         let attr = tail[1..close].clone().split("=")
         let key = attr[0]
         let val = if attr.len() == 1 { "true" } else { attr[1] }
-        let keys: Vec<str> = ["checked","pressed","expanded","selected","disabled","level","active","invalid"]
+        let keys: Vec<str> = ["checked","pressed","expanded","selected","disabled","level","active","invalid","required"]
         if !keys.contains(key) || attr.len() > 2 { fail BrowserError { message: "Invalid ARIA attribute in '$s'" } }
         let encoded = if key == "level" {
             let number = try { std.num.parse_u64(val)? } catch { _ => fail BrowserError { message: "Expected numeric heading level" } }
             "$number"
-        } else if val == "mixed" { "\"mixed\"" }
+        } else if val == "mixed" && (key == "checked" || key == "pressed") { "\"mixed\"" }
         else if val == "true" || val == "false" { val.clone() }
         else { fail BrowserError { message: "Invalid ARIA state in '$s'" } }
         node.push(",\"$key\":$encoded")
@@ -108,13 +114,34 @@ priv fn aria_node(lines: Vec<AriaLine>, start: u64, depth: u64) -> (str, u64)
 
 fn aria_template(text: str) -> str fails { BrowserError, std.json.Bad } {
     let lines: Vec<AriaLine> = [AriaLine { indent: 0, body: "fragment:" }]
-    for raw in text.split("\n") {
+    let rows = text.split("\n")
+    let i: u64 = 0
+    while i < rows.len() {
+        let raw = rows[i]
+        i += 1
         let line = raw.trim()
         if line.is_empty() || line.starts_with("#") { continue }
         if !line.starts_with("- ") { fail BrowserError { message: "Expected '- ' before '$line'" } }
         let indent: u64 = 1
         while indent <= raw.len() && raw.byte(indent-1) == 32 { indent += 1 }
-        lines.push(AriaLine { indent, body: line[2..line.len()].trim() })
+        let body = line[2..line.len()].trim()
+        // Preserve block content as a scalar, even when it starts with "- " or "#".
+        if body.ends_with(": |") || body.ends_with(": >") {
+            let parts: Vec<str> = []
+            while i < rows.len() {
+                let part = rows[i]
+                if !part.trim().is_empty() {
+                    let spaces: u64 = 0
+                    while spaces < part.len() && part.byte(spaces) == 32 { spaces += 1 }
+                    if spaces < indent { break }
+                    parts.push(part.trim())
+                }
+                i += 1
+            }
+            let scalar = std.json.encode(std.text.join(parts, "\n"))
+            body = "${body[0..body.len()-1]}$scalar"
+        }
+        lines.push(AriaLine { indent, body })
     }
     if lines.len() == 1 { fail BrowserError { message: "Expected a non-empty ARIA snapshot" } }
     if !lines[1].body.starts_with("/") {
@@ -134,4 +161,14 @@ test "ARIA templates preserve nested roles, properties and text" {
     assert root.field("containerMode")?.as_str()? == "equal"
     let malformed: Option<str> = try aria_template("- button [unknown]")
     assert malformed.is_none()
+}
+
+test "ARIA templates normalize names and multiline text and retain required state" {
+    let raw = aria_template("- textbox \"  First   name \" [required=false]\n- paragraph: |\n    Line 1\n    - Line 2\n- textbox [required]")?
+    let nodes = std.json.Cursor.new(raw).field("children")?
+    assert nodes.index(0)?.field("name")?.as_str()? == "First name"
+    assert !nodes.index(0)?.field("required")?.as_bool()?
+    let text = nodes.index(1)?.field("children")?.index(0)?.field("text")?
+    assert text.field("normalized")?.as_str()? == "Line 1 - Line 2"
+    assert nodes.index(2)?.field("required")?.as_bool()?
 }

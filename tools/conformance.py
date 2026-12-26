@@ -23,13 +23,27 @@ EXTENDED = {
     'page-fill': 41, 'page-keyboard': 53, 'page-mouse': 16, 'page-select-option': 34,
     'page-wait-for-function': 26, 'selectors-css': 27, 'selectors-get-by': 27,
     'selectors-misc': 21, 'selectors-role': 16, 'selectors-text': 22,
+    'elementhandle-wait-for-element-state': 12, 'elementhandle-convenience': 15,
+    'elementhandle-scroll-into-view': 10, 'elementhandle-select-text': 5,
+    'elementhandle-query-selector': 7, 'elementhandle-type': 5, 'elementhandle-press': 5,
+    'elementhandle-eval-on-selector': 6, 'page-filechooser': 28, 'page-set-input-files': 22,
+    'page-wait-for-request': 8, 'page-wait-for-response': 8, 'page-event-network': 8,
+    'network-post-data': 6, 'page-set-extra-http-headers': 5, 'page-network-response': 29,
+    'page-network-sizes': 15, 'page-network-request': 30, 'page-request-fallback': 14,
+    'expect-to-have-accessible': 15, 'expect-to-have-text': 29, 'expect-to-have-value': 11,
+    'expect-builtins': 278, 'expect-boolean': 86, 'page-aria-snapshot-json': 11,
+    'page-aria-snapshot': 47, 'page-aria-snapshot-ai': 47, 'page-drag': 22, 'page-strict': 10,
+    'queryselector': 17, 'selectors-register': 6, 'selectors-frame': 35,
+    'library/browsercontext-set-extra-http-headers': 2,
+    'library/browsercontext-clearcookies': 10, 'library/browsercontext-cookies': 19,
+    'library/browsercontext-add-cookies': 23,
 }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('specs', nargs='*', help='Spec name under tests/page, or a path relative to tests/')
-    parser.add_argument('--extended', action='store_true', help='Run the 35-file compatibility suite')
+    parser.add_argument('--extended', action='store_true', help=f'Run the {len(EXTENDED)}-file compatibility suite')
     parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'all'], default='all')
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int, default=15000)
@@ -85,7 +99,8 @@ def main():
         for path in specs:
             for browser in matrix:
                 count = seen[str(path), browser]
-                target = EXTENDED.get(path.name.removesuffix('.spec.ts')) if path.parent == ROOT / 'page' else None
+                key = path.relative_to(ROOT).as_posix().removeprefix('page/').removesuffix('.spec.ts')
+                target = EXTENDED.get(key)
                 if not count or (target is not None and count != target):
                     raise SystemExit(f'Unexpected case count for {path} on {browser}: {count}')
         if not args.specs and not args.extended and counts != {'passed': 11 * len(matrix)}:

@@ -5,6 +5,7 @@ export interface Cookie {
   value: string;
   domain: string;
   path: string;
+  /** Unix time in seconds, or -1 for a session cookie. */
   expires: number;
   httpOnly: boolean;
   secure: boolean;
@@ -15,9 +16,11 @@ export interface Cookie {
 export interface SetCookie {
   name: string;
   value: string;
+  /** HTTP(S) URL used to derive the host, directory path and secure flag. Alternatively, supply domain and path. */
   url?: string;
   domain?: string;
   path?: string;
+  /** Unix time in seconds. Omit or set to -1 for a session cookie. Zero expires a matching cookie. */
   expires?: number;
   httpOnly?: boolean;
   secure?: boolean;
@@ -68,8 +71,10 @@ export interface GrantPermissionsOptions {
 export type StorageRequest = (method: string, value: string) => Promise<string>;
 
 export interface ContextStorageMethods {
-  cookies(urls?: string | string[]): Promise<Cookie[]>;
-  addCookies(cookies: SetCookie[]): Promise<void>;
+  /** Returns unexpired cookies matching any supplied URL, or all live cookies when omitted. */
+  cookies(urls?: string | readonly string[]): Promise<Cookie[]>;
+  addCookies(cookies: readonly SetCookie[]): Promise<void>;
+  /** Clears only cookies matching every supplied filter, including an empty name. */
   clearCookies(options?: ClearCookiesFilter): Promise<void>;
   storageState(options?: StorageStateOptions): Promise<StorageState>;
   setStorageState(state: string | { cookies?: SetCookie[]; origins?: StorageStateOrigin[] }, options?: SetStorageStateOptions): Promise<void>;

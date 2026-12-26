@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 const dir = await mkdtemp(resolve('bench', 'upstream-'))
 try {
   // The upstream runner sees byte-identical input with its original imports.
-  for (const file of ['guest.spec.ts','fixture.html'])
+  for (const file of ['guest.spec.ts','fixture.html','import.spec.ts'])
     await copyFile(resolve('examples',file), resolve(dir,file))
   const projects = ['chromium','firefox','webkit'].map(browserName => {
     const executablePath = process.env[browserName.toUpperCase()]

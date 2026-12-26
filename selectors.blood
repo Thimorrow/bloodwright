@@ -16,6 +16,30 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         try { return dom.parseSelector(selector) }
         catch (e) { throw new SyntaxError(e.message) }
     }
+    // Validate the entire chain even if the first frame does not exist yet.
+    const validateFrames = (selector, parsed, nested = false) => {
+        let start = 0
+        for (const [i, part] of parsed.parts.entries()) {
+            if (part.body?.parsed) validateFrames(selector, part.body.parsed, true)
+            if (part.name !== 'internal:control') continue
+            const any = part.body === 'any-frame'
+            if (nested) {
+                const reason = any ? 'frameLocator() is not allowed' : 'Frame locators are not allowed'
+                throw Error(reason + ' inside composite locators, while querying "' + dom.utils.asLocator('javascript', selector) + '"')
+            }
+            if (any && i !== 0)
+                throw Error('"any-frame" is only allowed as the first selector token, while parsing selector ' + selector)
+            if (!any && i === start)
+                throw Error('Selector cannot start with entering frame, select the iframe first')
+            if (i === parsed.parts.length - 1) {
+                const reason = any ? 'Selector cannot be empty after frameLocator()' : 'Selector cannot end with entering frame'
+                throw Error(reason + ', while parsing selector ' + selector)
+            }
+            if (parsed.capture !== undefined && parsed.capture <= i)
+                throw Error('Can not capture the selector before diving into the frame')
+            start = i + 1
+        }
+    }
     probe.frameVisible = el => {
         let view = el?.ownerDocument?.defaultView
         while (view && view !== window) {
@@ -29,8 +53,6 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         const boundary = parsed.parts.findIndex(part => part.name === 'internal:control')
         if (boundary < 0) return dom.querySelectorAll(parsed, root)
         const mode = parsed.parts[boundary].body
-        if (parsed.capture !== undefined && parsed.capture <= boundary)
-            throw Error('Can not capture the selector before diving into the frame')
         const tail = {parts: parsed.parts.slice(boundary+1)}
         if (parsed.capture !== undefined) tail.capture = parsed.capture - boundary - 1
         const frames = []
@@ -46,7 +68,15 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             if (frame && !frame.matches('iframe, frame')) throw Error('Selector resolved to ' + dom.previewNode(frame) + ', <iframe> was expected')
             if (frame?.contentDocument) frames.push(frame.contentDocument)
         } else throw Error('Unknown frame control ' + mode)
-        return frames.flatMap(doc => query(doc, tail))
+        // A chain may select several elements, but all must belong to one frame.
+        let matches = []
+        for (const doc of frames) {
+            const result = query(doc, tail)
+            if (!result.length) continue
+            if (matches.length) throw Error('frameLocator() matched elements in multiple frames.')
+            matches = result
+        }
+        return matches
     }
     probe.select = (selector, root = document) => {
         if (selector.startsWith('handle:')) {
@@ -60,10 +90,7 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             return [node]
         }
         const parsed = parse(selector)
-        for (const part of parsed.parts) {
-            if (part.body?.parsed?.parts.some(p => p.name === 'internal:control'))
-                throw Error('Frame locators are not allowed inside composite locators, while querying "' + dom.utils.asLocator('javascript', selector) + '"')
-        }
+        validateFrames(selector, parsed)
         try { return query(root, parsed) }
         catch (error) {
             throw Error(error.message + '\nCall log:\n  - waiting for ' + dom.utils.asLocator('javascript', selector))
