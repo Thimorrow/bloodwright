@@ -34,6 +34,7 @@ const ERROR_CTORS = {
 const kHandleState = Symbol('bloodHandleState');
 const kRequest = Symbol('bloodHandleRequest');
 const kPage = Symbol('bloodHandlePage');
+const kAdoptions = Symbol('bloodHandleAdoptions');
 
 function bytesToBase64(bytes) {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
@@ -76,6 +77,7 @@ function encodeValue(value, visited, nextId, page, location = '') {
     return value;
   }
   if (t === 'function') {
+    if (visited.register) return {callback:visited.register(value)};
     const where = location ? ' at position "' + location + '"' : '';
     throw TypeError('Attempting to serialize unexpected value' + where + ': ' + String(value).replace(/\{\s+\}/g, '{}'));
   }
@@ -89,7 +91,14 @@ function encodeValue(value, visited, nextId, page, location = '') {
     if (state.disposed) {
       throw new Error('JSHandle is disposed: no object with guid ' + state.id);
     }
-    return { h: state.id };
+    const wire = { h: state.id };
+    if (state.frame !== visited.frame) {
+      if (!state.isElement) throw Error('JSHandles can be evaluated only in the context they were created!');
+      if (state.frame?._remote || visited.frame?._remote)
+        throw Error('Unable to adopt element handle from a different document');
+      visited.adoptions.push({wire,frame:state.frame});
+    }
+    return wire;
   }
 
   if (visited.has(value)) return { ref: visited.get(value) };
@@ -159,10 +168,19 @@ function encodeValue(value, visited, nextId, page, location = '') {
   return { o: entries, id };
 }
 
-export function serializeArgument(value, page) {
+export function serializeArgument(value, page, frame, register) {
   let counter = 0;
   const visited = new Map();
-  return encodeValue(value, visited, () => ++counter, page);
+  visited.register = register;
+  visited.frame = frame;
+  visited.adoptions = [];
+  const wire = encodeValue(value, visited, () => ++counter, page);
+  if (visited.adoptions.length) wire[kAdoptions] = visited.adoptions;
+  return wire;
+}
+
+function evaluationArgument(page, arg, frame) {
+  return page._evaluationCallbacks(register => serializeArgument(arg, page, frame, register), frame);
 }
 
 function decodeValue(wire, refs) {
@@ -290,10 +308,26 @@ function parseEnvelope(raw) {
 let nextRun = 0;
 async function run(request, method, selector, payload) {
   const key = 'r' + ++nextRun;
-  let env = parseEnvelope(await request(method, selector, JSON.stringify({...payload,key})));
-  const frame = method === 'handle.evaluate' ? selector : '';
-  while (env.pending) env = parseEnvelope(await request('handle.poll', frame, JSON.stringify({key})));
-  return env;
+  const temporary = [];
+  try {
+    // Resolve only actual handle references, never properties in user data.
+    for (const {wire,frame} of payload.arg?.[kAdoptions] ?? []) {
+      if (frame?.isDetached()) throw Error('Frame was detached');
+      const raw = await request('handle.adoptElement',frame?._id ?? '',JSON.stringify({id:wire.h}));
+      wire.h = JSON.parse(raw).id;
+      temporary.push(wire.h);
+    }
+    let env = parseEnvelope(await request(method, selector, JSON.stringify({...payload,key})));
+    while (env.pending) env = parseEnvelope(await request('handle.poll', '', JSON.stringify({key})));
+    return env;
+  } finally {
+    if (temporary.length) await request('handle.dispose','',JSON.stringify({ids:temporary})).catch(() => {});
+  }
+}
+
+export function checkEvaluationOptions(count, options) {
+  if (count > 3 || (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options))))
+    throw Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.');
 }
 
 function encodeFunctionOrExpression(pageFunction, allowString) {
@@ -336,6 +370,7 @@ export class JSHandle {
     this[kRequest] = request;
     this[kHandleState] = {
       page,
+      frame: request.frame,
       id: descriptor.id,
       isElement: !!descriptor.isElement,
       tagName: descriptor.tagName,
@@ -354,20 +389,23 @@ export class JSHandle {
 
   async evaluate(pageFunction, ...args) {
     assertAlive(this);
+    checkEvaluationOptions(arguments.length, args[1]);
     const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
     const payload = args.length > 0 && args[0] !== undefined
-      ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
+      ? { id: this[kHandleState].id, fn, arg: args[1]?.exposeFunctions ? await evaluationArgument(this[kPage], args[0], this[kHandleState].frame) : serializeArgument(args[0], this[kPage], this[kHandleState].frame) }
       : { id: this[kHandleState].id, fn };
     if (isExpr) payload.isExpr = true;
     const env = await run(this[kRequest], 'handle.call', '', payload);
+    if (this[kPage]._framesDirty) await this[kPage]._refreshDocument();
     return parseResult(env.value);
   }
 
   async evaluateHandle(pageFunction, ...args) {
     assertAlive(this);
+    checkEvaluationOptions(arguments.length, args[1]);
     const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
     const payload = args.length > 0 && args[0] !== undefined
-      ? { id: this[kHandleState].id, fn, arg: serializeArgument(args[0], this[kPage]) }
+      ? { id: this[kHandleState].id, fn, arg: args[1]?.exposeFunctions ? await evaluationArgument(this[kPage], args[0], this[kHandleState].frame) : serializeArgument(args[0], this[kPage], this[kHandleState].frame) }
       : { id: this[kHandleState].id, fn };
     if (isExpr) payload.isExpr = true;
     const env = await run(this[kRequest], 'handle.callHandle', '', payload);
@@ -453,21 +491,26 @@ async function waitForHandleState(handle, state, options = {}) {
 }
 
 export class ElementHandle extends JSHandle {
-  async contentFrame() {
-    const index = await this.evaluate(el => Array.from(el.ownerDocument.querySelectorAll('iframe, frame')).indexOf(el));
-    if (index < 0) return null;
+  async dispatchEvent(type, init = {}) {
+    assertAlive(this);
+    await this[kPage]._dispatchToElement(this, type, init);
+  }
+  async #resolveFrame(method) {
+    assertAlive(this);
     const page = this[kPage];
-    await page._refreshDocument();
-    return page.mainFrame().childFrames()[index] ?? null;
+    const id = await this[kRequest](method, '', JSON.stringify({id:this[kHandleState].id}));
+    if (!id) return null;
+    // A node can be adopted by a different page in this browser context.
+    for (const candidate of page.context().pages()) {
+      if (candidate === page || !candidate.mainFrame()._id || candidate._framesDirty)
+        await candidate._refreshDocument();
+      const frame = candidate.frames().find(frame => frame._id === id);
+      if (frame) return frame;
+    }
+    return null;
   }
-  async ownerFrame() {
-    const index = await this.evaluate(el => {
-      const owner = el.ownerDocument.defaultView.frameElement;
-      return owner ? Array.from(document.querySelectorAll('iframe, frame')).indexOf(owner) : -1;
-    });
-    const main = this[kPage].mainFrame();
-    return index === -1 ? main : main.childFrames()[index] || null;
-  }
+  contentFrame() { return this.#resolveFrame('handle.contentFrame'); }
+  ownerFrame() { return this.#resolveFrame('handle.ownerFrame'); }
   asElement() {
     return this;
   }
@@ -496,7 +539,7 @@ export class ElementHandle extends JSHandle {
     assertAlive(this);
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const { fn } = encodeFunctionOrExpression(pageFunction, false);
-    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
+    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage], this[kHandleState].frame) };
     try {
       const env = await run(this[kRequest], 'handle.evalOnElement', selector, payload);
       return parseResult(env.value);
@@ -511,7 +554,7 @@ export class ElementHandle extends JSHandle {
     assertAlive(this);
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const { fn } = encodeFunctionOrExpression(pageFunction, false);
-    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage]) };
+    const payload = { id: this[kHandleState].id, fn, arg: serializeArgument(arg, this[kPage], this[kHandleState].frame) };
     const env = await run(this[kRequest], 'handle.evalOnElementAll', selector, payload);
     return parseResult(env.value);
   }
@@ -580,21 +623,56 @@ export class ElementHandle extends JSHandle {
   }
 }
 
+// Page actions operate in the top-level probe. Borrow a same-origin node
+// there for the duration of the action and always release the borrowed handle.
+async function elementAction(handle, method, args) {
+  assertAlive(handle);
+  const page = handle[kPage];
+  const borrowed = handle[kHandleState].frame && await page.evaluateHandle(node => node, handle);
+  try {
+    return await page[method]('handle:' + (borrowed || handle)[kHandleState].id,...args);
+  } finally {
+    await borrowed?.dispose();
+  }
+}
+
 for (const name of ['press','type','fill','focus','click','dblclick','hover','check','uncheck','setChecked',
-                    'setInputFiles','selectOption','selectText','dispatchEvent']) {
-  ElementHandle.prototype[name] = async function(...args) {
-    assertAlive(this);
-    return this[kPage][name]('handle:' + this[kHandleState].id,...args);
+                    'setInputFiles','selectOption','selectText']) {
+  ElementHandle.prototype[name] = function(...args) {
+    return elementAction(this,name,args);
   };
 }
-ElementHandle.prototype.screenshot = async function(options) {
-  assertAlive(this);
-  return this[kPage]._locatorScreenshot('handle:' + this[kHandleState].id,options);
+ElementHandle.prototype.screenshot = function(options) {
+  return elementAction(this,'_locatorScreenshot',[options]);
 };
 
 export function installHandles(page, request) {
   if (!page || typeof request !== 'function') {
     throw new TypeError('installHandles(page, request) requires a page and bound request function');
+  }
+
+  function frameRequest(frame) {
+    if (!frame.parentFrame()) return request;
+    const send = async (method, selector, value) => {
+      if (frame.isDetached()) {
+        if (method === 'handle.dispose') return;
+        throw Error('Frame was detached');
+      }
+      try {
+        return await request('handle.inFrame',JSON.stringify({frame:frame._id,method,selector}),value);
+      } catch (error) {
+        // Detachment may have happened while the command waited in the queue.
+        if (frame.isDetached()) {
+          if (method === 'handle.dispose') return;
+          throw Error('Frame was detached', {cause:error});
+        }
+        if (/Missing injected script|Could not find object with given id|Cannot find execution context/.test(error.message))
+          throw Error('Execution context was destroyed, most likely because of a navigation', {cause:error});
+        throw error;
+      }
+    };
+    send.frame = frame;
+    return send;
   }
 
   let nextWait = 0;
@@ -639,30 +717,77 @@ export function installHandles(page, request) {
       page._remotes.set(id, objectId ? {objectId} : {wire:serializeArgument(remoteValue(remote),page)});
       return wrapHandle(page,request,{id,isElement:remote.subtype === 'node',preview});
     },
-    async _evaluateInFrame(path, pageFunction, arg) {
-      const payload = {...encodeFunctionOrExpression(pageFunction,true),arg:serializeArgument(arg,page)};
-      const env = await run(request,'handle.evaluate','',{...payload,path});
-      return parseResult((env.remote ? await run(request,'handle.evaluate','frame:' + path.join('.'),payload) : env).value);
+    async _dispatchToElement(element, type, init) {
+      // The target selects the execution context. A DataTransfer or another
+      // JSHandle must belong to it. Only the DOM element may be adopted.
+      const owner = await element.ownerFrame();
+      if (!owner) throw Error('Frame was detached');
+      const frame = owner.parentFrame() ? owner : undefined;
+      const arg = serializeArgument({element, init}, page, frame);
+      await run(frameRequest(owner), 'handle.dispatchEvent', '', {type, arg});
+    },
+    _frameRead(frame, method, selector, arg = '') {
+      return frameRequest(frame)('handle.read.' + method, selector, arg);
+    },
+    _frameContent(frame, includeShadow) {
+      return frameRequest(frame)('handle.documentContent', '', String(!!includeShadow));
+    },
+    async _frameElement(frame) {
+      const send = frameRequest(frame.parentFrame());
+      const desc = JSON.parse(await send('handle.frameElement',frame._id,'{}'));
+      return wrapHandle(page,send,desc);
+    },
+    async _frameQuery(frame, selector, all, {strict = false} = {}) {
+      if (typeof selector !== 'string') throw TypeError('Expected string selector');
+      const send = frameRequest(frame);
+      const method = all ? 'handle.elementHandles' : 'handle.elementHandle';
+      const env = parseEnvelope(await send(method,selector,JSON.stringify({strict,timeout:0,nullable:true})));
+      return all ? env.handles.map(desc => wrapHandle(page,send,desc)) : wrapHandle(page,send,env.handle);
+    },
+    async _frameEvalOnSelector(frame, selector, all, pageFunction, arg) {
+      if (typeof selector !== 'string') throw TypeError('Expected string selector');
+      const {fn} = encodeFunctionOrExpression(pageFunction,false);
+      const method = all ? 'handle.locatorEvaluateAll' : 'handle.locatorEvaluate';
+      const payload = {fn,arg:serializeArgument(arg,page,frame),strict:false,timeout:0};
+      const env = await run(frameRequest(frame),method,selector,payload);
+      return parseResult(env.value);
+    },
+    async _evaluateInFrame(frame, pageFunction, arg, handle, options) {
+      // The inspector announces a new frame before its execution world.
+      // Resolve the new document first to avoid using a stale world.
+      if (page._framesDirty) await page._refreshDocument();
+      const loading = !page._loadStates.has('load') && page._pendingLoad;
+      const payload = {...encodeFunctionOrExpression(pageFunction,true),arg:options?.exposeFunctions ? await evaluationArgument(page, arg, frame) : serializeArgument(arg,page,frame)};
+      const method = handle ? 'handle.evaluateHandle' : 'handle.evaluate';
+      const send = frameRequest(frame);
+      const env = await run(send,method,'',payload);
+      if (page._framesDirty || frame.childFrames().length) await page._refreshDocument();
+      // A subframe action can finish the top-level load. Publish its frame
+      // tree and resolve that navigation before returning to the caller.
+      if (loading && page._loadStates.has('load')) await loading.catch(() => {});
+      return handle ? wrapHandle(page,send,env.handle) : parseResult(env.value);
     },
     waitForFunction(fn,arg,options) { return waitForFunction('',fn,arg,options); },
     _waitForFunction:waitForFunction,
     async evaluate(pageFunction, ...args) {
-      if (args.length > 1) throw Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.');
+      checkEvaluationOptions(arguments.length, args[1]);
       const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
       const payload = args.length > 0 && args[0] !== undefined
-        ? { fn, isExpr, arg: serializeArgument(args[0], page) }
+        ? { fn, isExpr, arg: args[1]?.exposeFunctions ? await evaluationArgument(page, args[0]) : serializeArgument(args[0], page) }
         : { fn, isExpr };
       const env = await run(request, 'handle.evaluate', '', payload);
+      if (page._children?.length) await page._refreshDocument();
       return parseResult(env.value);
     },
 
     async evaluateHandle(pageFunction, ...args) {
-      if (args.length > 1) throw Error('Too many arguments');
+      checkEvaluationOptions(arguments.length, args[1]);
       const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);
       const payload = args.length > 0 && args[0] !== undefined
-        ? { fn, isExpr, arg: serializeArgument(args[0], page) }
+        ? { fn, isExpr, arg: args[1]?.exposeFunctions ? await evaluationArgument(page, args[0]) : serializeArgument(args[0], page) }
         : { fn, isExpr };
       const env = await run(request, 'handle.evaluateHandle', '', payload);
+      if (page._framesDirty) await page._refreshDocument();
       return wrapHandle(page, request, env.handle);
     },
 
@@ -701,7 +826,7 @@ export function installHandles(page, request) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const timeout = validateTimeout(options?.timeout, 3000);
-      const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
+      const payload = { fn, arg: options?.exposeFunctions ? await evaluationArgument(page, arg) : serializeArgument(arg, page), strict: true, timeout };
       const env = await run(request, 'handle.locatorEvaluate', selector, payload);
       return parseResult(env.value);
     },
@@ -718,7 +843,7 @@ export function installHandles(page, request) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
       const timeout = validateTimeout(options?.timeout, 3000);
-      const payload = { fn, arg: serializeArgument(arg, page), strict: true, timeout };
+      const payload = { fn, arg: options?.exposeFunctions ? await evaluationArgument(page, arg) : serializeArgument(arg, page), strict: true, timeout };
       const env = await run(request, 'handle.locatorEvaluateHandle', selector, payload);
       return wrapHandle(page, request, env.handle);
     },

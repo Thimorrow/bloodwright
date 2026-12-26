@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { inspect } from 'node:util';
-import { registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { resolve as resolvePath, dirname, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -50,8 +50,10 @@ registerHooks({
         return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
       if (specifier === 'formidable')
         return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
-      if (specifier === '../config/utils')
-        return {url:new URL('../config/utils.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === '../config/utils' || specifier === '../config/errors')
+        return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === 'ws')
+        return {url:new URL('../tools/reference-ws.mjs',import.meta.url).href,shortCircuit:true};
       if (specifier === '../../packages/playwright-core/lib/coreBundle' || specifier === '../../packages/playwright-core/lib/utilsBundle') {
         const name = specifier.split('/').pop();
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
@@ -64,6 +66,13 @@ registerHooks({
     return next(specifier, context);
   },
 });
+
+async function loadSpec() {
+  // Loading .cts through the ESM translator gives it a require function
+  // which bypasses synchronous resolution hooks in Node 25.
+  if (specFile.endsWith('.cts')) createRequire(import.meta.url)(specFile);
+  else await import(pathToFileURL(specFile).href);
+}
 
 function formatErrors(errors) {
   if (!errors.length) return '';
@@ -598,7 +607,7 @@ async function serve() {
       return true;
     };
   }
-  await import(pathToFileURL(path).href);
+  await loadSpec();
   const session = new WorkerSession(engine);
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -635,7 +644,7 @@ if (action === 'serve') {
   await serve();
 } else {
   if (action === 'list') console.log = console.error;
-  await import(pathToFileURL(path).href);
+  await loadSpec();
   if (action === 'list') {
     process.stdout.write(JSON.stringify(listTitles()));
   } else {

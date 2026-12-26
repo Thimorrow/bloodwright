@@ -368,7 +368,14 @@ priv fn Page.upload_release_quiet(mut p: Page, object_id: str)
     }
 }
 
-fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool) -> str
+// Keep the remote object in its original execution world for inspector calls.
+fn Page.invoke_reference(mut p: Page, object_id: str, function: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.invoke_object(object_id, function, false, false)?
+}
+
+priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {

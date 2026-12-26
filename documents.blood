@@ -1,32 +1,113 @@
 namespace playwright
 
-// Synchronize the JS client's synchronous URL/frame accessors with the document
-// that just finished loading. A nested browsing context may be cross-origin.
-priv const FRAME_TREE: str = r#"(() => {
-    const frames = []
+// Keep the owner nodes alongside the snapshot while the inspector resolves
+// their browsing context IDs. DOM order and WindowProxy order can differ.
+priv const FRAME_TREE: str = r#"function() {
+    const frames = [], owners = []
     function visit(doc, parent) {
+        const view = doc.defaultView
         let index = 0
-        for (const owner of doc.querySelectorAll('iframe,frame')) {
-            const id = frames.length + 1
-            const inner = owner.contentDocument
-            frames.push({parent, index:index++, name:owner.name || owner.id || '', url:inner?.URL || owner.src || 'about:blank'})
-            if (inner) visit(inner, id)
+        function scan(root) {
+            for (const owner of root.querySelectorAll('*')) {
+                if (owner.shadowRoot) scan(owner.shadowRoot)
+                if (!['iframe','frame'].includes(owner.localName) || !owner.contentWindow) continue
+                const inner = owner.contentDocument
+                const slot = Array.prototype.indexOf.call(view.frames, owner.contentWindow)
+                const id = owners.push(owner)
+                const url = inner?.URL || owner.src || 'about:blank'
+                frames.push({parent, index:index++, slot, name:owner.name || owner.id || '', url,
+                    opaque:!inner, nested:!inner && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
+                if (inner) visit(inner, id)
+            }
         }
+        scan(doc)
     }
     visit(document, 0)
-    return JSON.stringify({url:location.href,frames})
-})()"#
+    return {owners, frames, url:location.href}
+}"#
 
+fn Page.main_frame_id(p: Page) -> str fails { BrowserError } {
+    if p.engine != "chromium" { return p.document()?.frame }
+    let .Some(tab) = p.tabs.get_view(p.session) else { fail BrowserError { message: "No active page" } }
+    tab.target.clone()
+}
+
+// The inspector knows the actual document, even after adoption into a popup.
+// In CDP frameId on an iframe refers to its content, on <html> to its owner.
+fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let arg = "\"objectId\":${std.json.encode(object)}"
+    if p.engine == "chromium" {
+        return std.json.Cursor.new(p.call("DOM.describeNode", "{$arg}")?).field("node")?.str_or("frameId", "")?
+    }
+    let raw = if p.engine == "webkit" { p.send_engine("DOM.describeNode", "{$arg}")? }
+        else { p.send_engine("Page.describeNode", "{\"frameId\":${std.json.encode(context_frame)},$arg}")? }
+    std.json.Cursor.new(raw).str_or(if content { "contentFrameId" } else { "ownerFrameId" }, "")?
+}
+
+// A replacement document can commit between capturing the list and resolving
+// an owner. Discard the incomplete snapshot and read the new document.
 fn Page.publish_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    // WebKit initializes a document with callFunctionOn. Use the same
-    // evaluation path as page.evaluate for the first frame-tree read.
-    let raw = if p.engine == "webkit" {
-        let handle = p.remote_object("({})")?
-        defer p.release_remote(handle)?
-        p.invoke(handle, "function(){return $FRAME_TREE}")?
-    } else { p.eval_string(FRAME_TREE)? }
-    let url = std.json.Cursor.new(raw).field("url")?.as_str()?
-    std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(raw)}}\n")?
+    let deadline = std.sys.Clock.now() + 3000000000
+    let world = p.world.clone()
+    loop {
+        let url = try {
+            p.read_document()?
+        } catch {
+            BrowserError { message } => {
+                let stale = context_gone(message) || message.contains("DOM.describeNode: Node not found") || message == "Frame owner lost its browsing context"
+                if !stale || std.sys.Clock.now() >= deadline { fail BrowserError { message } }
+                p.world = world.clone()
+                continue
+            },
+            _ => ?
+        }
+        return url
+    }
+}
+
+priv fn Page.read_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let main = p.main_frame_id()?
+    let groups: Vec<str> = []
+    let url = p.snapshot_frames(main, mut groups)?
+    let data = "{\"url\":${std.json.encode(url)},\"main\":${std.json.encode(main)},\"groups\":[${std.text.join(groups, ",")}]}"
+    std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(data)}}\n")?
+    url
+}
+
+// Reach descendants beyond a same-origin boundary through the parent's
+// own execution context. Each group uses local indices for its parent links.
+priv fn Page.snapshot_frames(mut p: Page, main: str, mut groups: Vec<str>) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let snapshot = p.remote_object("($FRAME_TREE)()")?
+    defer p.release_remote(snapshot)?
+    let raw = p.invoke(snapshot, "function(){return JSON.stringify({url:this.url,frames:this.frames,count:this.owners.length})}")?
+    let info = std.json.Cursor.new(raw)
+    let url = info.field("url")?.as_str()?
+    let count = info.field("count")?.as_u64()?
+    let ids: Vec<str> = []
+    let nested: Vec<str> = []
+    for i in 0..count {
+        let reply = p.invoke_reference(snapshot, "function(){return this.owners[$i]}")?
+        let owner = remote_result(reply)?.field("objectId")?.as_str()?
+        defer p.release_remote(owner)?
+        let id = p.node_frame(owner, main, true)?
+        if id.is_empty() { fail BrowserError { message: "Frame owner lost its browsing context" } }
+        if info.field("frames")?.index(i)?.bool_or("nested", false)? { nested.push(id.clone()) }
+        ids.push(id)
+    }
+    let frames = std.text.from_utf8_slice(info.field("frames")?.raw()?)?
+    groups.push("{\"main\":${std.json.encode(main)},\"ids\":${std.json.encode(ids)},\"frames\":$frames}")
+    for child in nested {
+        let key = "${p.session} $child"
+        if p.worlds.get_cloned(key) is .Some(world) {
+            let previous = p.world.clone()
+            defer { p.world = previous }
+            p.world = world
+            let _ = p.snapshot_frames(child, mut groups)?
+        }
+    }
     url
 }

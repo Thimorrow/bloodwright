@@ -112,6 +112,61 @@ priv layer SpecHost: std.sys.Process needs { std.sys.Process } {
     ..
 }
 
+test "directory inputs select only test modules and preserve explicit paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("suite/nested")?
+        for suffix in ["spec.ts", "test.js", "spec.mts", "test.mjs", "spec.cts", "test.cjs"] {
+            std.sys.write_text("suite/nested/a.$suffix", "")?
+        }
+        for name in ["helper.ts", "spec.ts", "some-spec.ts", "a.spec.ts.bak", ".hidden.spec.ts", "program"] {
+            std.sys.write_text("suite/$name", "")?
+        }
+        let files = expand_inputs(["suite/helper.ts", "suite", "suite/program"])
+        assert files.len() == 8
+        assert files[0].path == "suite/helper.ts"
+        assert files[1].path == "suite/nested/a.spec.cts"
+        assert files[2].path == "suite/nested/a.spec.mts"
+        assert files[3].path == "suite/nested/a.spec.ts"
+        assert files[4].path == "suite/nested/a.test.cjs"
+        assert files[5].path == "suite/nested/a.test.js"
+        assert files[6].path == "suite/nested/a.test.mjs"
+        assert files[7].path == "suite/program"
+        assert expand_inputs([]).is_empty()
+    }
+}
+
+test "nested ignore rules apply only inside their directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("suite/a/deep")?
+        std.sys.Fs.make_dir_all("suite/b")?
+        std.sys.write_text("suite/.gitignore", "# suite exclusions\n/x.spec.ts\na/**/y*.test.ts\n*.spec.js\n")?
+        std.sys.write_text("suite/a/.gitignore", "!ok.spec.js\nfile?.spec.ts\n")?
+        for file in ["x.spec.ts", "a/x.spec.ts", "a/y.test.ts", "a/deep/yes.test.ts", "a/ok.spec.js",
+            "a/deep/fileä.spec.ts", "b/file1.spec.ts", "b/ok.spec.js"] {
+            std.sys.write_text("suite/$file", "")?
+        }
+        let files = expand_inputs(["suite/"])
+        assert files.len() == 3
+        assert files[0].path == "suite/a/ok.spec.js"
+        assert files[1].path == "suite/a/x.spec.ts"
+        assert files[2].path == "suite/b/file1.spec.ts"
+    }
+}
+
+test "unreadable ignore rules fail discovery without loading that subtree" {
+    provide { std.sys.Process.Test, std.sys.MemFs, SpecHost } {
+        std.sys.Fs.make_dir_all("suite/sub")?
+        std.sys.Fs.write("suite/sub/.gitignore", [255])?
+        std.sys.write_text("suite/sub/hidden.spec.ts", "")?
+        std.sys.write_text("suite/visible.spec.ts", "")?
+        let options = cli.parse<Options>(["--filter=retry", "suite"])?
+        let (jobs, total) = collect_jobs(options, .Some(Shard { index: 2, total: 2 }))
+        assert total == 1
+        assert jobs.len() == 1
+        assert jobs[0] is .DiscoveryError { path: "suite/sub/.gitignore", .. }
+    }
+}
+
 test "parallel JS and TS jobs preserve filtered titles, browser order and independent retries" {
     provide { std.sys.Process.Test, std.sys.MemFs, SpecHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         for strict in [false, true] {

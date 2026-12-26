@@ -73,13 +73,19 @@ pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs {
 
 priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if c.method == "closeBrowser" { return "" }
-    if c.method == "newContext" { return p.new_context()? }
+    if c.method == "closeBrowser" {
+        p.abort_on_close = p.under_test && c.value == "abort"
+        return ""
+    }
+    if c.method == "newContext" { return p.download_context(c.value)? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method.starts_with("download.") {
+        return p.download_command(c.context, DownloadCommand { method: c.method.clone(), id: c.selector.clone(), value: c.value.clone() })?
+    }
     if c.method.starts_with("trace.") { return p.trace_command(c.context, c.method, c.value)? }
     if c.method.starts_with("storage.") { return p.storage_command(c.context, c.method, c.value)? }
     if c.method == "newPage" { return p.new_page(c.context)? }
-    if c.method == "closeContext" { p.close_context(c.context)?; return "" }
+    if c.method == "closeContext" { p.close_context(c.context)?; p.downloads.close_context(c.context)?; return "" }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     if c.method == "network.resume" {
         let _ = p.validate_tab(c.context, c.page)?
@@ -94,7 +100,6 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     }
     p.select_page(c.context, c.page)?
     if c.method == "frameTree" { return p.publish_document()? }
-    if c.method == "reload" { p.reload()?; let _ = p.publish_document()?; return "" }
     if c.method == "initScript" { return p.add_init_script(c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
     if c.method.starts_with("network.") || c.method == "handle.poll" || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
@@ -127,6 +132,12 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
 
 priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if c.method == "bringToFront" { let _ = p.call("Page.bringToFront", "{}")?; return "" }
+    if c.method == "requestGC" {
+        if p.engine == "chromium" { let _ = p.call("HeapProfiler.collectGarbage", "{}")? }
+        else { let _ = p.send_engine(if p.engine == "firefox" { "Heap.collectGarbage" } else { "Heap.gc" }, "{}")? }
+        return ""
+    }
     if c.method == "enableBindings" { p.enable_bindings()?; return "" }
     if c.method == "selectorEngines" {
         let _ = p.helpers.remove(p.session)
@@ -150,13 +161,26 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if c.method == "network.body" { return p.response_body(c.value)? }
     if c.method == "network.headers" { p.set_http_headers(c.value)?; return "" }
     if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
-    if c.method == "goto" { p.goto(c.value)?; return p.publish_document()? }
+    if c.method == "goto" { return "navigation:${p.start_goto(c.value)?}" }
+    if c.method == "reload" { p.start_reload()?; return "navigation:" }
+    if c.method == "goBack" || c.method == "goForward" {
+        return if p.start_history(c.method)? { "navigation:" } else { "empty" }
+    }
     if c.method == "url" { return p.eval_string("location.href")? }
-    if c.method == "title" { return p.eval_string("document.title")? }
+    if c.method == "title" {
+        // A commit can reach the driver just before the parser creates the root.
+        // Yield one task in this case, without waiting for blocking scripts.
+        return p.eval_string("document.readyState === 'loading' && !document.documentElement ? new Promise(r=>setTimeout(()=>r(document.title),0)) : document.title")?
+    }
     if c.method == "content" {
         return p.eval_string("(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + document.documentElement.outerHTML")?
     }
-    if c.method == "setContent" { p.set_content(c.value)?; let _ = p.publish_document()?; return "" }
+    if c.method == "setContent" {
+        // Let the client choose the lifecycle event. Keep the queue available
+        // for requests that need to run before blocked resources can finish.
+        let _ = p.eval_string("document.open();document.write(${std.json.encode(c.value)});document.close();'ok'")?
+        return "content"
+    }
     if c.method == "fill" || c.method == "fillForce" {
         return p.control_step(c.selector, "fill", c.value, c.method == "fillForce")?
     }
@@ -181,10 +205,12 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single)this.strict(${std.json.encode(c.selector)},nodes);if(single&&!nodes.length)throw Error('No matching element');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
         return p.invoke(handle, source)?
     }
-    if c.method == "frame.click" { p.frame_click(c.selector, c.value)?; return "" }
-    if c.method == "click" {
-        let timeout = if c.value.is_empty() { 100 } else { std.json.Cursor.new(c.value).as_u64()? }
-        return p.click_step(c.selector, timeout)?
+    if c.method == "frame.goto" { p.navigate_child(c.selector, c.value)?; return "" }
+    if c.method == "click" || c.method == "hover" || c.method == "focus" || c.method == "blur" || c.method == "check" || c.method == "uncheck" {
+        if c.method == "click" && c.value.starts_with("{") && std.json.Cursor.new(c.value).opt_field("modifiers")?.is_some() {
+            return p.modified_click(c.selector, c.value)?
+        }
+        return p.action_step(c.selector, c.method, c.value)?
     }
     let assertions: Vec<str> = ["count", "value", "visible", "hidden", "checked", "enabled", "disabled"]
     if c.method.starts_with("assert.") && assertions.contains(c.method.replace("assert.", "")) {
@@ -197,18 +223,6 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         let handle = p.remote_object("({})")?
         defer p.release_remote(handle)?
         return p.invoke(handle, "async function(){return JSON.stringify(await (0,eval)(${std.json.encode(c.value)})) ?? ''}")?
-    }
-    if c.method == "hover" || c.method == "focus" || c.method == "blur" {
-        let _ = p.wait_for(c.selector, c.method, "", 3000)?
-        return ""
-    }
-    if c.method == "check" || c.method == "uncheck" {
-        let goal = if c.method == "check" { "true" } else { "false" }
-        if p.read_element(c.selector, "isChecked")? != goal { p.click(c.selector)? }
-        if p.read_element(c.selector, "isChecked")? != goal {
-            fail BrowserError { message: "Checkbox did not reach requested state" }
-        }
-        return ""
     }
     if c.method == "getAttribute" {
         return p.dom_read(c.selector, c.method, c.value)?

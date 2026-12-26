@@ -67,6 +67,8 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     }
     if source.is_empty() { return false }
     p.tabs.insert(session.clone(), Tab { context: context.clone(), target: target.clone() })
+    p.inherit_context_routes(source, session)?
+    p.apply_popup_storage_overrides(context, session)?
     p.tracing.on_page_open(context, session)
     let url = info.str_or("url", "")?
     std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"url\":${std.json.encode(url)}}\n")?
@@ -132,7 +134,7 @@ priv const OWNER: str = r#"function(path) {
 fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let probe = p.probe()?
-    let raw = p.invoke_object(probe, "function(){return ($OWNER)(${std.json.encode(path)})}", false, false)?
+    let raw = p.invoke_reference(probe, "function(){return ($OWNER)(${std.json.encode(path)})}")?
     let owner = remote_result(raw)?.field("objectId")?.as_str()?
     let object = "\"objectId\":${std.json.encode(owner)}"
     let frame = if p.engine == "chromium" {
@@ -171,45 +173,44 @@ fn Page.frame_step(mut p: Page, path: str, function: str) -> str needs { std.sys
     p.invoke(probe, function)?
 }
 
-priv const FRAME_POINT: str = r#"function(path, point) {
+priv const FRAME_POINT: str = r#"function(path, point, options) {
     const owner = (__OWNER__)(path)
-    owner.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
+    if (options.scroll !== 'none') owner.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
     let {x,y} = point, el = owner
     while (el) {
         const rect = el.getBoundingClientRect()
         x += rect.left + el.clientLeft
         y += rect.top + el.clientTop
-        if (this.dom.expectHitTarget({x,y}, el) !== 'done') return 'covered'
+        if (!options.force && this.dom.expectHitTarget({x,y}, el) !== 'done') return 'covered'
         el = el.ownerDocument.defaultView.frameElement
     }
     return JSON.stringify({x,y})
 }"#
 
-fn Page.frame_click(mut p: Page, selector: str, path: str) needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let end = std.sys.Clock.now() + 3000000000
+fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let translate = FRAME_POINT.replace("__OWNER__", OWNER)
-    loop {
-        let now = std.sys.Clock.now()
-        if now >= end { fail BrowserError { message: "Timeout 3000ms exceeded clicking frame element" } }
-        let remaining = (end - now) / 1000000
-        let function = "function(){return this.run(${std.json.encode(selector)},'click','',$remaining,${p.frozen})}"
-        let local = p.frame_step(path, function)?
-        if !local.starts_with("{") { fail BrowserError { message: "Frame click: $local" } }
-        let probe = p.probe()?
-        let transform = "function(){return ($translate).call(this,${std.json.encode(path)},JSON.parse(${std.json.encode(local)}))}"
-        let coordinates = p.invoke(probe, transform)?
-        if coordinates != "covered" {
-            let pt = std.json.Cursor.new(coordinates)
-            p.mouse_move(pt.field("x")?.as_f64()?, pt.field("y")?.as_f64()?, 1)?
-        }
-        let checked = p.frame_step(path, "function(){return this.confirm()}")?
-        if coordinates != "covered" && checked == local && coordinates == p.invoke(probe, transform)? {
-            p.mouse_down("left", 1)?
-            p.mouse_up("left", 1)?
-            return
-        }
+    let opts = if options.is_empty() { "{}" } else { options.clone() }
+    let function = "function(){return this.run(${std.json.encode(selector)},'click',${std.json.encode(opts)},$timeout,${p.frozen})}"
+    let local = p.frame_step(path, function)?
+    if !local.starts_with("{") { return "Frame click: $local" }
+    let probe = p.probe()?
+    let transform = "function(){return ($translate).call(this,${std.json.encode(path)},JSON.parse(${std.json.encode(local)}),JSON.parse(${std.json.encode(opts)}))}"
+    let coordinates = p.invoke(probe, transform)?
+    let trial = std.json.Cursor.new(local).bool_or("trial", false)?
+    if !trial && coordinates != "covered" {
+        let pt = std.json.Cursor.new(coordinates)
+        p.mouse_move(pt.field("x")?.as_f64()?, pt.field("y")?.as_f64()?, 1)?
     }
+    let checked = p.frame_step(path, "function(){return this.confirm()}")?
+    if coordinates == "covered" || checked != local || coordinates != p.invoke(probe, transform)? {
+        return "Frame click: element moved or was covered"
+    }
+    if !trial {
+        p.mouse_down("left", 1)?
+        p.mouse_up("left", 1)?
+    }
+    ""
 }
 
 // Only cross the protocol boundary for an owner with an opaque document.

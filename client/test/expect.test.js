@@ -177,3 +177,17 @@ test('withSoftAssertions aggregates failures', async () => {
     err => err instanceof AggregateError && err.errors.length === 2,
   );
 });
+
+test('browser assertions validate class types and report pre-aborted checks before dispatch', async () => {
+  const locator = {toString: () => "locator('input')", _assert: () => assert.fail('unexpected driver call')};
+  assert.throws(() => expect(locator).toContainClass(/button/), /cannot be a RegExp/);
+  assert.throws(() => expect(locator).toContainClass(['a', /button/]), /cannot contain RegExp/);
+  const signal = AbortSignal.abort(new Error('cancelled'));
+  await assert.rejects(expect(locator).toBeVisible({signal}), error => {
+    assert.equal(error.name, 'Error');
+    assert.match(error.message, /The assertion was aborted: cancelled/);
+    assert.equal(error.matcherResult.expected, 'visible');
+    assert.deepEqual(error.matcherResult.log, []);
+    return true;
+  });
+});

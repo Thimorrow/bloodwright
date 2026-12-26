@@ -1,0 +1,29 @@
+namespace playwright
+
+test "WebSocket protocol projects only data frames and keeps empty payloads" {
+    let binary = std.json.Cursor.new(r#"{"requestId":"r7","response":{"opcode":2,"payloadData":"AAr/"}}"#)
+    assert websocket_event("Network.webSocketFrameSent", binary)? == r#"{"id":"r7","type":"framesent","opcode":2,"payload":"AAr/"}"#
+    let empty = std.json.Cursor.new(r#"{"requestId":"r7","response":{"opcode":1,"payloadData":""}}"#)
+    assert websocket_event("Network.webSocketFrameReceived", empty)? == r#"{"id":"r7","type":"framereceived","opcode":1,"payload":""}"#
+    for opcode in [0u64, 8, 9, 10] {
+        let control = "{\"requestId\":\"r7\",\"response\":{\"opcode\":$opcode}}"
+        assert websocket_event("Network.webSocketFrameReceived", std.json.Cursor.new(control))?.is_empty()
+    }
+}
+
+test "WebSocket Juggler frames have frame-local IDs and UTF-8 byte strings" {
+    let text = std.json.Cursor.new(r#"{"frameId":"child","wsid":"2","opcode":1,"data":"caf\u00c3\u00a9\n\""}"#)
+    let event = websocket_event("Page.webSocketFrameReceived", text)?
+    let parsed = std.json.Cursor.new(event)
+    assert parsed.field("id")?.as_str()? == "child:2"
+    assert parsed.field("payload")?.as_str()? == "café\n\""
+    let binary = std.json.Cursor.new(r#"{"frameId":"other","wsid":"2","opcode":2,"data":"AA=="}"#)
+    assert websocket_event("Page.webSocketFrameSent", binary)? == r#"{"id":"other:2","type":"framesent","opcode":2,"payload":"AA=="}"#
+}
+
+test "WebSocket handshakes expose failure status without headers" {
+    let success = std.json.Cursor.new(r#"{"requestId":"r","response":{"status":101}}"#)
+    assert websocket_event("Network.webSocketHandshakeResponseReceived", success)?.is_empty()
+    let failure = std.json.Cursor.new(r#"{"requestId":"r","response":{"status":403,"statusText":"Denied","headers":{"X-Test":"private"}}}"#)
+    assert websocket_event("Network.webSocketHandshakeResponseReceived", failure)? == r#"{"id":"r","type":"socketerror","error":"Denied: 403"}"#
+}

@@ -3,9 +3,6 @@ namespace playwright
 // Maximum cookie expiration timestamp supported by Playwright (year 9999-12-31T23:59:59Z).
 priv const MAX_COOKIE_EXPIRES: f64 = 253402300799.0
 
-// Base64 of "<!doctype html><html></html>" for synthetic origin visits during storageState.
-priv const EMPTY_HTML_B64: str = "PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg=="
-
 priv struct ParsedUrl {
     scheme: str
     hostname: str
@@ -44,15 +41,7 @@ priv struct GeoPoint {
     accuracy: f64
 }
 
-priv struct LocalStorageItem {
-    name: str
-    value: str
-}
-
-priv struct OriginState {
-    origin: str
-    items: Vec<LocalStorageItem>
-}
+priv struct OriginState { origin: str, data: str }
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -603,22 +592,12 @@ priv fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> st
 
 // Sends a WebKit page-proxy command (e.g. Emulation.grantPermissions) to a specific pageProxyId.
 priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: str) -> str
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.id += 1
-    let expected = p.id
-    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$params,\"pageProxyId\":${std.json.encode(session)}}\0")?
-    let deadline = std.sys.Clock.now() + 10000000000
-    loop {
-        let raw = p.receive(deadline)?
-        let msg = std.json.Cursor.new(raw)
-        if msg.u64_or("id", 0)? != expected { continue }
-        if msg.opt_field("error")? is .Some(err) {
-            fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
-        }
-        let .Some(result) = msg.opt_field("result")? else { return "{}" }
-        return std.text.from_utf8_slice(result.raw()?)?
-    }
+    let prev = p.session.clone()
+    p.session = session.clone()
+    defer { p.session = prev }
+    p.send_engine(method, params)?
 }
 
 // Evaluates a JS expression returning a string in an explicit tab session without changing p.session.
@@ -633,6 +612,11 @@ priv fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
     let prev = p.session.clone()
     p.session = session.clone()
     defer { p.session = prev }
+    if p.engine == "webkit" {
+        let id = p.remote_object("({})")?
+        defer p.release_remote(id)?
+        return p.invoke(id, "function(){return $expression}")?
+    }
     let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
     let reply = p.other_call("Runtime.evaluate", params)?
     remote_result(reply)?.field("value")?.as_str()?
@@ -754,6 +738,57 @@ priv fn Page.storage_clear_cookies(mut p: Page, context: str, value: str)
     p.set_engine_cookies(context, expiring)?
 }
 
+// Chromium emulates position on individual targets. WebKit grants permissions
+// on page proxies. Keep the latest accepted settings until the context closes.
+struct StorageOverride { method: str, params: str, origin: str = "" }
+
+priv fn Page.remember_override(mut p: Page, context: str, setting: StorageOverride) {
+    let next: Vec<StorageOverride> = []
+    if p.storage_overrides.get_cloned(context) is .Some(settings) {
+        for old in settings {
+            if old.method != setting.method || old.origin != setting.origin { next.push(old.clone()) }
+        }
+    }
+    next.push(setting.clone())
+    p.storage_overrides.insert(context.clone(), next)
+}
+
+fn Page.apply_popup_storage_overrides(mut p: Page, context: str, session: str) fails { std.sys.IoError } {
+    if p.storage_overrides.get_cloned(context) is .Some(settings) {
+        for cmd in settings { p.send_quietly(session, cmd.method, cmd.params)? }
+    }
+}
+
+fn Page.apply_storage_overrides(mut p: Page, context: str, session: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.storage_overrides.get_cloned(context) is .Some(settings) {
+        try {
+            for cmd in settings {
+                if p.engine == "chromium" { let _ = p.cdp_call(session, cmd.method, cmd.params)? }
+                else { let _ = p.webkit_proxy_call(session, cmd.method, cmd.params)? }
+            }
+        } catch {
+            e => {
+                p.close_page(context, session)?
+                fail e
+            }
+        }
+    }
+}
+
+priv fn Page.disable_javascript(mut p: Page, context: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.setJavaScriptDisabled", "{\"browserContextId\":${std.json.encode(context)},\"javaScriptDisabled\":true}")?
+    } else if p.engine == "chromium" {
+        p.remember_override(context, StorageOverride { method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":true}"# })
+    } else {
+        p.remember_override(context, StorageOverride { method: "Emulation.setJavaScriptEnabled", params: r#"{"enabled":false}"# })
+    }
+}
+
 priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
@@ -803,6 +838,7 @@ priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
     for session in p.context_sessions(context) {
         let _ = p.webkit_proxy_call(session, "Emulation.grantPermissions", params)?
     }
+    p.remember_override(context, StorageOverride { method: "Emulation.grantPermissions", params, origin })
 }
 
 priv fn Page.storage_clear_permissions(mut p: Page, context: str)
@@ -819,6 +855,11 @@ priv fn Page.storage_clear_permissions(mut p: Page, context: str)
     for session in p.context_sessions(context) {
         let _ = p.webkit_proxy_call(session, "Emulation.resetPermissions", "{}")?
     }
+    if p.storage_overrides.remove(context) is .Some(settings) {
+        for cmd in settings {
+            if cmd.method != "Emulation.grantPermissions" { p.remember_override(context, cmd) }
+        }
+    }
 }
 
 priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
@@ -834,6 +875,7 @@ priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
         for session in p.context_sessions(context) {
             let _ = p.cdp_call(session, "Emulation.setGeolocationOverride", params)?
         }
+        p.remember_override(context, StorageOverride { method: "Emulation.setGeolocationOverride", params })
         return
     }
     if p.engine == "firefox" {
@@ -853,7 +895,8 @@ priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
     } else {
         "null"
     }
-    let params = "{\"browserContextId\":${std.json.encode(context)},\"geolocation\":$payload}"
+    let field = if payload == "null" { "" } else { ",\"geolocation\":$payload" }
+    let params = "{\"browserContextId\":${std.json.encode(context)}$field}"
     let _ = p.send_engine("Playwright.setGeolocationOverride", params)?
 }
 
@@ -861,64 +904,204 @@ priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
 // localStorage / storageState export & import
 // ---------------------------------------------------------------------------
 
-priv const READ_LOCAL_STORAGE_JS: str = r#"(() => {
-    try {
-        const items = [];
-        for (let i = 0; i < localStorage.length; i++) {
-            const name = localStorage.key(i);
-            items.push({ name, value: localStorage.getItem(name) });
+// Keep arbitrary state in a JSON string all the way to JSON.parse in the tab.
+// This also preserves escaped, unpaired UTF-16 code units in DOMStrings.
+priv const STORAGE_JS: str = r#"(async (input, clear, includeDB, includeFiles) => {
+    const origin = location.origin;
+    if (!/^https?:/.test(origin)) return '{}';
+    const request = req => new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('IndexedDB operation blocked: ' + req.source));
+    });
+    const types = { i8: Int8Array, ui8: Uint8Array, ui8c: Uint8ClampedArray, i16: Int16Array,
+        ui16: Uint16Array, i32: Int32Array, ui32: Uint32Array, f32: Float32Array, f64: Float64Array,
+        bi64: BigInt64Array, bui64: BigUint64Array };
+    const base64 = bytes => bytes.toBase64 ? bytes.toBase64() : btoa(Array.from(bytes, v => String.fromCharCode(v)).join(''));
+    const bytes = text => Uint8Array.from(atob(text), x => x.charCodeAt(0));
+
+    // Plain JSON records retain their original shape. Use Playwright's tagged
+    // values only when the structured clone contains richer types or references.
+    function recordField(field, value) {
+        const refs = new Map();
+        let plain = true;
+        function encode(v) {
+            if (v === null) return { v: 'null' };
+            if (typeof v === 'string' || typeof v === 'boolean' || (Number.isFinite(v) && !Object.is(v, -0))) return v;
+            if (refs.has(v)) { plain = false; return { ref: refs.get(v) }; }
+            if (Array.isArray(v)) {
+                refs.set(v, refs.size + 1);
+                return ['a', ...Array.from(v, encode)];
+            }
+            if (v && Object.getPrototypeOf(v) === Object.prototype) {
+                refs.set(v, refs.size + 1);
+                return ['o', ...Object.keys(v).flatMap(key => [key, encode(v[key])])];
+            }
+            plain = false;
+            if (v === undefined || typeof v === 'number') return { v: Object.is(v, -0) ? '-0' : String(v) };
+            if (typeof v === 'bigint') return { bi: String(v) };
+            if (v instanceof Date) return { d: v.toISOString() };
+            if (v instanceof RegExp) return { r: { p: v.source, f: v.flags } };
+            if (v instanceof ArrayBuffer) return { ab: { b: base64(new Uint8Array(v)) } };
+            if (ArrayBuffer.isView(v)) {
+                const k = Object.keys(types).find(k => v instanceof types[k]);
+                if (k) return { ta: { k, b: base64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) } };
+            }
+            refs.set(v, refs.size + 1);
+            if (v instanceof Map) return ['m', ...[...v].flatMap(([k, x]) => [encode(k), encode(x)])];
+            if (v instanceof Set) return ['s', ...Array.from(v, encode)];
+            throw new Error('Unsupported IndexedDB value');
         }
-        return JSON.stringify({ origin: location.origin, items });
-    } catch {
-        return JSON.stringify({ origin: '', items: [] });
+        const encoded = encode(value);
+        return plain ? { [field]: value } : { [field + 'Encoded']: encoded };
     }
-})()"#
 
-priv fn write_local_storage_js(items_json: str, clear_first: bool) -> str {
-    "((items, clear) => { if (clear) localStorage.clear(); for (const e of items) localStorage.setItem(e.name, e.value); return 'ok'; })($items_json, $clear_first)"
-}
-
-priv fn parse_local_storage_items(mut cursor: std.json.Cursor) -> Vec<LocalStorageItem> fails { std.json.Bad } {
-    let items: Vec<LocalStorageItem> = []
-    while cursor.next_elem()? is .Some(item) {
-        items.push(LocalStorageItem {
-            name: item.field("name")?.as_str()?,
-            value: item.field("value")?.as_str()?,
-        })
+    function decode(value, refs = new Map()) {
+        if (!value || typeof value !== 'object') return value;
+        if ('ref' in value) return refs.get(value.ref);
+        if ('v' in value) return ({ undefined, null: null, Infinity, '-Infinity': -Infinity, NaN, '-0': -0 })[value.v];
+        if ('d' in value) return new Date(value.d);
+        if ('bi' in value) return BigInt(value.bi);
+        if ('r' in value) return new RegExp(value.r.p, value.r.f);
+        if ('ab' in value) return bytes(value.ab.b).buffer;
+        if ('ta' in value && Object.hasOwn(types, value.ta.k)) return new types[value.ta.k](bytes(value.ta.b).buffer);
+        const legacy = !Array.isArray(value);
+        const tag = legacy ? ['a', 'o', 'm', 's'].find(k => k in value) : value[0];
+        const entries = legacy ? value[tag] : value.slice(1);
+        const result = tag === 'a' ? [] : tag === 'm' ? new Map() : tag === 's' ? new Set() : {};
+        refs.set(legacy ? value.id : refs.size + 1, result);
+        const unpack = item => decode(item, refs);
+        if (tag === 'a') for (const item of entries) result.push(unpack(item));
+        else if (tag === 's') for (const item of entries) result.add(unpack(item));
+        else if (tag === 'm' || tag === 'o') {
+            const pairs = legacy ? entries.flatMap(({ k, v }) => [k, v]) : entries;
+            for (let i = 0; i < pairs.length; i += 2) {
+                if (tag === 'm') result.set(unpack(pairs[i]), unpack(pairs[i + 1]));
+                else Object.defineProperty(result, pairs[i], { value: unpack(pairs[i + 1]), enumerable: true, writable: true, configurable: true });
+            }
+        } else throw new Error('Invalid encoded IndexedDB value');
+        return result;
     }
-    items
-}
 
-priv fn encode_local_storage_items(items: Vec<LocalStorageItem>) -> str {
-    let parts: Vec<str> = []
-    for item in items {
-        parts.push("{\"name\":${std.json.encode(item.name)},\"value\":${std.json.encode(item.value)}}")
+    const keyPath = source => Array.isArray(source.keyPath) ? { keyPathArray: source.keyPath } :
+        source.keyPath === null ? {} : { keyPath: source.keyPath };
+    async function readDatabase({ name, version }) {
+        const db = await request(indexedDB.open(name));
+        try {
+            const names = [...db.objectStoreNames];
+            const tx = names.length && db.transaction(names);
+            const stores = await Promise.all(names.map(async name => {
+                const store = tx.objectStore(name);
+                const indexes = Array.from(store.indexNames, name => {
+                    const index = store.index(name);
+                    return { name, ...keyPath(index), unique: index.unique, multiEntry: index.multiEntry };
+                });
+                const [keys, values] = await Promise.all([request(store.getAllKeys()), request(store.getAll())]);
+                const records = values.map((value, i) => ({
+                    ...(store.keyPath === null ? recordField('key', keys[i]) : {}), ...recordField('value', value)
+                }));
+                return { name, autoIncrement: store.autoIncrement, ...keyPath(store), indexes, records };
+            }));
+            return { name, version, stores };
+        } finally { db.close(); }
     }
-    "[${std.text.join(parts, ",")}]"
-}
-
-priv fn encode_origin_state(o: OriginState) -> str {
-    "{\"origin\":${std.json.encode(o.origin)},\"localStorage\":${encode_local_storage_items(o.items)}}"
-}
-
-priv fn url_matches_origin(url: str, origin: str) -> bool {
-    if !url.starts_with(origin) { return false }
-    url.len() == origin.len() || url.byte(origin.len()) == 47
-}
-
-// Handles Chromium Fetch.requestPaused on a temporary storageState page directly in Blood,
-// avoiding deadlocks with client-side route callbacks.
-priv fn Page.handle_temp_pause(mut p: Page, session: str, event: std.json.Cursor, origin: str)
-    fails { std.json.Bad, std.sys.IoError } {
-    let request_id = event.field("requestId")?.as_str()?
-    let req_url = event.field("request")?.field("url")?.as_str()?
-    p.id += 1
-    let cmd = if url_matches_origin(req_url, origin) {
-        "{\"id\":${p.id},\"method\":\"Fetch.fulfillRequest\",\"sessionId\":${std.json.encode(session)},\"params\":{\"requestId\":${std.json.encode(request_id)},\"responseCode\":200,\"responseHeaders\":[{\"name\":\"content-type\",\"value\":\"text/html; charset=utf-8\"}],\"body\":\"$EMPTY_HTML_B64\"}}\0"
-    } else {
-        "{\"id\":${p.id},\"method\":\"Fetch.failRequest\",\"sessionId\":${std.json.encode(session)},\"params\":{\"requestId\":${std.json.encode(request_id)},\"errorReason\":\"BlockedByClient\"}}\0"
+    async function writeDatabase({ name, version, stores }) {
+        const open = indexedDB.open(name, version);
+        open.onupgradeneeded = () => {
+            for (const spec of stores) {
+                const store = open.result.createObjectStore(spec.name, {
+                    autoIncrement: spec.autoIncrement, keyPath: spec.keyPathArray ?? spec.keyPath
+                });
+                for (const index of spec.indexes) store.createIndex(index.name, index.keyPathArray ?? index.keyPath, index);
+            }
+        };
+        const db = await request(open);
+        try {
+            if (!stores.length) return;
+            const tx = db.transaction(stores.map(s => s.name), 'readwrite');
+            await new Promise((resolve, reject) => {
+                tx.oncomplete = resolve;
+                tx.onabort = () => reject(tx.error);
+                try {
+                    for (const spec of stores) {
+                        const store = tx.objectStore(spec.name);
+                        for (const record of spec.records) {
+                            const value = 'value' in record ? record.value : decode(record.valueEncoded);
+                            const key = 'key' in record ? record.key : decode(record.keyEncoded);
+                            store.put(value, key);
+                        }
+                    }
+                } catch (e) { tx.abort(); reject(e); }
+            });
+        } finally { db.close(); }
     }
-    p.process.write_all(cmd)?
+
+    async function readFiles(dir, prefix, files) {
+        const entries = [];
+        for await (const entry of dir.entries()) entries.push(entry);
+        entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+        for (const [name, handle] of entries) {
+            const path = prefix + name;
+            if (handle.kind === 'directory') {
+                files.push({ path, type: 'directory' });
+                await readFiles(handle, path + '/', files);
+            } else {
+                const file = await handle.getFile();
+                files.push({ path, type: 'file', base64: base64(new Uint8Array(await file.arrayBuffer())) });
+            }
+        }
+    }
+    async function writeFiles(entries) {
+        const root = await navigator.storage.getDirectory();
+        if (clear) for await (const name of root.keys()) await root.removeEntry(name, { recursive: true });
+        for (const entry of entries) {
+            let dir = root;
+            const parts = entry.path.split('/');
+            const file = entry.type === 'file' ? parts.pop() : null;
+            for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true });
+            if (file !== null) {
+                const handle = await dir.getFileHandle(file, { create: true });
+                const writer = await handle.createWritable();
+                try { await writer.write(bytes(entry.base64)); await writer.close(); }
+                catch (error) { await writer.abort().catch(() => {}); throw error; }
+            }
+        }
+    }
+
+    if (input !== null) {
+        const data = JSON.parse(input);
+        if (origin !== data.origin) throw new Error('Storage origin changed');
+        if (clear) {
+            localStorage.clear();
+            if (navigator.serviceWorker) {
+                for (const worker of await navigator.serviceWorker.getRegistrations()) await worker.unregister();
+            }
+        }
+        for (const item of data.localStorage || []) localStorage.setItem(item.name, item.value);
+        if (clear && globalThis.indexedDB) {
+            for (const db of await indexedDB.databases()) await request(indexedDB.deleteDatabase(db.name));
+        }
+        for (const db of data.indexedDB || []) await writeDatabase(db);
+        if (data.opfs) await writeFiles(data.opfs);
+        return 'ok';
+    }
+    const items = Array.from({ length: localStorage.length }, (_, i) => {
+        const name = localStorage.key(i);
+        return { name, value: localStorage.getItem(name) };
+    });
+    const data = { origin, localStorage: items };
+    if (includeDB) data.indexedDB = await Promise.all((await indexedDB.databases()).map(readDatabase));
+    if (includeFiles) {
+        data.opfs = [];
+        await readFiles(await navigator.storage.getDirectory(), '', data.opfs);
+    }
+    const populated = items.length || data.indexedDB?.length || data.opfs?.length;
+    return JSON.stringify({ origin, data: populated ? data : null });
+})"#
+
+priv fn write_storage_js(origin: str, raw: str, clear: bool) -> str {
+    let json = if raw.is_empty() { "{\"origin\":${std.json.encode(origin)}}" } else { raw.clone() }
+    "$STORAGE_JS(${std.json.encode(json)},$clear,false,false)"
 }
 
 // Navigates a temporary Chromium tab to `origin` with synthetic empty HTML interception
@@ -928,6 +1111,7 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
     let prev = p.session.clone()
+    let previous_loads = p.loaded.clone()
     let created = p.cdp_call("", "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(context)}}")?
     let target = std.json.Cursor.new(created).field("targetId")?.as_str()?
     let attached = try {
@@ -938,62 +1122,21 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
             fail e
         }
     }
-    let temp = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
     defer {
         p.close_temp_target_quiet(target)
+        p.loaded = previous_loads
+        p.storage_session = ""
         p.session = prev
     }
+    let temp = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+    p.storage_session = temp.clone()
+    p.session = temp.clone()
     let _ = p.cdp_call(temp, "Page.enable", "{}")?
     let _ = p.cdp_call(temp, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
-    let _ = p.cdp_call(temp, "Fetch.enable", r#"{"patterns":[{"urlPattern":"*"}]}"#)?
-
-    // Send Page.navigate and pump events until load, fulfilling origin locally.
-    p.id += 1
-    let nav_id = p.id
-    let nav_url = "$origin/"
-    p.process.write_all("{\"id\":$nav_id,\"method\":\"Page.navigate\",\"sessionId\":${std.json.encode(temp)},\"params\":{\"url\":${std.json.encode(nav_url)}}}\0")?
-    let deadline = std.sys.Clock.now() + 10000000000
-    let loader = ""
-    let nav_done = false
-    let load_done = false
-    while !nav_done || !load_done {
-        let frame = p.receive(deadline)?
-        let msg = std.json.Cursor.new(frame)
-        let msg_id = msg.u64_or("id", 0)?
-        if msg_id == nav_id {
-            if msg.opt_field("error")? is .Some(err) {
-                fail BrowserError { message: "Page.navigate: ${err.field("message")?.as_str()?}" }
-            }
-            let res = msg.field("result")?
-            if res.opt_str("errorText")? is .Some(err_text) {
-                if !err_text.is_empty() {
-                    fail BrowserError { message: "storageState navigation failed: $err_text" }
-                }
-            }
-            loader = res.str_or("loaderId", "")?
-            nav_done = true
-            if loader.is_empty() { load_done = true }
-            continue
-        }
-        let src = msg.str_or("sessionId", "")?
-        let ev = msg.str_or("method", "")?
-        if ev == "Fetch.requestPaused" && src == temp {
-            p.handle_temp_pause(temp, msg.field("params")?, origin)?
-            continue
-        }
-        if ev == "Page.lifecycleEvent" && src == temp {
-            let ev_params = msg.field("params")?
-            if ev_params.str_or("name", "")? == "load" {
-                let ev_loader = ev_params.str_or("loaderId", "")?
-                if !ev_loader.is_empty() && (loader.is_empty() || ev_loader == loader) {
-                    load_done = true
-                }
-            }
-            continue
-        }
-        p.observe(msg)?
-    }
-    let _ = p.cdp_call(temp, "Fetch.disable", "{}")?
+    let _ = p.cdp_call(temp, "Network.enable", "{}")?
+    let _ = p.cdp_call(temp, "Network.setBypassServiceWorker", r#"{"bypass":true}"#)?
+    let _ = p.cdp_call(temp, "Fetch.enable", "{}")?
+    p.goto("$origin/")?
     p.eval_in_session(temp, expression)?
 }
 
@@ -1008,13 +1151,16 @@ priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.C
     }
 }
 
-// Non-Chromium fallback for visiting an unopened origin via a temporary page in `context`.
+// Fulfill every request from a temporary storage session in the
+// driver, including after WebKit replaces the target during navigation.
+const STORAGE_RESPONSE: str = r#"{"action":"fulfill","status":200,"statusText":"OK","mimeType":"text/html","headers":[{"name":"content-type","value":"text/html"}],"body":"PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg=="}"#
 priv fn Page.visit_origin_other(mut p: Page, context: str, origin: str, expression: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
     let prev = p.session.clone()
-    let temp = p.new_page(context)?
+    let temp = p.other_page(context)?
+    p.storage_session = temp.clone()
     defer {
         try {
             p.close_page(context, temp)?
@@ -1024,9 +1170,15 @@ priv fn Page.visit_origin_other(mut p: Page, context: str, origin: str, expressi
             std.Malformed { .. } => { std.sys.Stdio.eprintln("storageState cleanup malformed frame") },
             std.json.Bad { .. } => { std.sys.Stdio.eprintln("storageState cleanup bad JSON") }
         }
+        p.storage_session = ""
         if !prev.is_empty() && p.tabs.contains(prev) {
             p.session = prev
         }
+    }
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Network.setRequestInterception", r#"{"enabled":true,"bypassServiceWorker":true}"#)?
+    } else {
+        p.set_routes(r#"{"context":false,"page":true}"#)?
     }
     p.other_navigate("$origin/")?
     p.eval_in_session(temp, expression)?
@@ -1045,8 +1197,12 @@ priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let extra_origins: Vec<str> = []
+    let databases = false
+    let files = false
     if !value.trim().is_empty() {
         let c = std.json.Cursor.new(value)
+        databases = c.bool_or("indexedDB", false)?
+        files = c.bool_or("opfs", false)?
         if c.opt_field("origins")? is .Some(arr_binding) {
             let arr = arr_binding
             while arr.next_elem()? is .Some(item) {
@@ -1059,11 +1215,12 @@ priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
     }
     let cookies = p.get_live_cookies(context)?
     let collected = Set.new<str>()
-    let origin_states: Vec<OriginState> = []
+    let encoded_origins: Vec<str> = []
+    let read = "$STORAGE_JS(null,false,$databases,$files)"
 
     // First collect from already-open tabs in this context (zero network traffic).
     for session in p.context_sessions(context) {
-        let raw = try { p.eval_in_session(session, READ_LOCAL_STORAGE_JS)? } catch {
+        let raw = try { p.eval_in_session(session, read)? } catch {
             BrowserError { .. } => continue,
             _ => ?
         }
@@ -1074,28 +1231,20 @@ priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
         }
         if collected.contains(origin) { continue }
         let _ = collected.insert(origin.clone())
-        let items_cur = res.field("items")?
-        let items = parse_local_storage_items(mut items_cur)?
-        if !items.is_empty() {
-            origin_states.push(OriginState { origin: origin.clone(), items })
-        }
+        let data = res.field("data")?
+        if !cursor_is_null(data)? { encoded_origins.push(std.text.from_utf8_slice(data.raw()?)?) }
     }
 
     // Visit any requested origins that are not currently open in a tab.
     for origin in extra_origins {
         if collected.contains(origin) { continue }
-        let raw = p.visit_origin(context, origin, READ_LOCAL_STORAGE_JS)?
+        let raw = p.visit_origin(context, origin, read)?
         let res = std.json.Cursor.new(raw)
         let _ = collected.insert(origin.clone())
-        let items_cur = res.field("items")?
-        let items = parse_local_storage_items(mut items_cur)?
-        if !items.is_empty() {
-            origin_states.push(OriginState { origin: origin.clone(), items })
-        }
+        if res.str_or("origin", "")? != origin { fail BrowserError { message: "Storage origin changed" } }
+        let data = res.field("data")?
+        if !cursor_is_null(data)? { encoded_origins.push(std.text.from_utf8_slice(data.raw()?)?) }
     }
-
-    let encoded_origins: Vec<str> = []
-    for st in origin_states { encoded_origins.push(encode_origin_state(st)) }
     "{\"cookies\":${encode_network_cookies(cookies)},\"origins\":[${std.text.join(encoded_origins, ",")}]}"
 }
 
@@ -1119,12 +1268,8 @@ priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
         let origin_arr = origin_arr_b
         while origin_arr.next_elem()? is .Some(entry) {
             let parsed = parse_url(entry.field("origin")?.as_str()?)?
-            let items: Vec<LocalStorageItem> = []
-            if entry.opt_field("localStorage")? is .Some(ls_arr_b) {
-                let ls_arr = ls_arr_b
-                items = parse_local_storage_items(mut ls_arr)?
-            }
-            origins.push(OriginState { origin: parsed.origin, items })
+            let data = std.text.from_utf8_slice(entry.raw()?)?
+            origins.push(OriginState { origin: parsed.origin, data })
         }
     }
     if c.opt_field("clearOrigins")? is .Some(co_arr_b) {
@@ -1158,7 +1303,7 @@ priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
 
     let handled = Set.new<str>()
     for st in origins {
-        let script = write_local_storage_js(encode_local_storage_items(st.items), clear)
+        let script = write_storage_js(st.origin, st.data, clear)
         let _ = handled.insert(st.origin.clone())
         if open_by_origin.lookup(st.origin) is .Some(session) {
             let _ = p.eval_in_session(session, script)?
@@ -1168,8 +1313,8 @@ priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
     }
 
     if clear {
-        let empty_script = write_local_storage_js("[]", true)
         for origin in clear_origins {
+            let empty_script = write_storage_js(origin, "", true)
             if handled.contains(origin) { continue }
             let _ = handled.insert(origin.clone())
             if open_by_origin.lookup(origin) is .Some(session) {
@@ -1180,6 +1325,7 @@ priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
         }
         // Clear any remaining open tabs in this context that were not in imported origins.
         for origin in open_by_origin.keys_view() {
+            let empty_script = write_storage_js(origin, "", true)
             if handled.contains(origin) { continue }
             if open_by_origin.lookup(origin) is .Some(session) {
                 let _ = p.eval_in_session(session, empty_script)?
@@ -1196,6 +1342,7 @@ pub fn Page.storage_command(mut p: Page, context: str, method: str, value: str) 
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_context(context)?
+    if method == "storage.disableJavaScript" { p.disable_javascript(context)?; return "" }
     if method == "storage.cookies" { return p.storage_cookies(context, value)? }
     if method == "storage.addCookies" { p.storage_add_cookies(context, value)?; return "" }
     if method == "storage.clearCookies" { p.storage_clear_cookies(context, value)?; return "" }

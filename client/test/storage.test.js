@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -149,13 +149,17 @@ test('setGeolocation validates bounds and supports clearing with null', async ()
   await assert.rejects(context.setGeolocation({ latitude: 0, longitude: 0, accuracy: -1 }), /accuracy/);
 });
 
-test('storageState and setStorageState handle file paths, validation and indexedDB rejection', async t => {
+test('storageState and setStorageState handle file paths, validation and opt-in IndexedDB', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'blood-storage-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'state.json');
   const { context, calls } = mockContext();
 
-  await assert.rejects(context.storageState({ indexedDB: true }), /indexedDB/);
+  await assert.rejects(context.storageState({ indexedDB: 'yes' }), /indexedDB/);
+  await context.storageState({ indexedDB: true });
+  assert.equal(JSON.parse(calls.at(-1)[1]).indexedDB, true);
+  await assert.rejects(context.setStorageState([]), /object or file path/);
+  await assert.rejects(context.setStorageState({ origins: new Array(1) }), /origin string/);
   const saved = await context.storageState({ path });
   assert.deepEqual(saved, JSON.parse(readFileSync(path, 'utf8')));
   assert.equal(saved.origins[0].origin, 'http://127.0.0.1:1234');
@@ -408,5 +412,84 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     await new Promise(resolve => setTimeout(resolve, expires * 1000 - Date.now() + 50));
     assert.deepEqual(await values(), ['root']);
     assert.deepEqual((await context.storageState()).cookies, state.cookies);
+  });
+}
+
+test('virtual credentials are isolated copies and exported only by request', async () => {
+  const { context } = mockContext();
+  const credential = await context.credentials.create('test.invalid');
+  const snapshot = await context.storageState({ credentials: true });
+  assert.deepEqual(snapshot.credentials, [credential]);
+  const options = {};
+  const ordinary = context.storageState(options);
+  options.credentials = true;
+  assert.equal('credentials' in await ordinary, false);
+  credential.signCount++;
+  const { context: other } = mockContext();
+  assert.deepEqual(await other.credentials.get(), []);
+  await other.setStorageState(snapshot);
+  assert.deepEqual(await other.credentials.get(), snapshot.credentials);
+  await other.setStorageState({});
+  assert.deepEqual(await other.credentials.get(), []);
+  assert.deepEqual(await context.credentials.get(), snapshot.credentials);
+});
+
+for (const engine of ['chromium', 'firefox', 'webkit']) {
+  test(`${engine} restores object and file snapshots once, before the first page script`, {
+    skip: !process.env[engine.toUpperCase()], timeout: 30000,
+  }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'blood-storage-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, 'nested', 'state.json');
+    const visits = [];
+    const server = createServer((req, res) => {
+      visits.push(req.url);
+      res.setHeader('content-type', 'text/html');
+      res.end('<script>window.initial = [localStorage.getItem("value"),document.cookie]</script>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const browser = await engines[engine].launch();
+    t.after(() => browser.close());
+    const value = 'quote " </script> \\n 🐝';
+    const state = {
+      cookies: [{ name: 'seed', value: 'yes', url: origin }],
+      origins: [{ origin, localStorage: [{ name: 'value', value }] }],
+    };
+    const options = { storageState: state, permissions: ['geolocation'], geolocation: { latitude: 0, longitude: 7 } };
+    const context = await browser.newContext(options);
+    assert.deepEqual(context.pages(), []);
+    const saved = await context.storageState({ path });
+    assert.deepEqual(saved.origins, state.origins);
+    assert.deepEqual(visits, []);
+    const first = await context.newPage();
+    await first.goto(origin + '/start');
+    assert.deepEqual(await first.evaluate(() => window.initial), [value, 'seed=yes']);
+    await first.localStorage.setItem('value', 'changed');
+    await first.sessionStorage.setItem('value', 'tab');
+    const second = await context.newPage();
+    await second.goto(origin + '/second');
+    assert.equal(await second.localStorage.getItem('value'), 'changed');
+    assert.equal(await second.sessionStorage.getItem('value'), null);
+    assert.equal(await second.evaluate(() => navigator.permissions.query({ name: 'geolocation' }).then(s => s.state)), 'granted');
+    await context.setGeolocation(null);
+    await context.clearPermissions();
+    await context.close();
+    const page = await browser.newPage({ storageState: path });
+    await page.goto(origin + '/restored');
+    assert.deepEqual(await page.evaluate(() => window.initial), [value, 'seed=yes']);
+    await page.close();
+    assert.deepEqual(browser.contexts(), []);
+    assert.ok(!visits.includes('/'));
+    writeFileSync(path, 'not-json');
+    await assert.rejects(browser.newPage({ storageState: path }), /Error reading storage state from/);
+    await assert.rejects(browser.newContext({ storageState: state, permissions: ['bogus'] }), /Unknown permission/);
+    await assert.rejects(browser.newContext({ geolocation: { latitude: 0 } }), /longitude: expected float/);
+    assert.deepEqual(browser.contexts(), []);
+    const isolated = await browser.newPage();
+    await isolated.goto(origin + '/fresh');
+    assert.deepEqual(await isolated.evaluate(() => window.initial), [null, '']);
   });
 }

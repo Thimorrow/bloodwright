@@ -4,7 +4,7 @@ namespace playwright
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
 const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false) => {
     const module = {}
-    const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent } = globalThis
+    const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
     __DOM__
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
@@ -12,6 +12,10 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
     })
     probe.dom = dom
     probe.browserName = browserName
+    // The private handle serializer also uses Map after evaluating page code.
+    // Give the bundled runtime the original constructor without restoring globals.
+    const compile = probe.compile
+    probe.compile = source => compile('(Map => ' + source + ')')(Map)
     const parse = selector => {
         try { return dom.parseSelector(selector) }
         catch (e) { throw new SyntaxError(e.message) }
@@ -23,16 +27,19 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             if (part.body?.parsed) validateFrames(selector, part.body.parsed, true)
             if (part.name !== 'internal:control') continue
             const any = part.body === 'any-frame'
+            const subtree = part.body === 'frame-subtree'
             if (nested) {
                 const reason = any ? 'frameLocator() is not allowed' : 'Frame locators are not allowed'
                 throw Error(reason + ' inside composite locators, while querying "' + dom.utils.asLocator('javascript', selector) + '"')
             }
             if (any && i !== 0)
                 throw Error('"any-frame" is only allowed as the first selector token, while parsing selector ' + selector)
-            if (!any && i === start)
+            if (subtree && (i !== start || parsed.parts[i-1]?.body !== 'enter-frame'))
+                throw Error('A frame subtree must start at a frame boundary')
+            if (!any && !subtree && i === start)
                 throw Error('Selector cannot start with entering frame, select the iframe first')
             if (i === parsed.parts.length - 1) {
-                const reason = any ? 'Selector cannot be empty after frameLocator()' : 'Selector cannot end with entering frame'
+                const reason = any || subtree ? 'Selector cannot be empty after frameLocator()' : 'Selector cannot end with entering frame'
                 throw Error(reason + ', while parsing selector ' + selector)
             }
             if (parsed.capture !== undefined && parsed.capture <= i)
@@ -56,7 +63,7 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         const tail = {parts: parsed.parts.slice(boundary+1)}
         if (parsed.capture !== undefined) tail.capture = parsed.capture - boundary - 1
         const frames = []
-        if (mode === 'any-frame') {
+        if (mode === 'any-frame' || mode === 'frame-subtree') {
             const visit = doc => {
                 frames.push(doc)
                 for (const f of dom.querySelectorAll(parse('iframe, frame'), doc))
@@ -73,12 +80,15 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         for (const doc of frames) {
             const result = query(doc, tail)
             if (!result.length) continue
-            if (matches.length) throw Error('frameLocator() matched elements in multiple frames.')
+            // A snapshot ref is document-qualified. Multiple starting frames
+            // can therefore resolve to the very same node.
+            if (matches.length && matches[0].ownerDocument !== result[0].ownerDocument)
+                throw Error('frameLocator() matched elements in multiple frames.')
             matches = result
         }
         return matches
     }
-    probe.select = (selector, root = document) => {
+    const select = (selector, root) => {
         if (selector.startsWith('handle:')) {
             const node = probe.__bh?.getHandle(selector.slice(7))
             if (!node?.isConnected) throw Error('Element is not attached to the DOM')
@@ -96,10 +106,21 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             throw Error(error.message + '\nCall log:\n  - waiting for ' + dom.utils.asLocator('javascript', selector))
         }
     }
+    // Handle queries return just one node. Check the scope and strictness in
+    // that same renderer task, before allocating any remote handle.
+    probe.select = (selector, root = document) => {
+        if (!selector.startsWith('internal:wait=')) return select(selector, root)
+        const request = JSON.parse(selector.slice('internal:wait='.length))
+        if (!root.isConnected) throw Error('Element is not attached to the DOM')
+        const matches = select(request.selector, root)
+        if (request.strict && matches.length > 1)
+            throw dom.strictModeViolationError(parse(request.selector), matches)
+        return matches
+    }
     probe.strict = (selector, matches) => {
         if (matches.length > 1) {
             const error = dom.strictModeViolationError(parse(selector), matches)
-            throw Error('Ambiguous selector: ' + error.message)
+            throw Error('Ambiguous selector: ' + error.message + '\nCall log:\n  - waiting for ' + dom.utils.asLocator('javascript', selector))
         }
         return matches[0]
     }

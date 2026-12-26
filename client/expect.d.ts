@@ -1,6 +1,7 @@
 type Text = string | RegExp;
 type Texts = Text | readonly Text[];
-interface Wait { timeout?: number }
+type Pattern = typeof globalThis extends { URLPattern: { prototype: infer T } } ? T : never;
+interface Wait { timeout?: number; signal?: AbortSignal }
 interface TextOptions extends Wait { ignoreCase?: boolean; useInnerText?: boolean }
 
 /** Page and locator matchers retry until they pass or time out. */
@@ -15,6 +16,7 @@ interface WebMatchers {
   toBeFocused(options?: Wait): Promise<void>;
   toBeEmpty(options?: Wait): Promise<void>;
   toBeInViewport(options?: Wait & { ratio?: number }): Promise<void>;
+  toHaveScreenshot(filename: string): Promise<void>;
   toMatchAriaSnapshot(expected: string, options?: Wait): Promise<void>;
   toHaveText(expected: Texts, options?: TextOptions): Promise<void>;
   toContainText(expected: Texts, options?: TextOptions): Promise<void>;
@@ -28,13 +30,13 @@ interface WebMatchers {
   toHaveAccessibleDescription(expected: Text, options?: TextOptions): Promise<void>;
   toHaveAccessibleErrorMessage(expected: Text, options?: TextOptions): Promise<void>;
   toHaveTitle(expected: Text, options?: Wait): Promise<void>;
-  toHaveURL(expected: Text, options?: Wait & { ignoreCase?: boolean }): Promise<void>;
+  toHaveURL(expected: Text | ((url: URL) => boolean) | Pattern, options?: Wait & { ignoreCase?: boolean }): Promise<void>;
   toHaveAttribute(name: string, options?: Wait): Promise<void>;
   toHaveAttribute(name: string, expected: Text, options?: Wait & { ignoreCase?: boolean }): Promise<void>;
   toHaveCSS(name: string, expected: Text, options?: Wait & { pseudo?: string }): Promise<void>;
   toHaveJSProperty(name: string, expected: unknown, options?: Wait): Promise<void>;
   toHaveCount(expected: number, options?: Wait): Promise<void>;
-  toPass(options?: Wait & { intervals?: number[] }): Promise<void>;
+  toPass(options?: { timeout?: number; intervals?: number[] }): Promise<void>;
 }
 
 /** R is a promise after resolves, rejects and poll. */

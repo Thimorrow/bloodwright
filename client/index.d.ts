@@ -1,12 +1,14 @@
+import type { Download } from './downloads.js';
+export type { Download } from './downloads.js';
 import type { Buffer } from 'node:buffer';
 import type { ElementHandle, JSHandle, PageHandles, SelectorWaitOptions } from './handles.js';
 import type { APIRequestContext, APIResponse } from './api.js';
 import type { FileChooser, InputFiles, SetInputFilesOptions } from './uploads.js';
 import type { CaptureMethods } from './capture.js';
-import type { ContextStorageMethods } from './storage.js';
-import type { Mouse, Keyboard, Touchscreen, DragOptions, DragAndDropOptions } from './input.js';
+import type { ContextStorageMethods, Geolocation, StorageStateInput, WebStorage } from './storage.js';
+import type { Mouse, Keyboard, Touchscreen, DragOptions, DragAndDropOptions, PointerOptions } from './input.js';
 export type { JSHandle, ElementHandle } from './handles.js';
-export type { Cookie } from './storage.js';
+export type { Cookie, Geolocation, StorageState, StorageStateInput, VirtualCredential, WebStorage } from './storage.js';
 export type { FileChooser, FilePayload } from './uploads.js';
 export type { APIRequestContext, APIResponse } from './api.js';
 export { request } from './api.js';
@@ -23,7 +25,13 @@ export const selectors: {
 
 type OptionValue = string | ElementHandle | { label?: string; value?: string; index?: number };
 export type SelectValues = OptionValue | readonly OptionValue[] | null;
+export type ClickOptions = PointerOptions & {
+  timeout?: number;
+  noWaitAfter?: boolean;
+  modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
+};
 export type ControlOptions = {timeout?: number; force?: boolean};
+export type { PointerOptions } from './input.js';
 export interface AriaSnapshotOptions {
   mode?: 'default' | 'ai';
   depth?: number;
@@ -39,6 +47,8 @@ export interface AriaSnapshotNode {
   [property: string]: unknown;
 }
 export interface LaunchOptions {
+  downloadsPath?: string;
+  artifactsDir?: string;
   driverPath?: string;
   executablePath?: string;
 }
@@ -52,7 +62,12 @@ export const firefox: typeof chromium;
 export const webkit: typeof chromium;
 
 export interface BrowserContextOptions {
+  acceptDownloads?: boolean;
   baseURL?: string;
+  storageState?: StorageStateInput;
+  geolocation?: Geolocation;
+  permissions?: readonly string[];
+  javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string,string>;
   ignoreHTTPSErrors?: boolean;
 }
@@ -66,9 +81,31 @@ export interface Browser {
   close(): Promise<void>;
 }
 
-export interface BrowserContext extends ContextStorageMethods {
+export interface Disposable {
+  dispose(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+export interface EvaluationOptions { exposeFunctions?: boolean }
+type ScriptSource = string | {path: string} | {content: string};
+type TagSource = {url: string} | {path: string} | {content: string};
+interface Bindings {
+  addInitScript<A = undefined>(fn: ((arg: A) => unknown) | ScriptSource, arg?: A, options?: EvaluationOptions): Promise<Disposable>;
+  exposeFunction(name: string, callback: (...args: any[]) => unknown): Promise<Disposable>;
+  exposeBinding(name: string, callback: (source: BindingSource, ...args: any[]) => unknown): Promise<Disposable>;
+}
+interface ListenerMethods<Events> {
+  addListener<K extends keyof Events>(event: K, handler: (value: Events[K]) => void): this;
+  removeListener<K extends keyof Events>(event: K, handler: (value: Events[K]) => void): this;
+  prependListener<K extends keyof Events>(event: K, handler: (value: Events[K]) => void): this;
+  prependOnceListener<K extends keyof Events>(event: K, handler: (value: Events[K]) => void): this;
+  listenerCount<K extends keyof Events>(event: K, listener?: (value: Events[K]) => void): number;
+  listeners<K extends keyof Events>(event: K): Array<(value: Events[K]) => void>;
+  removeAllListeners(event?: keyof Events, options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;
+}
+export interface BrowserContext extends ContextStorageMethods, RouteMethods, Bindings, ListenerMethods<ContextEvents> {
   readonly request: APIRequestContext;
   setDefaultTimeout(ms: number): void;
+  setDefaultNavigationTimeout(ms: number): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;
   on<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
   once<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
@@ -90,6 +127,7 @@ interface LocatorOptions {
 }
 interface Queries {
   locator(selector: string | Locator, options?: LocatorOptions): Locator;
+  /** Without a selector, search this frame and its same-origin descendants. Matches in different frames are ambiguous. */
   frameLocator(selector?: string): FrameLocator;
   getByText(text: string | RegExp, options?: { exact?: boolean }): Locator;
   getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator;
@@ -159,6 +197,7 @@ export interface RouteOverrides {
 }
 export interface Route {
   request(): Request;
+  fetch(options?: RouteOverrides & {maxRedirects?: number; maxRetries?: number; timeout?: number}): Promise<APIResponse>;
   fulfill(options?: {status?: number; json?: unknown; body?: string | Buffer; contentType?: string; headers?: Record<string,string>; path?: string; response?: APIResponse}): Promise<void>;
   abort(code?: string): Promise<void>;
   continue(options?: RouteOverrides): Promise<void>;
@@ -178,6 +217,8 @@ export interface Frame extends Queries {
   url(): string;
   page(): Page;
   parentFrame(): Frame | null;
+  /** Returns the embedding element in its parent frame. Rejects for a detached or main frame. */
+  frameElement(): Promise<ElementHandle<HTMLIFrameElement | HTMLFrameElement>>;
   childFrames(): Frame[];
   isDetached(): boolean;
   $: Page['$'];
@@ -192,6 +233,27 @@ export interface Frame extends Queries {
   click: Page['click'];
   fill: Page['fill'];
   setContent: Page['setContent'];
+  content: Page['content'];
+  title: Page['title'];
+  innerHTML: Page['innerHTML'];
+  innerText: Page['innerText'];
+  textContent: Page['textContent'];
+  inputValue: Page['inputValue'];
+  getAttribute: Page['getAttribute'];
+  isVisible: Page['isVisible'];
+  isHidden: Page['isHidden'];
+  isEnabled: Page['isEnabled'];
+  isDisabled: Page['isDisabled'];
+  isChecked: Page['isChecked'];
+  isEditable: Page['isEditable'];
+  waitForNavigation: Page['waitForNavigation'];
+  waitForTimeout: Page['waitForTimeout'];
+  addScriptTag: Page['addScriptTag'];
+  addStyleTag: Page['addStyleTag'];
+  press: Page['press'];
+  goto: Page['goto'];
+  waitForURL: Page['waitForURL'];
+  waitForLoadState: Page['waitForLoadState'];
 }
 export interface BindingSource { page: Page; context: BrowserContext; frame: Frame }
 interface NetworkEvents {
@@ -200,18 +262,61 @@ interface NetworkEvents {
   requestfinished: Request;
   response: Response;
 }
+export interface Dialog {
+  page(): Page | null;
+  message(): string;
+  type(): string;
+  defaultValue(): string;
+  accept(promptText?: string): Promise<void>;
+  dismiss(): Promise<void>;
+}
+export interface WebError {
+  page(): Page | null;
+  error(): Error;
+  location(): {url: string; line: number; column: number};
+}
 interface ContextEvents extends NetworkEvents {
+  pageload: Page;
+  dialog: Dialog;
+  dialogclosed: Dialog;
+  frameattached: Frame;
+  framedetached: Frame;
+  framenavigated: Frame;
+  download: Download;
   page: Page;
   pageclose: Page;
   close: BrowserContext;
   console: ConsoleMessage;
-  weberror: {page(): Page; error(): Error};
+  weberror: WebError;
+}
+interface WebSocketEvents {
+  framesent: {payload: string | Buffer};
+  framereceived: {payload: string | Buffer};
+  socketerror: string;
+  close: WebSocket;
+}
+export interface WebSocket {
+  url(): string;
+  isClosed(): boolean;
+  on<K extends keyof WebSocketEvents>(event: K, handler: (value: WebSocketEvents[K]) => void): this;
+  once<K extends keyof WebSocketEvents>(event: K, handler: (value: WebSocketEvents[K]) => void): this;
+  off<K extends keyof WebSocketEvents>(event: K, handler: (value: WebSocketEvents[K]) => void): this;
+  addListener: WebSocket['on'];
+  removeListener: WebSocket['off'];
+  prependListener: WebSocket['on'];
+  waitForEvent<K extends keyof WebSocketEvents>(event: K, options?: WaitEvent<WebSocketEvents[K]>): Promise<WebSocketEvents[K]>;
 }
 interface PageEvents extends NetworkEvents {
+  dialog: Dialog;
+  dialogclosed: Dialog;
+  websocket: WebSocket;
+  download: Download;
   filechooser: FileChooser;
   popup: Page;
   console: ConsoleMessage;
   pageerror: Error;
+  frameattached: Frame;
+  framedetached: Frame;
   framenavigated: Frame;
   close: Page;
   load: Page;
@@ -220,10 +325,19 @@ interface PageEvents extends NetworkEvents {
 type EventPredicate<T> = (value: T) => boolean | Promise<boolean>;
 export interface HistoryOptions { filter?: 'all' | 'since-navigation' }
 export type RouteHandler = (route: Route, request: Request) => void | Promise<void>;
-type RoutePattern = string | RegExp | ((url: URL) => boolean);
+type RoutePattern = string | RegExp | import('node:url').URLPattern | ((url: URL) => boolean);
+interface RouteMethods {
+  route(pattern: RoutePattern, handler: RouteHandler, options?: {times?: number}): Promise<void>;
+  unroute(pattern: RoutePattern, handler?: RouteHandler): Promise<void>;
+  unrouteAll(options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;
+}
+export type LoadState = 'load' | 'commit' | 'domcontentloaded' | 'networkidle';
+export interface NavigationOptions { waitUntil?: LoadState; timeout?: number }
 type WaitOptions = {timeout?: number; signal?: AbortSignal};
 type WaitEvent<T> = EventPredicate<T> | (WaitOptions & {predicate?: EventPredicate<T>});
-export interface Page extends Queries, PageHandles, Omit<CaptureMethods, '_locatorScreenshot'> {
+export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<PageEvents>, PageHandles, Omit<CaptureMethods, '_locatorScreenshot'> {
+  readonly localStorage: WebStorage;
+  readonly sessionStorage: WebStorage;
   readonly mouse: Mouse;
   readonly keyboard: Keyboard;
   readonly touchscreen: Touchscreen;
@@ -235,14 +349,8 @@ export interface Page extends Queries, PageHandles, Omit<CaptureMethods, '_locat
   setDefaultNavigationTimeout(ms: number): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;
   setInputFiles(selector: string, files: InputFiles, options?: SetInputFilesOptions): Promise<void>;
-  route(pattern: RoutePattern, handler: RouteHandler, options?: {times?: number}): Promise<void>;
-  unroute(pattern: RoutePattern, handler?: RouteHandler): Promise<void>;
-  unrouteAll(): Promise<void>;
-  evaluate<R>(fn: () => R | Promise<R>): Promise<R>;
-  evaluate<A,R>(fn: (arg:A) => R | Promise<R>, arg: A): Promise<R>;
-  evaluate<R=unknown>(expression: string): Promise<R>;
   isHidden(selector: string): Promise<boolean>;
-  setChecked(selector: string, value: boolean): Promise<void>;
+  setChecked(selector: string, value: boolean, options?: PointerOptions): Promise<void>;
   innerHTML(selector: string): Promise<string>;
   innerText(selector: string): Promise<string>;
   isChecked(selector: string): Promise<boolean>;
@@ -253,14 +361,15 @@ export interface Page extends Queries, PageHandles, Omit<CaptureMethods, '_locat
   allInnerTexts(selector: string): Promise<string[]>;
   getAttribute(selector: string, name: string): Promise<string | null>;
   boundingBox(selector: string): Promise<{ x: number; y: number; width: number; height: number } | null>;
-  hover(selector: string): Promise<void>;
-  focus(selector: string): Promise<void>;
-  blur(selector: string): Promise<void>;
-  check(selector: string): Promise<void>;
-  uncheck(selector: string): Promise<void>;
-  /** The callback can use the page. Not available in cross-origin frames or popups. */
-  exposeFunction(name: string, callback: (...args: any[]) => unknown): Promise<void>;
-  exposeBinding(name: string, callback: (source: BindingSource, ...args: any[]) => unknown): Promise<void>;
+  hover(selector: string, options?: PointerOptions): Promise<void>;
+  focus(selector: string, options?: {timeout?: number}): Promise<void>;
+  blur(selector: string, options?: {timeout?: number}): Promise<void>;
+  check(selector: string, options?: PointerOptions): Promise<void>;
+  uncheck(selector: string, options?: PointerOptions): Promise<void>;
+  bringToFront(): Promise<void>;
+  requestGC(): Promise<void>;
+  addScriptTag(options: TagSource & {type?: string}): Promise<ElementHandle<HTMLScriptElement>>;
+  addStyleTag(options: TagSource): Promise<ElementHandle<HTMLLinkElement | HTMLStyleElement>>;
   /** Messages of the current document. The browser keeps the last 200. */
   consoleMessages(options?: HistoryOptions): Promise<ConsoleMessage[]>;
   clearConsoleMessages(): Promise<void>;
@@ -275,32 +384,40 @@ export interface Page extends Queries, PageHandles, Omit<CaptureMethods, '_locat
   once<K extends keyof PageEvents>(event: K, handler: (value: PageEvents[K]) => void): this;
   off<K extends keyof PageEvents>(event: K, handler: (value: PageEvents[K]) => void): this;
   waitForEvent<K extends keyof PageEvents>(event: K, options?: WaitEvent<PageEvents[K]>): Promise<PageEvents[K]>;
-  waitForNavigation(options?: { url?: RoutePattern; timeout?: number }): Promise<Response | null>;
-  waitForURL(url: RoutePattern, options?: { timeout?: number }): Promise<void>;
-  waitForLoadState(state?: 'load' | 'commit' | 'domcontentloaded' | 'networkidle', options?: {timeout?: number}): Promise<void>;
+  waitForNavigation(options?: NavigationOptions & {url?: RoutePattern}): Promise<Response | null>;
+  waitForURL(url: RoutePattern, options?: NavigationOptions): Promise<void>;
+  waitForLoadState(state?: LoadState, options?: {timeout?: number}): Promise<void>;
   /** The page that opened this popup, or null. */
   opener(): Promise<Page | null>;
   context(): BrowserContext;
   isClosed(): boolean;
-  close(): Promise<void>;
+  close(options?: {reason?: string}): Promise<void>;
+  addLocatorHandler(locator: Locator, handler: (locator: Locator) => Promise<unknown> | unknown,
+    options?: {times?: number; noWaitAfter?: boolean}): Promise<void>;
+  removeLocatorHandler(locator: Locator): Promise<void>;
   snapshot(): Promise<{ title: string; truncated: boolean; elements: { ref: string; role: string; name: string; disabled?: boolean; checked?: boolean }[] }>;
-  goto(url: string): Promise<Response | null>;
-  reload(): Promise<Response | null>;
+  goto(url: string, options?: NavigationOptions): Promise<Response | null>;
+  reload(options?: NavigationOptions): Promise<Response | null>;
+  goBack(options?: NavigationOptions): Promise<Response | null>;
+  goForward(options?: NavigationOptions): Promise<Response | null>;
   url(): string;
-  setContent(html: string): Promise<void>;
+  setContent(html: string, options?: NavigationOptions): Promise<void>;
   title(): Promise<string>;
   urlAsync(): Promise<string>;
-  content(): Promise<string>;
+  content(options?: {includeShadow?: boolean}): Promise<string>;
   press(selector: string, key: string, options?: {delay?: number}): Promise<void>;
   dragAndDrop(source: string, target: string, options?: DragAndDropOptions): Promise<void>;
   ariaSnapshot(options?: AriaSnapshotOptions): Promise<string>;
   ariaSnapshotJSON(options?: AriaSnapshotOptions): Promise<Array<string | AriaSnapshotNode>>;
   getByRef(ref: string): Locator & { normalize(): Promise<Locator> };
+  /** Return the first match, or null once the hidden or detached condition holds. */
+  waitForSelector(selector: string, options?: SelectorWaitOptions & {state?: 'visible' | 'attached'}): Promise<ElementHandle>;
+  waitForSelector(selector: string, options: SelectorWaitOptions & {state: 'hidden' | 'detached'}): Promise<null>;
   waitForSelector(selector: string, options?: SelectorWaitOptions): Promise<ElementHandle | null>;
   $eval<R, A = undefined>(selector: string, fn: (node: Element, arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   $$eval<R, A = undefined>(selector: string, fn: (nodes: Element[], arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   dblclick(selector: string): Promise<void>;
-  click(selector: string, options?: {timeout?: number; noWaitAfter?: boolean}): Promise<void>;
+  click(selector: string, options?: ClickOptions): Promise<void>;
   fill(selector: string, value: string, options?: ControlOptions): Promise<void>;
   selectText(selector: string, options?: {timeout?: number}): Promise<void>;
   selectOption(selector: string, values: SelectValues, options?: ControlOptions): Promise<string[]>;
@@ -318,12 +435,13 @@ export interface Locator extends Queries {
   page(): Page;
   isHidden(): Promise<boolean>;
   clear(): Promise<void>;
-  setChecked(value: boolean): Promise<void>;
+  setChecked(value: boolean, options?: PointerOptions): Promise<void>;
   contentFrame(): FrameLocator;
   dragTo(target: Locator, options?: DragOptions): Promise<void>;
   ariaSnapshot: Page['ariaSnapshot'];
   ariaSnapshotJSON: Page['ariaSnapshotJSON'];
   screenshot(options?: import('./capture.js').LocatorScreenshotOptions): Promise<Buffer>;
+  /** Wait strictly across DOM replacements. A zero timeout leaves the wait active until cancelled or satisfied. */
   waitFor(options?: Omit<SelectorWaitOptions, 'strict'>): Promise<void>;
   first(): Locator;
   last(): Locator;
@@ -346,24 +464,24 @@ export interface Locator extends Queries {
   allTextContents(): Promise<string[]>;
   allInnerTexts(): Promise<string[]>;
   getAttribute(name: string): Promise<string | null>;
-  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
-  hover(): Promise<void>;
-  focus(): Promise<void>;
-  blur(): Promise<void>;
-  check(): Promise<void>;
-  uncheck(): Promise<void>;
+  boundingBox(options?: {timeout?: number}): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  hover(options?: PointerOptions): Promise<void>;
+  focus(options?: {timeout?: number}): Promise<void>;
+  blur(options?: {timeout?: number}): Promise<void>;
+  check(options?: PointerOptions): Promise<void>;
+  uncheck(options?: PointerOptions): Promise<void>;
   press(key: string, options?: {delay?: number}): Promise<void>;
-  evaluate<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A): Promise<R>;
+  evaluate<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & {timeout?: number}): Promise<R>;
   evaluateAll<R, A = undefined>(fn: (nodes: Element[], arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   dblclick(): Promise<void>;
-  click(options?: {timeout?: number; noWaitAfter?: boolean}): Promise<void>;
+  click(options?: ClickOptions): Promise<void>;
   fill(value: string, options?: ControlOptions): Promise<void>;
   selectText(options?: {timeout?: number}): Promise<void>;
   selectOption(values: SelectValues, options?: ControlOptions): Promise<string[]>;
   type(text: string, options?: {delay?: number}): Promise<void>;
   scrollIntoViewIfNeeded(options?: {timeout?: number}): Promise<void>;
   dispatchEvent(type: string, init?: object, options?: {timeout?: number}): Promise<void>;
-  evaluateHandle<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: {timeout?: number}): Promise<JSHandle<R>>;
+  evaluateHandle<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & {timeout?: number}): Promise<JSHandle<R>>;
   waitForFunction<R, A = undefined>(fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: WaitOptions & {polling?: number | 'raf'}): Promise<JSHandle<R>>;
   elementHandle(options?: {timeout?: number}): Promise<ElementHandle>;
   elementHandles(): Promise<ElementHandle[]>;

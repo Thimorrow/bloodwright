@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, writeFile, readFile, chmod, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 
 const dir = await mkdtemp(join(tmpdir(), 'blood-runner-opts-'))
@@ -13,8 +13,8 @@ try {
     return path
   }
 
-  function run(args, expectedCode) {
-    const res = spawnSync('./runner/runner', args, { encoding: 'utf8', timeout: 30000 })
+  function run(args, expectedCode, cwd) {
+    const res = spawnSync(resolve('runner/runner'), args, { cwd, encoding: 'utf8', timeout: 30000 })
     assert.equal(
       res.status,
       expectedCode,
@@ -86,6 +86,85 @@ try {
   `)
   const forbidRes = run(['--forbid-only', '--list', focused], 1)
   assert.match(forbidRes.stderr, /--forbid-only.*line 2/)
+
+  // Only walk explicit directories. These fixtures also guard against loading
+  // helpers, following links, running programs or importing generated tests.
+  const suiteName = "suite ' ; $"
+  const suite = join(dir, suiteName)
+  const nested = join(suite, 'a', 'nested')
+  await mkdir(nested, { recursive: true })
+  const first = join(suite, 'a.spec.ts')
+  const second = join(nested, '検索.test.mjs')
+  const last = join(suite, 'z.spec.js')
+  const sentinel = join(dir, 'imports')
+  const trap = "throw new Error('unexpected import')"
+  await writeFile(last, `import { test } from '@playwright/test'; test('last', () => {})`)
+  await writeFile(second, `import { test, expect } from '@playwright/test'
+    test('case retry', async (_, info) => expect(info.retry).toBe(1))
+    test('case after', async () => {})
+  `)
+  await writeFile(first, `import { test } from '@playwright/test'
+    import { appendFileSync } from 'node:fs'
+    appendFileSync(${JSON.stringify(sentinel)}, 'loaded\\n')
+    test('case first', () => {})
+  `)
+  await writeFile(join(suite, '.gitignore'), 'generated/\n**/ignored-*.spec.ts\n')
+  await writeFile(join(nested, 'ignored-one.spec.ts'), trap)
+  for (const sub of ['node_modules', '.hidden', 'build', 'dist', 'out', 'coverage', 'generated',
+    'test-results', 'playwright-report', 'blob-report', 'artifacts']) {
+    await mkdir(join(suite, sub))
+    await writeFile(join(suite, sub, 'trap.spec.js'), trap)
+  }
+  for (const name of ['.hidden.test.ts', 'helper.js', 'helper.ts', 'wrong.spec.ts.map']) {
+    await writeFile(join(suite, name), trap)
+  }
+  const program = await makeScript(join(suiteName, 'program'), 'exit 1')
+  await symlink(suite, join(nested, 'loop'))
+  await symlink(focused, join(suite, 'alias.spec.mts'))
+  await symlink(dir, join(suite, 'outside'))
+  const noPaths = run(['--json'], 1, suite)
+  assert.deepEqual(JSON.parse(noPaths.stdout).specs, [])
+  assert.match(noPaths.stderr, /No tests found/)
+  const empty = join(dir, 'empty')
+  await mkdir(empty)
+  assert.deepEqual(JSON.parse(run(['--list', '--json', empty], 1).stdout).specs, [])
+
+  // Keep the first spelling and argument order, with paths sorted per directory.
+  const roots = [last, suite + '/', nested, relative(process.cwd(), first), suite, join(suite, 'outside') + '/']
+  const found = run(['--list', '--json', '--browser=all', ...roots], 0)
+  const expected = [[last, ['last']], [first, ['case first']], [second, ['case retry', 'case after']]]
+  assert.deepEqual(JSON.parse(found.stdout).specs, expected.flatMap(([path, titles]) =>
+    ['chromium', 'firefox', 'webkit'].flatMap(browser => titles.map(title => ({ path, browser, title })))))
+  assert.match(found.stderr, /Total: 12 tests in 3 files/)
+  assert.equal(await readFile(sentinel, 'utf8'), 'loaded\n')
+  assert.equal(run(['--list', '--filter=program', suite, program], 0).stdout, program + '\n')
+  const selection = ['--list', '--json', '--filter=case', '--grep-invert=after', '--repeat-each=2', '--shard=2/3']
+  assert.equal(run([...selection, suite], 0).stdout, run([...selection, first, second, last], 0).stdout)
+
+  for (const options of [[], ['--reuse-browser', '--workers=2']]) {
+    const report = JSON.parse(run(['--json', '--retries=1', '--filter=case', ...options, suite, first], 0).stdout)
+    assert.deepEqual(report.stats, { expected: 2, unexpected: 0, flaky: 1 })
+    assert.deepEqual(report.specs.map(s => s.path), [first, second, second])
+    assert.deepEqual(report.specs[1].attempts.map(a => a.status), ['failed', 'passed'])
+  }
+  const broken = join(empty, 'broken.test.ts')
+  await writeFile(broken, "throw new Error('broken discovery')")
+  const errors = run(['--list', '--json', '--shard=2/2', empty, first], 1)
+  assert.match(JSON.parse(errors.stdout).specs[0].error, /broken discovery/)
+  await writeFile(broken, "test.only('focused', () => {})")
+  assert.match(run(['--forbid-only', '--list', empty], 1).stderr, /--forbid-only.*line 1/)
+
+  const common = join(dir, 'common')
+  await mkdir(common)
+  await writeFile(join(common, 'one.test.cjs'), `const { test } = require('@playwright/test')
+    test('common JS', () => {})
+  `)
+  await writeFile(join(common, 'two.spec.cts'), `const { test } = require('@playwright/test')
+    const title: string = 'common TS'
+    test(title, () => {})
+  `)
+  const commonReport = JSON.parse(run(['--json', common], 0).stdout)
+  assert.deepEqual(commonReport.specs.map(s => s.title), ['common JS', 'common TS'])
 
   // Executable tests: --shard, --repeat-each, --grep-invert, JSON stats omit skipped when zero.
   const log = join(dir, 'calls.log')

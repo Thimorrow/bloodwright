@@ -1,0 +1,59 @@
+namespace playwright
+
+// Juggler exposes a UTF-8 byte string for text frames in both directions.
+// A future protocol may already supply Unicode, so retain it if conversion fails.
+priv fn juggler_text(payload: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for ch in std.text.chars(payload) {
+        if ch > 255 { return payload.clone() }
+        bytes.push_byte(ch.to_u8())
+    }
+    bytes.to_str() ?? payload.clone()
+}
+
+// CDP and Inspector use requestId and nest frames in response. Juggler
+// numbers sockets per frame and puts the payload directly on the event.
+// Relay only the URL, data frames and errors, never handshake headers.
+fn websocket_event(method: str, params: std.json.Cursor) -> str fails { std.json.Bad } {
+    let firefox = method.starts_with("Page.")
+    let id = if firefox {
+        let frame = params.field("frameId")?.as_str()?
+        let socket = params.field("wsid")?.as_str()?
+        std.json.encode("$frame:$socket")
+    } else { std.json.encode(params.field("requestId")?.as_str()?) }
+    let body = match method {
+        "Network.webSocketCreated" | "Page.webSocketCreated" => {
+            let url = params.field(if firefox { "requestURL" } else { "url" })?.as_str()?
+            let frame = params.str_or("frameId", "")?
+            "\"type\":\"created\",\"url\":${std.json.encode(url)},\"frame\":${std.json.encode(frame)}"
+        },
+        "Page.webSocketOpened" => "\"type\":\"opened\"",
+        "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" |
+        "Page.webSocketFrameSent" | "Page.webSocketFrameReceived" => {
+            let frame = params.opt_field("response")? ?? params
+            let opcode = frame.field("opcode")?.as_u64()?
+            if opcode != 1 && opcode != 2 { return "" }
+            let payload = frame.field(if firefox { "data" } else { "payloadData" })?.as_str()?
+            if firefox && opcode == 1 { payload = juggler_text(payload) }
+            let kind = if method.ends_with("Sent") { "framesent" } else { "framereceived" }
+            "\"type\":\"$kind\",\"opcode\":$opcode,\"payload\":${std.json.encode(payload)}"
+        },
+        "Network.webSocketHandshakeResponseReceived" => {
+            let response = params.field("response")?
+            let status = response.field("status")?.as_u64()?
+            if status < 400 { return "" }
+            let reason = response.str_or("statusText", "")?
+            "\"type\":\"socketerror\",\"error\":${std.json.encode("$reason: $status")}"
+        },
+        "Network.webSocketFrameError" => {
+            let error = params.field("errorMessage")?.as_str()?
+            "\"type\":\"socketerror\",\"error\":${std.json.encode(error)}"
+        },
+        "Network.webSocketClosed" | "Page.webSocketClosed" => {
+            let error = params.str_or("error", "")?
+            "\"type\":\"close\",\"error\":${std.json.encode(error)}"
+        },
+        _ => return ""
+    }
+    "{\"id\":$id,$body}"
+}

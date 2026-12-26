@@ -1,4 +1,5 @@
-import { pollAssertion } from './expect.js';
+import { waitForSelector } from './selector-wait.js';
+import { TimeoutError } from './errors.js';
 import { inspect } from 'node:util';
 
 // Selector expressions are data. Only explicitly registered engines provide code.
@@ -95,7 +96,12 @@ export class Queries {
     return this._query(selector, preview('getByTestId', value));
   }
   frameLocator(selector) {
-    if (selector === undefined) return new FrameLocator(this._query('', ''), true);
+    if (selector === undefined) {
+      // Frame._query adds the path from the main frame. Start the recursive
+      // search only after following that path.
+      const control = this._prefix ? 'frame-subtree' : 'any-frame';
+      return new FrameLocator(this._query('internal:control=' + control, 'frameLocator()'), true);
+    }
     return this.locator(selector).contentFrame();
   }
 }
@@ -162,16 +168,49 @@ export class Locator extends Queries {
   }
   clear(options) { return this.fill('', options); }
   async isHidden() { return !await this.isVisible(); }
+  async boundingBox(options) {
+    return this.evaluate(element => {
+      // A laid-out element can have zero height or width. Its position still
+      // matters for scrolling and intersection observers.
+      if (!element.getClientRects().length) return null;
+      let {x, y, width, height} = element.getBoundingClientRect();
+      for (let view = element.ownerDocument.defaultView; view?.frameElement; view = view.parent) {
+        const owner = view.frameElement;
+        if (!owner.getClientRects().length) return null;
+        const rect = owner.getBoundingClientRect();
+        x += rect.x + owner.clientLeft;
+        y += rect.y + owner.clientTop;
+      }
+      return {x, y, width, height};
+    }, undefined, options);
+  }
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
-  evaluate(fn, arg, options) { return this._page._locatorEvaluate(this._selector, fn, arg, options); }
+  async _evaluate(method, fn, arg, options) {
+    const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 3000;
+    try {
+      return await this._page[method](this._selector, fn, arg, {...options,timeout});
+    } catch (error) {
+      if (error.message !== 'Locator ' + this._selector + ' matched no elements after ' + timeout + ' ms') throw error;
+      throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
+    }
+  }
+  evaluate(fn, arg, options) { return this._evaluate('_locatorEvaluate', fn, arg, options); }
   evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._selector, fn, arg); }
-  evaluateHandle(fn, arg, options) { return this._page._locatorEvaluateHandle(this._selector, fn, arg, options); }
+  evaluateHandle(fn, arg, options) { return this._evaluate('_locatorEvaluateHandle', fn, arg, options); }
   elementHandle(options) { return this._page._locatorElementHandle(this._selector, options); }
   elementHandles() { return this._page._locatorElementHandles(this._selector); }
   screenshot(options) { return this._page._locatorScreenshot(this._selector, options); }
   contentFrame() { return new FrameLocator(this); }
   _expect(state, value = '') { return this._page._expect(this._selector, state, value); }
-  _assert(options) { return this._page._assert(options, this._selector); }
+  async _assert(options) {
+    try {
+      return await this._page._assert(options, this._selector);
+    } catch (error) {
+      if (!error.message.includes('__blood_expect_') && /strict mode violation|matched elements in multiple frames/.test(error.message))
+        error.message += '\nLocator: ' + this;
+      throw error;
+    }
+  }
   async innerText(options) {
     try {
       return await this._page.innerText(this._selector, options);
@@ -182,20 +221,26 @@ export class Locator extends Queries {
     }
   }
   waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._selector, fn, arg, options); }
-  waitFor({state = 'visible', timeout = this._page._timeout ?? this._page.context()._timeout ?? 3000} = {}) {
-    if (!['visible','hidden','attached','detached'].includes(state)) throw Error('Invalid wait state ' + state);
-    if (!Number.isSafeInteger(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
-    return pollAssertion(this, {expression:'to.be.' + state, timeout});
+  async waitFor(options) {
+    await waitForSelector(this._page, this._page, this._selector, {...options, strict:true}, this);
   }
 }
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
-  'getAttribute','boundingBox','hover','focus','blur','check','uncheck','press','type','dblclick','click','fill',
+  'getAttribute','hover','check','uncheck','press','type','dblclick','click','fill',
   'textContent','inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
   Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };
+}
+
+for (const method of ['focus','blur']) {
+  Locator.prototype[method] = async function(...args) {
+    await this._page[method](this._selector, ...args);
+    // Let synchronous listeners call exposed bindings before returning.
+    await this._page._bindingDispatch;
+  };
 }
 
 export class FrameLocator extends Queries {
@@ -207,14 +252,11 @@ export class FrameLocator extends Queries {
   }
   _query(selector, display, options) {
     const frame = this._locator;
-    const prefix = this._any ? 'internal:control=any-frame' : child(frame._selector, 'internal:control=enter-frame');
+    const prefix = this._any ? frame._selector : child(frame._selector, 'internal:control=enter-frame');
     return new Locator(this._frame, child(prefix, selector), join(this.toString(), display), options);
   }
   toString() { return this._any ? 'frameLocator()' : this._locator + '.contentFrame()'; }
-  owner() {
-    if (this._any) throw Error('Cannot get the owner of frameLocator().');
-    return this._locator;
-  }
+  owner() { return this._locator; }
   nth(index) {
     if (this._any) throw Error('Selecting the nth frame is not allowed on frameLocator().');
     return this._locator.nth(index).contentFrame();

@@ -58,9 +58,38 @@ fn webkit_interception(enabled: bool) -> Vec<WebKitCommand> {
     commands
 }
 
-fn Page.set_routes(mut p: Page, globs: str) needs { std.sys.Stdio, std.sys.Clock }
+// A popup must inherit context interception before its first navigation.
+// WebKit installs the interception in prepare_target; Firefox can apply it
+// directly to the browser context, before the target even exists.
+fn Page.inherit_context_routes(mut p: Page, opener: str, session: str) fails { std.sys.IoError } {
+    let .Some(parent) = p.tabs.get_cloned(opener) else { return }
+    if !parent.context_routes { return }
+    let .Some(tab) = p.tabs.get_cloned(session) else { return }
+    tab.context_routes = true
+    p.tabs.insert(session.clone(), tab)
+    if p.engine == "firefox" { return }
+    let _ = p.routing.insert(session.clone())
+    if p.engine == "chromium" {
+        p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
+        p.send_quietly(session, "Fetch.enable", "{}")?
+    }
+}
+
+fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clock }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
-    let enabled = !std.json.decode<Vec<str>>(globs)?.is_empty()
+    let config = std.json.Cursor.new(options)
+    let context = config.field("context")?.as_bool()?
+    let enabled = config.field("page")?.as_bool()? || (context && p.engine != "firefox")
+    let .Some(tab) = p.tabs.get_cloned(p.session) else { fail BrowserError { message: "Unknown route page" } }
+    if context != tab.context_routes {
+        if p.engine == "firefox" {
+            let id = std.json.encode(tab.context)
+            let _ = p.send_engine("Browser.setRequestInterception", "{\"browserContextId\":$id,\"enabled\":$context}")?
+            let _ = p.send_engine("Browser.setCacheDisabled", "{\"browserContextId\":$id,\"cacheDisabled\":$context}")?
+        }
+        tab.context_routes = context
+        p.tabs.insert(p.session.clone(), tab)
+    }
     if enabled == p.routing.contains(p.session) { return }
     // Match in the client. The three protocols use different glob syntaxes.
     if p.engine == "firefox" {
@@ -78,8 +107,11 @@ fn Page.set_routes(mut p: Page, globs: str) needs { std.sys.Stdio, std.sys.Clock
 
 // A pause may arrive in the middle of any command. The reply uses its own ID.
 fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
-    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError, BrowserError } {
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError } {
     let request_id = event.field("requestId")?.as_str()?
+    if !p.storage_session.is_empty() && source == p.storage_session {
+        return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
+    }
     let req = event.opt_field("request")? ?? event
     let url = req.field("url")?.as_str()?
     let verb = req.field("method")?.as_str()?
@@ -93,21 +125,39 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     }
     let redirect = event.opt_str("redirectedRequestId")?.is_some() || event.opt_str("redirectedFrom")?.is_some()
     std.sys.Stdio.write_out("{\"event\":\"route\",\"id\":$key,\"networkId\":$net,\"redirect\":$redirect,\"page\":$session,\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"request\":$raw}\n")?
-    let bytes = std.bytes.Bytes.new()
     loop {
-        if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while routing" } }
-        if bytes.len() > 16777216 { fail BrowserError { message: "Route reply exceeds 16 MiB" } }
-        if bytes.view_of()[bytes.len()-1] == 10 { break }
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while routing" } }
+            if bytes.len() > 16777216 { fail BrowserError { message: "Route reply exceeds 16 MiB" } }
+            if bytes.view_of()[bytes.len()-1] == 10 { break }
+        }
+        let reply = std.json.Cursor.new(bytes)
+        if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
+        let action = reply.field("action")?.as_str()?
+        // API requests inside a navigation handler share the paused page's
+        // cookie jar. Never accept a context ID from the nested command.
+        if action == "storage.cookies" || action == "storage.addCookies" || action == "storage.clearCookies" {
+            let .Some(tab) = p.tabs.get_cloned(source) else { fail BrowserError { message: "Unknown route page" } }
+            let value = reply.field("value")?.as_str()?
+            let result = try {
+                let data = p.storage_command(tab.context, action, value)?
+                "\"value\":${std.json.encode(data)}"
+            } catch {
+                BrowserError { message } => "\"error\":${std.json.encode(message)}",
+                std.Malformed { .. } => "\"error\":\"Invalid cookie response\"",
+                _ => ?
+            }
+            std.sys.Stdio.write_out("{\"event\":\"routeStorage\",\"page\":$session,\"id\":$key,$result}\n")?
+            continue
+        }
+        if action == "defer" {
+            // Keep the original target across renderer swaps.
+            p.paused_routes.insert("$source $request_id", target.clone())
+            return
+        }
+        return p.route_reply(source, target, request_id, reply)?
     }
-    let reply = std.json.Cursor.new(bytes)
-    if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
-    if reply.field("action")?.as_str()? == "defer" {
-        // A handler may keep the route while other page actions run.
-        // Store the original target so a renderer swap cannot reroute the reply.
-        p.paused_routes.insert("$source $request_id", target.clone())
-        return
-    }
-    p.route_reply(source, target, request_id, reply)?
 }
 
 fn Page.resume_route(mut p: Page, source: str, payload: str)
@@ -144,7 +194,7 @@ priv fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: 
             extra = ",\"status\":$status,\"statusText\":$reason,\"headers\":${std.json.encode(headers)},\"base64body\":$body"
         } else {
             method = "Fetch.fulfillRequest"
-            extra = ",\"responseCode\":$status,\"responseHeaders\":${std.json.encode(headers)},\"body\":$body"
+            extra = ",\"responseCode\":$status,\"responsePhrase\":$reason,\"responseHeaders\":${std.json.encode(headers)},\"body\":$body"
         }
     } else if action == "continue" {
         method = if wk { "Network.interceptWithRequest" } else if ff { "Network.resumeInterceptedRequest" } else { "Fetch.continueRequest" }

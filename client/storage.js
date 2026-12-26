@@ -1,9 +1,10 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { dirname } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 
 const MAX_COOKIE_EXPIRES_SECONDS = 253402300799;
 
-// Track context-scoped state in JS so additive permissions, geolocation and
-// known origins stay isolated per context without modifying BrowserContext fields.
+// Only this context may access its virtual credential records and known origins.
 const states = new WeakMap();
 
 function getState(context) {
@@ -12,7 +13,7 @@ function getState(context) {
     state = {
       permissions: new Map(),
       origins: new Set(),
-      geolocation: null,
+      credentials: new Map(),
     };
     states.set(context, state);
   }
@@ -43,11 +44,15 @@ function validateGeolocation(geolocation) {
   if (typeof geolocation !== 'object')
     throw new TypeError('geolocation must be an object or null');
   const { latitude, longitude, accuracy = 0 } = geolocation;
-  if (typeof latitude !== 'number' || !Number.isFinite(latitude) || latitude < -90 || latitude > 90)
+  for (const [field, value] of Object.entries({ latitude, longitude, accuracy })) {
+    if (typeof value !== 'number')
+      throw new TypeError(`geolocation.${field}: expected float, got ${value === null ? 'null' : typeof value}`);
+  }
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90)
     throw new Error('geolocation.latitude: precondition -90 <= LATITUDE <= 90 failed.');
-  if (typeof longitude !== 'number' || !Number.isFinite(longitude) || longitude < -180 || longitude > 180)
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180)
     throw new Error('geolocation.longitude: precondition -180 <= LONGITUDE <= 180 failed.');
-  if (typeof accuracy !== 'number' || !Number.isFinite(accuracy) || accuracy < 0)
+  if (!Number.isFinite(accuracy) || accuracy < 0)
     throw new Error('geolocation.accuracy: precondition 0 <= ACCURACY failed.');
   return { latitude, longitude, accuracy };
 }
@@ -130,8 +135,48 @@ function normalizeClearFilter(options) {
   return filter;
 }
 
+// These records are for synthetic test data. They stay in the context and
+// enter exported storage only when explicitly requested.
+function credentialRecord(rpId, options) {
+  const { id, userHandle, privateKey, publicKey, signCount } = options;
+  for (const [field, value] of Object.entries({ rpId, id, userHandle, privateKey, publicKey })) {
+    if (typeof value !== 'string' || !value)
+      throw new TypeError(`Invalid credential ${field}`);
+  }
+  if (!Number.isInteger(signCount) || signCount < 0 || signCount > 0xffffffff)
+    throw new RangeError('signCount must be between 0 and 4294967295');
+  return { id, rpId, userHandle, privateKey, publicKey, signCount };
+}
+
+function virtualCredentials(context, records) {
+  return {
+    async create(rpId, options = {}) {
+      assertOpen(context);
+      const { id = randomBytes(16).toString('base64url'), userHandle = randomBytes(16).toString('base64url'), signCount = 0 } = options;
+      let { privateKey, publicKey } = options;
+      if (privateKey === undefined && publicKey === undefined) {
+        const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        privateKey = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url');
+        publicKey = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
+      }
+      const record = credentialRecord(rpId, { id, userHandle, privateKey, publicKey, signCount });
+      records.set(id, record);
+      return { ...record };
+    },
+    async get({ id, rpId } = {}) {
+      assertOpen(context);
+      return [...records.values()].filter(c => (id === undefined || c.id === id) &&
+        (rpId === undefined || c.rpId === rpId)).map(c => ({ ...c }));
+    },
+    async delete(id) {
+      assertOpen(context);
+      records.delete(id);
+    },
+  };
+}
+
 function normalizeStateInput(state) {
-  if (!state || typeof state !== 'object')
+  if (!state || typeof state !== 'object' || Array.isArray(state))
     throw new TypeError('storageState must be an object or file path');
   const cookies = state.cookies ?? [];
   const origins = state.origins ?? [];
@@ -140,10 +185,12 @@ function normalizeStateInput(state) {
   if (!Array.isArray(origins))
     throw new TypeError('storageState.origins must be an array');
   const normalizedCookies = Array.from(cookies, normalizeCookieInput);
-  const normalizedOrigins = origins.map(entry => {
+  const normalizedOrigins = Array.from(origins, entry => {
     if (!entry || typeof entry !== 'object' || typeof entry.origin !== 'string')
       throw new TypeError('Each storageState origin entry must have an origin string');
-    const parsed = new URL(entry.origin);
+    const parsed = URL.parse(entry.origin);
+    if (!parsed)
+      throw new Error(`Invalid URL: ${entry.origin}`);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
       throw new Error(`Unsupported storageState origin protocol: ${parsed.protocol}`);
     const localStorage = entry.localStorage ?? [];
@@ -153,9 +200,111 @@ function normalizeStateInput(state) {
       if (!item || typeof item.name !== 'string' || typeof item.value !== 'string')
         throw new TypeError('Each localStorage entry must have string name and value');
     }
-    return { origin: parsed.origin, localStorage };
+    const result = { origin: parsed.origin, localStorage: localStorage.map(({ name, value }) => ({ name, value })) };
+    for (const key of ['indexedDB', 'opfs']) {
+      if (entry[key] === undefined) continue;
+      if (!Array.isArray(entry[key])) throw new TypeError(`storageState origin ${key} must be an array`);
+      result[key] = entry[key];
+    }
+    return result;
   });
-  return { cookies: normalizedCookies, origins: normalizedOrigins };
+  const credentials = state.credentials ?? [];
+  if (!Array.isArray(credentials))
+    throw new TypeError('storageState.credentials must be an array');
+  return {
+    cookies: normalizedCookies, origins: normalizedOrigins,
+    credentials: Array.from(credentials, c => credentialRecord(c?.rpId, c ?? {})),
+  };
+}
+
+async function applyPermissions(state, request, permissions, options) {
+  if (!Array.isArray(permissions) || permissions.some(p => typeof p !== 'string'))
+    throw new TypeError('permissions must be an array of strings');
+  const origin = normalizeOrigin(options?.origin);
+  const merged = new Set(state.permissions.get(origin) || []);
+  for (const permission of permissions)
+    merged.add(permission);
+  const list = [...merged];
+  await request('storage.grantPermissions', JSON.stringify({ permissions: list, origin }));
+  // Commit only after the driver accepts the permissions (avoid poisoning state on unknown permission).
+  state.permissions.set(origin, merged);
+}
+
+async function applyGeolocation(request, geolocation) {
+  const normalized = validateGeolocation(geolocation);
+  const payload = normalized ? { ...normalized, timestamp: Date.now() } : null;
+  await request('storage.setGeolocation', JSON.stringify(payload));
+}
+
+async function restoreState(state, request, stateInput, options) {
+  let parsed = stateInput;
+  if (typeof stateInput === 'string') {
+    try {
+      parsed = JSON.parse(await readFile(stateInput, 'utf8'));
+    } catch (error) {
+      throw new Error(`Error reading storage state from ${stateInput}:\n${error.message}`, { cause: error });
+    }
+  }
+  const normalized = normalizeStateInput(parsed);
+  const clear = options?.clear ?? true;
+  if (typeof clear !== 'boolean') throw new TypeError('setStorageState clear must be a boolean');
+  await request('storage.importState', JSON.stringify({
+    clear,
+    cookies: normalized.cookies,
+    origins: normalized.origins,
+    clearOrigins: clear ? [...state.origins] : [],
+  }));
+  if (clear) state.credentials.clear();
+  for (const c of normalized.credentials) state.credentials.set(c.id, c);
+  if (clear)
+    state.origins = new Set(normalized.origins.map(o => o.origin));
+  else {
+    for (const o of normalized.origins)
+      state.origins.add(o.origin);
+  }
+}
+
+// Context creation already holds the driver's queue. Use the same validators
+// and state transitions as public methods without queuing a nested operation.
+export async function initializeStorage(context, options, request) {
+  const state = getState(context);
+  if (options.storageState !== undefined) {
+    try {
+      await restoreState(state, request, options.storageState, { clear: false });
+    } catch (error) {
+      throw new Error(`Error setting storage state: ${error.message}`, { cause: error });
+    }
+  }
+  if (options.permissions !== undefined)
+    await applyPermissions(state, request, options.permissions);
+  if (options.geolocation !== undefined)
+    await applyGeolocation(request, options.geolocation);
+  if (options.javaScriptEnabled === false)
+    await request('storage.disableJavaScript', '');
+}
+
+export function recordStorageOrigin(context, url) {
+  const parsed = URL.parse(url);
+  if (parsed?.protocol === 'http:' || parsed?.protocol === 'https:')
+    getState(context).origins.add(parsed.origin);
+}
+
+export function installPageStorage(page) {
+  for (const area of ['localStorage', 'sessionStorage']) {
+    page[area] = {
+      items: () => page.evaluate(area => {
+        const storage = window[area];
+        return Array.from({ length: storage.length }, (_, i) => {
+          const name = storage.key(i);
+          return { name, value: storage.getItem(name) };
+        });
+      }, area),
+      getItem: name => page.evaluate(([area, name]) => window[area].getItem(name), [area, name]),
+      setItem: (name, value) => page.evaluate(([area, name, value]) => window[area].setItem(name, value), [area, name, value]),
+      removeItem: name => page.evaluate(([area, name]) => window[area].removeItem(name), [area, name]),
+      clear: () => page.evaluate(area => window[area].clear(), area),
+    };
+  }
 }
 
 export function installStorage(context, request) {
@@ -165,6 +314,8 @@ export function installStorage(context, request) {
     throw new TypeError('request must be a function');
 
   const state = getState(context);
+
+  context.credentials = virtualCredentials(context, state.credentials);
 
   context.cookies = async function cookies(urls) {
     assertOpen(this);
@@ -213,16 +364,7 @@ export function installStorage(context, request) {
 
   context.grantPermissions = async function grantPermissions(permissions, options = {}) {
     assertOpen(this);
-    if (!Array.isArray(permissions) || permissions.some(p => typeof p !== 'string'))
-      throw new TypeError('permissions must be an array of strings');
-    const origin = normalizeOrigin(options?.origin);
-    const merged = new Set(state.permissions.get(origin) || []);
-    for (const permission of permissions)
-      merged.add(permission);
-    const list = [...merged];
-    await request('storage.grantPermissions', JSON.stringify({ permissions: list, origin }));
-    // Commit only after the driver accepts the permissions (avoid poisoning state on unknown permission).
-    state.permissions.set(origin, merged);
+    await applyPermissions(state, request, permissions, options);
   };
 
   context.clearPermissions = async function clearPermissions() {
@@ -233,51 +375,37 @@ export function installStorage(context, request) {
 
   context.setGeolocation = async function setGeolocation(geolocation) {
     assertOpen(this);
-    const normalized = validateGeolocation(geolocation);
-    const payload = normalized ? { ...normalized, timestamp: Date.now() } : null;
-    await request('storage.setGeolocation', JSON.stringify(payload));
-    state.geolocation = normalized;
+    await applyGeolocation(request, geolocation);
   };
 
   context.storageState = async function storageState(options = {}) {
     assertOpen(this);
-    if (options?.indexedDB)
-      throw new Error('storageState({ indexedDB: true }) is not yet supported');
+    const { path, credentials, indexedDB, opfs } = options ?? {};
+    if (path !== undefined && (typeof path !== 'string' || !path))
+      throw new TypeError('storageState path must be a non-empty string');
+    for (const key of ['indexedDB', 'opfs', 'credentials']) {
+      if (options?.[key] !== undefined && typeof options[key] !== 'boolean')
+        throw new TypeError(`storageState ${key} must be a boolean`);
+    }
     const raw = await request('storage.exportState', JSON.stringify({
-      origins: [...state.origins],
+      origins: [...state.origins], indexedDB: !!indexedDB, opfs: !!opfs,
     }));
     const result = JSON.parse(raw);
+    if (credentials) result.credentials = await context.credentials.get();
     for (const entry of result.origins) {
       if (entry?.origin)
         state.origins.add(entry.origin);
     }
-    if (options?.path !== undefined) {
-      if (typeof options.path !== 'string' || !options.path)
-        throw new TypeError('storageState path must be a non-empty string');
-      await writeFile(options.path, JSON.stringify(result, null, 2), 'utf8');
+    if (path !== undefined) {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, JSON.stringify(result, null, 2), { encoding: 'utf8', mode: 0o600 });
     }
     return result;
   };
 
   context.setStorageState = async function setStorageState(stateInput, options = {}) {
     assertOpen(this);
-    let parsed = stateInput;
-    if (typeof stateInput === 'string')
-      parsed = JSON.parse(await readFile(stateInput, 'utf8'));
-    const normalized = normalizeStateInput(parsed);
-    const clear = options?.clear ?? true;
-    await request('storage.importState', JSON.stringify({
-      clear,
-      cookies: normalized.cookies,
-      origins: normalized.origins,
-      clearOrigins: clear ? [...state.origins] : [],
-    }));
-    if (clear)
-      state.origins = new Set(normalized.origins.map(o => o.origin));
-    else {
-      for (const o of normalized.origins)
-        state.origins.add(o.origin);
-    }
+    await restoreState(state, request, stateInput, options);
   };
 
   return context;

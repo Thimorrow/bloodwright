@@ -42,9 +42,39 @@ function assertOptionsObject(options, name) {
     throw new TypeError(`${name} options must be an object`);
 }
 
+// Copy only the supported fields. Positions are relative to the padding box.
+function copyPointerOptions(payload, options, positions, flags) {
+  for (const key of positions) {
+    const point = options[key];
+    if (point === undefined) continue;
+    const {x, y} = point ?? {};
+    assertFiniteNumber(x, key + '.x');
+    assertFiniteNumber(y, key + '.y');
+    payload[key] = {x, y};
+  }
+  for (const key of flags) {
+    const value = options[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') throw new TypeError(key + ' must be a boolean');
+    payload[key] = value;
+  }
+  const {scroll} = options;
+  if (scroll !== undefined) {
+    if (!['auto', 'none'].includes(scroll)) throw new TypeError('scroll must be auto or none');
+    payload.scroll = scroll;
+  }
+  return payload;
+}
+
+export function pointerOptions(options, method) {
+  assertOptionsObject(options, method);
+  return copyPointerOptions({}, options, ['position'], ['trial', 'force']);
+}
+
 export function installInput(page, request) {
   const send = async (method, payload) => {
     await request(method, '', JSON.stringify(payload));
+    await page._bindingDispatch;
   };
 
   page.dragAndDrop = async (source, target, options = {}) => {
@@ -56,22 +86,7 @@ export function installInput(page, request) {
     if (timeout < 0 || !Number.isSafeInteger(Math.ceil(timeout)))
       throw new RangeError('timeout must be a non-negative safe number of milliseconds');
     const payload = { source, target, timeout: Math.ceil(timeout), ...assertOptionalPositiveInt(options, 'steps') };
-    for (const key of ['sourcePosition', 'targetPosition']) {
-      const point = options[key];
-      if (point === undefined) continue;
-      assertFiniteNumber(point?.x, key + '.x');
-      assertFiniteNumber(point?.y, key + '.y');
-      payload[key] = { x: point.x, y: point.y };
-    }
-    for (const key of ['strict', 'trial', 'force']) {
-      if (options[key] === undefined) continue;
-      if (typeof options[key] !== 'boolean') throw new TypeError(key + ' must be a boolean');
-      payload[key] = options[key];
-    }
-    if (options.scroll !== undefined) {
-      if (!['auto', 'none'].includes(options.scroll)) throw new TypeError('scroll must be auto or none');
-      payload.scroll = options.scroll;
-    }
+    copyPointerOptions(payload, options, ['sourcePosition', 'targetPosition'], ['strict', 'trial', 'force']);
     if (options.signal !== undefined) throw new Error('dragAndDrop does not support AbortSignal');
     await send('input.dragAndDrop', payload);
   };

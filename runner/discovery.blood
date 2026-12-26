@@ -1,0 +1,183 @@
+namespace runner
+
+priv struct SpecInput {
+    path: str
+    error: str = ""
+}
+
+// Bare JS/TS filenames remain valid when passed directly. A directory can
+// only contribute test modules, never helpers or arbitrary executables.
+priv fn test_module(name: str) -> bool {
+    let .Some(ext) = std.path.extension_view(name) else { return false }
+    if ext != "ts" && ext != "js" && ext != "mts" && ext != "mjs" && ext != "cts" && ext != "cjs" {
+        return false
+    }
+    let stem = name[0..(name.len() - ext.len() - 1)]
+    stem.ends_with(".spec") || stem.ends_with(".test")
+}
+
+priv fn is_js_spec(path: str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts") || test_module(path)
+}
+
+priv fn excluded_dir(name: str) -> bool {
+    name == "node_modules" || name == "build" || name == "dist" || name == "out" ||
+        name == "coverage" || name == "test-results" || name == "playwright-report" ||
+        name == "blob-report" || name == "artifacts" || name == "__pycache__"
+}
+
+// Match one component without crossing '/'. Only the most recent '*' needs
+// to be retried, so a long sequence of wildcards cannot cause exponential work.
+priv fn match_component(pattern: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == 42 {
+            p += 1
+            star = p
+            retry = n
+        } else if p < pattern.len() && pattern.byte(p) == 63 {
+            p += 1
+            n += std.text.decode_char(name, n).len
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(n) {
+            p += 1
+            n += 1
+        } else if star != 0 && retry < name.len() {
+            retry += std.text.decode_char(name, retry).len
+            n = retry
+            p = star
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p += 1 }
+    p == pattern.len()
+}
+
+// Rules with a slash are relative to the containing .gitignore. Other
+// patterns apply to a basename at any depth below that directory.
+priv struct IgnoreRule {
+    parts: Vec<str>
+    base: u64
+    anchored: bool
+    dirs_only: bool
+    negate: bool
+}
+
+priv fn add_rules(mut rules: Vec<IgnoreRule>, dir: str, contents: str) {
+    let base = dir.len() + (if dir.ends_with("/") { 0 } else { 1 })
+    for line in contents.lines() {
+        let raw = line.trim_end()
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let negate = raw.starts_with("!")
+        let pattern = raw.strip_prefix("!") ?? raw.clone()
+        let dirs_only = pattern.ends_with("/")
+        let body = pattern.strip_suffix("/") ?? pattern.clone()
+        if body.is_empty() { continue }
+        let parts = (body.strip_prefix("/") ?? body.clone()).split("/")
+        rules.push(IgnoreRule { parts, base, anchored: body.contains("/"), dirs_only, negate })
+    }
+}
+
+priv fn matches_rule(rule: IgnoreRule, path: str, name: str) -> bool {
+    if !rule.anchored { return match_component(rule.parts[0], name) }
+    let relative = path[rule.base..].clone()
+    let parts = relative.split("/")
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while n < parts.len() {
+        if p < rule.parts.len() && rule.parts[p] == "**" {
+            p += 1
+            star = p
+            retry = n
+        } else if p < rule.parts.len() && match_component(rule.parts[p], parts[n]) {
+            p += 1
+            n += 1
+        } else if star != 0 {
+            retry += 1
+            n = retry
+            p = star
+        } else {
+            return false
+        }
+    }
+    p == rule.parts.len()
+}
+
+priv fn walk_specs(dir: str, mut visited: Set<str>, mut rules: Vec<IgnoreRule>, mut inputs: Vec<SpecInput>)
+    needs { std.sys.Fs } {
+    // An overlapping argument must not rescan a subtree without its inherited rules.
+    if !visited.insert(std.sys.Fs.resolve(dir) ?? std.path.normalize(dir)) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            inputs.push(SpecInput { path: dir.clone(), error: "Cannot list directory: ${kind.message()}" })
+            return
+        }
+    }
+    let inherited = rules.len()
+    defer rules.truncate(inherited)
+    for entry in entries {
+        if entry.name == ".gitignore" && entry.kind is .File {
+            let path = std.path.join(dir, entry.name)
+            let contents = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    inputs.push(SpecInput { path: path.clone(), error: "Cannot read .gitignore as UTF-8" })
+                    return
+                }
+            }
+            add_rules(mut rules, dir, contents)
+        }
+    }
+    for entry in entries {
+        let name = entry.name
+        if entry.hidden || name.starts_with(".") { continue }
+        let is_dir = entry.kind is .Dir
+        if is_dir {
+            if excluded_dir(name) { continue }
+        } else if !(entry.kind is .File) || !test_module(name) {
+            continue
+        }
+        let path = std.path.join(dir, name)
+        let ignored = false
+        for rule in rules {
+            if rule.dirs_only && !is_dir { continue }
+            if matches_rule(rule, path, name) { ignored = !rule.negate }
+        }
+        if ignored { continue }
+        if is_dir {
+            walk_specs(path, mut visited, mut rules, mut inputs)
+        } else {
+            inputs.push(SpecInput { path: move path })
+        }
+    }
+}
+
+priv fn expand_inputs(paths: Vec<str>) -> Vec<SpecInput> needs { std.sys.Fs } {
+    let inputs: Vec<SpecInput> = []
+    let visited = Set.new<str>()
+    for path in paths {
+        // A trailing slash would make lstat follow a directory symlink.
+        let root = std.path.trim_dir_in(.Posix, path)
+        if (try std.sys.Fs.stat(root)) is .Ok(info) {
+            if info.kind is .Dir {
+                let files: Vec<SpecInput> = []
+                let rules: Vec<IgnoreRule> = []
+                walk_specs(root, mut visited, mut rules, mut files)
+                files.sort_by(|a, b| std.text.cmp(a.path, b.path))
+                for file in move files { inputs.push(move file) }
+                continue
+            }
+            if info.kind is .Symlink {
+                let target = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))
+                if target is .Ok(st) && st.kind is .Dir { continue }
+            }
+        }
+        // Keep explicit file links and the normal host/launch errors for missing files.
+        inputs.push(SpecInput { path: path.clone() })
+    }
+    inputs
+}

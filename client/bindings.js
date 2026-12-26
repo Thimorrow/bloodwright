@@ -1,67 +1,152 @@
-// Runs in every frame. Calls wait in the top window, so the arguments and the
-// result use the same serializer as page.evaluate().
+import { randomUUID } from 'node:crypto';
+
+// Executed in the page. Only the call queue is shared with same-origin frames.
+// Anonymous functions stay inside their argument graph, never on window.
 function install(name) {
   let top = globalThis;
   try { if (globalThis.top.document) top = globalThis.top; } catch {}
   if (!top.__blood_bindings__) {
     const calls = new Map();
-    // A reply may be queued while a navigation replaces this document.
     const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     let next = 0;
-    Object.defineProperty(top,'__blood_bindings__',{configurable:true,value:{
-      add(call) { calls.set(documentId + ':' + ++next,call); },
+    Object.defineProperty(top, '__blood_bindings__', {configurable:true, value:{
+      add(call) {
+        const id = documentId + ':' + ++next;
+        calls.set(id, call);
+        return id;
+      },
       take() {
-        const fresh = [...calls].filter(([,call]) => !call.taken);
-        for (const [,call] of fresh) call.taken = true;
-        return fresh.map(([id,{name,args,path}]) => ({id,name,args,path}));
+        const fresh = [];
+        for (const [id,call] of calls) {
+          if (call.taken) continue;
+          call.taken = true;
+          fresh[fresh.length] = {id, name:call.name, args:call.args, path:call.path};
+        }
+        return fresh;
       },
       settle({id,failed,value}) {
         const call = calls.get(id);
         calls.delete(id);
         failed ? call?.reject(value) : call?.resolve(value);
       },
+      callback(key) { return callback(key); },
     }});
   }
-  const notify = globalThis.__blood_notify__;
-  globalThis[name] = (...args) => new Promise((resolve,reject) => {
-    if (top !== globalThis.top) throw Error('Exposed functions are not supported in cross-origin frames');
-    // The caller may change its objects before they are read.
-    const copy = args.map(arg => { try { return structuredClone(arg); } catch { return arg; } });
-    const path = [];
-    for (let view = globalThis; view !== top; view = view.parent) {
-      const index = Array.prototype.indexOf.call(view.parent.frames,view);
-      if (index < 0) throw Error('Frame was detached');
-      path.unshift(index);
-    }
-    top.__blood_bindings__.add({name,args:copy,path,resolve,reject});
-    notify('');
-  });
+  function callback(key) {
+    return (...args) => new Promise((resolve,reject) => {
+      if (top !== globalThis.top) throw Error('Exposed functions are not supported in cross-origin frames');
+      if (typeof args.toJSON === 'function' && !Array.isArray(args.toJSON()))
+        throw Error('serializedArgs is not an array. This can happen when Array.prototype.toJSON is defined incorrectly');
+      let copy;
+      try { copy = structuredClone(args); } catch { copy = args; }
+      const path = [];
+      for (let view = globalThis; view !== top; view = view.parent) {
+        const index = Array.prototype.indexOf.call(view.parent.frames,view);
+        if (index < 0) throw Error('Frame was detached');
+        path.unshift(index);
+      }
+      // Primitive arguments can travel with the notification itself. This
+      // also delivers pagehide callbacks when the old world is already gone.
+      const direct = copy.every(v => v === null || typeof v === 'string' || typeof v === 'boolean' ||
+        (typeof v === 'number' && Number.isFinite(v) && !Object.is(v, -0)));
+      const id = top.__blood_bindings__.add({name:key,args:copy,path,resolve,reject,taken:direct});
+      top.__blood_notify__(direct ? JSON.stringify({id, name:key, args:copy, path}) : '');
+    });
+  }
+  if (top !== globalThis && !globalThis.__blood_bindings__)
+    Object.defineProperty(globalThis, '__blood_bindings__', {configurable:true, value:{callback}});
+  if (name !== undefined) globalThis[name] = callback(name);
+  else return callback;
+}
+
+function disposable(remove) {
+  let removed;
+  const dispose = () => removed ??= remove();
+  return {dispose, [Symbol.asyncDispose]:dispose};
 }
 
 export function installBindings(page) {
   const bindings = new Map();
+  const documentCallbacks = new Map();
   let ready;
-  page._hasBindings = () => bindings.size > 0;
-  page.exposeBinding = async (name, callback) => {
-    if (typeof callback !== 'function') throw TypeError('Expected a callback for "' + name + '"');
-    if (bindings.has(name)) throw Error('Function "' + name + '" has been already registered');
-    bindings.set(name,callback);
+  const enable = () => ready ??= page._enableBindings();
+  page._hasBinding = name => bindings.has(name);
+  page._hasBindings = () => bindings.size + documentCallbacks.size > 0;
+  page._clearDocumentCallbacks = () => documentCallbacks.clear();
+  function register(group, fn) {
+    const id = randomUUID();
+    group.set(id, (_, ...args) => fn(...args));
+    return id;
+  }
+  page._evaluationCallbacks = async (encode, frame) => {
+    const added = new Map();
+    const arg = encode(fn => register(added, fn));
+    if (added.size) {
+      await enable();
+      await (frame || page).evaluate(install);
+      for (const [key, fn] of added) documentCallbacks.set(key, fn);
+      page._listen();
+    }
+    return arg;
+  };
+  page._callbackScript = async (fn, arg, initial) => {
+    if (typeof fn !== 'function') throw Error('Passing functions requires the init script to be a function');
+    const added = new Map();
+    const json = JSON.stringify(arg, (_, v) => typeof v === 'function' ? register(added, v) : v);
+    if (!added.size) return page.addInitScript(fn, arg, undefined, initial);
+    await enable();
+    const source = '(' + function run(setup, fn, json, ids) {
+      const makeCallback = setup();
+      const callbacks = new Set(ids);
+      const arg = JSON.parse(json, (_, v) => callbacks.has(v) ? makeCallback(v) : v);
+      fn(arg);
+    } + ')(' + [install, fn, JSON.stringify(json), JSON.stringify([...added.keys()])].join(',') + ')';
+    for (const [key, cb] of added) bindings.set(key, cb);
+    const forget = () => { for (const key of added.keys()) bindings.delete(key); };
     try {
-      await (ready ??= page._enableBindings());
+      const script = await page.addInitScript(source, undefined, undefined, initial);
+      page._listen();
+      return disposable(async () => { await script.dispose(); forget(); });
+    } catch (error) { forget(); throw error; }
+  };
+  page.exposeBinding = async (name, callback, fromContext = false) => {
+    if (!fromContext && page.context()._bindingNames.has(name))
+      throw Error('Function "' + name + '" has been already registered in the browser context');
+    if (typeof name !== 'string' || typeof callback !== 'function') throw TypeError('Expected a binding name and callback');
+    if (bindings.has(name)) throw Error('Function "' + name + '" has been already registered');
+    bindings.set(name, callback);
+    let script;
+    try {
+      await enable();
       const source = '(' + install + ')(' + JSON.stringify(name) + ')';
-      await page.addInitScript(source);
+      script = await page.addInitScript(source);
       await page.evaluate(source => {
         (function visit(view) {
           try { view.eval(source); } catch { return; }
           for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
         })(window);
       },source);
-    } catch (err) { bindings.delete(name); throw err; }
+    } catch (err) {
+      bindings.delete(name);
+      await script?.dispose().catch(() => {});
+      if (page.isClosed() || page._closing) throw Error('Target page, context or browser has been closed', {cause:err});
+      throw err;
+    }
     page._listen();
+    return disposable(async () => {
+      await script.dispose();
+      bindings.delete(name);
+      if (!page.isClosed()) await page.evaluate(name => {
+        (function visit(view) {
+          try { delete view[name]; } catch { return; }
+          for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
+        })(window);
+      }, name);
+    });
   };
   page.exposeFunction = (name, callback) => {
     if (typeof callback !== 'function') return Promise.reject(TypeError('Expected a callback for "' + name + '"'));
-    return page.exposeBinding(name,(source,...args) => callback(...args));
+    return page.exposeBinding(name, (source,...args) => callback(...args));
   };
   async function answer({id,name,args,path}, generation) {
     let reply;
@@ -70,17 +155,94 @@ export function installBindings(page) {
       if (!findFrame()) await page._refreshDocument();
       const frame = findFrame();
       if (!frame) throw Error('Frame was detached');
-      const value = await bindings.get(name)({page,context:page.context(),frame},...args);
+      const callback = documentCallbacks.get(name) ?? bindings.get(name);
+      if (!callback) throw Error('Binding has been disposed');
+      const value = await callback({page,context:page.context(),frame},...args);
       reply = {id,value};
     } catch (value) { reply = {id,failed:true,value}; }
     if (generation !== page._generation || page.isClosed()) return;
     await page.evaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
   }
-  page._takeBindingCalls = async () => {
+  page._takeBindingCalls = async data => {
+    if (data.name !== '__blood_notify__') return;
+    const payload = data.payload ?? data.argument; // WebKit names this field argument.
+    if (typeof payload === 'string' && payload) {
+      let call;
+      try { call = JSON.parse(payload); } catch { return; }
+      if (!call || typeof call.name !== 'string' || typeof call.id !== 'string' ||
+          !Array.isArray(call.args) || !Array.isArray(call.path) || !call.path.every(Number.isSafeInteger)) return;
+      answer(call, page._generation).catch(() => {});
+      return;
+    }
     // The document can disappear at any step. Its callers are gone as well.
-    const ignore = () => {};
     const calls = await page.evaluate(() => globalThis.__blood_bindings__?.take() || []).catch(() => []);
     if (Array.isArray(calls))
-      for (const call of calls) answer(call,page._generation).catch(ignore);
+      for (const call of calls) answer(call,page._generation).catch(() => {});
+  };
+}
+
+// A registration is shared by the pages of one context. Each page has its
+// own native script identifier, including pages which already existed.
+export function installContextBindings(context) {
+  const entries = new Set();
+  const names = new Set();
+  context._bindingNames = names;
+  context._setupBindings = page => {
+    if (!entries.size) return;
+    return (async () => {
+      for (const entry of [...entries]) await entry.attach(page, true);
+    })();
+  };
+  context._forgetBindings = page => {
+    for (const entry of entries) entry.applied.delete(page);
+  };
+  async function register(name, apply) {
+    if (context.isClosed()) throw Error('Target page, context or browser has been closed');
+    if (name !== undefined) {
+      if (names.has(name)) throw Error('Function "' + name + '" has been already registered');
+      if (context.pages().some(page => page._hasBinding(name)))
+        throw Error('Function "' + name + '" has been already registered in one of the pages');
+      names.add(name);
+    }
+    const applied = new Map();
+    const entry = {
+      applied,
+      async attach(page, initial) {
+        if (page.isClosed() || !entries.has(entry)) return;
+        if (!applied.has(page)) applied.set(page, apply(page, initial));
+        await applied.get(page);
+      },
+    };
+    entries.add(entry);
+    const removal = disposable(async () => {
+      entries.delete(entry);
+      names.delete(name);
+      const results = await Promise.allSettled(applied.values());
+      applied.clear();
+      await Promise.all(results.filter(r => r.status === 'fulfilled').map(r => r.value.dispose()));
+    });
+    try {
+      await Promise.all(context.pages().map(page => entry.attach(page, false)));
+      return removal;
+    } catch (error) {
+      await removal.dispose();
+      throw error;
+    }
+  }
+  context.exposeBinding = async (name, callback) => {
+    if (typeof name !== 'string' || typeof callback !== 'function') throw TypeError('Expected a binding name and callback');
+    return register(name, page => page.exposeBinding(name, callback, true));
+  };
+  context.exposeFunction = async (name, callback) => {
+    if (typeof callback !== 'function') throw TypeError('Expected a callback');
+    return context.exposeBinding(name, (source,...args) => callback(...args));
+  };
+  context.addInitScript = async (fn, arg, options) => {
+    if (fn?.path) fn = await (await import('node:fs/promises')).readFile(fn.path, 'utf8');
+    if (typeof fn !== 'function' && typeof fn !== 'string' && typeof fn?.content !== 'string')
+      throw TypeError('Either path or content property must be present');
+    if (typeof fn !== 'function' && options?.exposeFunctions)
+      throw Error('Passing functions requires the init script to be a function');
+    return register(undefined, (page, initial) => page.addInitScript(fn, arg, options, initial));
   };
 }

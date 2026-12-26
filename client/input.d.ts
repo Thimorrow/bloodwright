@@ -1,5 +1,17 @@
 export type MouseButton = 'left' | 'right' | 'middle';
 
+export interface PointerOptions {
+  timeout?: number;
+  force?: boolean;
+  /** Coordinates relative to the top left of the padding box. */
+  position?: {x: number; y: number};
+  scroll?: 'auto' | 'none';
+  /** Check actionability without dispatching mouse input. */
+  trial?: boolean;
+}
+
+export function pointerOptions(options: PointerOptions, method: string): Omit<PointerOptions, 'timeout'>;
+
 export interface DragOptions {
   /** Bypass visibility, stability and hit testing. A point in the viewport is still required. */
   force?: boolean;

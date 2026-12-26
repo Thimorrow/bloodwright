@@ -1,6 +1,6 @@
 namespace playwright
 
-struct Tab { context: str, target: str }
+struct Tab { context: str, target: str, context_routes: bool = false }
 
 // A new renderer takes over 20 ms to start. Once a client has asked for a second
 // context, prepare the next empty one while the current page is in use.
@@ -68,6 +68,7 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     }
     if p.engine != "chromium" {
         let session = p.other_page(context)?
+        p.apply_storage_overrides(context, session)?
         p.tracing.on_page_open(context, session)
         return session
     }
@@ -93,6 +94,7 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
         let _ = p.call("Network.enable", "{}")?
         p.send_quietly(session, "Log.enable", "{}")?
     }
+    p.apply_storage_overrides(context, session)?
     p.tracing.on_page_open(context, session)
     let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
     p.created += 1
@@ -119,6 +121,15 @@ pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys
     p.loaded.clear()
     if p.engine != "chromium" { p.await_document()? }
     let _ = p.call("Page.bringToFront", "{}")?
+}
+
+// A page may close itself while a different page owns the command queue.
+fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !p.tabs.contains(session) { return }
+    p.forget_tab(session)
+    if p.interactive {
+        std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"pageclosed\",\"page\":${std.json.encode(session)},\"data\":{}}\n")?
+    }
 }
 
 priv fn Page.forget_tab(mut p: Page, session: str) {
@@ -168,6 +179,7 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     }
     let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
     p.tracing.on_context_close(context)
+    let _ = p.storage_overrides.remove(context)
     let _ = p.contexts.remove(context)
     let closing: Vec<str> = []
     for key in p.tabs.keys_view() {

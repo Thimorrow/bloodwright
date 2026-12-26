@@ -1,6 +1,6 @@
 namespace runner
 
-/// Run executable and JS/TS specs and report results in argument order.
+/// Run explicit programs, JS/TS files and test directories in argument order.
 @derive(cli.Command)
 priv struct Options {
     @cli.Command(default: "1", help: "Maximum concurrent tests (1 to 16)")
@@ -33,7 +33,7 @@ priv struct Options {
     forbid_only: bool,
     @cli.Command(help: "Write a JUnit XML report to this path")
     junit: Option<str>,
-    @cli.Command(positional: true, help: "Executable or JS/TS spec paths")
+    @cli.Command(positional: true, help: "Executable, JS/TS file or directory of *.spec.* and *.test.* files")
     specs: Vec<str>,
 }
 
@@ -404,10 +404,6 @@ priv fn selected(options: Options, path: str, title: str) -> bool {
     true
 }
 
-priv fn is_js_spec(path: str) -> bool {
-    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts")
-}
-
 priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, submit: (move Job) -> ()) {
     for _ in 0..repeat_each.to_u64() {
         submit(.Run { path: path.clone(), title: title.clone(), browser: browser.clone() })
@@ -415,7 +411,15 @@ priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, s
 }
 
 priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process, std.sys.Fs } {
-    for path in options.specs {
+    let seen = Set.new<str>()
+    for input in expand_inputs(options.specs) {
+        let path = input.path
+        let key = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+        if !seen.insert(move key) { continue }
+        if !input.error.is_empty() {
+            submit(.DiscoveryError { path: path.clone(), error: input.error.clone() })
+            continue
+        }
         if !is_js_spec(path) {
             if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", submit) }
             continue

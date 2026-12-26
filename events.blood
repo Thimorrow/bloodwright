@@ -47,8 +47,12 @@ priv fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> boo
 fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
     needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
     let method = msg.str_or("method", "")?
+    if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
+        return p.download_event(method, msg.field("params")?)?
+    }
     if method.is_empty() || source.is_empty() { return }
     if p.interactive && p.tabs.contains(source) && (method == "Dialog.javascriptDialogClosed" || method == "Page.loadEventFired" || method == "Page.domContentEventFired") {
+        if p.engine == "webkit" && method != "Dialog.javascriptDialogClosed" && !p.is_main_frame(source, msg.field("params")?)? { return }
         let signal = if method == "Dialog.javascriptDialogClosed" { "dialogclosed" } else if method == "Page.loadEventFired" { "load" } else { "domcontentloaded" }
         std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"$signal\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
         return
@@ -58,6 +62,13 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         return p.dialog(source, params)?
     }
     if !p.interactive || !p.tabs.contains(source) { return }
+    if method.starts_with("Network.webSocket") || method.starts_with("Page.webSocket") {
+        let event = websocket_event(method, params)?
+        if !event.is_empty() {
+            std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"websocket\",\"page\":${std.json.encode(source)},\"data\":$event}\n")?
+        }
+        return
+    }
     let main = p.is_main_frame(source, params)?
     if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
     let page = std.json.encode(source)
@@ -76,9 +87,11 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         "Page.javascriptDialogClosed" | "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => "dialogclosed",
         "Page.frameAttached" => "frameattached",
         "Page.frameDetached" => "framedetached",
+        "Playwright.provisionalLoadFailed" => "navigationaborted",
+        "Page.navigationAborted" => if main { "navigationaborted" } else { "" },
         "Page.eventFired" => if main { params.str_or("name", "")? } else { "" },
-        "Page.frameNavigated" | "Page.navigationCommitted" => if main { "navigation" } else { "" },
-        "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => if main { "samedocument" } else { "" },
+        "Page.frameNavigated" | "Page.navigationCommitted" => if main { "navigation" } else { "childnavigation" },
+        "Page.navigatedWithinDocument" | "Page.sameDocumentNavigation" => if main { "samedocument" } else { "childnavigation" },
         "Network.requestWillBeSent" => "request",
         "Network.responseReceived" => "response",
         "Network.requestWillBeSentExtraInfo" => "requestheaders",

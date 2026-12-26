@@ -1,5 +1,5 @@
 // Compile-time checks only. This file is not a test and never runs.
-import { expect, type Page, type ConsoleMessage } from '@playwright/test';
+import { expect, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
 
 export async function checks(page: Page) {
   const custom = expect.extend({ toBeEven: (n: number) => ({ pass: n % 2 === 0 }) });
@@ -11,6 +11,25 @@ export async function checks(page: Page) {
   await expect(page.locator('p')).toHaveCount('1');
   await page.exposeFunction('add', (a: number, b: number) => a + b);
   await page.exposeBinding('who', ({frame}) => frame.name());
+  const callbacks = {double: (n: number) => n * 2};
+  const doubled: number = await page.evaluate(({double}) => double(21), callbacks, {exposeFunctions:true});
+  page.context().setDefaultNavigationTimeout(5000);
+  page.context().once('weberror', err => err.location().column);
+  page.context().once('framenavigated', frame => frame.url());
+  page.once('dialog', async dialog => dialog.accept('ok'));
+  await page.bringToFront();
+  const script = await page.context().addInitScript(({double}) => double(21), callbacks, {exposeFunctions:true});
+  await script.dispose();
+  const binding = await page.context().exposeBinding('source', ({page}) => page.url());
+  await binding.dispose();
+  const frame = page.mainFrame();
+  await frame.content({includeShadow:true});
+  await frame.getAttribute('a', 'href');
+  await frame.isChecked('input');
+  await frame.waitForURL('**/results', {waitUntil:'commit'});
+  await page.locator('div').evaluate((node, {double}) => double(node.childElementCount), callbacks, {exposeFunctions:true});
+  await page.removeAllListeners('request', {behavior:'wait'});
+  await page.requestGC();
   const message: ConsoleMessage = await page.waitForEvent('console', m => m.type() === 'log');
   page.once('pageerror', error => error.message);
   await page.route('**/save', route => route.fallback({method:'POST'}), {times:1});
@@ -31,7 +50,16 @@ export async function checks(page: Page) {
     await page.getByRef(aria[0].ref).normalize();
   await (await page.$('input', {strict:true}))?.selectText();
   await page.context().clearCookies({name: /session/i});
+  const socket: WebSocket = await page.waitForEvent('websocket', ws => ws.url().endsWith('/ws'));
+  socket.on('close', ws => ws.isClosed()).once('socketerror', error => error.toUpperCase());
+  socket.on('framesent', ({payload}) => typeof payload === 'string' ? payload : payload.readUInt8());
+  const incoming = await socket.waitForEvent('framereceived', {predicate: async frame => frame.payload.length > 0});
+  // @ts-expect-error Frame payloads can be binary.
+  const text: string = incoming.payload;
+  const download: Download = await page.waitForEvent('download', d => d.page() === page);
+  page.context().once('download', d => d.suggestedFilename());
+  await download.saveAs('copy.bin');
   const popup: Page = await page.waitForEvent('popup');
   const first: unknown = await (await popup.consoleMessages({ filter: 'all' }))[0].args()[0].jsonValue();
-  return [sync, later, first, message.text(), bytes];
+  return [sync, later, doubled, first, message.text(), bytes];
 }

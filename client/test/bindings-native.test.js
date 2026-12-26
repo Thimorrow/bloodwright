@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import * as engines from '../index.js';
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  const options = {skip: !process.env[name.toUpperCase()], timeout: 30000};
+  test(name + ' context registrations cover existing tabs, new tabs and popups and can be removed', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const first = await context.newPage();
+    const outside = await browser.newPage();
+    const seen = [];
+    const binding = await context.exposeBinding('add', ({page, frame}, a, b) => {
+      seen.push([page, frame]);
+      return a + b;
+    });
+    const script = await context.addInitScript(({double}) => {
+      window.double = double;
+    }, {double: n => n * 2}, {exposeFunctions:true});
+    await assert.rejects(first.exposeFunction('add', () => 0), /registered in the browser context/);
+    assert.equal(await outside.evaluate(() => typeof window.add), 'undefined');
+    const second = await context.newPage();
+    const [popup] = await Promise.all([first.waitForEvent('popup'), first.evaluate(() => window.open('about:blank'))]);
+    for (const page of [first, second, popup]) {
+      assert.equal(await page.evaluate(() => window.add(20,22)), 42);
+      assert.equal(seen.at(-1)[0], page);
+      assert.equal(seen.at(-1)[1], page.mainFrame());
+    }
+    assert.equal(await popup.evaluate(() => window.double(21)), 42);
+    await first.evaluate(() => { window.saved = window.add; });
+    await Promise.all([binding.dispose(), binding.dispose(), script.dispose()]);
+    await assert.rejects(first.evaluate(() => window.saved(1,2)), /disposed/);
+    await second.goto('about:blank');
+    for (const page of [second, popup, await context.newPage()])
+      assert.equal(await page.evaluate(() => typeof window.add), 'undefined');
+    assert.equal(await second.evaluate(() => typeof window.double), 'undefined');
+    assert.equal(seen.length, 3);
+  });
+
+  test(name + ' evaluation callbacks preserve argument types and locator strictness', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<button>yes</button><button>no</button><iframe></iframe>');
+    assert.equal(await page.evaluate(n => n + 1, 41, {exposeFunctions:false}), 42);
+    await assert.rejects(page.mainFrame().evaluate(n => n, 41, []), /Too many arguments/);
+    const callbacks = {echo: async data => data};
+    const expose = {exposeFunctions:true};
+    const first = page.locator('button').first();
+    await assert.rejects(first.evaluate(() => 0, callbacks), /serialize/);
+    const payload = await first.evaluate((node, {echo}) => echo({
+      name: node.textContent, stamp: new Date(500), amount: 123n, negativeZero: -0,
+    }), callbacks, expose);
+    assert.deepEqual(payload, {name:'yes', stamp:new Date(500), amount:123n, negativeZero:-0});
+    await assert.rejects(page.locator('button').evaluate(() => 0, callbacks, expose), /strict mode violation/);
+    const child = page.frames()[1];
+    const handle = await child.evaluateHandle(async ({echo}) => ({n:await echo(21)}), callbacks, expose);
+    assert.equal(await handle.evaluate((obj, fn) => fn(obj.n), n => n * 2, expose), 42);
+    await handle.dispose();
+  });
+}

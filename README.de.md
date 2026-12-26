@@ -14,7 +14,7 @@ Nach der Einrichtung mit `./pw install` im Projektordner starten. Die [Beispield
 ./pw test --json --retries 1 examples/guest.spec.ts
 ```
 
-Der Befehl baut die beiden ausführbaren Programme, sofern nötig. Für eine eigene Spec ihren Dateipfad angeben. Das Startskript arbeitet vom Projektordner aus. Der Runner lädt nur explizit angegebene Dateien. Nur vertrauenswürdige Tests verwenden.
+Das Startskript baut Treiber, Runner und HTTP-Client im Projektordner. Es akzeptiert einzelne Dateien und ganze Verzeichnisse. `./pw test --list examples` zeigt die gefundenen Tests. `./pw test --browser all --workers 2 --reuse-browser examples` führt sie aus. Nur vertrauenswürdige Tests verwenden.
 
 ## Agents und Testsuiten
 
@@ -35,7 +35,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 - `verify` führt die Tests für den Treiber, Runner, HTTP-Client, API-Liste und TypeScript-Bindung aus. Es prüft die TypeScript-Typen, das Verhalten bei absichtlichen Fehlern und Wiederholungen sowie dieselben Tests mit Blood und Microsoft Playwright. Das [Importbeispiel](examples/import.spec.ts) prüft Datei-Uploads, getrennte Cookies und einen zweiten Versuch nach einem Serverfehler über einen lokalen HTTP-Server.
 - `conformance` holt bei Bedarf den öffentlichen Referenzstand, prüft die Commit-ID und führt die vollständigen Dateien `locator-list.spec.ts`, `locator-evaluate.spec.ts` und `locator-click.spec.ts` aus. Die Dateien bleiben unverändert. Der lokale Test-Host stellt die Fixtures für `./pageTest` und einen lokalen Asset-Server. Er verwendet nicht die vollständige Microsoft-Testumgebung.
-- `./pw conformance --extended` prüft 71 vollständige Microsoft-Dateien mit insgesamt 1.552 Fällen pro Browser. Darunter sind Netzwerkanfragen, Cookies, Datei-Uploads, Drag-and-drop, Frames, ARIA-Snapshots und Assertions. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus. `--browser firefox` wählt einen einzelnen Browser aus.
+- `./pw conformance --extended` prüft 107 vollständige Microsoft-Dateien mit insgesamt 2.074 Fällen pro Browser. Dazu gehören Verlauf und Navigation, Frames, Downloads, WebSockets, Routing, Browser-Speicher, Eingaben, ARIA-Snapshots und Assertions. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus. `--browser firefox` wählt einen einzelnen Browser aus.
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 
@@ -46,7 +46,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 | Browserprozesse und Protokolle | [Blood-Pipes und Chromium](browser.blood), [Firefox Juggler und WebKit Inspector](engines.blood) |
 | Isolation | [Kontexte und Tabs](contexts.blood), mehrere Seiten pro Prozess, isolierter Website-Speicher |
 | Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
-| Netzwerk | [Anfragen und Eingriffe](network.blood) in allen drei Browsern, [Antworten](client/network.js) und [Routen](client/routes.js) |
+| Netzwerk | [Anfragen und Eingriffe](network.blood) in allen drei Browsern, [Downloads](downloads.blood), [WebSockets](websockets.blood), [Antworten](client/network.js) und [Routen](client/routes.js) |
 | Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, optional mit Browserwiederverwendung |
 | TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-host.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |
 | Kontrolle | Microsoft Playwright wird zum Beschaffen der Browser und zum Vergleich verwendet. Die native Demo benötigt nur Blood und Chromium. |
@@ -55,7 +55,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeichnet Funktionen als `partial`, wenn es einen passenden Einstieg gibt. Das ist keine Aussage darüber, dass alle Optionen, Ereignisse und Fehlerfälle kompatibel sind. Die dokumentierten Methoden umfassen mehrere Sprachvarianten und nummerierte Überladungen.
 
-[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Netzwerk- und Gerätefunktionen, die vollständige Trace-Unterstützung und die Oberflächen von Playwright.
+[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Geräteemulation und der Netzwerkfunktionen wie Proxy, HAR-Wiedergabe und WebSocket-Routing, die vollständige Trace-Unterstützung und die Oberflächen von Playwright.
 
 ## Laufzeit messen
 

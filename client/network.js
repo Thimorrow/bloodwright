@@ -14,10 +14,16 @@ export function headerList(headers, omitUndefined = false) {
   return result;
 }
 
+export function isURLPattern(pattern) {
+  return typeof URLPattern !== 'undefined' && pattern instanceof URLPattern;
+}
+
 export function matchesURL(pattern, url) {
+  if (isURLPattern(pattern)) return pattern.test(url);
   if (typeof pattern === 'function') return pattern(new URL(url));
   if (types.isRegExp(pattern)) return new RegExp(pattern).test(url);
   if (!pattern || pattern === '**') return true;
+  pattern = pattern.replaceAll('\\?', '?');
   if (!pattern.includes('*')) return url === pattern;
   const source = pattern.split(/(\*\*\/|\*\*|\*)/).map(piece => {
     if (piece === '**/') return '(?:.*/)?';
@@ -194,6 +200,7 @@ class Response extends HeadersView {
   async securityDetails() { return this._data.securityDetails ?? null; }
   async body() {
     if (this.status() >= 300 && this.status() < 400) throw Error('Response body is unavailable for redirect responses');
+    if (this._request._fulfilled !== undefined) return Buffer.from(this._request._fulfilled,'base64');
     const error = await this.finished();
     if (error) throw error;
     return this._body ??= this._read(this._request);
@@ -203,7 +210,7 @@ class Response extends HeadersView {
 }
 
 export function installNetwork(page, command) {
-  const active = new Map(), redirects = new Map();
+  const active = new Map(), redirects = new Map(), paused = new Map();
   // CDP reuses an ID across redirects and extra-info can arrive before or
   // after the next request. Pair each packet in order within this chain.
   const packets = new Map();
@@ -227,19 +234,31 @@ export function installNetwork(page, command) {
   page._networkWaits = 0;
   page._networkFrames = new Map();
   page._framePaths = new Map();
-  page._frameSignal = (name,{frameId,parentFrameId}) => {
+  page._frameSignal = (name,{frameId,parentFrameId,reason}) => {
     page._framesDirty = true;
     if (name === 'framedetached') {
+      if (reason === 'swap') return;
       page._framePaths.delete(frameId);
-      page._networkFrames.delete(frameId);
+      page._detachFrame(frameId);
     } else if (parentFrameId) {
       const parent = page._framePaths.get(parentFrameId) || [];
       const siblings = [...page._framePaths.values()].filter(path =>
         path.length === parent.length + 1 && parent.every((x,i) => path[i] === x));
-      page._framePaths.set(frameId,[...parent,siblings.length]);
+      const path = [...parent,siblings.length];
+      page._framePaths.set(frameId,path);
+      page._attachFrame(frameId,parentFrameId,path);
     }
   };
   page._networkNavigated = data => {
+    // A WebKit process swap assigns the incoming main document a new
+    // frame ID before the old target has acknowledged the commit.
+    if (page._driver.engine === 'webkit' && data.frame?.id) {
+      const doc = recent.findLast(r => r.isNavigationRequest() && r._frameId === data.frame.id);
+      if (doc) {
+        doc._main = true;
+        page._documentRequest = doc;
+      }
+    }
     page._framePaths.clear();
     page._networkFrames.clear();
     // Some engines omit the final network event after discarding a document.
@@ -297,6 +316,13 @@ export function installNetwork(page, command) {
     if (!redirects.has(request._id)) packets.delete(request._id);
     emit(errorText ? 'requestfailed' : 'requestfinished',request);
   }
+  page._downloadStarted = url => {
+    // WebKit can assign the document request to a provisional main frame.
+    // Firefox may have already finished the request by the time the event arrives.
+    const request = recent.findLast(r => r.url() === url.split('#')[0] && r.isNavigationRequest());
+    if (request) request._download = true;
+    return request;
+  };
   page._networkClosed = () => {
     for (const req of active.values()) {
       req._responseReady.finish(null);
@@ -306,12 +332,25 @@ export function installNetwork(page, command) {
     packets.clear();
     active.clear();
     redirects.clear();
+    paused.clear();
   };
   page._routeRequest = event => {
-    const req = active.get(event.networkId) ?? new Request(page,{...event,requestId:event.networkId},event.resource,true);
+    const id = event.networkId;
+    let req = active.get(id);
+    // Fetch.requestPaused can precede Network.requestWillBeSent. Give the
+    // route and the eventual event the very same Request object.
+    // Redirects reuse the network ID. An already intercepted active entry
+    // is the previous hop even when its redirect response has not arrived.
+    if (!req || (event.redirect && req._routeHeaders)) {
+      req = new Request(page,{...event,requestId:id},event.resource,true, event.redirect ? req ?? redirects.get(id) : null);
+      if (paused.size >= 200) paused.delete(paused.keys().next().value);
+      paused.set(id,req);
+    }
     const post = postBytes(page._driver.engine,event.request);
     if (post) req._post = post;
-    req._headersReady.finish(fields(event.request.headers));
+    const raw = fields(event.request.headers);
+    req._routeHeaders = req._fields = raw;
+    req._headersReady.finish(raw);
     return req;
   };
   page._networkSignal = ({name,data,mainFrame,resource}) => {
@@ -327,10 +366,19 @@ export function installNetwork(page, command) {
         complete(request,data);
       }
       const prevId = data.redirectedFrom || (data.redirectResponse && id);
-      request = new Request(page,data,resource,mainFrame,redirects.get(prevId));
+      request = paused.get(id) ?? new Request(page,data,resource,mainFrame,redirects.get(prevId));
+      if (paused.delete(id)) {
+        request._main = mainFrame;
+        request._frameId = data.frameId;
+        request._loader = data.loaderId;
+        request._resource = resource;
+        request._navigation = !!data.navigationId || resource === 'document';
+      }
       redirects.delete(prevId);
       request._initialPopup = !!(page._opener && !page._generation && request.isNavigationRequest());
       if (mainFrame && request.isNavigationRequest()) page._documentRequest = request;
+      const frame = page._networkFrames.get(request._frameId);
+      if (frame && request.isNavigationRequest()) frame._documentRequest = request;
       lastActivity = performance.now();
       active.set(id,request);
       if (page._driver.engine === 'chromium') track(id,request);

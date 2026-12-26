@@ -5,6 +5,7 @@ namespace playwright
 priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) {
     const {dom} = this
     const {expression, isNot} = options
+    if (options.propertyWire !== undefined) options.expectedValue = this.__bh.decode(options.propertyWire)
     const many = expression === 'to.have.count' || expression.endsWith('.array')
     const isArrayDiff = expression === 'to.have.text.array' || expression === 'to.contain.text.array' || expression === 'to.have.values' || expression === 'to.have.class.array' || expression === 'to.contain.class.array'
     const clock = dom.utils.builtins
@@ -76,16 +77,22 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
         try { return dom.utils.asLocator('javascript', selector) } catch { return selector }
     }
     const check = async () => {
-        const elements = this.select(selector)
-        const element = many ? elements[0] : this.strict(selector, elements)
+        let elements, element
         const locator = formatLocator()
+        try {
+            elements = this.select(selector)
+            element = many ? elements[0] : this.strict(selector, elements)
+        } catch (error) {
+            if (!options.structured) throw error
+            return JSON.stringify({error: error.message.replace(/^Ambiguous selector: /, ''),
+                locator: error.name === 'SyntaxError' ? selector : locator})
+        }
         if (!element && !many) {
-            if (['to.be.hidden', 'to.be.detached'].includes(expression)) {
-                if (!isNot) return ''
-                return JSON.stringify({ok: false, found: false, count: 0, locator, preview: '', hasReceived: false, received: null})
-            }
+            if (['to.be.hidden', 'to.be.detached'].includes(expression) && !isNot) return ''
             if (['to.be.visible', 'to.be.attached', 'to.be.in.viewport'].includes(expression) && isNot) return ''
-            return JSON.stringify({ok: false, found: false, count: 0, locator, preview: '', hasReceived: false, received: null})
+            const ariaSnapshot = options.structured && document.body
+                ? dom.ariaSnapshotForExpectFailure(document.body, {mode: 'default'}) : undefined
+            return JSON.stringify({ok: false, found: false, count: 0, locator, ariaSnapshot, hasReceived: false})
         }
         const result = await dom.expect(element, options, elements, this.frameVisible(element))
         if (result.matches !== isNot) return ''
@@ -109,6 +116,7 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
             preview,
             hasReceived,
             received: receivedJson,
+            ariaSnapshot: result.received?.ariaSnapshot,
         }
         if (isArrayDiff && !isNot && options.expectedText) {
             obs.diff = buildDiff(options.expectedText, raw)
@@ -124,7 +132,7 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
         for (;;) {
             const reason = await check()
             const left = end - clock.performance.now()
-            if (!reason || left <= 0 || frozen) return reason
+            if (!reason || left <= 0 || frozen || reason.startsWith('{"error":')) return reason
             await new Promise(resolve => {
                 const timer = clock.setTimeout(resolve, Math.min(delay, left))
                 wake = () => { clock.clearTimeout(timer); resolve() }
@@ -237,6 +245,9 @@ priv fn render_expected_array_label(opts: std.json.Cursor) -> str fails { std.js
 }
 
 priv fn format_expect_failure(opts: std.json.Cursor, selector: str, raw_obs: str, timeout: u64) -> str fails { std.json.Bad } {
+    if opts.bool_or("structured", false)? && !raw_obs.is_empty() {
+        return "__blood_expect_failed__:$raw_obs"
+    }
     let expression = opts.field("expression")?.as_str()?
     let is_not = opts.bool_or("isNot", false)?
     let many = expression == "to.have.count" || expression.ends_with(".array")
@@ -437,6 +448,10 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         }
         let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(selector)},options,$slice,${p.frozen})}"
         let outcome = try {
+            if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
+                // Initialize the document-local value decoder without registering a handle.
+                let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?
+            }
             let id = p.probe()?
             p.invoke(id, source)?
         } catch {
@@ -463,6 +478,9 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
             return
         }
         last_outcome = outcome
+        if opts.bool_or("structured", false)? && std.json.Cursor.new(last_outcome).opt_field("error")?.is_some() {
+            fail BrowserError { message: "__blood_expect_failed__:$last_outcome" }
+        }
         let now_elapsed = (std.sys.Clock.now() - start) / 1000000
         if has_slice && !p.frozen && (timeout == 0 || now_elapsed < timeout) {
             fail BrowserError { message: "__blood_expect_retry__:$last_outcome" }

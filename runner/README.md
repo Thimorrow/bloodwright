@@ -4,6 +4,21 @@ Aus dem Projektordner startet `./pw test --browser all --workers 3 examples/gues
 
 Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host-Prozess verweist dieser Import auf die lokale Teilimplementierung. TypeScript wird durch Node ausgeführt. Nur Syntax, die Node direkt entfernen kann, wird unterstützt. Es gibt keinen TS-Compiler im Runner. Die Beispielkonfiguration für die statische Prüfung steht in [examples/tsconfig.json](../examples/tsconfig.json).
 
+## Tests in Verzeichnissen suchen
+
+```sh
+./pw test --list examples
+./pw test --workers 2 --reuse-browser examples
+```
+
+Der Runner durchsucht nur ausdrücklich angegebene Verzeichnisse. Ohne Pfade endet er mit Status 1. **Nur vertrauenswürdige Verzeichnisse angeben.** Schon bei `--list` und vor der Auswahl nach Titel oder Shard führt der Host den Modulcode der gefundenen Dateien aus.
+
+Die [Suche](discovery.blood) berücksichtigt rekursiv reguläre Dateien mit `.spec` oder `.test` vor der Endung `.js`, `.ts`, `.mjs`, `.mts`, `.cjs` oder `.cts`. Groß- und Kleinschreibung zählen. Node muss die Dateien direkt laden können. Für `.cts`-Dateien lädt der Host das Modul direkt über CommonJS. Dadurch verwendet auch `require('@playwright/test')` die lokale Bindung.
+
+Die Suche überspringt symbolische Links, versteckte Einträge und die Ordner `node_modules`, `build`, `dist`, `out`, `coverage`, `test-results`, `playwright-report`, `blob-report`, `artifacts` und `__pycache__`. Ab dem angegebenen Verzeichnis gelten lokale `.gitignore`-Regeln auch für Unterverzeichnisse. Unterstützt sind Namen und relative Pfade, `/` am Anfang oder Ende, `*`, `?`, ganze `**`-Pfadsegmente und `!` für Ausnahmen. Ausgeschlossene Ordner werden nicht betreten. Zeichenklassen, Escape-Sequenzen und Playwright-Konfigurationen wertet der Runner nicht aus.
+
+Jedes Verzeichnis wird an seiner Position in der Argumentliste durch die nach UTF-8-Bytes sortierten Dateipfade ersetzt. Bei überlappenden Pfaden zählt das erste Vorkommen pro aufgelöstem Pfad. Für Wiederholungen gibt es `--repeat-each`. Einzelne `.ts`-, `.js`-, `.mts`- und `.mjs`-Dateien dürfen weiterhin beliebige Namen tragen. Programme müssen einzeln angegeben werden.
+
 ## Dateien pro Versuch
 
 `testInfo.outputPath('seite.png')` liefert einen absoluten Pfad unter `test-results/`. Beim ersten Zugriff entsteht ein eigener Ordner für diesen Versuch. Dieselbe Datei lässt sich in mehreren Workern und bei Wiederholungen unabhängig schreiben. `testInfo.outputDir` bezeichnet den Ordner. Eigene Tests behalten ihre Dateien. Die Microsoft-Vergleichstests verwenden temporäre Ordner, die der Host beim regulären Beenden entfernt.

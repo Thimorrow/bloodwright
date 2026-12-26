@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+import * as engines from '../index.js';
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  const options = {skip: !process.env[name.toUpperCase()], timeout: 30000};
+  test(name + ' nested frame and handle identity survives sibling removal', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<iframe></iframe><iframe srcdoc="<iframe></iframe>"></iframe>');
+    const [, sibling, parent, child] = page.frames();
+    const element = await child.frameElement();
+    const body = await child.evaluateHandle(() => document.body);
+    assert.equal(await element.ownerFrame(), parent);
+    assert.equal(await element.contentFrame(), child);
+    assert.equal(await body.ownerFrame(), child);
+    assert.equal(await body.evaluate(node => node.ownerDocument === document), true);
+    assert.equal(await page.evaluate(({node}) => node === frames[1][0].document.body, {node:body}), true);
+    assert.equal(await child.evaluate(node => node === window.frameElement, element), true);
+    const object = await child.evaluateHandle(() => ({answer:42}));
+    await assert.rejects(parent.evaluate(value => value, {object}), /only in the context/);
+    const transfer = await child.evaluateHandle(() => {
+      const transfer = new DataTransfer();
+      transfer.setData('text/plain', 'frame value');
+      document.body.ondrop = event => { window.dropText = event.dataTransfer.getData('text/plain'); };
+      return transfer;
+    });
+    const target = page.frameLocator('iframe').nth(1).frameLocator('iframe').locator('body');
+    await target.dispatchEvent('drop', {dataTransfer:transfer});
+    assert.equal(await child.evaluate(() => window.dropText), 'frame value');
+    const foreign = await page.evaluateHandle(() => new DataTransfer());
+    await assert.rejects(target.dispatchEvent('drop', {dataTransfer:foreign}), /only in the context/);
+    await Promise.all([transfer.dispose(), foreign.dispose()]);
+    const detached = [];
+    page.on('framedetached', frame => detached.push(frame));
+    await page.evaluate(() => document.querySelector('iframe').remove());
+    assert.deepEqual(detached, [sibling]);
+    assert.equal(page.frames()[1], parent);
+    assert.equal(page.frames()[2], child);
+    assert.equal(await child.evaluate(value => value.answer, object), 42);
+    assert.equal(await element.contentFrame(), child);
+    await element.evaluate(node => node.remove());
+    await assert.rejects(child.frameElement(), /Frame has been detached/);
+    assert.equal(await element.contentFrame(), null);
+    assert.equal(await element.ownerFrame(), parent);
+  });
+
+  test(name + ' a nested cross-origin frame evaluates and polls in its own document', options, async t => {
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'text/html');
+      res.end(req.url === '/outer' ? '<iframe name="inner" src="/inner"></iframe>' : '<!DOCTYPE html><title>inner</title><p data-n="9">text</p><input type=checkbox checked><input disabled value="original">');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const port = server.address().port;
+    await page.goto('http://127.0.0.1:' + port);
+    await page.setContent('<iframe src="http://localhost:' + port + '/outer"></iframe>');
+    const [, parent, child] = page.frames();
+    assert.equal(child.parentFrame(), parent);
+    assert.equal(child.name(), 'inner');
+    assert.equal(child.url(), 'http://localhost:' + port + '/inner');
+    assert.equal(await child.title(), 'inner');
+    assert.match(await child.content(), /^<!DOCTYPE html><html>/);
+    assert.equal(await child.textContent('p'), 'text');
+    assert.equal(await child.innerHTML('p'), 'text');
+    assert.equal(await child.innerText('p'), 'text');
+    assert.equal(await child.getAttribute('p', 'data-n'), '9');
+    assert.equal(await child.getAttribute('p', 'missing'), null);
+    assert.equal(await child.inputValue('input[disabled]'), 'original');
+    assert.equal(await child.isHidden('missing'), true);
+    assert.equal(await child.isVisible('p'), true);
+    assert.equal(await child.isChecked('input:checked'), true);
+    assert.equal(await child.isDisabled('input[disabled]'), true);
+    assert.equal(await child.isEnabled('input:checked'), true);
+    assert.equal(await child.isEditable('input[disabled]'), false);
+    await child.evaluate(() => {
+      const host = document.createElement('div');
+      host.attachShadow({mode:'open'}).innerHTML = '<strong>nested</strong>';
+      document.body.append(host);
+    });
+    assert.doesNotMatch(await child.content(), /<strong>/);
+    assert.match(await child.content({includeShadow:true}), /<template shadowrootmode="open"><strong>nested<\/strong>/);
+    const owner = await child.frameElement();
+    assert.equal(await owner.ownerFrame(), parent);
+    assert.equal(await owner.contentFrame(), child);
+    const body = await child.$('body');
+    assert.equal(await body.ownerFrame(), child);
+    const object = await child.evaluateHandle(() => new Promise(resolve => {
+      setTimeout(() => resolve({path:location.pathname}), 40);
+    }));
+    assert.equal(await child.evaluate(value => value.path, object), '/inner');
+    await assert.rejects(page.evaluate(node => node.innerHTML, body), /Unable to adopt/);
+    assert.equal(await page.evaluate(() => location.pathname), '/');
+  });
+}

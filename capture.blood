@@ -1013,6 +1013,8 @@ fn Page.webkit_page_settings(p: Page, session: str) -> Vec<WebKitCommand> {
     let settings = p.webkit_settings.get_cloned(session) ?? webkit_media(MediaOptions {
         media: .None, color_scheme: .None, reduced_motion: .None, forced_colors: .None, contrast: .None
     })
+    // Use the desktop Safari profile shipped with the pinned WebKit build.
+    settings.push(WebKitCommand { method: "Page.overrideUserAgent", params: r#"{"value":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"}"# })
     settings.push(WebKitCommand { method: "Page.setTouchEmulationEnabled", params: r#"{"enabled":false}"# })
     settings
 }

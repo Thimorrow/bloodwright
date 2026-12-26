@@ -3,7 +3,7 @@ import type { Browser, BrowserContext, Page } from './index.js';
 import type { Fixtures } from './fixtures.js';
 
 export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
-export type { LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, BindingSource } from './index.js';
+export type { Dialog, WebError, Disposable, EvaluationOptions, LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, Download, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, WebSocket, BindingSource } from './index.js';
 export { expect } from './expect.js';
 export type { Expect } from './expect.js';
 export type { FixtureOptions, Fixtures, TestFixture, TestFixtureValue, WorkerFixture, WorkerFixtureValue } from './fixtures.js';

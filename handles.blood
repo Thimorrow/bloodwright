@@ -211,6 +211,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
 
     function decodeValue(wire, refs) {
         if (wire === null || typeof wire !== 'object') return wire
+        if (HOP.call(wire, 'callback')) return globalThis.__blood_bindings__.callback(wire.callback)
         if (HOP.call(wire, 'v')) {
             const v = wire.v
             if (v === 'undefined') return undefined
@@ -567,10 +568,6 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         const reply = await Promise.race([run.work, new Promise(resolve => { timer = setTimeout(resolve, 10) })])
         clearTimeout(timer)
         if (reply === undefined) {
-            if (run.view) {
-                if (run.view.closed) throw Error('Frame was detached')
-                if (run.view.document !== run.document) throw Error('Execution context was destroyed, most likely because of a navigation')
-            }
             runs.set(key, run)
             return JSON.stringify({ok:true,pending:true})
         }
@@ -598,21 +595,22 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 const run = {}
                 // Waits keep their own state and check the frame on every poll.
                 const waiting = method === 'handle.wait' || method === 'handle.waitForElementState' || method === 'handle.cancelWait'
-                if (payload.path && !waiting) {
-                    let view = window
-                    for (const i of payload.path) view = view?.frames[i]
-                    if (!view) throw Error('Frame was detached')
-                    try { run.document = view.document } catch { return JSON.stringify({ok:true,remote:true}) }
-                    run.view = view
+                // Firefox suppresses page promise reactions with scripts disabled.
+                // Return synchronous evaluation results before the first await.
+                if (method === 'handle.evaluate' && payload.synchronous) {
+                    const hasArg = HOP.call(payload, 'arg')
+                    const result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, hasArg ? decode(payload.arg) : undefined)
+                    if (result && typeof result.then === 'function') throw Error('Cannot await page scripts with JavaScript disabled')
+                    return JSON.stringify({ok:true, value:encode(result)})
                 }
-                run.work = this.perform(probe, method, selector, payload, frozen, run.view)
+                run.work = this.perform(probe, method, selector, payload, frozen)
                 if (frozen || waiting || !payload.key) return await run.work
                 return await settle(probe, payload.key, run)
             } catch (err) {
                 return JSON.stringify({ ok: false, error: encode(err) })
             }
         },
-        async perform(probe, method, selector, payload, frozen, view) {
+        async perform(probe, method, selector, payload, frozen) {
             try {
                 if (method === 'handle.wait') {
                     const signal = waits.get(payload.key) || startWait(probe,selector,payload,frozen)
@@ -635,18 +633,17 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     waits.delete(payload.key)
                     return JSON.stringify({ok:true})
                 }
-                if (method === 'handle.evaluate') {
-                    const hasArg = HOP.call(payload, 'arg')
-                    const arg = hasArg ? decode(payload.arg) : undefined
-                    const result = view ? await (payload.isExpr ? view.eval(payload.fn) : view.eval('(' + payload.fn + ')')(arg))
-                        : await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
-                    return JSON.stringify({ ok: true, value: encode(result) })
-                }
-                if (method === 'handle.evaluateHandle') {
+                if (method === 'handle.evaluate' || method === 'handle.evaluateHandle') {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
                     const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
-                    return JSON.stringify({ ok: true, handle: register(result) })
+                    if (method === 'handle.evaluateHandle') return JSON.stringify({ ok: true, handle: register(result) })
+                    return JSON.stringify({ ok: true, value: encode(result) })
+                }
+                if (method === 'handle.dispatchEvent') {
+                    const {element, init} = decode(payload.arg)
+                    probe.dom.dispatchEvent(element, payload.type, init)
+                    return JSON.stringify({ ok: true })
                 }
                 if (method === 'handle.call') {
                     const target = getHandle(payload.id)
@@ -699,7 +696,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const timeout = typeof payload.timeout === 'number' ? payload.timeout : (strict ? 3000 : 0)
                     const nodes = await selectNodes(probe, selector, strict, timeout, frozen)
                     if (nodes.length === 0) {
-                        if (strict) {
+                        if (strict && !payload.nullable) {
                             const reason = frozen ? 'at paused clock' : 'after ' + timeout + ' ms'
                             throw new Error('elementHandle ' + selector + ': no match ' + reason)
                         }
@@ -809,6 +806,7 @@ priv fn is_handle_method(method: str) -> bool {
         "handle.cancelWait",
         "handle.evaluate",
         "handle.evaluateHandle",
+        "handle.dispatchEvent",
         "handle.call",
         "handle.callHandle",
         "handle.locatorEvaluate",
@@ -836,35 +834,146 @@ priv fn validate_handle_payload(value: str) fails { BrowserError } {
     if !envelope.starts_with("{") || !envelope.ends_with("}") { fail BrowserError { message: "Expected a handle argument object" } }
 }
 
+// A handle stays in the registry that created it, including while a promise
+// is pending. Frame IDs come from the browser, never from a selector string.
+priv fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let key = "${p.session} $frame"
+    if p.worlds.get_cloned(key) is .Some(world) {
+        p.world = world
+    } else if p.engine == "chromium" {
+        let session = p.isolated.get_cloned(key) ?? ""
+        if session.is_empty() {
+            // Validate that the requested target is embedded in this page.
+            let _ = p.call("DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame)}}")?
+            let raw = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
+            session = std.json.Cursor.new(raw).field("sessionId")?.as_str()?
+            p.isolated.insert(key.clone(), session.clone())
+        }
+        p.session = session
+    } else { fail BrowserError { message: "Frame was detached" } }
+    p.scope = key
+}
+
+priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, content: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = std.json.encode(std.json.Cursor.new(value).field("id")?.as_str()?)
+    let probe = p.probe()?
+    let expr = if content { "node && (node.localName==='iframe'||node.localName==='frame') ? node : null" }
+        else if p.engine == "chromium" { "(node.nodeType===9 ? node : node.ownerDocument)?.documentElement" }
+        else { "node" }
+    let raw = p.invoke_reference(probe, "function(){const node=this.__bh.getHandle($id);return $expr}")?
+    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return "" }
+    defer p.release_remote(obj)?
+    p.node_frame(obj, context_frame, content)?
+}
+
+// Ask the inspector for a reference in the destination world. Supplying only
+// a frame ID resolves its embedding element, including in closed shadow roots.
+priv fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let child = std.json.encode(frame)
+    let ref = if object.is_empty() { "\"frameId\":$child" } else { "\"objectId\":${std.json.encode(object)}" }
+    if p.engine == "chromium" {
+        let backend = if object.is_empty() {
+            std.json.Cursor.new(p.call("DOM.getFrameOwner", "{$ref}")?).field("backendNodeId")?.as_u64()?
+        } else {
+            std.json.Cursor.new(p.call("DOM.describeNode", "{$ref}")?).field("node")?.field("backendNodeId")?.as_u64()?
+        }
+        return p.call("DOM.resolveNode", "{\"backendNodeId\":$backend$world}")?
+    }
+    if p.engine == "firefox" {
+        let source = if object.is_empty() { "" } else { ",\"frameId\":$child" }
+        return p.send_engine("Page.adoptNode", "{$ref$source$world}")?
+    }
+    p.send_engine("DOM.resolveNode", "{$ref$world}")?
+}
+
+priv fn Page.adopt_element(mut p: Page, frame: str, world: str, handle: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved_world = p.world.clone()
+    let saved_scope = p.scope.clone()
+    defer { p.world = saved_world; p.scope = saved_scope }
+    if frame == p.main_frame_id()? {
+        p.world = ""
+        p.scope = ""
+    } else {
+        p.scope = "${p.session} $frame"
+        let .Some(source) = p.worlds.get_cloned(p.scope) else { fail BrowserError { message: "Unable to adopt element handle from a different document" } }
+        p.world = source
+    }
+    let probe = p.probe()?
+    let source = "function(){return this.__bh?.getHandle(${std.json.encode(handle)})}"
+    let raw = p.invoke_reference(probe, source)?
+    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { fail BrowserError { message: "JSHandle is disposed or belongs to a different document" } }
+    defer p.release_remote(obj)?
+    p.resolve_frame_node(frame, world, obj)?
+}
+
+priv fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.run_handle("handle.adopt", "", "{}")?
+    let probe = std.json.encode(p.probe()?)
+    let key = "${p.session} $parent"
+    let context = p.worlds.get_cloned(key) ?? ""
+    let world = if context.is_empty() { "" } else { ",\"executionContextId\":$context" }
+    let raw = if handle is .Some(id) { p.adopt_element(frame, world, id)? }
+        else { p.resolve_frame_node(frame, world, "")? }
+    let reason = if handle.is_some() { "Unable to adopt element handle from a different document" } else { "Frame has been detached." }
+    let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
+    let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else { fail BrowserError { message: reason.clone() } }
+    let .Some(obj) = node.opt_str("objectId")? else { fail BrowserError { message: reason.clone() } }
+    defer p.release_remote(obj)?
+    let argument = "{\"objectId\":${std.json.encode(obj)}}"
+    let answer = if p.engine == "firefox" {
+        let source = std.json.encode("(probe,node)=>JSON.stringify(probe.__bh.register(node))")
+        p.send_engine("Runtime.callFunction", "{\"executionContextId\":$context,\"functionDeclaration\":$source,\"args\":[{\"objectId\":$probe},$argument],\"returnByValue\":true}")?
+    } else {
+        let source = std.json.encode("function(node){return JSON.stringify(this.__bh.register(node))}")
+        p.call("Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":$source,\"arguments\":[$argument],\"returnByValue\":true}")?
+    }
+    remote_result(answer)?.field("value")?.as_str()?
+}
+
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method != "handle.inFrame" { return p.scoped_handle(method, selector, value, .None)? }
+    let scope = std.json.Cursor.new(selector)
+    let frame = scope.field("frame")?.as_str()?
+    let home = p.session.clone()
+    defer { p.session = home; p.world = ""; p.scope = "" }
+    p.enter_handle_frame(frame)?
+    p.scoped_handle(scope.field("method")?.as_str()?, scope.str_or("selector", "")?, value, .Some(frame))?
+}
+
+priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, frame: Option<str>) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method.starts_with("handle.read.") {
+        let read = method.strip_prefix("handle.read.") ?? ""
+        return p.dom_read(selector, read, value)?
+    }
+    if method == "handle.documentContent" {
+        let include_shadow = value == "true"
+        let probe = p.probe()?
+        return p.invoke(probe, "function(){return this.dom.documentContent($include_shadow)}")?
+    }
+    if method == "handle.ownerFrame" || method == "handle.contentFrame" || method == "handle.frameElement" || method == "handle.adoptElement" {
+        let parent = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+        if method == "handle.frameElement" { return p.frame_element(selector, parent, .None)? }
+        if method == "handle.adoptElement" {
+            let from = if selector.is_empty() { p.main_frame_id()? } else { selector.clone() }
+            return p.frame_element(from, parent, .Some(std.json.Cursor.new(value).field("id")?.as_str()?))?
+        }
+        return p.handle_frame_id(value, parent, method == "handle.contentFrame")?
+    }
     if !is_handle_method(method) {
         fail BrowserError { message: "Unsupported handle method: $method" }
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
     if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }
-    if (method != "handle.evaluate" && method != "handle.poll") || !selector.starts_with("frame:") {
-        return p.run_handle(method, selector, value)?
-    }
-    let home = p.session.clone()
-    let result = try {
-        p.enter_frame(selector.replace("frame:", ""))?
-        p.run_handle(method, "", value)?
-    } catch {
-        e => {
-            p.leave_frame(home)
-            fail e
-        }
-    }
-    p.leave_frame(home)
-    result
-}
-
-priv fn Page.leave_frame(mut p: Page, home: str) {
-    p.session = home.clone()
-    p.world = ""
-    p.scope = ""
+    p.run_handle(method, selector, value)?
 }
 
 priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
@@ -875,7 +984,7 @@ priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
     let probe = p.probe()?
     let source = "function(){return this.__bh?this.__bh.getHandle(${std.json.encode(id)}):(()=>{throw Error('JSHandle is disposed or belongs to a different document')})()}"
     let raw = try {
-        p.invoke_object(probe, source, false, false)?
+        p.invoke_reference(probe, source)?
     } catch {
         BrowserError { message } => {
             return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode(message)}}}}"
@@ -967,7 +1076,7 @@ priv fn Page.handle_preview(mut p: Page, probe: str, method: str, reply: str) ->
     if desc.str_or("preview", "")? != "Object" { return reply.clone() }
     let key = desc.field("id")?.as_str()?
     let source = "function(){return this.__bh.getHandle(${std.json.encode(key)})}"
-    let raw = p.invoke_object(probe, source, false, false)?
+    let raw = p.invoke_reference(probe, source)?
     let obj = remote_result(raw)?
     let subtype = obj.str_or("subtype", "")?
     if obj.opt_str("objectId")? is .Some(id) { p.release_remote(id)? }

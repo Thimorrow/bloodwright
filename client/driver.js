@@ -10,6 +10,7 @@ export class Driver {
   routes = new Map();
   pages = new Map();
   #inRoute = new AsyncLocalStorage();
+  #routeStorage = new Map();
   #child;
   #exited;
   #onClose;
@@ -68,6 +69,34 @@ export class Driver {
     return result;
   }
 
+  // Rule lists change immediately, including inside another handler. Queue
+  // native enable/disable after the current command releases the pipe.
+  updateRoutes(pages) {
+    const sync = this.#inRoute.exit(() => this.run(async () => {
+      for (const page of pages) await page._syncRoutes();
+    }));
+    if (!this.#inRoute.getStore()) return sync;
+    sync.catch(error => { for (const page of pages) page._eventFailure = error; });
+    return Promise.resolve();
+  }
+
+  contextCommand(context, method, value, operation) {
+    const route = this.#inRoute.getStore();
+    if (!route || route.page?._context !== context ||
+        !['storage.cookies','storage.addCookies','storage.clearCookies'].includes(method))
+      return this.run(operation);
+    if (route.pollable || route.done) return this.#inRoute.exit(() => this.run(operation));
+    const result = route.tail.then(async () => {
+      if (route.done) throw Error('Route is already handled!');
+      const reply = Promise.withResolvers();
+      this.#routeStorage.set(route.key, reply);
+      route.write({action:method, value});
+      return reply.promise;
+    });
+    route.tail = result.catch(() => {});
+    return result;
+  }
+
   async send(method, { context = '', page = '', selector = '', value = '' } = {}) {
     if (this.#failure)
       throw this.#failure;
@@ -77,7 +106,7 @@ export class Driver {
       throw new TypeError(`${method} requires string arguments`);
     this.#nextId++;
     const reply = Promise.withResolvers();
-    this.#pending = { id, method, ...reply };
+    this.#pending = { id, method, page, ...reply };
     const written = new Promise((resolve, reject) => {
       this.#child.stdin.write(JSON.stringify(request) + '\n', error => error ? reject(error) : resolve());
     });
@@ -108,7 +137,9 @@ export class Driver {
         const popup = opener?._context._addPage(response.page, opener);
         if (popup) {
           popup.mainFrame()._url = response.url || 'about:blank';
-          opener._emit('popup', popup);
+          if (popup._bindingSetup)
+            popup._bindingSetup.then(() => opener._emit('popup', popup), error => { opener._eventFailure = error; });
+          else opener._emit('popup', popup);
         }
       } catch (err) { pending.routeError = err; }
       return;
@@ -116,6 +147,15 @@ export class Driver {
     if (pending && response?.event === 'document') {
       try { this.pages.get(response.page)?._document(JSON.parse(response.data)); }
       catch (err) { this.#fail(err); }
+      return;
+    }
+    if (pending && response?.event === 'routeStorage') {
+      const key = JSON.stringify([response.page, response.id]);
+      const reply = this.#routeStorage.get(key);
+      this.#routeStorage.delete(key);
+      if (!reply) return this.#fail(Error('Unexpected route storage reply'));
+      if (response.error) reply.reject(Error(response.error));
+      else reply.resolve(response.value);
       return;
     }
     if (pending && response?.event === 'route') {
@@ -143,12 +183,20 @@ export class Driver {
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
     const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
-    const decision = this.#inRoute.run(true, () => resolveRoute(this.routes.get(event.page) || [], event, page));
+    const pollable = page && (pending.method === 'events' || pending.method.startsWith('handle.') ||
+      (page._opener && pending.page === page._opener._id));
+    const resumed = Promise.withResolvers();
+    // A popup can be published before its first navigation is resumed.
+    // Let the opener complete, but hold operations targeting that document.
+    if (page?._opener && !page._generation && event.resource === 'document')
+      page._initialRoute = resumed.promise;
+    const state = {page, write, pollable, key:JSON.stringify([event.page,event.id]), tail:Promise.resolve()};
+    const decision = this.#inRoute.run(state, () => resolveRoute(this.routes.get(event.page) || [], event, page, resumed.promise));
     let timer, deferred = false;
     try {
       // Pollable commands can return to the queue while the browser keeps a
       // request paused. A synchronous navigation still needs a direct reply.
-      if (page && (pending.method === 'events' || pending.method.startsWith('handle.'))) {
+      if (pollable) {
         const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
         if (ready) return write(ready);
         deferred = true;
@@ -161,6 +209,7 @@ export class Driver {
           timer.unref();
         }),
       ]);
+      await state.tail;
       if (!deferred) return write(result);
       await this.#resumeRoute(page, event.id, result);
     } catch (error) {
@@ -172,7 +221,7 @@ export class Driver {
         page._eventFailure = error;
         await this.#resumeRoute(page, event.id, {action:'abort'}).catch(() => {});
       }
-    } finally { clearTimeout(timer); }
+    } finally { state.done = true; resumed.resolve(); clearTimeout(timer); }
   }
 
   #resumeRoute(page, id, result) {
@@ -186,6 +235,8 @@ export class Driver {
     if (this.#failure)
       return;
     this.#failure = error;
+    for (const reply of this.#routeStorage.values()) reply.reject(error);
+    this.#routeStorage.clear();
     this.#onClose();
     this.#pending?.reject(error);
     this.#pending = undefined;
@@ -193,7 +244,7 @@ export class Driver {
       this.#child.kill('SIGKILL');
   }
 
-  async close() {
+  async close({abort = false} = {}) {
     // Include time waiting for an unanswered request ahead of closeBrowser.
     const timeout = new Error('Blood driver shutdown timed out');
     const timer = setTimeout(() => this.#fail(timeout), 5000);
@@ -201,7 +252,7 @@ export class Driver {
       await this.run(async () => {
         if (this.#failure)
           return;
-        await this.send('closeBrowser');
+        await this.send('closeBrowser', {value:abort ? 'abort' : ''});
         this.#child.stdin.end();
         if (await this.#exited !== 0)
           throw this.#failure;

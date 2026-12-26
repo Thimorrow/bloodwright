@@ -463,3 +463,34 @@ pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { s
     }
     fail BrowserError { message: "Unsupported input method $method" }
 }
+
+// Keep the modifier change and the trusted click in one driver operation.
+// Restore the exact keys the caller held, including right-hand modifiers.
+priv fn Page.set_click_modifiers(mut p: Page, wanted: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let before = p.input_state().pressed_keys
+    for code in before {
+        if compute_modifiers([code.clone()]) != 0 && !wanted.contains(code) { p.keyboard_up(code)? }
+    }
+    for code in wanted {
+        if compute_modifiers([code.clone()]) != 0 && !before.contains(code) { p.keyboard_down(code)? }
+    }
+}
+
+fn Page.modified_click(mut p: Page, selector: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let keys: Vec<str> = []
+    let modifiers = std.json.Cursor.new(value).field("modifiers")?
+    while modifiers.next_elem()? is .Some(raw) {
+        let key = resolve_smart_modifier(raw.as_str()?)
+        if key != "Alt" && key != "Control" && key != "Meta" && key != "Shift" {
+            fail BrowserError { message: "Invalid click modifier $key" }
+        }
+        let code = "${key}Left"
+        if !keys.contains(code) { keys.push(code) }
+    }
+    let previous = p.input_state().pressed_keys
+    defer p.set_click_modifiers(previous)?
+    p.set_click_modifiers(keys)?
+    p.action_step(selector, "click", value)?
+}

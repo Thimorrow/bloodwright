@@ -1,0 +1,113 @@
+namespace playwright
+
+// Return the browser's document id to the client. A same-document commit
+// has no loader. The caller can pump events while other pages keep working.
+fn Page.start_goto(mut p: Page, url: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.frozen { fail BrowserError { message: "Virtual time is active. Launch a new page for navigation." } }
+    let encoded = std.json.encode(url)
+    let reply = if p.engine == "chromium" {
+        p.loaded.clear()
+        p.call("Page.navigate", "{\"url\":$encoded}")?
+    } else {
+        let doc = p.document()?
+        doc.loaded = false
+        doc.failure = ""
+        let fields = "\"frameId\":${std.json.encode(doc.frame)},\"url\":$encoded"
+        p.docs.insert(p.session.clone(), doc)
+        if p.engine == "firefox" { p.send_engine("Page.navigate", "{$fields}")? }
+        else { p.send_engine("Playwright.navigate", "{$fields,\"pageProxyId\":${std.json.encode(p.session)}}")? }
+    }
+    let result = std.json.Cursor.new(reply)
+    if result.bool_or("isDownload", false)? { fail BrowserError { message: "Download is starting" } }
+    if result.opt_str("errorText")? is .Some(reason) { fail BrowserError { message: "Navigation failed: $reason" } }
+    let key = if p.engine == "firefox" { "navigationId" } else { "loaderId" }
+    result.opt_str(key)? ?? ""
+}
+
+// Chromium exposes the session history, including entries without a URL
+// change. Traverse by entry id, even when two adjacent URLs are identical.
+priv fn history_entry(result: str, back: bool) -> Option<u64> fails { std.json.Bad } {
+    let history = std.json.Cursor.new(result)
+    let current = history.field("currentIndex")?.as_u64()?
+    if back && current == 0 { return .None }
+    let index = if back { current - 1 } else { current + 1 }
+    let entries = history.field("entries")?
+    let i: u64 = 0
+    while entries.next_elem()? is .Some(entry) {
+        if i == index { return .Some(entry.field("id")?.as_u64()?) }
+        i += 1
+    }
+    .None
+}
+
+// CDP can report the new main frame just before its page becomes active.
+// Retry only the read, never the command that actually moves through history.
+priv fn Page.chromium_history(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 1000000000
+    loop {
+        try {
+            return p.call("Page.getNavigationHistory", "{}")?
+        } catch {
+            BrowserError { message } => {
+                if message != "Page.getNavigationHistory: Not attached to an active page" || std.sys.Clock.now() >= deadline {
+                    fail BrowserError { message }
+                }
+                let _ = p.pump()?
+            },
+            _ => ?
+        }
+    }
+}
+
+fn Page.start_history(mut p: Page, method: str) -> bool needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        p.loaded.clear()
+        let history = p.chromium_history()?
+        let .Some(id) = history_entry(history, method == "goBack")? else { return false }
+        let _ = p.call("Page.navigateToHistoryEntry", "{\"entryId\":$id}")?
+        return true
+    }
+    if p.engine == "firefox" {
+        let frame = std.json.encode(p.document()?.frame)
+        let reply = p.send_engine("Page.$method", "{\"frameId\":$frame}")?
+        return std.json.Cursor.new(reply).field("success")?.as_bool()?
+    }
+    try {
+        let _ = p.send_engine("Page.$method", "{}")?
+        true
+    } catch {
+        BrowserError { message } => {
+            if message.starts_with("Page.$method: Failed to go") { return false }
+            fail BrowserError { message }
+        },
+        _ => ?
+    }
+}
+
+fn Page.start_reload(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" {
+        p.loaded.clear()
+        let _ = p.call("Page.reload", "{}")?
+    } else { let _ = p.send_engine("Page.reload", "{}")? }
+}
+
+// Send the request and let the normal event pump observe the commit. Waiting
+// here for response headers would block concurrent navigations of siblings.
+fn Page.navigate_child(mut p: Page, frame: str, url: str)
+    fails { std.sys.IoError, BrowserError } {
+    let key = "${p.session} $frame"
+    if !p.worlds.contains(key) && !p.isolated.contains(key) {
+        fail BrowserError { message: "Frame was detached" }
+    }
+    let fields = "\"url\":${std.json.encode(url)},\"frameId\":${std.json.encode(frame)}"
+    if p.engine == "webkit" {
+        p.send_quietly("", "Playwright.navigate", "{$fields,\"pageProxyId\":${std.json.encode(p.session)}}")?
+    } else {
+        let session = p.isolated.get_cloned(key) ?? p.session.clone()
+        p.send_quietly(session, "Page.navigate", "{$fields}")?
+    }
+}

@@ -1,30 +1,64 @@
+import { Download } from './downloads.js';
 import { EventEmitter } from 'node:events';
 import { inspect } from 'node:util';
 import { TimeoutError } from './errors.js';
 import { matchesURL } from './network.js';
 import { remoteValue } from './handles.js';
+import { installWebSockets } from './websockets.js';
 
-export function installEvents(target, change = () => {}) {
+export function installEvents(target, change = () => {}, watchFailure) {
   const events = new EventEmitter();
   events.setMaxListeners(0);
   target._emit = events.emit.bind(events);
   target.listenerCount = events.listenerCount.bind(events);
   target.listeners = events.listeners.bind(events);
   target._eventNames = () => events.eventNames();
-  for (const method of ['on','once','addListener','removeListener','off','prependListener','prependOnceListener']) {
+  // Listener removal can wait for work which was already dispatched.
+  // Keep the original callback visible to listeners(), off() and listenerCount().
+  const running = new Set();
+  for (const method of ['on','once','addListener','prependListener','prependOnceListener']) {
     target[method] = (name, listener) => {
-      events[method](name, listener);
+      if (typeof listener !== 'function') throw TypeError('Expected an event listener');
+      function dispatch(...args) {
+        if (method === 'once' || method === 'prependOnceListener') events.off(name, dispatch);
+        const result = listener.apply(target, args);
+        if (!result?.then) return;
+        const entry = {name, promise:Promise.resolve(result), handled:false};
+        running.add(entry);
+        entry.promise.then(() => running.delete(entry), error => {
+          running.delete(entry);
+          if (!entry.handled) throw error;
+        });
+      }
+      dispatch.listener = listener;
+      events[method.startsWith('prepend') ? 'prependListener' : 'on'](name, dispatch);
       change(name);
       return target;
     };
   }
-  target.removeAllListeners = async name => {
-    const keys = name === undefined ? events.eventNames() : [name];
-    for (const key of keys) {
+  target.removeListener = target.off = (name, listener) => {
+    events.off(name, listener);
+    change(name);
+    return target;
+  };
+  target.removeAllListeners = async (name, {behavior = 'default'} = {}) => {
+    if (!['default', 'wait', 'ignoreErrors'].includes(behavior)) throw TypeError('Invalid listener removal behavior');
+    for (const key of name === undefined ? events.eventNames() : [name]) {
       events.removeAllListeners(key);
       change(key);
     }
-    return target;
+    if (behavior === 'default') return;
+    const pending = [];
+    for (const entry of running) {
+      if (name !== undefined && entry.name !== name) continue;
+      entry.handled = true;
+      pending.push(entry.promise);
+    }
+    if (behavior === 'wait') {
+      const results = await Promise.allSettled(pending);
+      const rejected = results.find(item => item.status === 'rejected');
+      if (rejected) throw rejected.reason;
+    }
   };
   function wait(name, opts, label, api) {
     if (typeof opts === 'function') opts = {predicate:opts};
@@ -32,7 +66,7 @@ export function installEvents(target, change = () => {}) {
     const failure = new TimeoutError('Timeout ' + timeout + 'ms exceeded while waiting for ' + label);
     Error.captureStackTrace(failure, api);
     return new Promise((resolve, reject) => {
-      let timer, doneWaiting = false;
+      let timer, unwatch, doneWaiting = false;
       function settle(done, value) {
         if (doneWaiting) return;
         doneWaiting = true;
@@ -40,9 +74,11 @@ export function installEvents(target, change = () => {}) {
         opts.signal?.removeEventListener('abort', aborted);
         target.off(name, receive);
         events.off('close', closed);
+        unwatch?.();
         done(value);
       }
       async function receive(value) {
+        if (doneWaiting) return;
         try {
           const accepted = opts.predicate ? opts.predicate(value) : true;
           if (accepted?.then ? await accepted : accepted) settle(resolve, value);
@@ -53,7 +89,10 @@ export function installEvents(target, change = () => {}) {
       if (opts.signal?.aborted) return aborted();
       opts.signal?.addEventListener('abort', aborted, {once:true});
       if (timeout) timer = setTimeout(() => settle(reject, failure), timeout);
-      if (name !== 'close') events.on('close', closed);
+      if (watchFailure) {
+        unwatch = watchFailure(name, message => settle(reject, Error(message)));
+        if (doneWaiting) return;
+      } else if (name !== 'close') events.on('close', closed);
       target.on(name, receive);
     });
   }
@@ -160,10 +199,11 @@ class ConsoleMessage {
   [inspect.custom]() { return this._text; }
 }
 
-const localEvents = new Set(['close','crash','disconnected']);
+const localEvents = new Set(['crash','disconnected']);
 export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
-  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
+  const sockets = installWebSockets(page, installEvents);
+  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() || sockets.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;
@@ -220,7 +260,10 @@ export function installPageEvents(page, request) {
   function addError(err) {
     errors.add(err);
     page._emit('pageerror',err);
-    page._context._emit('weberror',{page:() => page,error:() => err});
+    // Browser stacks are one-based. WebError uses zero-based coordinates.
+    const match = err.stack?.match(/^\s*at (?:.*?\()?([^\n()]+):(\d+):(\d+)\)?$/m);
+    const location = match ? {url:match[1], line:+match[2]-1, column:+match[3]-1} : {url:'', line:0, column:0};
+    page._context._emit('weberror',{page:() => page,error:() => err,location:() => location});
   }
   let last;
   function repeat({count,timestamp}) {
@@ -246,14 +289,20 @@ export function installPageEvents(page, request) {
   };
   page._closed = () => {
     page._beginClose();
+    sockets.close();
+    page._context._forgetBindings(page);
     page._networkClosed();
+    page._clearDocumentCallbacks();
     page._remotes.clear();
     page._emit('close', page);
     page._context._emit('pageclose', page);
   };
   page._signal = (signal, reply) => {
     if (signal.event === 'dialog') {
-      const dialog = page._dialog = new Dialog(page, signal, reply);
+      // A script URL can show a dialog before a popup commits its first
+      // document. The context can already answer it, but it has no page yet.
+      const owner = page._opener && !page._generation ? null : page;
+      const dialog = page._dialog = new Dialog(owner, signal, reply);
       const shouldWait = page.listenerCount('dialog') || page._context.listenerCount('dialog');
       dialog._timer = setTimeout(() => dialog._close(), 30000);
       try { broadcast('dialog',dialog); }
@@ -275,14 +324,51 @@ export function installPageEvents(page, request) {
       return;
     }
     const {name,data} = signal;
-    if (name.startsWith('request') || name.startsWith('response')) return page._networkSignal(signal);
+    if (name === 'pageclosed') {
+      if (!page._closing && page._context._pages.delete(page)) {
+        page._driver.routes.delete(page._id);
+        page._driver.pages.delete(page._id);
+        page._closed();
+        if (page._context._owned && !page._opener) page._context.close().catch(() => {});
+      }
+      return;
+    }
+    if (name === 'childnavigation') {
+      const details = data.frame || data;
+      const frame = page._networkFrames.get(details.id ?? details.frameId);
+      if (frame) {
+        frame._commits++;
+        if (details.name) frame._name = details.name;
+        frame._url = details.url + (details.urlFragment || '');
+        page._emitFrame('framenavigated', frame);
+      }
+      return;
+    }
+    if (name === 'websocket') return sockets.signal(data);
+    if (name.startsWith('request') || name.startsWith('response')) {
+      if (page._driver.engine === 'firefox') sockets.network(signal);
+      return page._networkSignal(signal);
+    }
+    if (name === 'framedetached' && data.frameId && page._driver.engine === 'firefox') sockets.close(data.frameId);
+    if (name === 'download' || name === 'downloadstart') {
+      const request = page._downloadStarted(data.url);
+      if (request) page._downloadRequest = request;
+      if (name === 'downloadstart') return;
+      // A popup whose first navigation becomes an attachment has no committed
+      // document. The initiating page receives its download.
+      const owner = !page._generation && page._opener && !page._opener.isClosed() ? page._opener : page;
+      const download = new Download(owner, data);
+      owner._emit(name, download);
+      page._context._emit(name, download);
+      return;
+    }
     if (name === 'frameattached' || name === 'framedetached') return page._frameSignal(name,data);
     if (name === 'dialogclosed') {
       const dialog = page._dialog;
       page._dialog = undefined;
       if (dialog) broadcast(name,dialog);
     } else if (name === 'binding') {
-      page._bindingDispatch = page._takeBindingCalls();
+      page._bindingDispatch = page._takeBindingCalls(data);
     } else if (name === 'console') {
       if (data.message) webkitMessage(data.message);
       // Chromium replays messages of removed contexts when Runtime is enabled.
@@ -295,23 +381,29 @@ export function installPageEvents(page, request) {
       if (source !== 'worker') addMessage({type:level,text,location:{url,lineNumber},time:timestamp});
     } else if (name === 'pageerror') {
       addError(parsePageError(data));
+    } else if (name === 'navigationaborted') {
+      page._navigationAborted = data;
     } else if (name === 'navigation' || name === 'samedocument') {
-      const {url} = data.frame || data;
+      const {url, urlFragment = ''} = data.frame || data;
       page._navigations++;
       if (name === 'navigation') {
         page._generation++;
+        page._clearDocumentCallbacks();
+        sockets.close();
         page._networkNavigated(data);
         page._remotes.clear();
-        page._loaded = false;
+        page._loader = data.frame?.loaderId ?? data.navigationId;
+        page._loadStates.clear();
         messages.navigated();
         errors.navigated();
       }
       if (url) {
-        page.mainFrame()._url = url;
-        page._emit('framenavigated',page.mainFrame());
+        page.mainFrame()._url = url + urlFragment;
+        page._emitFrame('framenavigated',page.mainFrame());
       }
     } else if (name === 'load' || name.toLowerCase() === 'domcontentloaded') {
-      if (name === 'load') page._loaded = true;
+      page._loadStates.add(name.toLowerCase());
+      if (name === 'load') page._context._emit('pageload',page);
       page._emit(name.toLowerCase(),page);
     }
   };

@@ -225,6 +225,7 @@ export function createBaseFixturePool() {
       } finally { for (const context of owned) await context.close(); }
     }};
     defs.asset = {scope:'worker',external:true};
+    defs.browserVersion = {scope:'worker',external:true};
     defs.browserMajorVersion = {scope:'worker',external:true};
     defs.playwright = { scope: 'worker', external: true };
     defs.trace = { scope: 'worker', external: true };
@@ -243,6 +244,7 @@ export function createBaseFixturePool() {
 export function buildUpstreamFixtures(engine) {
   const raw = process.env.BLOOD_UPSTREAM_URL;
   if (!raw) return null;
+  const browserVersion = JSON.parse(process.env.BLOOD_UPSTREAM_VERSIONS || '{}')[engine];
   const withSlash = raw.endsWith('/') ? raw : raw + '/';
   let emptyPage = withSlash + 'empty.html';
   let crossPrefix = raw;
@@ -258,7 +260,7 @@ export function buildUpstreamFixtures(engine) {
   return {
     toImpl: object => object,
     asset: name => decodeURIComponent(new URL('../.reference/playwright/tests/assets/' + name,import.meta.url).pathname),
-    browserMajorVersion: parseInt(JSON.parse(process.env.BLOOD_UPSTREAM_VERSIONS || '{}')[engine] || '0'),
+    browserVersion, browserMajorVersion: parseInt(browserVersion || '0'),
     get macVersion() { return process.platform === 'darwin' ? parseInt(execFileSync('/usr/bin/sw_vers',['-productVersion'],{encoding:'utf8'})) : 0; },
     defaultSameSiteCookieValue: engine === 'chromium' || (engine === 'webkit' && process.platform === 'linux') ? 'Lax' : 'None',
     channel: undefined, electronMajorVersion: undefined,

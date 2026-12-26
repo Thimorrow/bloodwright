@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { inspect } from 'node:util';
+import * as util from 'node:util';
+import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const softErrors = new AsyncLocalStorage();
@@ -51,16 +52,121 @@ function callArgFor(key, options) {
   return 'expected';
 }
 
-function extractRetryState(error) {
-  const msg = String(error?.message ?? '');
-  const idx = msg.indexOf(RETRY_PREFIX);
-  if (idx < 0) return null;
-  return msg.slice(idx + RETRY_PREFIX.length);
+function unindent(text) {
+  const lines = text.split(/\r?\n/);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines.at(-1).trim()) lines.pop();
+  const indent = Math.min(...lines.filter(line => line.trim()).map(line => line.search(/\S/)));
+  return lines.map(line => line.slice(indent)).join('\n');
 }
 
-async function browserMatcher(actual, key, args, isNot, defaults) {
+function lineDiff(expected, received) {
+  const a = expected.split('\n'), b = received.split('\n');
+  // Limit cost on large snapshots, retaining the two sides of the comparison.
+  const changes = util.diff && a.length + b.length < 2000
+    ? util.diff(a, b) : [...a.map(line => [1, line]), ...b.map(line => [-1, line])];
+  return {del: changes.filter(([k]) => k === 1).length, add: changes.filter(([k]) => k === -1).length,
+    lines: changes.map(([k, t]) => ({k: k === 1 ? '-' : k === -1 ? '+' : '=', t}))};
+}
+
+function stateLabel(spec) {
+  if (spec.expression !== 'to.be.checked') return spec.expression.slice(6).replaceAll('.', ' ');
+  return spec.expectedValue.indeterminate ? 'indeterminate' : spec.expectedValue.checked === false ? 'unchecked' : 'checked';
+}
+
+function printable(value, indent) {
+  if (value instanceof RegExp) return String(value);
+  try { return JSON.stringify(value, null, indent) ?? 'undefined'; }
+  catch { return util.inspect(value, {depth:5, customInspect:false}); }
+}
+
+function browserFailure(spec, expected, observation, reason, timedOut, callsite) {
+  const {matcher: name, isNot, timeout, callArg, page} = spec;
+  const locator = page ? '' : observation?.locator ?? spec.locator;
+  const state = name in states;
+  const isAria = name === 'toMatchAriaSnapshot';
+  if (state) expected = stateLabel(spec);
+  const missing = observation?.found === false;
+  const received = missing || !observation || observation.error ? undefined :
+    name === 'toHaveCount' ? observation.count : isAria ? observation.received?.raw :
+    observation.hasReceived ? observation.received : undefined;
+  const header = 'expect(' + (page ? 'page' : 'locator') + ').' + (isNot ? 'not.' : '') + name + '(' + callArg + ') failed';
+  const lines = [header, ''];
+  const log = ['Expect "' + (isNot ? 'not ' : '') + name + '"' + (locator ? ' ' + locator : '') + ' with timeout ' + timeout + 'ms'];
+  if (locator) log.push('waiting for ' + locator);
+  const prefix = isNot ? 'not ' : '';
+  const array = !!observation?.diff;
+  const pattern = expected instanceof RegExp;
+  const substring = spec.expectedText?.[0]?.matchSubstring;
+  const showReceived = observation?.found && !observation.error;
+  const multiline = isAria && showReceived && (expected.includes('\n') || received?.includes('\n'));
+  const propertyDiff = name === 'toHaveJSProperty' && expected && typeof expected === 'object' && received && typeof received === 'object';
+  const showDiff = array || multiline || propertyDiff;
+  const emptyText = observation?.blocked && !!spec.expectedText;
+  const align = (showReceived || emptyText) && !showDiff && !pattern && !substring;
+  const pad = align ? '  ' : ' ';
+  if (locator) lines.push('Locator:' + pad + locator);
+  if (!showDiff) {
+    const label = pattern ? 'Expected pattern' : substring ? 'Expected substring' : 'Expected';
+    const value = spec.predicate ? 'predicate to ' + (isNot ? 'fail' : 'succeed') :
+      prefix + (state ? expected : Array.isArray(expected) ? '[' + expected.map(value => printable(value)).join(', ') + ']' : printable(expected));
+    lines.push(label + ': ' + value);
+    if (emptyText) lines.push('Received: ""');
+    if (showReceived) {
+      const actual = name === 'toHaveAttribute' && received === null ? '' : received;
+      if (pattern || substring) lines.push('Received string:' + (isNot ? ' ' : pattern ? '  ' : '    ') + printable(actual));
+      else if (!isNot && name === 'toHaveAttribute' && received === null && expected === '')
+        lines.push('Received: serializes to the same string');
+      else lines.push('Received: ' + (state ? actual : printable(actual)));
+    }
+  }
+  if (timedOut) lines.push('Timeout:' + pad + timeout + 'ms');
+  if (showDiff) {
+    const diff = observation.diff ?? (propertyDiff
+      ? lineDiff(printable(expected, 2), printable(received, 2)) : lineDiff(expected, received));
+    lines.push('- Expected  - ' + diff.del, '+ Received  + ' + diff.add, '');
+    if (array) lines.push('  Array [');
+    for (const {k, t} of diff.lines) lines.push((k === '=' ? ' ' : k) + (array ? '   ' + t + ',' : ' ' + t));
+    if (array) lines.push('  ]');
+  }
+  if (missing) lines.push('Error: element(s) not found');
+  if (reason) lines.push('Error: ' + reason.trimEnd());
+  if (showReceived) {
+    if (array || name === 'toHaveCount' || spec.expression.endsWith('.array'))
+      log.push('locator resolved to ' + observation.count + ' element' + (observation.count === 1 ? '' : 's'));
+    else if (locator && observation.preview) log.push('locator resolved to ' + observation.preview);
+    if (received !== undefined) log.push('unexpected value "' + received + '"');
+  }
+  if (observation?.log) log.push(...observation.log);
+  if (!observation && reason?.startsWith('The assertion was aborted:')) log.length = 0;
+  if (log.length) lines.push('', 'Call log:', ...log.map(line => '  - ' + line));
+  const message = lines.join('\n') + '\n';
+  const error = new Error(message);
+  if (callsite) error.stack = error.toString() + '\n' + callsite;
+  error.matcherResult = {name, expected, actual: received, message, pass: isNot, log,
+    timeout: timedOut ? timeout : undefined, ariaSnapshot: observation?.ariaSnapshot};
+  return error;
+}
+
+async function matchURL(page, predicate, spec, signal, callsite) {
+  const end = performance.now() + spec.timeout;
+  for (;;) {
+    const href = await page.urlAsync();
+    const matches = typeof predicate === 'function' ? predicate(new URL(href)) : predicate.test(href);
+    if (Boolean(matches) !== spec.isNot && !signal?.aborted) return;
+    if (signal?.aborted || (spec.timeout && performance.now() >= end))
+      throw browserFailure(spec, predicate, {found:true, hasReceived:true, received:href}, signal?.aborted ? abortMessage(signal) : '', !signal?.aborted, callsite);
+    await sleep(spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50);
+  }
+}
+
+function abortMessage(signal) {
+  return String(signal.reason?.message ?? signal.reason);
+}
+
+async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   if (typeof actual?._assert !== 'function') throw TypeError(key + ' requires a Page or Locator');
-  const spec = {isNot, matcher: key};
+  const spec = {isNot, matcher: key, structured: true, page: typeof actual.mainFrame === 'function'};
   if (typeof actual.toString === 'function') {
     const label = actual.toString();
     if (label && label !== '[object Object]') spec.locator = label;
@@ -92,12 +198,17 @@ async function browserMatcher(actual, key, args, isNot, defaults) {
     if (name === 'aria') {
       if (typeof expected !== 'string') throw TypeError('Expected an ARIA template string');
       spec.expression = 'to.match.aria';
-      spec.template = expected;
+      spec.template = expected = unindent(expected);
     } else if (name === 'count') {
       if (!Number.isSafeInteger(expected)) throw TypeError('Expected an integer count');
       spec.expectedNumber = expected;
     } else if (name === 'property') {
-      spec.expectedValue = expected;
+      spec.propertyWire = serializeArgument(expected, actual._page);
+    } else if (name === 'url' && (typeof expected === 'function' || (globalThis.URLPattern && expected instanceof URLPattern))) {
+      spec.predicate = true;
+    } else if (name === 'url' && typeof expected !== 'string' && !(expected instanceof RegExp)) {
+      throw new TypeError('expect(page).toHaveURL(expected) failed\n\nError: expected value must be a string or regular expression\nExpected has type:  ' +
+        typeof expected + '\nExpected has value: ' + util.inspect(expected) + '\n');
     } else if (name !== 'attribute') {
       const array = Array.isArray(expected);
       const contain = key.startsWith('toContain');
@@ -110,48 +221,96 @@ async function browserMatcher(actual, key, args, isNot, defaults) {
     }
   }
   spec.callArg = callArgFor(key, options);
-  const timeout = options?.timeout ?? defaults.timeout ?? 5000;
+  // The reference project sets expect.timeout in tests/library/playwright.config.ts.
+  const timeout = options?.timeout ?? defaults.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
   if (!Number.isSafeInteger(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
   spec.timeout = timeout;
   spec.totalTimeout = timeout;
 
-  return pollAssertion(actual, spec);
+  const signal = options?.signal;
+  const failure = (obs, reason, timedOut) => browserFailure(spec, expected, obs, reason, timedOut, callsite);
+  if (signal?.aborted) throw failure(null, 'The assertion was aborted: ' + abortMessage(signal));
+  if (spec.predicate) return matchURL(actual, expected, spec, signal, callsite);
+  if (spec.page && key === 'toMatchAriaSnapshot') actual = actual.locator('body');
+  try {
+    await pollAssertion(actual, spec, signal, failure);
+  } catch (error) {
+    if (error.matcherResult) throw error;
+    if (key === 'toMatchAriaSnapshot' && error.message.startsWith('expect: '))
+      throw failure(null, error.message.slice(8).trimEnd());
+    throw error;
+  }
 }
 
-export async function pollAssertion(actual, spec) {
-  const {timeout} = spec;
-  // For instant/short assertions, run in a single Blood call with zero JS yielding.
-  if (timeout > 0 && timeout <= 100) return actual._assert(spec);
-
-  // For longer assertions, cooperate with driver serialization in short Blood-polled
-  // slices so concurrent page.setContent/evaluate/goto calls can interleave.
-  const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
-  let yieldDelay = 15;
-  for (;;) {
-    const left = deadline === Infinity ? 80 : Math.ceil(deadline - performance.now());
-    if (timeout > 0 && left <= 80) {
-      const finalSpec = {...spec, timeout: Math.max(1, left), totalTimeout: timeout};
-      delete finalSpec.sliceMs;
-      return actual._assert(finalSpec);
-    }
-    const sliceSpec = {
-      ...spec,
-      timeout: timeout === 0 ? 0 : left,
-      totalTimeout: timeout,
-      sliceMs: 80,
-    };
-    try {
-      return await actual._assert(sliceSpec);
-    } catch (error) {
-      if (extractRetryState(error) === null) throw error;
-      const after = deadline === Infinity ? 80 : Math.ceil(deadline - performance.now());
-      if (timeout > 0 && after <= 0) {
-        const finalSpec = {...spec, timeout: 1, totalTimeout: timeout};
-        delete finalSpec.sliceMs;
-        return actual._assert(finalSpec);
+// Do not re-enter a page handler if the handler itself makes an assertion.
+async function checkHandlers(page, deadline, signal, failure) {
+  if (page._checkingHandlers) return;
+  page._checkingHandlers = true;
+  try {
+    for (const [locator, entry] of page._locatorHandlers) {
+      if (!await locator.isVisible()) continue;
+      if (--entry.times === 0) page._locatorHandlers.delete(locator);
+      const log = ['found ' + locator + ', intercepting action to run the handler'];
+      const failed = (obs, reason, timedOut) => {
+        if (obs?.preview) log.push('locator resolved to visible ' + obs.preview);
+        return failure({log, blocked:true}, reason, timedOut);
+      };
+      let timer;
+      try {
+        const callback = entry.handler(locator);
+        if (deadline === Infinity) await callback;
+        else await Promise.race([callback, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(failed(null, undefined, true)), Math.max(1, deadline - performance.now()));
+        })]);
+      } finally { clearTimeout(timer); }
+      if (!entry.noWaitAfter) {
+        log.push('locator handler has finished, waiting for ' + locator + ' to be hidden');
+        const timeout = deadline === Infinity ? 0 : Math.max(1, Math.ceil(deadline - performance.now()));
+        await pollAssertion(locator, {expression:'to.be.hidden', structured:true, timeout}, signal, failed);
       }
-      await sleep(timeout === 0 ? yieldDelay : Math.min(yieldDelay, Math.max(1, after)));
-      yieldDelay = Math.min(40, yieldDelay + 10);
+    }
+  } finally { page._checkingHandlers = false; }
+}
+
+export async function pollAssertion(actual, spec, signal, failure) {
+  const {timeout} = spec;
+  const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
+  let delay = 15, last;
+  for (;;) {
+    if (signal?.aborted) {
+      const detail = 'operation was aborted: ' + abortMessage(signal);
+      throw failure({...last, log: [detail]}, last ? undefined : detail);
+    }
+    const owner = actual._page ?? actual;
+    if (failure && owner._locatorHandlers?.size && !owner._checkingHandlers)
+      await checkHandlers(owner, deadline, signal, failure);
+    const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
+    const final = timeout && (left <= 80 || timeout <= 100);
+    const slice = {...spec, timeout: left, totalTimeout: timeout};
+    if (!final) slice.sliceMs = 80;
+    try {
+      await actual._assert(slice);
+      if (signal?.aborted) continue;
+      return;
+    } catch (error) {
+      const message = error.message.replace(/^expect: /, '');
+      const failed = '__blood_expect_failed__:';
+      if (failure && message.startsWith(failed)) {
+        const obs = JSON.parse(message.slice(failed.length));
+        if (signal?.aborted && !obs.error) {
+          last = obs;
+          continue;
+        }
+        throw failure(obs, obs.error, !obs.error);
+      }
+      if (!message.startsWith(RETRY_PREFIX)) {
+        const page = actual._page ?? actual;
+        if (failure && page.isClosed?.()) throw failure(last, page._closeReason ?? error.message);
+        throw error;
+      }
+      if (failure && message.length > RETRY_PREFIX.length) last = JSON.parse(message.slice(RETRY_PREFIX.length));
+      if (!signal?.aborted) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
+      delay = Math.min(40, delay + 10);
     }
   }
 }
@@ -414,8 +573,19 @@ function createExpect(defaults = {}, custom = {}) {
         const verifyCustom = r => verify(r.pass, key, value, args[0], isNot, r.message?.());
         return result?.then ? result.then(verifyCustom) : verifyCustom(result);
       }
-      if (Object.hasOwn(states, key) || Object.hasOwn(values, key))
-        return browserMatcher(value, key, args, isNot, opts);
+      if (Object.hasOwn(states, key) || Object.hasOwn(values, key)) {
+        if (key === 'toContainClass') {
+          if (args[0] instanceof RegExp) throw TypeError('"expected" argument in toContainClass cannot be a RegExp value');
+          if (Array.isArray(args[0]) && args[0].some(v => v instanceof RegExp))
+            throw TypeError('"expected" argument in toContainClass cannot contain RegExp values');
+        }
+        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !line.includes(import.meta.url));
+        return browserMatcher(value, key, args, isNot, opts, frame);
+      }
+      if (key === 'toHaveScreenshot') {
+        if (args.length > 1) throw TypeError('Screenshot comparison options are unsupported');
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot));
+      }
       if (key === 'toPass') return poll(value, args[0] || {});
       if (key === 'toBeOK') return verifyOK(value, isNot, message);
       if (key === 'toThrow' || key === 'toThrowError') {
@@ -440,7 +610,7 @@ function createExpect(defaults = {}, custom = {}) {
             const promise = typeof actual === 'function' ? actual() : actual;
             if (!promise?.then) throw TypeError('Expected a promise');
             result = Promise.resolve(promise).then(
-              value => { if (opts.promise === 'rejects') assert.fail('Expected rejected promise, received ' + inspect(value)); return run(value, key, args); },
+              value => { if (opts.promise === 'rejects') assert.fail('Expected rejected promise, received ' + util.inspect(value)); return run(value, key, args); },
               error => { if (opts.promise === 'resolves') throw error; return run(error, key, args); },
             );
           } else result = run(actual, key, args);

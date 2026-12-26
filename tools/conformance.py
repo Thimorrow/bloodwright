@@ -37,6 +37,18 @@ EXTENDED = {
     'library/browsercontext-set-extra-http-headers': 2,
     'library/browsercontext-clearcookies': 10, 'library/browsercontext-cookies': 19,
     'library/browsercontext-add-cookies': 23,
+    'page-evaluate-callback': 23, 'page-add-init-script-callback': 12, 'page-expose-function': 22,
+    'page-request-gc': 2, 'page-listeners': 3, 'page-basic': 20, 'frame-frame-element': 6,
+    'elementhandle-content-frame': 5, 'elementhandle-owner-frame': 7, 'frame-goto': 4,
+    'page-history': 16, 'page-wait-for-url': 11, 'page-wait-for-load-state': 18, 'page-event-load': 2,
+    'page-check': 17, 'page-focus': 13, 'wheel': 7, 'retarget': 15, 'page-click-scroll': 12,
+    'expect-misc': 63, 'expect-matcher-result': 5, 'expect-timeout': 15,
+    'to-match-aria-snapshot': 36, 'matchers.misc': 2, 'page-localstorage': 9,
+    'library/web-socket': 15, 'library/browsercontext-route': 21, 'library/download': 38,
+    'library/browsercontext-storage-state': 24, 'library/geolocation': 9,
+    'library/browsercontext-add-init-script': 12, 'library/browsercontext-expose-function': 7,
+    'page-navigation': 4, 'page-wait-for-navigation': 15, 'frame-hierarchy': 13,
+    'library/browsercontext-events': 19,
 }
 
 
