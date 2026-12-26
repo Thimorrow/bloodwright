@@ -24,4 +24,4 @@ The long-term target is an independent Playwright-compatible runtime. Compatibil
 
 **Problem.** Failed tests need useful traces, and users should be able to change packages without rewriting imports. Build trace capture and playback, improve reports and validate installation in a separate consumer project.
 
-**Acceptance.** Diagnose an intentionally failing test offline, verify that secrets are excluded, then install into a clean consumer and run existing tests without editing sources. Publishing a package is a separate release decision.
+**Acceptance.** Diagnose an intentionally failing test offline, verify that secrets are excluded, then install into a clean consumer and run existing tests without editing sources. Use the [source archive checklist](RELEASING.md) to test a clean extraction. Publishing a package is a separate release decision.

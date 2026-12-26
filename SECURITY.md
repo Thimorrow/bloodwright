@@ -4,4 +4,4 @@ Run only trusted test files. Discovery imports their code before filtering. The 
 
 MCP clients can interact with a browser and receive untrusted page content. The optional `--origin` mode allows explicit navigation to a local app and returns snapshots inline. A page may still redirect or make network requests. Use only synthetic data. Keep traces, screenshots, saved profiles and generated scripts private.
 
-Contact the maintainer privately through their GitHub profile for sensitive issues. Use GitHub private vulnerability reporting when available. Keep technical details private until a fix is available.
+Use [GitHub private vulnerability reporting](https://github.com/Thimorrow/bloodwright/security/advisories/new) when available. Otherwise use an established private channel with the maintainer. Include the commit, platform, browser build and a minimal synthetic reproduction. Keep technical details private until a fix is available.

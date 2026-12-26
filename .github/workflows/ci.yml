@@ -11,15 +11,18 @@ permissions:
 
 jobs:
   linux:
-    # Keep public repositories, fork PRs, Dependabot and Copilot on GitHub runners.
+    # Keep forks and non-owner events on GitHub runners, even on a re-run.
     runs-on: >-
-      ${{ github.repository_owner == 'Thimorrow'
-          && github.repository_id == '1511826894'
-          && github.event.repository.private
-          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-          && github.actor != 'dependabot[bot]'
-          && !startsWith(github.actor, 'copilot')
-          && 'instabox-medium' || 'ubuntu-24.04' }}
+      ${{ github.repository_owner == 'Thimorrow' &&
+          github.repository_id == '1511826894' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == github.repository_owner)) &&
+          'instabox-medium' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

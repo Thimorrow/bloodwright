@@ -8,11 +8,25 @@ An experimental browser driver and test runner written in [Blood](https://github
 
 This independent project targets [Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Compatibility is partial. Microsoft does not maintain this project.
 
-This repository is currently private. The source is licensed under Apache-2.0. Cloning requires repository access.
+See the [Apache-2.0 license](LICENSE), [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY.md).
 
 ## Quick start
 
-Start with Blood 0.0.23, Node 25.9.0, npm and Python 3 on Apple Silicon macOS. The driver uses POSIX pipes. The browser builds come from Playwright.
+[Website](https://bloodwright.thimofej.de) · [npm](https://www.npmjs.com/package/bloodwright)
+
+Use Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64). Windows requires a Linux environment such as WSL2. No Blood compiler is required.
+
+```sh
+npm install -D bloodwright
+npx bloodwright install chromium
+npx bloodwright test tests
+```
+
+Replace `tests` with your test path. Omit `chromium` to install all three browsers.
+
+### Build from source
+
+On Apple Silicon macOS, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -20,6 +34,8 @@ cd bloodwright
 ./pw install
 ./pw test --browser all --workers 2 --reuse-browser examples/guest.spec.ts
 ```
+
+`./pw install` installs locked packages in `bench` and downloads matching browser builds to `.reference/browsers`. The test command builds the tools and runs two local cases per browser. Expect six passes. For a smaller check after installation, run `./pw test --browser chromium examples/guest.spec.ts`. Use only trusted tests, even for discovery.
 
 ### For agents
 
@@ -48,7 +64,7 @@ test('save a guest', async ({ page }) => {
 
 [The import example](examples/import.spec.ts) runs a local server, uploads a UTF-8 file, checks session isolation and retries a failed request. Run it with `./pw test --browser all examples/import.spec.ts`. Both examples run unchanged under Microsoft Playwright Test during `./pw verify`.
 
-Only run trusted tests. Importing a test module executes its top-level code, including during discovery.
+Discovery imports test modules and runs their top-level code. An API inventory entry alone says nothing about whether a particular test passes. Check the [recorded results and gaps](PORT.md) for your use case.
 
 ## Check the implementation
 
@@ -119,7 +135,7 @@ Median process tree memory was 342 MiB with Blood and 345 MiB with Playwright. [
 | Tool schema, bytes | 1,062 | 21,838 | 21,838 |
 | Replies per task, bytes | 272 | 5,528 | 5,528 |
 
-Without that wait, one action takes the same time in both. Blood starts faster and uses less memory. Reply sizes are not equivalent: Blood lists controls and headings and omits body text by design, while Playwright returns the page text. Blood does not wait for late updates, so use `expectText` after an action with a delayed result. [Results](evidence/mcp.json)
+Without that wait, one action takes the same time in both. In this sample, Blood started faster and used less memory. Reply sizes are not equivalent: Blood lists controls and headings and omits body text by design, while Playwright returns the page text. Blood does not wait for late updates, so use `expectText` after an action with a delayed result. [Results](evidence/mcp.json)
 
 [Suite samples](evidence/suite.json) · [Reproduction steps](bench/suite.md) · [Agent samples](evidence/agent.json)
 
@@ -130,4 +146,4 @@ These small local tests measure a workflow. They do not establish a general lang
 
 ## Contributing
 
-Start with [the roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [repository instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports.
+Start with [the roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [repository instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports. See the [release checklist](RELEASING.md) before distributing a source archive.
