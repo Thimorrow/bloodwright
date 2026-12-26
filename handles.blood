@@ -595,6 +595,10 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 return failure(err)
             }
         },
+        // Parse with the JSON saved above. The page may have replaced its own.
+        evaluateTask(probe, rawPayload, frozen) {
+            return this.perform(probe, 'handle.evaluate', '', JSON.parse(rawPayload), frozen)
+        },
         drop(id) { map.delete(id) },
         async evaluate(probe, method, selector, rawPayload, frozen) {
             const payload = rawPayload ? JSON.parse(rawPayload) : {}
@@ -1097,7 +1101,7 @@ fn Page.start_evaluation(mut p: Page, value: str) -> str
     validate_handle_payload(value)?
     let _ = p.run_handle("handle.adopt", "", "{}")?
     let probe = std.json.encode(p.probe()?)
-    let source = "function(){return this.__bh.perform(this,'handle.evaluate','',JSON.parse(${std.json.encode(value)}),${p.frozen})}"
+    let source = "function(){return this.__bh.evaluateTask(this,${std.json.encode(value)},${p.frozen})}"
     p.start_task("handle", "Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":${std.json.encode(source)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")?
 }
 

@@ -9,6 +9,7 @@
 - Added video recording with `recordVideo` and `page.video()` for Chromium, Firefox and WebKit.
 - Added HAR recording with `recordHar` and replay with `routeFromHAR` for pages and contexts in Chromium, Firefox and WebKit.
 - The `list`, `line` and `dot` reporters of a project config print each attempt as soon as it ends.
+- `page.evaluate` works again in Chromium after a page replaced or removed its global `JSON`.
 - Chromium screenshots start again when a navigation makes the browser report a failed capture.
 - Added native Chromium performance traces with categories, optional screenshots and file output.
 - Added form controls, file uploads, touch and drag actions on frames. Firefox retires workers of a replaced frame before reporting its navigation.
