@@ -167,7 +167,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.equal(await post(replay, '/echo', 'attached'), 'echo attached');
     assert.deepEqual(requests, []);
     await live.goto('/target?q=1');
-    assert.deepEqual(requests, ['GET /target?q=1']);
+    // Firefox also asks for an icon on the page without routes.
+    assert.deepEqual(requests.filter(r => r !== 'GET /favicon.ico'), ['GET /target?q=1']);
     await replay.unrouteAll({behavior:'wait'});
     assert.equal(await post(replay, '/echo', 'live'), 'echo live');
     await second.close();

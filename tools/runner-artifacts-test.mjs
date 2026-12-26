@@ -147,10 +147,11 @@ try {
   assert.notEqual(archives[0].path, archives[1].path);
   for (const archive of archives) execFileSync('python3',['-c',
     'import sys,zipfile; assert zipfile.ZipFile(sys.argv[1]).testzip() is None',archive.path]);
-  // Videos and proxies reach the context fixture in every browser.
+  // Videos and proxies reach the context fixture in every installed browser.
+  const engines = ['chromium','firefox','webkit'].filter(name => process.env[name.toUpperCase()]);
   writeFileSync(join(dir,'playwright.config.ts'), `
     export default {retries:1, use:{video:{mode:'retain-on-failure', size:{width:320, height:240}}, proxy:{server:'127.0.0.1:9', bypass:'127.0.0.1'}},
-      projects:['chromium','firefox','webkit'].map(name => ({name, use:{browserName:name}}))};
+      projects:${JSON.stringify(engines)}.map(name => ({name, use:{browserName:name}}))};
   `);
   writeFileSync(join(dir,'checkout.spec.ts'), `
     import {createServer} from 'node:http';
@@ -178,7 +179,7 @@ try {
     });
   `);
   const recorded = run(['--output=videos']);
-  assert.deepEqual(recorded.stats, {expected:3, unexpected:0, flaky:3});
+  assert.deepEqual(recorded.stats, {expected:engines.length, unexpected:0, flaky:engines.length});
   for (const {title, attempts} of recorded.specs) {
     const [failed, passed] = attempts.map(a => a.attachments);
     assert.deepEqual(failed.map(a => a.name), title === 'two pages' ? ['video','video'] : []);
@@ -189,6 +190,6 @@ try {
     }
   }
   assert.match(run(['--output=again','--project=chromium','-g','two pages']).specs[0].attempts[0].attachments[1].path, /video-1\.webm$/);
-  console.log('Project videos and proxies passed in three browsers');
+  console.log('Project videos and proxies passed in ' + engines.join(', '));
   console.log('Chromium project trace, screenshot, nested use, expected failure and retry retention passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }
