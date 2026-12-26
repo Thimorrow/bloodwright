@@ -7,7 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { installCapture } from '../capture.js';
 import { expect } from '../expect.js';
 import { Locator } from '../locators.js';
-import { runWithTestContext } from '../test.js';
+import { buildTestInfo, runWithTestContext } from '../test.js';
 
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -57,8 +57,26 @@ async function fixture(t, actual) {
     return actual.toString('base64');
   });
   const locator = new Locator({ page: () => page }, '#card');
-  return { page, locator, calls, attachments, expected, run: fn => runWithTestContext({ info }, fn) };
+  return { page, locator, calls, attachments, expected, file, run: fn => runWithTestContext({ info }, fn) };
 }
+
+test('screenshot and PNG matchers prefer the path returned by test info', async t => {
+  const actual = image({changed:4});
+  const { page, file } = await fixture(t, actual);
+  const info = buildTestInfo({scopes:[], annotations:[], title:'view'},
+    {title:'view', retry:0, file, browserName:'test'});
+  info.outputPath = () => join(file, '..', 'output');
+  const path = info.snapshotPath('view.png', {kind:'screenshot'});
+  assert.equal(path, join(info.snapshotDir, 'view-test-' + process.platform + '.png'));
+  await writeFile(path, actual);
+  await runWithTestContext({info}, async () => {
+    await expect(page).toHaveScreenshot('view.png');
+    expect(actual).toMatchSnapshot('view.png');
+    await assert.rejects(expect(page).toHaveScreenshot('missing.png'), {
+      code:'ENOENT', path:info.snapshotPath('missing.png', {kind:'screenshot'}),
+    });
+  });
+});
 
 test('screenshot and PNG buffer options apply the same pixel limit', async t => {
   const changed = image({changed:4});

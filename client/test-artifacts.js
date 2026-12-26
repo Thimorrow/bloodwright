@@ -40,9 +40,10 @@ export function snapshotFile(info, args) {
   if (!args.length || args.some(part => typeof part !== 'string')) throw TypeError('Expected a snapshot name');
   const file = join(...args);
   const ext = extname(file);
-  const suffix = kind === 'aria' ? [] : [info.project.name, info.snapshotSuffix].filter(Boolean).map(fileLabel);
-  const path = resolve(info.snapshotDir, [file.slice(0, file.length - ext.length), ...suffix].join('-') + ext);
-  if (!path.startsWith(info.snapshotDir + sep)) throw Error('Snapshot path must be inside the snapshot directory');
+  const suffix = kind === 'aria' ? [] : [info.project?.name, info.snapshotSuffix].filter(Boolean).map(fileLabel);
+  const root = resolve(info.snapshotDir ?? info.file + '-snapshots');
+  const path = resolve(root, [file.slice(0, file.length - ext.length), ...suffix].join('-') + ext);
+  if (!path.startsWith(root + sep)) throw Error('Snapshot path must be inside the snapshot directory');
   return info._localFile ? info._localFile(path) : path;
 }
 

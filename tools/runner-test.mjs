@@ -52,6 +52,18 @@ try {
   const state = join(dir, 'last.json')
   const opts = ['--last-failed-file', state, '--project=chromium', '--project=firefox', '--reuse-browser']
   await mkdir(snapshotDir)
+  await writeFile(path, `import { test, expect } from '@playwright/test'
+    import { writeFileSync } from 'node:fs'
+    test('reads the baseline from snapshotPath', () => {
+      const info = test.info()
+      writeFileSync(info.snapshotPath('sample.txt'), 'platform')
+      expect('platform').toMatchSnapshot('sample.txt')
+      info.snapshotSuffix = 'custom'
+      writeFileSync(info.snapshotPath('sample.txt'), 'custom')
+      expect('custom').toMatchSnapshot('sample.txt')
+    })
+  `)
+  assert.equal(run(0, ...opts).stats.expected, 2)
   await writeFile(join(snapshotDir, 'name.txt'), 'Ada')
   await writeFile(join(snapshotDir, 'name-firefox.txt'), 'Grace')
   await writeFile(path, `import { test, expect } from '@playwright/test'

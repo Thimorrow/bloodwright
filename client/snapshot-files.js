@@ -1,7 +1,6 @@
-import {
-  closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, writeFileSync,
-} from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { extname, join } from 'node:path';
+import { readSnapshot } from './snapshot-baseline.js';
 import * as util from 'node:util';
 import { comparePNG, imageTolerance } from './expect-screenshot.js';
 import { anonymousSnapshotName } from './snapshot-name.js';
@@ -28,38 +27,6 @@ function nameParts(name) {
 
 function withSuffix(filename, suffix, extension = extname(filename)) {
   return filename.slice(0, filename.length - extname(filename).length) + suffix + extension;
-}
-
-function readSnapshot(info, parts) {
-  const filename = parts.at(-1);
-  const folders = parts.slice(0, -1);
-  const root = resolve(info.file + '-snapshots');
-  const project = (info.project?.name ?? '').replace(/[^\p{L}\p{N}_-]+/gu, '-');
-  const directory = join(root, ...folders);
-  const shared = join(directory, filename);
-  const preferred = project ? join(directory, withSuffix(filename, '-' + project)) : shared;
-
-  let folder = root;
-  for (const segment of ['', ...folders]) {
-    folder = join(folder, segment);
-    const stat = lstatSync(folder, {throwIfNoEntry: false});
-    if (!stat) return {path: preferred};
-    if (!stat.isDirectory()) throw new Error('Expected a regular snapshot directory: ' + folder);
-  }
-
-  for (const path of project ? [preferred, shared] : [preferred]) {
-    const stat = lstatSync(path, {throwIfNoEntry: false});
-    if (!stat) continue;
-    if (!stat.isFile()) throw new Error('Expected a regular snapshot file: ' + path);
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (!fstatSync(fd).isFile()) throw new Error('Expected a regular snapshot file: ' + path);
-      return {path, bytes: readFileSync(fd)};
-    } finally {
-      closeSync(fd);
-    }
-  }
-  return {path: preferred};
 }
 
 function withoutFinalNewline(bytes) {

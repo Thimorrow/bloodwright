@@ -1,10 +1,11 @@
-import { readFile, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { crc32, inflateSync, deflateSync } from 'node:zlib';
 import pixelmatch from './third_party/pixelmatch.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 import { TimeoutError } from './errors.js';
+import { readSnapshot } from './snapshot-baseline.js';
 import { anonymousSnapshotName } from './snapshot-name.js';
 
 const signature = Buffer.from([137,80,78,71,13,10,26,10]);
@@ -125,8 +126,9 @@ export async function matchScreenshot(subject, filename, isNot, options = {}, ti
   const info = test.info();
   if (filename === undefined) filename = anonymousSnapshotName(info);
   const stem = basename(filename, '.png');
-  const expected = join(info.file + '-snapshots', stem + '-' + info.project.name + '.png');
-  const reference = await readFile(expected);
+  const {path: expected, bytes: reference} = readSnapshot(info, [filename], 'screenshot');
+  if (reference === undefined)
+    throw Object.assign(Error('ENOENT: A snapshot does not exist at ' + expected), {code:'ENOENT', path:expected});
   const page = subject._page ?? subject;
   if (page._locatorHandlers?.size) {
     const deadline = timeout ? performance.now() + timeout : Infinity;
