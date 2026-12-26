@@ -23,7 +23,7 @@ Ersetze `tests` durch deinen Testpfad. Ohne `chromium` installiert der zweite Be
 
 ### Aus dem Quellcode bauen
 
-Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -46,7 +46,7 @@ Mit `./pw mcp chromium --origin http://127.0.0.1:3000` stehen für eine vertraue
 
 ## Neu einrichten
 
-Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
+Geprüft mit Blood 0.0.24, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
 
 ```sh
 ./pw install

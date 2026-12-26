@@ -213,7 +213,7 @@ priv fn proxy_route(settings: Option<ProxySettings>, url: std.url.Url) -> ProxyR
     // Playwright uses CONNECT for http:// targets, too.
     config.push("proxytunnel\n")
     if !proxy.username.is_empty() {
-        let token = basic_token(HttpCredentials { username: proxy.username, password: proxy.password })
+        let token = basic_token(HttpCredentials { username: proxy.username.clone(), password: proxy.password.clone() })
         config.push("proxy-header = \"Proxy-Authorization: $token\"\n")
     }
     ProxyRoute { proxied: true, tunnel: true, config }

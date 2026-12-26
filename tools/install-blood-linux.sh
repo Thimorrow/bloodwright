@@ -6,9 +6,9 @@ if [ "$(uname -sm)" != "Linux x86_64" ]; then
   exit 1
 fi
 
-version=0.0.23
+version=0.0.24
 archive="blood-$version-linux-x86_64.tar.gz"
-sha256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+sha256=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
 dest=${1:?Pass a new directory for the Blood toolchain}
 
 mkdir -m 700 -- "$dest"

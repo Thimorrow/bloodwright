@@ -417,7 +417,7 @@ priv fn try_decode_chunked(data: [u8]) -> Option<Vec<u8>> fails { ApiError } {
 priv fn maybe_decompress_body(headers: [NameValue], move raw_body: Vec<u8>) -> Vec<u8> fails { ApiError } {
     if raw_body.is_empty() { return raw_body }
     if is_deflate_encoding(headers) { return inflate_body(raw_body.view_of())? }
-    // The client decodes Brotli. Blood 0.0.23 has no Brotli decoder.
+    // The JavaScript client decodes Brotli.
     if !is_gzip_encoding(headers) { return raw_body }
     try { std.compress.gzip.decompress(raw_body.view_of(), MAX_RESPONSE_BYTES)? } catch {
         _ => fail api_code_err("bad_response", "failed to decompress 'gzip' encoding")
@@ -869,7 +869,6 @@ priv fn escape_curl_config_value(s: str) -> str {
     out
 }
 
-// Blood 0.0.23 stdlib does not ship a userspace TLS handshake / X.509 stack.
 // For https:// URLs and proxied hops, delegate the connection to curl via safe argv + stdin config
 // (no shell invocation; Blood still owns redirects, cookies, headers, params,
 // status parsing, decompression, and error mapping).

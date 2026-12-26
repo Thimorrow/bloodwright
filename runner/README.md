@@ -241,7 +241,7 @@ Mit einem Worker ohne Browserwiederverwendung meldet der Runner jedes Ergebnis s
 
 ## Reine Programme
 
-Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.23 und es ist kein Node erforderlich.
+Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.24 und es ist kein Node erforderlich.
 
 ```sh
 cd runner

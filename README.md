@@ -29,7 +29,7 @@ Replace `tests` with your test path. Omit `chromium` to install all three browse
 
 ### Build from source
 
-On Apple Silicon macOS, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
+On Apple Silicon macOS, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git

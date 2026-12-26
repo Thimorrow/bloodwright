@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1
+
+- Updated the driver, runner and API client to Blood 0.0.24.
+
 - Added temporary persistent profiles for Firefox and WebKit, and the `bypassCSP` context option for all three browsers.
 - Clicks check their target again when the press arrives. A press on an element that replaced or covered the target no longer reaches the page and is retried.
 - CDP sessions can send commands, such as `Debugger.resume`, while a call to a paused page is still waiting.
