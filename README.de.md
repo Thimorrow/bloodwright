@@ -2,13 +2,16 @@
 
 Ein eigenständiger, noch unvollständiger Port von [Microsoft Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Der Blood-Treiber startet Chromium, Firefox und WebKit, sendet native Eingaben und verwaltet Browserkontexte und Seiten. Der Blood-Runner führt einzelne Tests aus und entscheidet über Filter, Zeitlimits, Wiederholungen und Ergebnisstatus.
 
-Das Repository ist vorerst privat und steht unter der Apache-2.0-Lizenz. Für den Checkout ist ein GitHub-Zugang mit Leserechten erforderlich.
+Der Quellcode steht unter der [Apache-2.0-Lizenz](LICENSE). Beachte auch die [Hinweise zu übernommenem Code](THIRD_PARTY.md).
 
 ## Schnellstart
 
-Nach der Einrichtung mit `./pw install` im Projektordner starten. Die [Beispieldatei](examples/guest.spec.ts) hat den normalen Import aus `@playwright/test`.
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 mit npm, Python 3, Git und Lesezugriff auf das Repository. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
+git clone https://github.com/Thimorrow/bloodwright.git
+cd bloodwright
+./pw install
 ./pw test --browser all examples/guest.spec.ts examples/import.spec.ts
 ./pw test --browser firefox --filter 'trägt einen Gast ein' examples/guest.spec.ts
 ./pw test --json --retries 1 examples/guest.spec.ts
@@ -26,7 +29,7 @@ Mit `./pw mcp chromium --origin http://127.0.0.1:3000` stehen für eine vertraue
 
 ## Neu einrichten
 
-Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Andere Plattformen sind nicht verifiziert. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
+Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
 
 ```sh
 ./pw install
