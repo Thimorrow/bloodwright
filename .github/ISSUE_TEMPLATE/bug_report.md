@@ -3,6 +3,8 @@ name: Bug report
 about: Reproduce a browser, runner or agent issue
 ---
 
+For vulnerabilities, follow SECURITY.md privately. Use synthetic data and remove personal paths and tokens from logs.
+
 ## What went wrong?
 
 ## Minimal local reproduction

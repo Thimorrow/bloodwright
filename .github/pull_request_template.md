@@ -6,6 +6,7 @@
 - [ ] Added or updated tests for the changed behavior
 - [ ] Listed tested browser engines and any gaps
 - [ ] Updated public documentation and changelog where relevant
+- [ ] Checked redistribution rights and notices for imported code and removed sensitive data from examples and logs
 
 ## Decision impact
 

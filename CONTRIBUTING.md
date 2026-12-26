@@ -8,4 +8,6 @@ Start with [the setup](README.md) and [the roadmap](ROADMAP.md). Small changes t
 4. Include tests and type declarations with public API changes. Mention compatibility limits and decision impact in your pull request. Update the changelog for user-facing changes.
 5. For performance claims, include the command, hardware, runtime and browser versions, workload, sample count and raw distribution. Keep the original assertion, timer and browser options in the control run.
 
+Only submit code and fixtures you have the right to share. Document the source revision, modifications and [third-party notices](THIRD_PARTY.md) for imported material.
+
 Do not upload credentials, local caches, personal browsing data or private traces. See [SECURITY.md](SECURITY.md) for private reporting. Community expectations are in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Contributions are under the project's Apache-2.0 license.
