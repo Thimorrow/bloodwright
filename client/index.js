@@ -17,7 +17,7 @@ import { dropPayload, installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
-import { installNetwork, headerList, matchesURL as urlMatches } from './network.js';
+import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
 import { checkLaunchArgs, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
@@ -599,11 +599,7 @@ class Page extends Queries {
   async requestGC() { await this.#request('requestGC'); }
   _enableBindings() { return this.#request('enableBindings'); }
   goto(url, options) {
-    if (this._context._baseURL) {
-      try { url = new URL(url, this._context._baseURL).href; }
-      catch { /* Let the browser report a malformed URL as a navigation error. */ }
-    }
-    url = completeURL(url);
+    url = completeURL(resolveURL(url, this._context._baseURL));
     const navigation = this.#navigate('goto', url, options).catch(error => {
       if (error instanceof Error) error.message += '\nCall log:\n  - navigating to "' + url + '", waiting until "' + (options?.waitUntil ?? 'load') + '"';
       throw error;
@@ -1092,9 +1088,7 @@ class Page extends Queries {
     } finally { clearTimeout(timer); }
   }
   #urlMatches(pattern) {
-    if (typeof pattern === 'string' && !pattern.startsWith('*') && this._context._baseURL)
-      pattern = new URL(pattern, this._context._baseURL).href;
-    return urlMatches(pattern, this.url());
+    return urlMatches(pattern, this.url(), this._context._baseURL);
   }
   async waitForURL(pattern, options) {
     await this.#withNavigationTimeout(this.waitForURL, options, wait => wait(() => this.#urlMatches(pattern)));
@@ -1189,7 +1183,7 @@ class Page extends Queries {
   frame(options) {
     if (typeof options === 'string') options = {name:options};
     return this.frames().find(frame => (options.name === undefined || frame.name() === options.name) &&
-      (options.url === undefined || urlMatches(options.url,frame.url()))) || null;
+      (options.url === undefined || urlMatches(options.url, frame.url(), this._context._baseURL))) || null;
   }
   _refreshDocument() { return this.#request('frameTree'); }
   _readFrameEvents() { return this.#request('events'); }
@@ -1510,14 +1504,12 @@ class Frame extends Queries {
     if (!this._parent) return this._page.waitForNavigation(options);
     const before = this._documentRequest;
     const commit = this._commits;
-    let pattern = options.url;
-    if (typeof pattern === 'string' && !pattern.startsWith('*') && this._page._context._baseURL)
-      pattern = new URL(pattern, this._page._context._baseURL).href;
+    const pattern = options.url;
     try {
       await this.#waitForDocument(options, url => {
         const request = this._documentRequest;
         if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
-        return this._commits !== commit && (pattern === undefined || urlMatches(pattern, url));
+        return this._commits !== commit && (pattern === undefined || urlMatches(pattern, url, this._page._context._baseURL));
       });
     } catch (error) {
       if (this.isDetached() || !this._page._networkFrames.has(this._id)) error.message = 'Navigating frame was detached';
@@ -1527,9 +1519,7 @@ class Frame extends Queries {
   }
   async waitForURL(pattern, options = {}) {
     if (!this._parent) return this._page.waitForURL(pattern, options);
-    if (typeof pattern === 'string' && !pattern.startsWith('*') && this._page._context._baseURL)
-      pattern = new URL(pattern, this._page._context._baseURL).href;
-    return this.#waitForDocument(options, url => urlMatches(pattern, url));
+    return this.#waitForDocument(options, url => urlMatches(pattern, url, this._page._context._baseURL));
   }
   async waitForLoadState(state = 'load', options = {}) {
     if (!this._parent) return this._page.waitForLoadState(state, options);

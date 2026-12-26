@@ -17,7 +17,7 @@ priv fn test_module(name: str) -> bool {
 }
 
 priv fn is_js_spec(path: str) -> bool {
-    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts") || test_module(path)
+    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".cjs")
 }
 
 priv fn excluded_dir(name: str) -> bool {

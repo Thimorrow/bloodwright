@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
+import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { matchSnapshot } from './snapshot-files.js';
@@ -209,6 +210,8 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
       }
     }
     spec.expression = 'to.have.' + name;
+    if (name === 'url' && typeof expected === 'string')
+      expected = resolveURL(expected, actual._context?._baseURL);
     if (name === 'role' && typeof expected !== 'string')
       throw new Error('"role" argument in toHaveRole must be a string');
     if (name === 'aria') {

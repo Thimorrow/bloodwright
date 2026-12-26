@@ -18,6 +18,13 @@ export function isURLPattern(pattern) {
   return typeof URLPattern !== 'undefined' && pattern instanceof URLPattern;
 }
 
+// Leave malformed URLs to the navigation or assertion that uses them.
+export function resolveURL(url, base) {
+  if (!base) return url;
+  try { return new URL(url, base).href; }
+  catch { return url; }
+}
+
 // Compile once at registration so invalid patterns cannot leave a browser
 // request paused. Only unescaped braces and commas introduce alternatives.
 export function compileURLGlob(pattern, base) {
@@ -63,13 +70,13 @@ export function compileURLGlob(pattern, base) {
   return new RegExp(source + '$');
 }
 
-export function matchesURL(pattern, url) {
+export function matchesURL(pattern, url, base) {
   if (isURLPattern(pattern)) return pattern.test(url);
   if (typeof pattern === 'function') return pattern(new URL(url));
   if (types.isRegExp(pattern))
     return (pattern.global || pattern.sticky ? new RegExp(pattern) : pattern).test(url);
   if (!pattern || pattern === '**') return true;
-  return compileURLGlob(pattern).test(url);
+  return compileURLGlob(pattern, base).test(url);
 }
 
 // Preserve duplicate fields and original spelling for headersArray(). In

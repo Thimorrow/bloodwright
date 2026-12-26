@@ -100,6 +100,7 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   strictSelectors?: boolean;
   serviceWorkers?: 'allow' | 'block';
   acceptDownloads?: boolean;
+  /** Resolves relative navigation, URL assertions and string matchers. Leading * globs stay global. */
   baseURL?: string;
   storageState?: StorageStateInput;
   geolocation?: Geolocation;

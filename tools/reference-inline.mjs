@@ -3,13 +3,15 @@
 import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { Console } from 'node:console';
-import { appendFileSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, matchesGlob, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
 import { executePhase, normalizedRetries, retriesFor, shuffleSeed, workerPoolKey } from './reference-inline-run.mjs';
+import { projectFiles } from '../client/project-files.mjs';
+import { loadProjectModule, projectResolver } from '../client/project-resolver.mjs';
 import { fixtureProblems } from '../client/fixture-validation.js';
 import { attemptDirectory } from '../client/test-artifacts.js';
 import { reportProject, reportTargets } from './reference-inline-report.mjs';
@@ -85,15 +87,22 @@ function command(file, args, cwd, project) {
 
 function typecheck(info, files) {
   const cwd = writeFiles(info, files);
+  // Keep the fixture's module resolution and aliases. The reference tree
+  // pins TS 6, while the repository's own declaration checks use TS 5.
+  const supplied = files['tsconfig.json'];
+  const options = supplied ? require(join(bench, 'json5')).parse(supplied).compilerOptions : {};
   const tsconfig = {
+    ...(supplied ? {extends:'./tsconfig.json'} : {}),
     compilerOptions: {
-      target: 'ESNext', module: 'commonjs', moduleResolution: 'node', strict: true, noEmit: true,
+      target: 'ESNext', strict: true,
+      ...(supplied ? {} : {module:'commonjs', moduleResolution:'node'}), noEmit: true,
       esModuleInterop: true, skipLibCheck: true, types: ['node'], typeRoots: [join(bench, '@types')],
-      paths: { '@playwright/test': [join(root, 'client/test.d.ts')] },
+      paths: { ...options?.paths, '@playwright/test': [join(root, 'client/test.d.ts')] },
     },
   };
-  writeFiles(info, { 'tsconfig.json': JSON.stringify(tsconfig) });
-  const result = command(process.execPath, [join(bench, 'typescript/bin/tsc'), '-p', cwd], cwd);
+  writeFiles(info, { 'tsconfig.blood.json': JSON.stringify(tsconfig) });
+  const compiler = supplied ? join(root, 'tools/reference-deps/node_modules/typescript') : join(bench, 'typescript');
+  const result = command(process.execPath, [join(compiler, 'bin/tsc'), '-p', 'tsconfig.blood.json'], cwd);
   return { exitCode: result.status, output: result.stdout + result.stderr };
 }
 
@@ -189,10 +198,6 @@ export function installInlineHost(file) {
     resolve(specifier, context, next) {
       if (specifier === 'debug' && context.parentURL?.startsWith(prefix))
         return {url:new URL('./reference-inline-debug.mjs', import.meta.url).href, shortCircuit:true};
-      if (specifier.startsWith('.') && context.parentURL?.startsWith(prefix) && !extname(specifier)) {
-        const path = modulePath(fileURLToPath(new URL(specifier, context.parentURL)));
-        if (path) return next(path, context);
-      }
       return next(specifier, context);
     },
     load(url, context, next) {
@@ -217,6 +222,8 @@ export function installInlineHost(file) {
   const allTags = entry => [...tags, ...[...entry.scopes, entry].flatMap(item =>
     [...(item.title.match(/@\S+/g) ?? []), ...item.tags])];
   return {
+    configFile: project.configFile,
+    tsconfig: project.tsconfig,
     use: project.use,
     debug: project.debug,
     selectFile(path) {
@@ -406,16 +413,13 @@ if (import.meta.main && process.argv[4] === 'reporter') {
   globalThis.__filename = process.argv[2];
   globalThis.__dirname = dirname(process.argv[2]);
   process.env.BLOOD_INLINE_CONFIG = '1';
-  const rootURL = pathToFileURL(realpathSync(globalThis.__dirname) + sep).href;
+  const resolveProject = projectResolver(process.argv[4]);
   registerHooks({
+    load: loadProjectModule,
     resolve(specifier, context, next) {
       if (specifier === '@playwright/test' || specifier === 'playwright/test')
         return {url:new URL('../client/test.js', import.meta.url).href, shortCircuit:true};
-      if (specifier.startsWith('.') && context.parentURL?.startsWith(rootURL) && !extname(specifier)) {
-        const path = modulePath(fileURLToPath(new URL(specifier, context.parentURL)));
-        if (path) return next(path, context);
-      }
-      return next(specifier, context);
+      return resolveProject(specifier, context, next);
     },
   });
   const config = (await import(pathToFileURL(process.argv[2]).href)).default;
@@ -426,14 +430,14 @@ if (import.meta.main && process.argv[4] === 'reporter') {
   }));
 }
 
-function readConfig(dir, runtime, selected) {
+function readConfig(dir, runtime, selected, tsconfig) {
   const file = selected ?? modulePath(join(dir, 'playwright.config'));
-  if (!file) return {};
+  if (!file) return { config: {}, stdout: '' };
   if (!lstatSync(file, {throwIfNoEntry:false})?.isFile()) throw Error(file + ' does not exist');
   const output = join(runtime, 'config.json');
-  const result = command(process.execPath, [import.meta.filename, file, output], dir);
+  const result = command(process.execPath, [import.meta.filename, file, output, ...(tsconfig ? [tsconfig] : [])], dir);
   if (result.status !== 0) throw Error(result.stderr || 'Inline config failed');
-  return JSON.parse(readFileSync(output, 'utf8'));
+  return { config: JSON.parse(readFileSync(output, 'utf8')), stdout: result.stdout };
 }
 
 function checkKeys(object, allowed) {
@@ -546,70 +550,11 @@ function matchesFile(pattern, path) {
   return pattern.test(path);
 }
 
-function filePatterns(patterns, fallback) {
-  if (patterns === undefined) return fallback;
-  const checks = [patterns].flat().map(pattern => {
-    if (typeof pattern !== 'string') {
-      const re = regex(pattern);
-      return path => matchesFile(re, path);
-    }
-    const glob = pattern.startsWith('/') || pattern.startsWith('**/') ? pattern : '**/' + pattern;
-    return path => matchesGlob(path, glob);
-  });
-  return path => checks.some(check => check(path));
-}
-
-// Like the reference collector, remember the base of each ignore file.
-// A later negation can re-include a file beneath an excluded directory.
-function ignoreRules(parent, entries) {
-  if (!entries.some(entry => entry.name === '.gitignore' && entry.isFile())) return [];
-  return readFileSync(join(parent, '.gitignore'), 'utf8').split('\n')
-    .map(line => line.trim()).filter(line => line && !line.startsWith('#')).map(rule => {
-      const negate = rule.startsWith('!');
-      const pattern = negate ? rule.slice(1) : rule;
-      const body = pattern.replace(/\/$/, '');
-      const glob = body.includes('/') ? body.replace(/^\//, '') : '**/' + body;
-      return {parent, negate, glob, directory: pattern.endsWith('/')};
-    });
-}
-
-function excluded(path, rules) {
-  let ignored = false;
-  for (const {parent, negate, glob, directory} of rules) {
-    if (ignored !== negate || !glob) continue;
-    const parts = relative(parent, path).split(sep);
-    for (let i = 1; i <= parts.length - Number(directory); ++i) {
-      if (matchesGlob(parts.slice(0, i).join('/'), glob)) {
-        ignored = !negate;
-        break;
-      }
-    }
-  }
-  return ignored;
-}
-
 function discover(runtime, project, filter, params) {
-  const { testDir, testMatch, testIgnore, respectGitIgnore } = project;
-  const include = filePatterns(testMatch, path => /\.(test|spec)\.[cm]?[jt]s$/.test(path));
-  const ignore = filePatterns(testIgnore, () => false);
-  // Only regular JS/TS modules in the disposable fixture are candidates.
-  // Explicit native runner paths can otherwise name arbitrary executables.
-  const paths = [];
-  function visit(parent, inherited) {
-    const entries = readdirSync(parent, { withFileTypes: true });
-    const rules = respectGitIgnore ? inherited.concat(ignoreRules(parent, entries)) : [];
-    for (const item of entries) {
-      if (['.git', 'node_modules', 'test-results'].includes(item.name)) continue;
-      const path = join(parent, item.name);
-      if (item.isDirectory()) visit(path, rules);
-      if (item.isFile() && /\.[cm]?[jt]s$/.test(item.name) &&
-          include(path) && !ignore(path) && !excluded(path, rules) &&
-          filter.file(relative(testDir, path), path)) paths.push(path);
-    }
-  }
-  if (lstatSync(testDir, {throwIfNoEntry:false})?.isDirectory()) visit(testDir, []);
+  const { testDir } = project;
+  const paths = projectFiles(project, (file, path) => filter.file(file, path));
   if (!paths.length) return { specs: [], errors: [] };
-  const catalog = runBlood(runtime, {...project, files:paths}, ['--list', '--pass-with-no-tests'], paths.sort());
+  const catalog = runBlood(runtime, {...project, files:paths}, ['--list', '--pass-with-no-tests'], paths);
   const errors = catalog.specs.filter(item => item.error).map(discoveryError);
   if (catalog.exitCode && !errors.length) throw Error(catalog.diagnostics);
   const specs = catalog.specs.filter(item => !item.error).map(item => ({
@@ -729,21 +674,22 @@ function cleanOutputs(dir, phases) {
 
 async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv, cwd, reportEnv) {
   const start = performance.now(), startTime = new Date().toISOString();
-  checkKeys(params, ['workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
+  checkKeys(params, ['tsconfig', 'workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
     'pass-with-no-tests', 'fail-on-flaky-tests', 'test-list', 'test-list-invert', 'max-failures', 'shard', 'fully-parallel', 'shuffle', '-x', 'project', 'no-deps']);
   // The upstream inline fixture passes --workers=2 unless explicitly overridden.
   const workers = integer(params.workers ?? 2, 1, 16);
   const seed = shuffleSeed(params.shuffle);
   const configPath = params.config && local(dir, resolve(cwd, params.config));
   const configDir = configPath ? dirname(configPath) : cwd;
-  let config = {}, configError;
-  try { config = readConfig(cwd, runtime, configPath); }
+  let config = {}, configError, configOutput = '';
+  const tsconfig = params.tsconfig && local(dir, resolve(cwd, params.tsconfig));
+  try { ({ config, stdout:configOutput } = readConfig(cwd, runtime, configPath, tsconfig)); }
   catch (error) { configError = error; }
   const targets = reportTargets(params, config, cwd, configDir, reportEnv);
   const reporters = targets.terminal;
   const allowed = ['name', 'timeout', 'repeatEach', 'retries', 'testDir', 'outputDir', 'grep', 'grepInvert', 'tag', 'expect', 'use', 'metadata',
     'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default'];
-  checkKeys(config, [...allowed, 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet',
+  checkKeys(config, [...allowed, 'tsconfig', 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet',
     ...(params.debug ? ['globalTimeout'] : []), ...(params.list ? ['globalSetup', 'globalTeardown'] : [])]);
   const filter = filters(dir, params, additionalArgs);
   const preserveOutput = config.preserveOutput ?? 'always';
@@ -757,7 +703,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const results = [];
   const listing = [];
   const files = new Set();
-  let exitCode = 0, didNotRun = 0, failureIndex = 0, stdout = '', stderr = '', rawOutput = '';
+  let exitCode = 0, didNotRun = 0, failureIndex = 0, stdout = configOutput, stderr = '', rawOutput = configOutput;
   const catalog = [];
   const events = join(runtime, 'events.jsonl');
   writeFileSync(events, '');
@@ -778,6 +724,8 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       repeatEach: integer(params['repeat-each'] ?? options.repeatEach ?? 1, 1, 20),
       retries: normalizedRetries(params.retries === undefined ? options.retries ?? 0 : integer(params.retries, 0, 10)),
       grep: options.grep, grepInvert: options.grepInvert, expect: options.expect,
+      configFile: tsconfig ? undefined : configPath ?? modulePath(join(cwd, 'playwright.config')),
+      tsconfig: tsconfig ?? (config.tsconfig && local(dir, resolve(configDir, config.tsconfig))),
       use: { ...config.use, ...override.use },
       testMatch: options.testMatch, testIgnore: options.testIgnore,
       fullyParallel: params['fully-parallel'] ?? options.fullyParallel ?? false,

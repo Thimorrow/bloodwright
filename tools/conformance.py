@@ -183,6 +183,8 @@ CLI_SPECS = {
 }
 
 CHROMIUM_SPECS = {
+    # NA-091 requires launchPersistentContext.
+    'library/browsercontext-base-url': 8,
     'library/chromium/css-coverage': 10,
     'library/chromium/js-coverage': 7,
     'library/chromium/session': 16,

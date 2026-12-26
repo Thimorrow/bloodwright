@@ -2,9 +2,25 @@
 
 Aus dem Projektordner startet `./pw test --browser all --workers 3 examples/guest.spec.ts` zwei Tests in drei Browsern. Von diesen sechs Kombinationen laufen bis zu drei gleichzeitig. Der [Runner](main.blood) sammelt die Titel über [den Node-Host](../client/spec-host.mjs), wählt passende Tests aus und ordnet die Ergebnisse den Titeln und Browsern zu. Der Host lädt die Datei für die Erkennung und je nach Modus für jeden Versuch oder einmal pro Worker. Die Definitionen einer Datei müssen deshalb bei jedem Laden dieselben Titel ergeben. Code auf Modulebene läuft mehrfach.
 
-Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host-Prozess verweist dieser Import auf die lokale Teilimplementierung. TypeScript wird durch Node ausgeführt. Nur Syntax, die Node direkt entfernen kann, wird unterstützt. Es gibt keinen TS-Compiler im Runner. Die Beispielkonfiguration für die statische Prüfung steht in [examples/tsconfig.json](../examples/tsconfig.json).
+Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host-Prozess verweist dieser Import auf die lokale Teilimplementierung. Node führt TypeScript aus. Für ESM-Projekte mit `"type": "module"`, `.mts` in konfigurierten Projekten und JSX-Helfer verwendet der Host zusätzlich den TypeScript-Compiler aus `bench`. Die Beispielkonfiguration für die statische Prüfung steht in [examples/tsconfig.json](../examples/tsconfig.json).
 
-## Tests in Verzeichnissen suchen
+## Playwright-Projekte
+
+```sh
+./pw test --config path/to/playwright.config.ts --list --json
+./pw test -c path/to/project --project desktop
+./pw test -c path/to/project --tsconfig path/to/tsconfig.json --list
+```
+
+`./pw test` erkennt `playwright.config.{ts,js,mts,mjs,cts,cjs}` im Aufrufverzeichnis oder im angegebenen Projektordner. Bei expliziter Wahl akzeptiert `-c` eine Datei oder ein Verzeichnis. **Nur vertrauenswürdige Projekte laden.** Auch beim Auflisten laufen Konfiguration, Hilfsmodule und Testdefinitionen. Für die Abhängigkeiten reicht `npm ci --prefix bench --ignore-scripts`.
+
+Die Konfiguration kann `defineConfig`, `projects`, `testDir`, `testMatch`, `testIgnore`, `respectGitIgnore`, `tsconfig`, `use`, `workers`, `timeout`, `retries`, `repeatEach` und `forbidOnly` verwenden. Dateimuster akzeptieren Globs und reguläre Ausdrücke. Relative Konfigurationspfade beginnen im Konfigurationsordner. Projektwerte in `use` überschreiben globale Werte. Für benutzerdefinierte Optionen gilt `test.extend` mit `{ option: true }`. Werte müssen als JSON darstellbar sein. `test.use` hat Vorrang.
+
+Für lokale Importe haben vorhandene Dateien Vorrang. Bei fehlendem JavaScript sucht der Host passende TypeScript-Quellen, etwa `./fixtures.ts` für `./fixtures.js`, sowie Dateien ohne angegebene Endung und Verzeichnisindizes. Die nächste `tsconfig.json` oder `jsconfig.json` bestimmt `baseUrl` und `paths`. Die Konfigurationsoption `tsconfig` gilt für Tests, `--tsconfig` gilt auch für das Laden der Konfiguration.
+
+Blood führt die ausgewählten Projekte nacheinander aus. Worker, Shards und Fehlergrenzen gelten pro Projekt. Der JSON-Bericht nennt pro Eintrag `project` und `browser`. Projektabhängigkeiten, globale Setup- und Teardown-Skripte, `webServer` und konfiguriertes `grep` werden abgelehnt. Reporter, Aufzeichnung und weitere Playwright-Optionen werden nicht ausgewertet. Das native Programm `runner/runner` behält seine eigenen CLI-Optionen.
+
+## Tests in Verzeichnissen ohne Konfiguration suchen
 
 ```sh
 ./pw test --list examples
@@ -17,7 +33,7 @@ Die [Suche](discovery.blood) berücksichtigt rekursiv reguläre Dateien mit `.sp
 
 Die Suche überspringt symbolische Links, versteckte Einträge und die Ordner `node_modules`, `build`, `dist`, `out`, `coverage`, `test-results`, `playwright-report`, `blob-report`, `artifacts` und `__pycache__`. Ab dem angegebenen Verzeichnis gelten lokale `.gitignore`-Regeln auch für Unterverzeichnisse. Unterstützt sind Namen und relative Pfade, `/` am Anfang oder Ende, `*`, `?`, ganze `**`-Pfadsegmente und `!` für Ausnahmen. Ausgeschlossene Ordner werden nicht betreten. Zeichenklassen, Escape-Sequenzen und Playwright-Konfigurationen wertet der Runner nicht aus.
 
-Jedes Verzeichnis wird an seiner Position in der Argumentliste durch die nach UTF-8-Bytes sortierten Dateipfade ersetzt. Bei überlappenden Pfaden zählt das erste Vorkommen pro aufgelöstem Pfad. Für Wiederholungen gibt es `--repeat-each`. Einzelne `.ts`-, `.js`-, `.mts`- und `.mjs`-Dateien dürfen weiterhin beliebige Namen tragen. Programme müssen einzeln angegeben werden.
+Jedes Verzeichnis wird an seiner Position in der Argumentliste durch die nach UTF-8-Bytes sortierten Dateipfade ersetzt. Bei überlappenden Pfaden zählt das erste Vorkommen pro aufgelöstem Pfad. Für Wiederholungen gibt es `--repeat-each`. Einzelne JS- und TS-Dateien mit den sechs unterstützten Endungen dürfen weiterhin beliebige Namen tragen. Programme müssen einzeln angegeben werden.
 
 ## Dateien pro Versuch
 
@@ -42,7 +58,7 @@ test('Warenkorb öffnen', async ({ page }) => {
 ## Optionen
 
 - `--browser chromium|firefox|webkit|all` wählt die Browser für JS und TS. Standard ist Chromium.
-- `--project chromium --project webkit` wählt mehrere der drei eingebauten Browserprojekte. Wiederholte Namen werden nur einmal ausgeführt. Die Auswahl hat Vorrang vor `--browser`. Freie Projektnamen aus einer Konfigurationsdatei sind noch nicht unterstützt.
+- `--project chromium --project webkit` wählt mehrere der drei eingebauten Browserprojekte. Wiederholte Namen werden nur einmal ausgeführt. Die Auswahl hat Vorrang vor `--browser`. Mit Konfigurationsdatei wählt `--project` stattdessen die dort definierten Namen.
 - `--pass-with-no-tests` erlaubt eine leere Auswahl. Beim Laden einer fehlerhaften Datei bricht der Runner weiterhin ab.
 - `-x` entspricht `--max-failures 1`.
 - `--workers N` oder `-j N` begrenzt die Zahl gleichzeitig laufender Tests auf 1 bis 16. Standard ist 1 (seriell).
