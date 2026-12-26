@@ -13,6 +13,7 @@ pub struct Page {
     priv wait_for_worker_script: bool = true
     priv downloads: DownloadStore
     priv tracing: TraceStore
+    priv video: VideoStore
     // CDP performance traces are independent of context tracing archives.
     priv trace_session: Option<str> = .None
     priv trace_stream: str = ""
@@ -32,7 +33,8 @@ pub struct Page {
     priv loaded: Set<str>
     priv id: u64 = 0
     priv inputs: Map<str, InputState>
-    priv custom_engines: Map<str, str>
+    priv dismissals: Map<str, u64>
+    priv selector_settings: Map<str, SelectorSettings>
     priv context_scripts: Map<str, Vec<ContextScript>>
     priv scripts: Map<str, Vec<str>>
     priv chromium_scripts: Map<str, Vec<ChromiumScript>>
@@ -48,11 +50,15 @@ pub struct Page {
     priv storage_session: str = ""
     priv storage_overrides: Map<str, Vec<StorageOverride>>
     priv context_emulation: Map<str, ContextEmulation>
+    priv ignore_https_errors: Set<str>
     priv script_disabled: Set<str>
     priv page_sizes: Map<str, PageSize>
     priv popup_sizes: Map<str, ViewportSize>
     priv touch_contexts: Set<str>
     priv offline_states: Map<str, bool>
+    priv proxy: ProxySettings
+    priv context_proxies: Map<str, ProxySettings>
+    priv proxies_loopback: bool = true
     priv http_credentials: Map<str, str>
     priv auth_attempts: Set<str>
     priv route_types: Map<str, str>
@@ -60,6 +66,7 @@ pub struct Page {
     priv context_headers: Map<str, str>
     priv page_headers: Map<str, str>
     priv navigations: u64 = 0
+    priv same_document_commits: u64 = 0
     priv file_choosers: Set<str>
     priv routing: Set<str>
     priv paused_routes: Map<str, str>
@@ -97,11 +104,15 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         reference_proxy = "$n"
     }
     let setup = read_browser_setup()?
+    if !reference_proxy.is_empty() && setup.args.contains("--no-proxy-server") {
+        fail std.sys.io(.Invalid, "Cannot disable the reference proxy")
+    }
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
+    // The setup value can hold a proxy password. The browser does not need it.
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
-        executable.clone(), "--remote-debugging-pipe", "--headless", "--no-first-run",
+    cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
+        executable.clone(), "--remote-debugging-pipe", "--headless", "--hide-scrollbars", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
         "--user-data-dir=${dir.path()}", "--no-startup-window",
         // Match Playwright 1.66.1 where a switch changes page behavior or startup.
@@ -115,16 +126,18 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
     if engine == "firefox" {
-        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
             "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
     } else if engine == "webkit" {
-        cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
+        cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
     }
     if engine == "chromium" && !reference_proxy.is_empty() {
         cmd.args.push("--proxy-server=http://127.0.0.1:$reference_proxy")
         cmd.args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
     }
+    let proxies_loopback = (std.sys.Env.var("PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK") ?? "").is_empty()
+    for arg in proxy_arguments(engine, setup.proxy, proxies_loopback) { cmd.args.push(arg.clone()) }
     // Opt in for functional tests only. Animation timing and CPU use can change.
     if engine == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
         cmd.args.push("--disable-frame-rate-limit")
@@ -145,24 +158,26 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         }
     }
     Page {
+        proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
         page_tasks: Map.new<u64, PageTask>(),
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
         service_workers: Map.new<str, str>(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
-        tracing: TraceStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
+        tracing: TraceStore.new(), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
         clock_sources: Map.new<str, str>(), clock_ids: Map.new<str, str>(), clock_pending: Map.new<u64, str>(),
-        custom_engines: Map.new<str, str>(),
+        dismissals: Map.new<str, u64>(),
+        selector_settings: Map.new<str, SelectorSettings>(),
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),
         context_emulation: Map.new<str, ContextEmulation>(),
         page_sizes: Map.new<str, PageSize>(), popup_sizes: Map.new<str, ViewportSize>(),
-        script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
+        ignore_https_errors: Set.new<str>(), script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
         offline_states: Map.new<str, bool>(),
         route_types: Map.new<str, str>(),
         http_credentials: Map.new<str, str>(), auth_attempts: Set.new<str>(), auth_requests: Map.new<str, str>(),
@@ -238,6 +253,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     }
     if p.worker_reply(msg)? { return }
     if p.observe_inspector(source, method, msg)? { return }
+    if p.video_message(source, msg)? { return }
     if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
         p.trace_stream = msg.field("params")?.field("stream")?.as_str()?
         return
@@ -286,7 +302,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     if (method == "Network.loadingFinished" || method == "Network.loadingFailed") && (!p.auth_requests.is_empty() || !p.route_types.is_empty()) {
         let id = msg.field("params")?.field("requestId")?.as_str()?
         let _ = p.route_types.remove("$source $id")
-        if p.auth_requests.remove("$source $id") is .Some(key) { let _ = p.auth_attempts.remove(key) }
+        if p.auth_requests.remove("$source $id") is .Some(key) { p.forget_challenges(key) }
     }
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?, "")? }
     if msg.opt_field("error")? is .Some(err) {

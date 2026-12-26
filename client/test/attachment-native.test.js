@@ -2,6 +2,8 @@
 // a free loopback port and every profile is a new temporary directory.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { createServer as createHttpsServer } from 'node:https';
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createSocketServer } from 'node:net';
@@ -46,12 +48,18 @@ async function eventually(check) {
   assert.fail('Condition was not met: ' + check);
 }
 
-test('launch args allow only a debugging port and site isolation', async () => {
+test('launch args reject arbitrary feature switches and unsafe flags', async () => {
   for (const arg of ['--no-sandbox', '--disable-setuid-sandbox', '--disable-web-security', '--remote-debugging-address=0.0.0.0',
     '--remote-debugging-port', '--remote-debugging-port=', '--remote-debugging-port=65536', '--remote-debugging-port=1 --no-sandbox',
-    '--remote-allow-origins=*', '--load-extension=/tmp/x']) {
+    '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other']) {
     await assert.rejects(chromium.launch({args:[arg]}), /Unsupported browser argument/, arg);
   }
+  for (const rule of ['MAP * 127.0.0.1', 'MAP app.test 192.0.2.1', 'MAP example.com 127.0.0.1',
+    'MAP .test 127.0.0.1', 'MAP host.test 127.0.0.1, EXCLUDE real.test', 'MAP a.test 127.0.0.1 --no-sandbox'])
+    await assert.rejects(chromium.launch({args:['--host-resolver-rules=' + rule]}), /Unsupported browser argument/);
+  for (const ignoreDefaultArgs of [true, ['--enable-automation'], ['--hide-scrollbars','--no-sandbox']])
+    await assert.rejects(chromium.launch({ignoreDefaultArgs}), /ignoreDefaultArgs/);
+  await assert.rejects(firefox.launch({ignoreDefaultArgs:['--hide-scrollbars']}), /ignoreDefaultArgs/);
   await assert.rejects(chromium.launch({args:['http://127.0.0.1/']}), /can not specify page/);
   await assert.rejects(chromium.launch({args:['--user-data-dir=/tmp/x']}), /Pass the userDataDir parameter/);
   await assert.rejects(chromium.launch({args:'--site-per-process'}), /array of strings/);
@@ -270,4 +278,43 @@ test('an ephemeral debugging port is written to a persistent profile', native, a
 
 test('closed connections leave no temporary driver files', native, () => {
   assert.deepEqual(readdirSync(root).filter(name => name.startsWith('blood-browser')), []);
+});
+
+test('headless Chromium can opt back into visible scrollbars without changing other defaults', native, async () => {
+  const args = ['--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars'];
+  for (const visible of [false, true]) {
+    const browser = await chromium.launch({args, ignoreDefaultArgs:visible ? ['--hide-scrollbars'] : false});
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<main style="width:200px;height:40px;overflow:scroll"><div style="height:80px"></div></main>');
+      const gutter = await page.locator('main').evaluate(el => el.offsetWidth - el.clientWidth);
+      assert.equal(gutter > 0, visible);
+    } finally { await browser.close(); }
+  }
+});
+
+test('Chromium popup uses its own context TLS option on the first request', native, async t => {
+  const dir = mkdtempSync(join(root, 'popup-'));
+  const key = join(dir,'key.pem'), cert = join(dir,'cert.pem');
+  execFileSync('openssl', ['req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+    '-keyout',key,'-out',cert,'-subj','/CN=app.local.test'], {stdio:'ignore'});
+  const server = createHttpsServer({key:readFileSync(key), cert:readFileSync(cert)}, (req,res) => {
+    res.writeHead(200, {'content-type':'text/html'}).end('<title>local popup</title>');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const browser = await chromium.launch({args:['--no-proxy-server','--use-mock-keychain',
+    '--password-store=basic','--test-third-party-cookie-phaseout',
+    '--host-resolver-rules=MAP app.local.test 127.0.0.1, MAP docs.example 127.0.0.1']});
+  t.after(() => browser.close());
+  const context = await browser.newContext({ignoreHTTPSErrors:true});
+  const page = await context.newPage();
+  const url = 'https://docs.example:' + server.address().port + '/';
+  await page.setContent('<a target="_blank" rel="noopener" href="' + url + '">Open</a>');
+  const [popup] = await Promise.all([context.waitForEvent('page', {timeout:5000}), page.click('a')]);
+  await popup.waitForLoadState('load', {timeout:5000});
+  assert.equal(await popup.title(), 'local popup');
+  const strict = await browser.newContext();
+  await assert.rejects((await strict.newPage()).goto(url, {timeout:5000}), /CERT_/);
 });

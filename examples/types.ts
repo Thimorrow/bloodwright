@@ -1,5 +1,5 @@
 // Compile-time checks only. This file is not a test and never runs.
-import { test, expect, mergeExpects, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
+import { defineConfig, type FullConfig, test, expect, mergeExpects, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
 
 export async function checks(page: Page) {
   await page.context().clock.install({time: new Date(0)});
@@ -119,4 +119,17 @@ export async function browserChecks(chromium: typeof import('../client/index.js'
   client.on('disconnected', closed => closed.version().split('.'));
   const context = await chromium.launchPersistentContext('', {locale:'de-DE', timeout:1000});
   return [browser.contexts(), context.pages()[0].url()];
+}
+
+export const configured = defineConfig({
+  workers: '50%', webServer: [{command:'node app.js', port:3456}],
+  globalSetup: ['./setup.ts'], globalTeardown: './cleanup.ts',
+  reporter: [['list'], ['json', {outputFile:'test-results/results.json'}], ['html', {open:'never'}]],
+  use: {trace:{mode:'retain-on-failure', screenshots:true}, screenshot:'only-on-failure', testIdAttribute:'data-qa'},
+  globalTimeout:120000, expect:{timeout:2000}, fullyParallel:false,
+  projects: [{name:'seed', teardown:'cleanup'}, {name:'web', dependencies:['seed'], grep:/@fast/}, {name:'cleanup'}],
+});
+export function setup(config: FullConfig) {
+  const url: string | undefined = config.projects[0].use.baseURL;
+  return url;
 }

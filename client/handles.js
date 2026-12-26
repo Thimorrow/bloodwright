@@ -526,7 +526,8 @@ async function frameIsVisible(frame) {
 export class ElementHandle extends JSHandle {
   async dispatchEvent(type, init = {}) {
     assertAlive(this);
-    await this[kPage]._dispatchToElement(this, type, init);
+    try { await this[kPage]._dispatchToElement(this, type, init); }
+    finally { await this[kPage]._driver?._doSlowMo?.(this); }
   }
   async #resolveFrame(method) {
     assertAlive(this);
@@ -644,6 +645,10 @@ export class ElementHandle extends JSHandle {
   }
 
   async scrollIntoViewIfNeeded(options = {}) {
+    try { await this.#scrollIntoView(options); }
+    finally { await this[kPage]._driver?._doSlowMo?.(this); }
+  }
+  async #scrollIntoView(options) {
     assertAlive(this);
     const { signal } = options;
     throwIfAborted(signal);
@@ -869,6 +874,12 @@ export function installHandles(page, request) {
     },
     waitForFunction(fn,arg,options) { return waitForFunction('',fn,arg,options); },
     _waitForFunction:waitForFunction,
+    // Servicing an exposed function is protocol traffic, not a user
+    // evaluation. Keep it off the screenshot path while an assertion polls.
+    async _bindingEvaluate(fn, arg) {
+      const payload = {...encodeFunctionOrExpression(fn, true), arg:serializeArgument(arg, page)};
+      return parseResult((await run(request, 'binding.evaluate', '', payload)).value);
+    },
     async evaluate(pageFunction, ...args) {
       checkEvaluationOptions(arguments.length, args[1]);
       const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added the `proxy` option for browsers, contexts and API requests in Chromium, Firefox and WebKit, with bypass rules and proxy authentication.
+- Added video recording with `recordVideo` and `page.video()` for Chromium, Firefox and WebKit.
+- Added HAR recording with `recordHar` and replay with `routeFromHAR` for pages and contexts in Chromium, Firefox and WebKit.
+- The `list`, `line` and `dot` reporters of a project config print each attempt as soon as it ends.
+- Chromium screenshots start again when a navigation makes the browser report a failed capture.
 - Added native Chromium performance traces with categories, optional screenshots and file output.
 - Added form controls, file uploads, touch and drag actions on frames. Firefox retires workers of a replaced frame before reporting its navigation.
 - Added 17 named MCP tools for local applications with inline results behind the explicit `--origin` option.

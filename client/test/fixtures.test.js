@@ -275,7 +275,7 @@ test('run exit codes: 0 pass, 77 skip/fixme, 78 expected fail, 79 unexpected pas
 
   const expFail = check('declared expected fail', 78);
   assert.match(expFail.stdout, /expected-fail-log/);
-  assert.match(expFail.stderr, /AssertionError/);
+  assert.match(expFail.stderr, /expect\(received\)/);
 
   assert.match(check('runtime expected fail', 78).stderr, /known boom/);
 
@@ -285,11 +285,11 @@ test('run exit codes: 0 pass, 77 skip/fixme, 78 expected fail, 79 unexpected pas
 
   const softFail = check('soft fail', 1);
   assert.match(softFail.stdout, /after-soft/);
-  assert.match(softFail.stderr, /2 soft assertion failures/);
+  assert.equal(softFail.stderr.match(/expect\(received\)/g).length, 2);
 
   const softExp = check('soft expected fail', 78);
   assert.match(softExp.stdout, /after-soft-expected/);
-  assert.match(softExp.stderr, /AssertionError/);
+  assert.match(softExp.stderr, /expect\(received\)/);
 
   const ffSkip = check('conditional › by browser', 77, { engine: 'firefox' });
   assert.doesNotMatch(ffSkip.stdout, /ran-firefox/);

@@ -18,6 +18,13 @@ priv fn valid_catalog(paths: Vec<str>, results: Vec<ModuleCatalog>) -> bool {
     true
 }
 
+priv fn project_list_command(paths: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "project-list", "", "", "0"]
+    for i in 1..paths.len() { cmd.args.push(paths[i].clone()) }
+    cmd
+}
+
 priv fn discover_project(options: Options) -> u8
     needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let paths = options.specs
@@ -25,9 +32,7 @@ priv fn discover_project(options: Options) -> u8
     for path in paths {
         if !is_js_spec(path) { return 2 }
     }
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "project-list", "", "", "0"]
-    for i in 1..paths.len() { cmd.args.push(paths[i].clone()) }
+    let cmd = project_list_command(paths)
     std.sys.timeout(mut cmd, 20000000000)
     let output = std.sys.Process.run_status(cmd)?
     if output.status != .Code(0) {
@@ -64,4 +69,77 @@ test "project discovery rejects missing files, switched identities and ambiguous
     assert !valid_catalog(["two.ts","one.ts"], files)
     files[1].titles.push("partial")
     assert !valid_catalog(["one.ts","two.ts"], files)
+}
+
+// A configured project needs one module cache during discovery. Only then
+// can two files tell a shared fixture from separate factory invocations.
+@derive(std.Json)
+priv struct ProjectTitle {
+    title: str
+    locks: Vec<str>
+    worker: str
+}
+
+@derive(std.Json)
+priv struct ProjectFile {
+    path: str
+    titles: Vec<ProjectTitle>
+    error: str
+}
+
+priv fn file_catalog(paths: Vec<str>) -> Vec<ProjectFile>
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = project_list_command(paths)
+    std.sys.timeout(mut cmd, 30000000000 * paths.len())
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != .Code(0) { fail std.sys.io(.Invalid, "Discovery failed: ${output.stderr}") }
+    let files = std.json.decode<Vec<ProjectFile>>(output.stdout) ?? []
+    if files.len() != paths.len() { fail std.sys.io(.Invalid, "Incomplete project catalog") }
+    for i in 0..paths.len() {
+        let file = files[i]
+        if file.path != paths[i] || (!file.error.is_empty() && !file.titles.is_empty()) {
+            fail std.sys.io(.Invalid, "Mismatched project catalog")
+        }
+    }
+    files
+}
+
+priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.sys.Fs } {
+    let paths: Vec<str> = []
+    let jobs: Vec<Job> = []
+    for path in options.specs {
+        if options.forbid_only {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if find_only_call(text) is .Some(line) {
+                jobs.push(.DiscoveryError {path:path.clone(), error:"test.only is forbidden (--forbid-only) at line $line"})
+                continue
+            }
+        }
+        paths.push(path.clone())
+    }
+    if paths.is_empty() { return move jobs }
+    let files = try { file_catalog(paths)? } catch {
+        std.sys.IoError {kind, path} => {
+            jobs.push(.DiscoveryError {path:paths[0].clone(), error:if path.is_empty() { kind.message() } else { path.clone() }})
+            return move jobs
+        }
+    }
+    let engines = project_browsers(options)
+    for file in move files {
+        if !file.error.is_empty() {
+            jobs.push(.DiscoveryError {path:move file.path, error:move file.error})
+            continue
+        }
+        for engine in engines {
+            for repeat in 0..options.repeat_each.to_u64() {
+                for title in file.titles {
+                    if selected(options, file.path, title.title) {
+                        jobs.push(.Run {repeat, path:file.path.clone(), browser:engine.clone(),
+                            title:title.title.clone(), locks:title.locks.clone(), worker:title.worker.clone()})
+                    }
+                }
+            }
+        }
+    }
+    jobs
 }

@@ -525,7 +525,7 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
         if cmd.args[4] == "list" {
             return std.sys.Output {
                 status: .Code(0),
-                stdout: r#"["ok","skip","xfail","upass"]"#,
+                stdout: r#"["ok","skip","xfail","upass","final"]"#,
                 stderr: ""
             }
         }
@@ -534,6 +534,7 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
         let code: u8 = if title == "skip" { 77 }
             else if title == "xfail" { 78 }
             else if title == "upass" { 79 }
+            else if title == "final" { 81 }
             else { 0 }
         std.sys.Output {
             status: .Code(code),
@@ -544,21 +545,21 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
     ..
 }
 
-test "host exit codes 77, 78, 79 map to skipped, expectedFailure and unexpectedPass" {
+test "host exit codes map to skipped, expectedFailure, unexpectedPass and no retry" {
     provide { std.sys.Process.Test, std.sys.MemFs, OutcomeHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let opts = cli.parse<Options>(["--retries=1", "--json", "outcomes.spec.ts"])?
         assert execute(opts)? == 1
         let raw_json = std.sys.Stdio.Capture.stdout_text()?
         let report = std.json.decode<Report>(raw_json)?
         assert report.stats.expected == 2
-        assert report.stats.unexpected == 1
+        assert report.stats.unexpected == 2
         assert report.stats.flaky == 0
         assert report.stats.skipped == .Some(1)
         assert raw_json.contains("\"skipped\":1")
         let err_text = std.sys.Stdio.Capture.stderr_text()?
         assert err_text.contains("SKIP outcomes.spec.ts [chromium] skip")
         assert err_text.contains("XFAIL outcomes.spec.ts [chromium] xfail")
-        assert err_text.contains("2 passed, 1 failed, 0 flaky, 1 skipped")
+        assert err_text.contains("2 passed, 2 failed, 0 flaky, 1 skipped")
 
         // skip: not retried, stdio retained
         assert report.specs[1].outcome is .Skipped
@@ -583,6 +584,10 @@ test "host exit codes 77, 78, 79 map to skipped, expectedFailure and unexpectedP
         assert report.specs[3].attempts[1].exit_code == .Some(79)
         assert report.specs[3].attempts[1].error == "expected to fail, but passed"
         assert report.specs[3].attempts[1].stdout == "out:upass:1\n"
+
+        // A new snapshot fails once, although retries remain.
+        assert report.specs[4].outcome is .Unexpected
+        assert report.specs[4].attempts.len() == 1
 
         // Zero skipped omits "skipped" key from JSON stats.
         std.sys.Stdio.Capture.clear_stdout()
@@ -753,4 +758,39 @@ test "split capacity belongs to long suites and never to discovery errors or pro
     assert lanes[2].count == 3
     assert lanes[3].count == 3
     assert lanes[4].count == 3
+}
+
+test "one serial project worker may cross files but not repetitions or engines" {
+    let jobs: Vec<Job> = [
+        .Run {path:"one.ts", browser:"chromium", title:"same", locks: []},
+        .Run {path:"two.ts", browser:"chromium", title:"same", locks: []},
+        .Run {path:"two.ts", browser:"chromium", title:"same", repeat:1, locks: []},
+        .Run {path:"two.ts", browser:"firefox", title:"same", repeat:1, locks: []},
+        .DiscoveryError {path:"missing.ts",error:"missing"},
+        .Run {path:"three.ts", browser:"firefox", title:"same", repeat:1, locks: []}
+    ]
+    assert plan_lanes(jobs, 1).len() == 6
+    let groups = worker_groups(jobs, plan_lanes(jobs, 1), 1)
+    assert groups.len() == 5
+    assert groups[0].len() == 2
+    for i in 1..5 { assert groups[i].len() == 1 }
+}
+
+test "fixture groups reuse nonadjacent files and keep a file together on parallel workers" {
+    let jobs: Vec<Job> = [
+        .Run {path:"one.ts", browser:"chromium", title:"first", worker:"a", locks:[]},
+        .Run {path:"one.ts", browser:"chromium", title:"second", worker:"a", locks:[]},
+        .Run {path:"two.ts", browser:"chromium", title:"third", worker:"b", locks:[]},
+        .Run {path:"three.ts", browser:"chromium", title:"fourth", worker:"a", locks:[]},
+        .Run {path:"four.ts", browser:"chromium", title:"fifth", worker:"a", locks:[]}
+    ]
+    let lanes = plan_lanes(jobs, 1)
+    let serial = worker_groups(jobs, lanes, 1)
+    assert serial.len() == 2 && serial[0].len() == 4 && serial[1].len() == 1
+    assert serial[0][2] == 3 && serial[0][3] == 4 && serial[1][0] == 2
+    let parallel = worker_groups(jobs, lanes, 2)
+    assert parallel.len() == 3
+    assert parallel[0].len() == 2 && parallel[0][0] == 0 && parallel[0][1] == 1
+    assert parallel[1].len() == 1 && parallel[1][0] == 2
+    assert parallel[2].len() == 2 && parallel[2][0] == 3 && parallel[2][1] == 4
 }

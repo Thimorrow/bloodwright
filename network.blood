@@ -103,7 +103,7 @@ fn Page.inherit_context_routes(mut p: Page, opener: str, session: str) fails { s
     let _ = p.routing.insert(session.clone())
     if p.engine == "chromium" {
         p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
-        if !p.http_credentials.contains(parent.context) { p.send_quietly(session, "Fetch.enable", "{}")? }
+        if !p.answers_challenges(parent.context) { p.send_quietly(session, "Fetch.enable", "{}")? }
     }
 }
 
@@ -113,7 +113,7 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
     let context = config.field("context")?.as_bool()?
     let enabled = config.field("page")?.as_bool()? || (context && p.engine != "firefox")
     let .Some(tab) = p.tabs.get_cloned(p.session) else { fail BrowserError { message: "Unknown route page" } }
-    let authenticate = p.http_credentials.contains(tab.context)
+    let authenticate = p.answers_challenges(tab.context)
     if context != tab.context_routes {
         if p.engine == "firefox" {
             let id = std.json.encode(tab.context)
@@ -202,7 +202,7 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
         return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
     }
     if p.engine == "chromium" {
-        if p.tabs.get_view(source) is .Some(tab) && p.http_credentials.contains(tab.context) {
+        if p.tabs.get_view(source) is .Some(tab) && p.answers_challenges(tab.context) {
             let id = event.str_or("networkId", request_id)?
             p.auth_requests.insert("$source $id", "$source $request_id")
         }

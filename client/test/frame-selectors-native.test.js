@@ -182,7 +182,7 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       const frame = page.frameLocator('iframe');
       await expect(frame.locator('button')).toBeVisible();
       for (const run of [l => l.click({timeout:300}), l => l.evaluate(() => {}, null, {timeout:300}),
-        l => l.elementHandle({timeout:300}), l => l.textContent({timeout:300})]) {
+        l => l.elementHandle({timeout:300}), l => l.textContent({timeout:300}), l => l.inputValue({timeout:300})]) {
         const start = performance.now();
         await assert.rejects(run(frame.locator('missing')), error =>
           error.name === 'TimeoutError' && error.message.includes('Timeout 300ms exceeded') &&

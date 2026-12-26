@@ -12,7 +12,7 @@ struct Tab {
 fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
-    let context = p.new_context()?
+    let context = p.new_context(read_proxy(options)?)?
     try { p.configure_driver_context(context, options)? } catch {
         e => {
             p.close_context(context)?
@@ -36,6 +36,7 @@ fn Page.configure_driver_context(mut p: Page, context: str, options: std.json.Cu
         scale: context_scale(options)?,
         mobile: options.bool_or("isMobile", false)?,
     })?
+    p.video.configure(context, options)?
     // A connected client can leave the browser's own download handling alone.
     if !options.bool_or("noDefaults", false)? { p.setup_downloads(context, options)? }
 }
@@ -83,10 +84,12 @@ priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
-pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if p.spare.waiting != 0 && p.spare.context.is_empty() { p.settle_spare()? }
-    if !p.spare.context.is_empty() && !p.spare.claimed {
+    // The prepared context has no proxy of its own, and cannot get one later.
+    let ordinary = proxy.server.is_empty()
+    if ordinary && p.spare.waiting != 0 && p.spare.context.is_empty() { p.settle_spare()? }
+    if ordinary && !p.spare.context.is_empty() && !p.spare.claimed {
         p.spare.claimed = true
         let _ = p.contexts.insert(p.spare.context.clone())
         return p.spare.context.clone()
@@ -94,9 +97,10 @@ pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio
     if p.interactive && p.engine == "chromium" && p.contexts.is_empty() && p.created == 0 {
         p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
     }
-    let reply = if p.engine != "chromium" { p.other_context()? } else { p.call("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)? }
+    let reply = if p.engine != "chromium" { p.other_context(proxy)? } else { p.call("Target.createBrowserContext", "{\"disposeOnDetach\":true${if ordinary { "" } else { ",${p.context_proxy_fields(proxy)}" }}}")? }
     let id = std.json.Cursor.new(reply).field("browserContextId")?.as_str()?
     let _ = p.contexts.insert(id.clone())
+    if !ordinary { p.context_proxies.insert(id.clone(), proxy.clone()) }
     id
 }
 
@@ -146,6 +150,7 @@ fn Page.initialize_page(mut p: Page, context: str, session: str) needs { std.sys
         let _ = p.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
     p.initialize_page_emulation(context)?
+    p.start_video(session)?
     p.apply_initial_offline(context, session)?
     p.apply_http_auth(context, session, false)?
     if p.interactive {
@@ -210,6 +215,7 @@ fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.
 
 priv fn Page.forget_tab(mut p: Page, session: str) {
     p.forget_inspector(session)
+    p.video.close_page(session)
     p.forget_tasks(session)
     let _ = p.docs.remove(session)
     let _ = p.page_sizes.remove(session)
@@ -224,7 +230,8 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.scripts.remove(session)
     let _ = p.chromium_scripts.remove(session)
     let _ = p.clock_ids.remove(session)
-    let _ = p.custom_engines.remove(session)
+    let _ = p.dismissals.remove(session)
+    let _ = p.selector_settings.remove(session)
     let _ = p.bound.remove(session)
     p.forget_worlds(session)
     if p.session == session {
@@ -244,7 +251,7 @@ priv fn Page.forget_worlds(mut p: Page, session: str) {
     for key in p.isolated.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in stale {
         let _ = p.route_types.remove(key)
-        if p.auth_requests.remove(key) is .Some(attempt) { let _ = p.auth_attempts.remove(attempt) }
+        if p.auth_requests.remove(key) is .Some(attempt) { p.forget_challenges(attempt) }
         let _ = p.paused_routes.remove(key)
         let _ = p.worlds.remove(key)
         let _ = p.utility_worlds.remove(key)
@@ -273,14 +280,17 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     }
     let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
     p.tracing.on_context_close(context)
+    p.video.close_context(context)
     let _ = p.storage_overrides.remove(context)
     let _ = p.clock_sources.remove(context)
     let _ = p.contexts.remove(context)
     let _ = p.context_scripts.remove(context)
     let _ = p.bound.remove("context $context")
     let _ = p.http_credentials.remove(context)
+    let _ = p.context_proxies.remove(context)
     let _ = p.context_headers.remove(context)
     let _ = p.context_emulation.remove(context)
+    let _ = p.ignore_https_errors.remove(context)
     let _ = p.script_disabled.remove(context)
     let _ = p.touch_contexts.remove(context)
     let _ = p.offline_states.remove(context)

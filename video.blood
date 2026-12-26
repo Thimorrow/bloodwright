@@ -1,0 +1,78 @@
+namespace playwright
+
+// Screencast frames for contexts created with recordVideo. The driver starts
+// the stream, passes each frame to the client and acknowledges it. The client
+// owns the encoder. Other contexts cost one lookup when a page opens and one
+// length check per browser message.
+priv struct VideoSettings { key: str, width: u64, height: u64, in_flight: u64 }
+
+struct VideoStore {
+    priv contexts: Map<str, VideoSettings>
+    // WebKit wants the generation from the start reply in each acknowledgement.
+    priv starting: Map<u64, str>
+    priv generations: Map<str, u64>
+}
+
+fn VideoStore.new() -> VideoStore {
+    VideoStore {
+        contexts: Map.new<str, VideoSettings>(),
+        starting: Map.new<u64, str>(), generations: Map.new<str, u64>(),
+    }
+}
+
+fn VideoStore.configure(mut store: VideoStore, context: str, options: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(video) = options.opt_field("video")? else { return }
+    store.contexts.insert(context.clone(), VideoSettings {
+        key: video.field("key")?.as_str()?,
+        width: video.field("width")?.as_u64()?, height: video.field("height")?.as_u64()?,
+        in_flight: video.field("maxFramesInFlight")?.as_u64()?,
+    })
+}
+
+fn VideoStore.close_context(mut store: VideoStore, context: str) { let _ = store.contexts.remove(context) }
+fn VideoStore.close_page(mut store: VideoStore, session: str) { let _ = store.generations.remove(session) }
+
+// Announce the recording first, so that the encoder runs before any frame.
+// Popups call this before their target resumes to catch the first paint.
+fn Page.start_video(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.video.contexts.is_empty() { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    let .Some(video) = p.video.contexts.get_view(tab.context) else { return }
+    let size = "\"width\":${video.width},\"height\":${video.height},\"quality\":90"
+    let limits = "\"format\":\"jpeg\",\"quality\":90,\"maxWidth\":${video.width},\"maxHeight\":${video.height},\"maxFramesInFlight\":${video.in_flight}"
+    std.sys.Stdio.write_out("{\"event\":\"video\",\"page\":${std.json.encode(session)},\"key\":${std.json.encode(video.key)}}\n")?
+    if p.engine == "webkit" {
+        p.send_quietly(session, "Screencast.startScreencast", "{$size,\"toolbarHeight\":0}")?
+        p.video.starting.insert(p.id, session.clone())
+    } else {
+        p.send_quietly(session, "Page.startScreencast", if p.engine == "firefox" { "{$size}" } else { "{$limits}" })?
+    }
+}
+
+fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    if p.video.contexts.is_empty() { return false }
+    let method = msg.str_or("method", "")?
+    if method.is_empty() {
+        let .Some(page) = p.video.starting.remove(msg.u64_or("id", 0)?) else { return false }
+        if msg.opt_field("result")? is .Some(result) {
+            p.video.generations.insert(page, result.u64_or("generation", 0)?)
+        }
+        return true
+    }
+    if method != "Page.screencastFrame" && method != "Screencast.screencastFrame" { return false }
+    if !p.tabs.contains(session) { return true }
+    let params = msg.field("params")?
+    // Chromium sends the wall clock, the other engines a monotonic clock.
+    let clock = if p.engine == "chromium" { params.field("metadata")? } else { params }
+    std.sys.Stdio.write_out("{\"event\":\"frame\",\"page\":${std.json.encode(session)},\"timestamp\":${clock.f64_or("timestamp", 0.0)?},\"data\":")?
+    std.sys.Stdio.write_out(params.field("data")?.raw()?)?
+    std.sys.Stdio.write_out("}\n")?
+    if p.engine == "webkit" {
+        p.send_quietly(session, "Screencast.screencastFrameAck", "{\"generation\":${p.video.generations.get_cloned(session) ?? 0}}")?
+    } else {
+        let ack = if p.engine == "firefox" { "{}" } else { "{\"sessionId\":${params.field("sessionId")?.as_u64()?}}" }
+        p.send_quietly(session, "Page.screencastFrameAck", ack)?
+    }
+    true
+}

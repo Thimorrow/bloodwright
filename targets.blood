@@ -98,9 +98,9 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
         if p.engine == "webkit" { p.page_headers.insert(session.clone(), headers) }
         else { p.send_quietly(session, "Network.setExtraHTTPHeaders", headers)? }
     }
-    if p.http_credentials.get_cloned(context) is .Some(credentials) {
+    if p.answers_challenges(context) {
         if p.engine == "webkit" {
-            p.send_quietly(session, "Emulation.setAuthCredentials", "{\"credentials\":$credentials}")?
+            p.send_quietly(session, "Emulation.setAuthCredentials", p.webkit_credentials(context))?
         } else if p.engine == "chromium" {
             p.send_quietly(session, "Fetch.enable", r#"{"handleAuthRequests":true}"#)?
         }
@@ -108,6 +108,7 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     p.inherit_context_routes(sibling, session)?
     p.apply_popup_storage_overrides(context, session)?
     p.tracing.on_page_open(context, session)
+    p.start_video(session)?
     std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"sibling\":${std.json.encode(sibling)}$viewport}\n")?
     true
 }
@@ -160,6 +161,10 @@ priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target
         p.send_quietly(session, "Network.enable", "{}")?
         p.send_quietly(session, "Log.enable", "{}")?
         p.send_quietly(session, "Runtime.enable", "{}")?
+        // This renderer can send the first request which the proxy challenges.
+        if p.tabs.get_cloned(owner) is .Some(tab) && p.proxy_login(tab.context).is_some() {
+            p.send_quietly(session, "Fetch.enable", r#"{"handleAuthRequests":true}"#)?
+        }
         if p.needs_frame_settings(owner) {
             for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }
             if p.page_has_touch(owner) {
@@ -203,6 +208,11 @@ fn Page.prepare_attached_page(mut p: Page, session: str) fails { std.sys.IoError
     p.send_quietly(session, "Page.getFrameTree", "{}")?
     if p.tabs.get_cloned(session) is .Some(tab) {
         tab.initial_tree = p.id
+        // The popup starts loading before the client can prepare its page.
+        // Apply the owning context's TLS preference while it is still paused.
+        if p.ignore_https_errors.contains(tab.context) {
+            p.send_quietly(session, "Security.setIgnoreCertificateErrors", r#"{"ignore":true}"#)?
+        }
         p.tabs.insert(session.clone(), tab)
     }
     for setting in p.page_metrics(session) { p.send_quietly(session, setting.method, setting.params)? }

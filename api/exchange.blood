@@ -178,6 +178,47 @@ priv fn asks_for_basic(resp: HttpResponse) -> bool {
     false
 }
 
+// How one hop reaches its target.
+priv struct ProxyRoute { proxied: bool = false, tunnel: bool = false, config: str = "" }
+
+// Playwright's rule for API requests: each entry matches a domain and
+// everything below it. The browsers have their own, richer syntax.
+priv fn bypasses_proxy(host: str, bypass: str) -> bool {
+    let domain = ".${std.text.lower(host)}"
+    for entry in bypass.split(",") {
+        let suffix = entry.trim()
+        if suffix.is_empty() { continue }
+        if !suffix.starts_with(".") { suffix = ".$suffix" }
+        if domain.ends_with(suffix) { return true }
+    }
+    false
+}
+
+// Settings go to curl's stdin, so credentials never appear in its arguments.
+priv fn proxy_route(settings: Option<ProxySettings>, url: std.url.Url) -> ProxyRoute fails { ApiError } {
+    let .Some(proxy) = settings else { return ProxyRoute {} }
+    // The environment of this process must not replace or disable the choice.
+    if bypasses_proxy(url.host, proxy.bypass) { return ProxyRoute { config: "noproxy = \"*\"\n" } }
+    let server = try { std.url.parse(proxy.server)? } catch {
+        std.Malformed { .. } => fail api_code_err("proxy_error", "Invalid proxy server")
+    }
+    let socks = server.scheme.starts_with("socks")
+    // As in the browsers, the proxy resolves the names of the targets.
+    let scheme = if server.scheme == "socks4" { "socks4a" } else if socks { "socks5h" } else { server.scheme.clone() }
+    let port: u16 = server.port ?? if socks { 1080 } else { effective_port(server) }
+    let host = normalize_host(server.host)
+    if host.contains(":") { host = "[$host]" }
+    let config = "proxy = \"${escape_curl_config_value("$scheme://$host:$port")}\"\nnoproxy = \"\"\n"
+    if socks { return ProxyRoute { proxied: true, config } }
+    // Playwright uses CONNECT for http:// targets, too.
+    config.push("proxytunnel\n")
+    if !proxy.username.is_empty() {
+        let token = basic_token(HttpCredentials { username: proxy.username, password: proxy.password })
+        config.push("proxy-header = \"Proxy-Authorization: $token\"\n")
+    }
+    ProxyRoute { proxied: true, tunnel: true, config }
+}
+
 priv const CURL_REPORT: str = "blood-report "
 
 // Verbose curl output also lists request headers. Expose the error line only.
@@ -214,7 +255,9 @@ priv fn read_curl_report(stderr: str, mut resp: HttpResponse) {
             resp.timing.domainLookupEnd = report_ms(report, "time_namelookup")
             resp.timing.connectStart = resp.timing.domainLookupEnd
             resp.timing.secureConnectionStart = report_ms(report, "time_connect")
+            // There is no TLS handshake with an http:// target behind a proxy.
             resp.timing.connectEnd = report_ms(report, "time_appconnect")
+            if resp.timing.connectEnd == 0.0 { resp.timing.connectEnd = report_ms(report, "time_pretransfer") }
             resp.timing.requestStart = resp.timing.connectEnd
             resp.timing.responseStart = report_ms(report, "time_starttransfer")
             resp.timing.responseEnd = report_ms(report, "time_total")

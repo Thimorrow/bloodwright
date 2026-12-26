@@ -48,6 +48,7 @@ class WebSocket {
 export function installWebSockets(page, installEvents) {
   const sockets = new Map();
   const handshakes = new Map();
+  const observed = () => page.listenerCount('websocket') || page._context._hars?.size;
 
   // Juggler reports a rejected upgrade as an HTTP response followed by
   // CLOSE_ABNORMAL. Only successful connections get a webSocketOpened
@@ -57,7 +58,7 @@ export function installWebSockets(page, installEvents) {
   }
 
   function network({name, resource, data}) {
-    if (!sockets.size && !page.listenerCount('websocket')) return;
+    if (!sockets.size && !observed()) return;
     const id = data.requestId;
     if (name === 'request' && resource === 'websocket') {
       handshakes.set(id, {frame:data.frameId, url:data.url.replace(/^http/, 'ws')});
@@ -85,7 +86,7 @@ export function installWebSockets(page, installEvents) {
   function signal(data) {
     const {id, type} = data;
     if (type === 'created') {
-      if (!page.listenerCount('websocket') || page._closing || sockets.has(id)) return;
+      if (!observed() || page._closing || sockets.has(id)) return;
       const socket = new WebSocket(page, data.url, installEvents);
       sockets.set(id, {socket, frame:data.frame});
       page._emit('websocket', socket);

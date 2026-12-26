@@ -18,6 +18,8 @@ export interface ScreenshotAssertionOptions extends Pick<ScreenshotOptions,
   maxDiffPixelRatio?: number;
   /** Maximum number of different pixels. The stricter limit applies when a ratio is also supplied. */
   maxDiffPixels?: number;
+  /** CSS files applied during the capture. */
+  stylePath?: string | string[];
 }
 
 /** Page and locator matchers retry until they pass or time out. */
@@ -32,9 +34,9 @@ interface WebMatchers {
   toBeFocused(options?: Wait): Promise<void>;
   toBeEmpty(options?: Wait): Promise<void>;
   toBeInViewport(options?: Wait & { ratio?: number }): Promise<void>;
-  /** Compare one capture to a PNG reference. */
-  toHaveScreenshot(filename?: string, options?: ScreenshotAssertionOptions): Promise<void>;
-  toHaveScreenshot(options: ScreenshotAssertionOptions & {name?: string}): Promise<void>;
+  /** Compare a stable capture to a PNG reference. */
+  toHaveScreenshot(name?: string | readonly string[], options?: ScreenshotAssertionOptions): Promise<void>;
+  toHaveScreenshot(options: ScreenshotAssertionOptions & {name?: string | readonly string[]}): Promise<void>;
   toMatchAriaSnapshot(expected: string, options?: Wait): Promise<void>;
   toHaveText(expected: Texts, options?: TextOptions): Promise<void>;
   toContainText(expected: Texts, options?: TextOptions): Promise<void>;

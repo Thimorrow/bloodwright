@@ -77,20 +77,53 @@ async function listenIPv6(server) {
   };
 }
 
-export async function createServers() {
-  const server = await open(false);
-  let httpsServer, ipv6, secureIPv6;
+// The OS picks an available IPv4 port without reserving the IPv6 half.
+// Discard a conflicting pair before exposing any fixture to the test.
+async function openPair(secure) {
+  for (let attempt = 0; ; ++attempt) {
+    const server = await open(secure);
+    try {
+      return {server, ipv6:await listenIPv6(server)};
+    } catch (error) {
+      await server.stop();
+      if (error.code !== 'EADDRINUSE' || attempt >= 3) throw error;
+    }
+  }
+}
+
+// The pinned proxy and SOCKS fixtures. Only library specs with 'proxy' in
+// their name use them. The spec host resolves their own imports.
+async function openProxies() {
+  const [{TestProxy}, {MockSocksServer}] = await Promise.all(['proxy', 'serverFixtures'].map(name =>
+    import(new URL('../.reference/playwright/tests/config/' + name + '.ts', import.meta.url))));
+  const proxyServer = new TestProxy(0);
+  proxyServer._server.listen(0, '127.0.0.1');
+  await once(proxyServer._server, 'listening');
+  proxyServer.PORT = proxyServer._server.address().port;
+  proxyServer.HOST = 'localhost:' + proxyServer.PORT;
+  proxyServer.URL = 'http://' + proxyServer.HOST;
+  const ipv6 = await listenIPv6(proxyServer);
+  const socks = new MockSocksServer();
+  await socks.listen(0, '127.0.0.1');
+  return {
+    proxyServer, socksPort:socks._socksProxy.port(),
+    async stop() { await Promise.all([ipv6?.close(), proxyServer.stop(), socks.close()]); },
+  };
+}
+
+export async function createServers(withProxies = false) {
+  const {server, ipv6} = await openPair(false);
+  let httpsServer, secureIPv6, proxies;
   try {
-    httpsServer = await open(true);
-    ipv6 = await listenIPv6(server);
-    secureIPv6 = await listenIPv6(httpsServer);
+    ({server:httpsServer, ipv6:secureIPv6} = await openPair(true));
+    if (withProxies) proxies = await openProxies();
   } catch (error) {
-    await Promise.all([ipv6?.close(), server.stop(), httpsServer?.stop()]);
+    await Promise.all([ipv6?.close(), secureIPv6?.close(), server.stop(), httpsServer?.stop()]);
     throw error;
   }
   return {
-    server, httpsServer,
-    reset() { ipv6?.reset(); secureIPv6?.reset(); server.reset(); httpsServer.reset(); },
-    async stop() { await Promise.all([ipv6?.close(), secureIPv6?.close(), server.stop(), httpsServer.stop()]); },
+    server, httpsServer, proxyServer:proxies?.proxyServer, socksPort:proxies?.socksPort,
+    reset() { ipv6?.reset(); secureIPv6?.reset(); server.reset(); httpsServer.reset(); proxies?.proxyServer.reset(); },
+    async stop() { await Promise.all([ipv6?.close(), secureIPv6?.close(), server.stop(), httpsServer.stop(), proxies?.stop()]); },
   };
 }

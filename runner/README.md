@@ -16,9 +16,143 @@ Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host
 
 Die Konfiguration kann `defineConfig`, `projects`, `testDir`, `testMatch`, `testIgnore`, `respectGitIgnore`, `tsconfig`, `use`, `workers`, `timeout`, `retries`, `repeatEach` und `forbidOnly` verwenden. Dateimuster akzeptieren Globs und reguläre Ausdrücke. Relative Konfigurationspfade beginnen im Konfigurationsordner. Projektwerte in `use` überschreiben globale Werte. Für benutzerdefinierte Optionen gilt `test.extend` mit `{ option: true }`. Werte müssen als JSON darstellbar sein. `test.use` hat Vorrang.
 
+Bei konfigurierten Projekten gelten Änderungen durch `test.setTimeout()` auch im nativen Runner. Der Wert `0` hebt das Testlimit auf. Die eigene Zeitgrenze des Referenzadapters bleibt bestehen. Ändert sich `use.launchOptions` durch `test.use()`, startet die Browser-Fixture für den neuen Geltungsbereich einen frischen Browser. Die [zulässigen Startargumente](../client/README.md) gelten auch hier.
+
+Bei einem Worker laufen Dateien mit denselben Worker-Fixtures, demselben Browser und derselben Wiederholung zusammen. Bei einer Dateifolge A, B, A mit zwei unterschiedlichen Worker-Konfigurationen laufen die beiden A-Dateien zuerst im selben Prozess. B bekommt einen eigenen Prozess. Die Ergebnisliste bleibt in Dateireihenfolge. Die Hooks `beforeAll` und `afterAll` bleiben pro Datei getrennt. Nach einem Fehler startet ein neuer Worker.
+
+Mit der Fixture `browser` erben auch `browser.newContext()` und `browser.newPage()` die Kontextoptionen aus `use` und `test.use()`. Explizite Optionen beim Erstellen haben Vorrang.
+
 Für lokale Importe haben vorhandene Dateien Vorrang. Bei fehlendem JavaScript sucht der Host passende TypeScript-Quellen, etwa `./fixtures.ts` für `./fixtures.js`, sowie Dateien ohne angegebene Endung und Verzeichnisindizes. Die nächste `tsconfig.json` oder `jsconfig.json` bestimmt `baseUrl` und `paths`. Die Konfigurationsoption `tsconfig` gilt für Tests, `--tsconfig` gilt auch für das Laden der Konfiguration.
 
-Blood führt die ausgewählten Projekte nacheinander aus. Worker, Shards und Fehlergrenzen gelten pro Projekt. Der JSON-Bericht nennt pro Eintrag `project` und `browser`. Projektabhängigkeiten, globale Setup- und Teardown-Skripte, `webServer` und konfiguriertes `grep` werden abgelehnt. Reporter, Aufzeichnung und weitere Playwright-Optionen werden nicht ausgewertet. Das native Programm `runner/runner` behält seine eigenen CLI-Optionen.
+### Start, Abhängigkeiten und Aufräumen
+
+Der öffentliche Einstieg ist `./pw test`. Das native Programm `runner/runner` behält seine eigenen Optionen. Der Node-Host lädt die Konfiguration, startet deren Server und ruft für jedes ausgewählte Projekt den Blood-Runner auf. Nur vertrauenswürdige Konfigurationen verwenden. `webServer.command` ist ein Shell-Befehl. Mit `--list` laufen weder die Server noch die globalen Hooks oder Testfunktionen.
+
+1. `webServer` akzeptiert einen Eintrag oder eine Liste. Der Host prüft `port`, eine HTTP(S)-`url` oder `wait.stdout` und `wait.stderr` als reguläre Ausdrücke. Ohne Angabe startet er den Prozess ohne Bereitschaftsprüfung. Ein einzelner Server mit `port` liefert die Standardadresse `http://localhost:PORT` für die Fixture `baseURL`. Eine explizite `use.baseURL` hat Vorrang. `cwd` ist relativ zur Konfiguration. `env` ergänzt die Prozessumgebung. Bei `reuseExistingServer: true` bleibt ein bereits erreichbarer Server nach dem Lauf aktiv.
+2. `globalSetup` und `globalTeardown` akzeptieren Modulpfade oder Listen. Die Default-Funktion erhält unter anderem `configFile`, `rootDir`, `projects` und `filteredProjects`. Änderungen an `process.env` aus dem Setup erreichen die Tests. Projektspezifische Server starten nach dem globalen Setup.
+3. `--project` unterstützt Namen und `*`. Der Runner führt gemeinsame `dependencies` einmal aus. Scheitert eine Abhängigkeit, überspringt er die betroffenen Tests. Ein benanntes `teardown`-Projekt läuft nach den abhängigen Projekten auch bei Testfehlern. `--no-deps` schaltet die automatische Einbeziehung aus. `grep` und `grepInvert` in der Konfiguration filtern nach Projekt, Datei, Titeln und Tags. CLI-Filter wie `-g` gelten für die direkt gewählten Projekte. Bei Abhängigkeiten und Filtern kann ein zusätzlicher Durchlauf zur Testsuche nötig sein.
+4. Zum Schluss beendet der Host die eigenen Projektserver, ruft die vom Setup zurückgegebenen Funktionen in umgekehrter Reihenfolge auf, danach die globalen Teardowns in Konfigurationsreihenfolge und beendet die eigenen globalen Server. Auf macOS und Linux umfasst das die Prozessgruppe des jeweiligen Befehls. Bei `gracefulShutdown` wartet er ohne explizite Frist bis zu fünf Sekunden auf das Ende.
+
+### Auswahl und Worker mit Konfiguration
+
+```sh
+./pw test -c /pfad/zum/projekt --project desktop -g @smoke
+./pw test -c /pfad/zum/projekt bestellung.spec.ts:31 --trace on
+./pw test -c /pfad/zum/projekt --last-failed --reporter=list,html
+```
+
+- Vorhandene Datei- und Ordnerpfade haben Vorrang. Andernfalls gilt der Filter als regulärer Ausdruck. Mit `Datei:Zeile` oder `Datei:Zeile:Spalte` lässt sich ein Test oder eine ganze `describe`-Gruppe auswählen. Die Optionen eines inneren `test.use` gelten auch für die Fixtures äußerer `beforeEach`- und `afterEach`-Hooks.
+- Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt.
+- Projekte laufen nacheinander. Änderungen der Prozessumgebung aus Setup-Tests erreichen ihre abhängigen Projekte und das zugehörige Teardown-Projekt. Die Übergabe erfolgt über das temporäre Laufverzeichnis. Der Reporter erhält diese Daten nicht. Bei mehreren Schreibern zählt die Reihenfolge im Ergebnis.
+- `maxFailures` begrenzt unerwartete Fehler über die Projekte hinweg. Teardown-Projekte bleiben ausführbar. `globalTimeout` oder `--global-timeout` begrenzt den Lauf einschließlich Serverstart und asynchronem Setup. Synchron blockierender Konfigurationscode kann die Ausführung des Timers verhindern. Der native Runner überwacht den Testprozess zusätzlich. Shards werden je Projekt berechnet.
+- `--last-failed` nutzt den letzten Blood-Lauf. Ohne expliziten Pfad liegt die Datei unter `outputDir/.blood-last-run.json`. Bei mehreren Projekten ergänzt der Runner einen stabilen Suffix je Konfiguration und Projekt, auch bei `--last-failed-file`. Das verhindert, dass gleichnamige Tests im selben Browser Ergebnisse anderer Projekte überschreiben. Die Statusdatei von Microsoft Playwright bleibt erhalten.
+
+### Diagnose und Berichte mit Konfiguration
+
+```ts
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  testDir: './tests',
+  retries: 1,
+  expect: { timeout: 5000 },
+  use: { trace: 'on-first-retry', screenshot: 'only-on-failure' },
+  reporter: [
+    ['list'],
+    ['json', { outputFile: 'test-results/results.json' }],
+    ['junit', { outputFile: 'test-results/results.xml' }],
+    ['html', { outputFolder: 'playwright-report', open: 'never' }],
+  ],
+});
+```
+
+`use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
+
+`use.video` kennt dieselben Modi wie `use.trace` und den älteren Namen `retry-with-video`. In der Objektform legen `size` und `fps` Größe und Bildrate fest, zum Beispiel `{ mode: 'retain-on-failure', size: { width: 1280, height: 720 } }`. Jede Seite der Fixture `context` erhält eine Datei, also `video.webm`, `video-1.webm` und so weiter. Die Aufnahme benötigt das ffmpeg aus `./pw install`. Schlägt ffmpeg fehl, erscheint eine Warnung und der Anhang fehlt. `show` wird abgelehnt.
+
+`use.proxy` gilt für die Kontexte und die Fixture `request`. `use.launchOptions.proxy` gilt für den Browser. Die Regeln stehen in der [Client-Dokumentation](../client/README.md#proxy).
+
+### Snapshots
+
+```sh
+./pw test                              # fehlende Vorlagen schreiben, Test schlägt fehl
+./pw test -u                           # fehlende und abweichende Vorlagen schreiben
+./pw test --update-snapshots=none      # nichts schreiben, etwa in der CI
+./pw test --ignore-snapshots           # Vergleiche überspringen
+```
+
+Weitere Modi sind `all`, `changed` und `missing`. `changed` ist der Wert von `-u` ohne Angabe. `missing` schreibt nur fehlende Vorlagen und lässt den Test bestehen. In der Konfiguration stehen dafür `updateSnapshots` und `ignoreSnapshots`. Die Kommandozeile hat Vorrang. `.not` schreibt nie eine Vorlage.
+
+`snapshotDir` ändert den Ordner und `snapshotPathTemplate` den ganzen Pfad, zum Beispiel `{testDir}/bilder/{testFilePath}/{arg}{-projectName}{ext}`. Relative Pfade beginnen im Konfigurationsordner. Verfügbar sind `testDir`, `snapshotDir`, `snapshotSuffix`, `testFileDir`, `testFileName`, `testFileBaseName`, `testFilePath`, `testName`, `projectName`, `platform`, `arg` und `ext`. `expect.toHaveScreenshot` kann mit `pathTemplate` und `stylePath` davon abweichen. Eine [Prüfung mit Chromium](../tools/runner-snapshots-test.mjs) deckt Anlegen, Aktualisieren, Wiederholungen und Pfadvorlagen ab.
+
+Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seiten. Sie endet vor dem Schließen des Kontexts. Manuell erzeugte oder vorzeitig geschlossene Kontexte und hart beendete Worker können Aufzeichnungen verlieren. Die ZIP-Datei enthält Treiberaktionen, Netzwerkereignisse und je nach Optionen Bildschirmbilder. Vollständige DOM-Zeitreisen und eingebettete Quellen fehlen. Bilder, URLs, Logs und Anhänge können vertrauliche Daten enthalten. Bewahre die Berichte lokal auf.
+
+`--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie Terminalberichte über `list`, `line`, `dot`, `failures` und `null`. Am Ende stehen alle Fehler einzeln mit Erwartung und Codeausschnitt sowie eine Zusammenfassung. `null` lässt beides weg. `list`, `line` und `dot` zeigen jeden Versuch, sobald er endet. Mit `--isolate-tests` erscheinen die Ergebnisse erst nach dem Ende eines Projekts.
+
+Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder und der Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
+
+Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
+
+### Fehlgeschlagene und instabile Tests anzeigen
+
+Bei konfigurierten Projekten gibt `--reporter=failures` Fehler und erfolgreiche
+Wiederholungen ohne Fortschrittszeilen aus. Im normalen Worker-Modus erscheinen
+sie während der Ausführung. `--add-reporter=failures` ergänzt andere Reporter.
+Mit `--isolate-tests` wird die Ausgabe nach dem Projekt erstellt.
+
+```js
+export default {
+  reporter: [
+    ['failures'],
+    ['json', { onlyFailures: true, outputFile: 'failures.json' }],
+    ['json', { outputFile: 'complete.json' }],
+    ['junit', { onlyFailures: true, outputFile: 'failures.xml' }],
+    ['html', { onlyFailures: true, open: 'never' }],
+    ['blob'],
+    ['perfetto', { outputFile: 'trace.json' }],
+  ],
+};
+```
+
+Jeder JSON-, JUnit- und HTML-Reporter kann die Ausgabe mit `onlyFailures`
+auf unerwartete und erst nach Wiederholung bestandene Tests begrenzen.
+Sämtliche Versuche dieser Tests bleiben erhalten. Die Umgebungsvariablen
+`PLAYWRIGHT_JSON_ONLY_FAILURES`, `PLAYWRIGHT_JUNIT_ONLY_FAILURES` und
+`PLAYWRIGHT_HTML_ONLY_FAILURES` haben Vorrang. Mit `false` lässt sich ein
+Filter ausschalten. Beim Auflisten mit `--list` gilt kein Filter.
+Blob-Archive und Perfetto-Zeitspannen für Testversuche bleiben vollständig.
+Die Perfetto-Ausgabe enthält derzeit Testzeiten und Worker, keine vollständige
+Aufzeichnung aller Hooks und Browseraktionen.
+
+### Lokale Berichte zusammenführen
+
+Bei konfigurierten Projekten kann jeder Shard ein eigenes v2-Archiv erzeugen.
+Das Beispiel verwendet ein frisches Zielverzeichnis, damit keine Ergebnisse
+früherer Läufe in die Auswertung geraten.
+
+```sh
+reports=$(mktemp -d)
+PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=1/2
+PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=2/2
+./pw merge-reports --reporter=json "$reports" > combined.json
+```
+
+Der Paketbefehl lautet `bloodwright merge-reports`. Ohne Reporter wird eine
+Liste ausgegeben. Unterstützt sind auch `line`, `dot`, `failures`, `json`,
+`junit`, `html` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
+mit `reporter`. Die HTML-Ausgabe bleibt offline. Bei mehreren Ausgabeformaten
+sollten JSON und JUnit jeweils eine eigene `outputFile` erhalten.
+Das Zusammenführen startet keine Testfälle. Der Exitcode beschreibt den
+Merge-Vorgang. Ein vollständig gelesener Bericht darf fehlgeschlagene Tests
+enthalten. Für eine Testentscheidung die Exitcodes der Shards aufbewahren.
+
+Verwende nur vertrauenswürdige lokale ZIPs aus demselben Projektstamm mit
+disjunkten Test-IDs. Pro ZIP sind bis zu 64 MiB unkomprimierte Daten möglich.
+Fehlende, doppelte oder unvollständige Berichte führen zu einem Fehler.
+Playwright kann je Run den Ausgabeordner leeren. Bei getrennten Playwright-
+Läufen die ZIPs anschließend in einem eigenen Ordner sammeln. Der
+[Roundtrip-Test](../tools/merge-reports-test.mjs) prüft beide Leser mit
+Archiven aus beiden Runnern.
 
 ## Tests in Verzeichnissen ohne Konfiguration suchen
 
@@ -37,7 +171,7 @@ Jedes Verzeichnis wird an seiner Position in der Argumentliste durch die nach UT
 
 ## Dateien pro Versuch
 
-`testInfo.outputPath('seite.png')` liefert einen absoluten Pfad unter `test-results/`. Beim ersten Zugriff entsteht ein eigener Ordner für diesen Versuch. Dieselbe Datei lässt sich in mehreren Workern und bei Wiederholungen unabhängig schreiben. `testInfo.outputDir` bezeichnet den Ordner. Eigene Tests behalten ihre Dateien. Die Microsoft-Vergleichstests verwenden temporäre Ordner, die der Host beim regulären Beenden entfernt.
+`testInfo.outputPath('seite.png')` liefert einen absoluten Pfad unter dem Ausgabeordner, standardmäßig `test-results/`. Beim ersten Zugriff entsteht ein eigener Ordner für diesen Versuch. Dieselbe Datei lässt sich in mehreren Workern und bei Wiederholungen unabhängig schreiben. `testInfo.outputDir` bezeichnet den Ordner. Eigene Tests behalten ihre Dateien. Die Microsoft-Vergleichstests verwenden temporäre Ordner, die der Host beim regulären Beenden entfernt.
 
 ## Browser und HTTP im Test konfigurieren
 
@@ -67,7 +201,7 @@ test('Warenkorb öffnen', async ({ page }) => {
 - `--timeout MS` begrenzt den gesamten Prozess jedes Versuchs inklusive Browserstart. Standard sind 30 000 ms, mit 0 entfällt das Limit. Mit `--reuse-browser` verdreifacht `test.slow()` das Limit des laufenden Versuchs einmalig. Die Erkennung hat ein separates Limit von 30 Sekunden.
 - `--retries N` erlaubt nach einem Fehler oder einer Zeitüberschreitung bis zu N weitere Versuche.
 - `--filter TEXT` wählt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen.
-- `--grep-invert TEXT` schließt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen (wörtlicher Teilstring wie `--filter`, kein Regex).
+- `--grep-invert TEXT` filtert bei Projekten mit Konfiguration per regulärem Ausdruck. Der direkte native Aufruf prüft wie `--filter` einen wörtlichen Teilstring mit Groß- und Kleinschreibung.
 - `--list` listet die ausgewählten Tests ohne Ausführung auf (mit `--json` als `{"specs":[...]}`).
 - `--shard N/M` wählt einen deterministischen, ausgeglichenen Teilbereich `N` von `M` (1-basiert). Leere Shards enden mit 0, sofern vor dem Sharding Tests ausgewählt waren; Discovery-Fehler bleiben in jedem Shard sichtbar.
 - `--repeat-each N` wiederholt jeden ausgewählten Test `N`-mal (mindestens 1) mit unabhängigen Wiederholungsversuchen.

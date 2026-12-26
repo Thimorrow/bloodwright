@@ -294,9 +294,21 @@ class Response extends HeadersView {
     const addr = this._request._end.metrics?.remoteAddress;
     if (!addr) return null;
     const split = addr.lastIndexOf(':');
-    return {ipAddress:addr.slice(0,split), port:Number(addr.slice(split+1))};
+    const host = addr.slice(0,split);
+    return {ipAddress:host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host, port:Number(addr.slice(split+1))};
   }
-  async securityDetails() { return this._data.securityDetails ?? null; }
+  async securityDetails() {
+    if (this._data.securityDetails) {
+      const {protocol, subjectName, issuer, validFrom, validTo} = this._data.securityDetails;
+      return {protocol, subjectName, issuer, validFrom, validTo};
+    }
+    // WebKit splits these between the response and its final metrics.
+    const certificate = this._data.security?.certificate;
+    if (!certificate) return null;
+    await this.finished();
+    return {protocol:this._request._end?.metrics?.securityConnection?.protocol,
+      subjectName:certificate.subject, validFrom:certificate.validFrom, validTo:certificate.validUntil};
+  }
   async body() {
     if (this.status() >= 300 && this.status() < 400) throw Error('Response body is unavailable for redirect responses');
     if (this._request._fulfilled !== undefined) return Buffer.from(this._request._fulfilled,'base64');
@@ -309,6 +321,7 @@ class Response extends HeadersView {
 }
 
 export function installNetwork(page, command) {
+  const favicons = new Set();
   const active = new Map(), redirects = new Map(), paused = new Map();
   // CDP reuses an ID across redirects and extra-info can arrive before or
   // after the next request. Pair each packet in order within this chain.
@@ -488,9 +501,15 @@ export function installNetwork(page, command) {
     let request = active.get(id);
     if (name === 'request') {
       const info = data.request || data;
+      // Firefox can follow a hidden favicon request to an ordinary address.
+      if (info.url.endsWith('/favicon.ico') || favicons.has(data.redirectedFrom)) {
+        if (favicons.size >= 100) favicons.clear();
+        favicons.add(id);
+        return;
+      }
       // A Chromium preflight can have resource type Other and no frame.
       // Keep explicitly requested OPTIONS visible to listeners and requests().
-      if (/^(data|about):/.test(info.url) || info.url.endsWith('/favicon.ico') || resource === 'websocket' ||
+      if (/^(data|about):/.test(info.url) || resource === 'websocket' ||
           resource === 'preflight' || data.initiator?.type === 'preflight' ||
           (info.method === 'OPTIONS' && fields(info.headers).some(h => h.name.toLowerCase() === 'access-control-request-method'))) return;
       if (page._driver.engine === 'webkit' && resource === 'document' && page._pendingNavigation?.provisional &&

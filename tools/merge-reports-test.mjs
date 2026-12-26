@@ -1,0 +1,94 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { cases } from '../client/project-blob.mjs';
+
+const root = resolve(import.meta.dirname, '..');
+const pw = join(root, 'pw');
+const reference = join(root, 'bench/node_modules/@playwright/test/cli.js');
+function project(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'blood merge '));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  mkdirSync(join(dir,'node_modules'));
+  symlinkSync(join(root,'bench/node_modules/@playwright'), join(dir,'node_modules/@playwright'));
+  const write = (file, body) => writeFileSync(join(dir,file),body);
+  write('playwright.config.cjs',"module.exports={workers:1, retries:1, projects:[{name:'desktop'}]};");
+  write('a.spec.js', `
+    const {test}=require('@playwright/test');
+    test('works', async ({},info)=>{
+      await test.step('write',async()=>{console.log('hello from a')});
+      await info.attach('proof',{body:Buffer.from([1,2,3]),contentType:'application/octet-stream'});
+    });
+    test('annotated', ({}, info) => info.annotations.push({type:'note',description:'second active case'}));
+    test.skip('disabled',()=>{});
+  `);
+  write('b.spec.js', `
+    const {test, expect}=require('@playwright/test');
+    test('flaky',({},info)=>expect(info.retry).toBe(1));
+    test('fails',()=>{throw Error('real failure')});
+  `);
+  const run = (args, code=0, extra={}) => {
+    const child = spawnSync(args[0],args.slice(1),{cwd:dir, timeout:30000, encoding:'utf8',
+      env:{PATH:process.env.PATH,HOME:dir,BLOOD_LAST_FAILED_FILE:join(dir,'last.json'),...extra}});
+    if (child.error) throw child.error;
+    assert.equal(child.status,code,child.stderr + child.stdout);
+    return child;
+  };
+  return {dir,write,run};
+}
+
+const signature = report => [...cases(report)].map(({spec,test}) =>
+  [spec.file,spec.title,test.projectName,spec.id,test.status,test.results.map(r=>[r.retry,r.status])]).sort();
+
+test('merge two real shards from either runner with both CLIs, preserving identities and retries', t => {
+  const {dir,write,run} = project(t);
+  const runners = [[process.execPath, join(root,'client/project-cli.mjs'),dir], [process.execPath, reference,'test']];
+  const signatures = [];
+  for (const [i, command] of runners.entries()) {
+    const folder = 'reports-' + i;
+    mkdirSync(join(dir,folder));
+    for (const part of [1,2]) {
+      const staging = join(dir,'shard-' + i + '-' + part);
+      run([...command, '--reporter=blob','--shard=' + part + '/2'],part === 1 ? 0 : 1,
+        {PLAYWRIGHT_BLOB_OUTPUT_DIR:staging});
+      const files = readdirSync(staging).filter(f => f.endsWith('.zip'));
+      assert.equal(files.length, 1);
+      copyFileSync(join(staging, files[0]), join(dir,folder,'part-' + part + '.zip'));
+    }
+    const read = args => JSON.parse(run([...args,'merge-reports','--reporter','json',folder]).stdout);
+    const actual = read([pw]);
+    const official = read([process.execPath,reference]);
+    assert.deepEqual(signature(actual),signature(official));
+    assert.deepEqual(signature(actual).map(row=>row[4]).sort(),['expected','expected','flaky','skipped','unexpected']);
+    const first = [...cases(actual)].find(r=>r.spec.title==='works').test.results[0];
+    assert.equal(first.attachments[0].body,'AQID');
+    assert.ok([...cases(actual)].find(r=>r.spec.title==='annotated').test.annotations.some(a=>a.description==='second active case'));
+    assert.ok(first.steps.some(step=>step.title==='write'));
+    const failure = [...cases(actual)].find(r=>r.spec.title==='fails').test.results;
+    assert.equal(failure.length,2);
+    assert.match(failure[1].errors[0].message,/real failure/);
+    signatures.push(signature(actual));
+  }
+  assert.deepEqual(...signatures);
+  write('merge.config.cjs', "module.exports={reporter:[['json',{outputFile:'out/results.json'}],['junit',{outputFile:'out/results.xml'}],['html',{outputFolder:'out/html',open:'never'}]]}");
+  run([pw,'merge-reports','-c','merge.config.cjs','reports-0']);
+  assert.deepEqual(signature(JSON.parse(readFileSync(join(dir,'out/results.json')))),signatures[0]);
+  assert.match(readFileSync(join(dir,'out/results.xml'),'utf8'), /real failure/);
+  assert.ok(existsSync(join(dir,'out/html/index.html')));
+  const output = run([pw,'merge-reports','reports-0']).stdout;
+  for (const word of ['2 passed','1 failed','1 flaky','1 skipped']) assert.ok(output.includes(word),output);
+});
+
+test('invalid inputs and unsupported reporters fail without replacing an earlier result', t => {
+  const {dir,write,run} = project(t);
+  mkdirSync(join(dir,'empty'));
+  assert.match(run([pw,'merge-reports','empty'],1).stderr,/No blob reports/);
+  write('empty/broken.zip','unfinished');
+  write('result.json','previous');
+  run([pw,'merge-reports','empty','--reporter=json'],1,{PLAYWRIGHT_JSON_OUTPUT_FILE:'result.json'});
+  assert.equal(readFileSync(join(dir,'result.json'),'utf8'),'previous');
+  assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Unsupported merge reporter/);
+});

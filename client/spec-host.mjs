@@ -1,12 +1,14 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
-import { resolve as resolvePath, dirname, sep } from 'node:path';
+import { resolve as resolvePath, dirname, sep, relative } from 'node:path';
+import { attemptDirectory } from './test-artifacts.js';
+import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
@@ -24,8 +26,10 @@ import {
   markSlow,
   buildUpstreamFixtures,
 } from './test.js';
+import { captures } from './project-artifacts.mjs';
+import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
 import { withSelectorScope } from './locators.js';
-import { withSoftAssertions } from './expect.js';
+import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
 import { CallbackClock, captureWorkerErrors, runCallback } from './test-clock.js';
 import * as engines from './index.js';
@@ -40,6 +44,7 @@ const EXIT_SKIPPED = 77;
 const EXIT_EXPECTED_FAILURE = 78;
 const EXIT_UNEXPECTED_PASS = 79;
 const EXIT_WORKER_ERROR = 80;
+const EXIT_NO_RETRY = 81;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
 let specFile = path ? resolvePath(path) : '';
@@ -69,12 +74,40 @@ const project = process.env.BLOOD_TEST_PROJECT ? JSON.parse(readFileSync(process
 delete process.env.BLOOD_TEST_PROJECT;
 if (project) process.chdir(project.cwd);
 const projectUse = inline?.use ?? project?.use;
+const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : undefined;
 const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? process.env.BLOOD_TEST_TSCONFIG,
   inline?.configFile ?? project?.configSource);
 delete process.env.BLOOD_TEST_TSCONFIG;
+// Report the user's code, not the frames of this host. The upstream
+// comparison keeps the complete inspected error for its triage.
+const sources = new Map();
+const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
+const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+
+// Soft assertions and several independent failures arrive in one
+// AggregateError. List the failures themselves.
+function failures(errors) {
+  return [...new Set(errors.flatMap(function unwrap(error) {
+    return error instanceof AggregateError && error._grouped ? error.errors.flatMap(unwrap) : [error];
+  }))];
+}
+
 registerHooks({
   resolve(specifier, context, next) {
-    if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(specFile).href)
+    if (inlineSuite && !process.permission && context.parentURL?.endsWith('/playwright-test/reporter-only-failures.spec.ts') &&
+        specifier === '../../packages/utils/third_party/extractZip')
+      return {url:new URL(specifier + '.ts', context.parentURL).href, shortCircuit:true};
+    if (inlineSuite && context.parentURL?.endsWith('/packages/utils/third_party/extractZip.ts') &&
+        ['debug','get-stream','yauzl'].includes(specifier)) {
+      const fixture = createRequire(new URL('../tools/reference-deps/package.json', import.meta.url));
+      return {url:pathToFileURL(fixture.resolve(specifier)).href, shortCircuit:true};
+    }
+    if (inlineSuite && !process.permission && context.parentURL === pathToFileURL(realpathSync(specFile)).href &&
+        (specifier === 'colors/safe' || specifier === 'xml2js')) {
+      const fixture = createRequire(new URL('../tools/reference-deps/package.json', import.meta.url));
+      return {url:pathToFileURL(fixture.resolve(specifier)).href, shortCircuit:true};
+    }
+    if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(realpathSync(specFile)).href)
       return {url:new URL('../tools/reference-inline.mjs', import.meta.url).href,shortCircuit:true};
     if (process.env.BLOOD_UPSTREAM_URL && context.parentURL?.includes('/.reference/playwright/tests/')) {
       // Only a permission-locked list command may inspect the original
@@ -101,19 +134,25 @@ registerHooks({
         if (['./inspectorTest','./pause-helper'].includes(specifier))
           return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       }
-      const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator)$/)?.[1];
+      const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator|proxy)$/)?.[1];
       if (config === 'browserTest' || source.endsWith('/tests/page/pageTest'))
         return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
       if (config === 'testserver')
         return {url:new URL('../tools/reference-server.mjs',import.meta.url).href,shortCircuit:true};
       if (config)
         return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      if (source.endsWith('/tests/third_party/proxy'))
+        return {url:new URL(specifier + '/index.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === 'debug' && context.parentURL.endsWith('/tests/third_party/proxy/index.ts'))
+        return {url:new URL('../tools/reference-debug.mjs',import.meta.url).href,shortCircuit:true};
+      if (specifier === 'yazl' || source.endsWith('/packages/utils/third_party/extractZip'))
+        return {url:new URL('../tools/reference-zip.mjs',import.meta.url).href,shortCircuit:true};
       if (specifier === 'pngjs')
         return {url:new URL('../tools/reference-png.mjs',import.meta.url).href,shortCircuit:true};
       // The CLI family keeps its own fixture file. Only its MCP base is replaced.
       if (specifier === './cli-fixtures' && context.parentURL.includes('/tests/mcp/'))
         return {url:new URL('./cli-fixtures.ts',context.parentURL).href,shortCircuit:true};
-      if (source.endsWith('/tests/config/commonFixtures'))
+      if (/\/tests\/(config\/commonFixtures|library\/videoPlayer)$/.test(source))
         return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       if (/\/tests\/mcp\/cli-[\w-]+(?:\.spec)?\.ts$/.test(context.parentURL)) {
         if (specifier === './fixtures' || specifier === '../../packages/playwright-core')
@@ -123,7 +162,7 @@ registerHooks({
         return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
       if (specifier === 'ws')
         return {url:new URL('../tools/reference-ws.mjs',import.meta.url).href,shortCircuit:true};
-      if (/\/packages\/playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source)) {
+      if (/(^|\/packages\/)playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source || specifier)) {
         const name = specifier.split('/').pop();
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
       }
@@ -132,9 +171,17 @@ registerHooks({
       return { url: new URL('./test.js', import.meta.url).href, shortCircuit: true };
     if (specifier === 'playwright' || specifier === 'playwright-core')
       return { url: new URL('./index.js', import.meta.url).href, shortCircuit: true };
+    // The locked upstream catalog already has a resolver for its pinned
+    // packages. Looking up project tsconfigs here would both shadow that
+    // resolver and probe paths outside the read-only discovery boundary.
+    if (action === 'list' && process.permission && process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+      return next(specifier, context);
     return resolveProject(specifier, context, next);
   },
   load(url, context, next) {
+    if (action !== 'list' && url.startsWith('file:') && !url.includes('/node_modules/') && !hostFrames.some(path => url.startsWith(path + '/')) &&
+        /\.[cm]?[jt]sx?$/.test(url))
+      sources.set(fileURLToPath(url), readFileSync(fileURLToPath(url), 'utf8'));
     // Node only strips types. This one upstream fixture also uses decorators.
     if (process.env.BLOOD_UPSTREAM_URL && url.endsWith('/.reference/playwright/tests/library/inspector/inspectorTest.ts')) {
       const ts = createRequire(new URL('../bench/package.json', import.meta.url))('typescript');
@@ -147,6 +194,22 @@ registerHooks({
     return next(url, context);
   },
 });
+
+function projectTitles(titles) {
+  const matchers = Object.fromEntries(Object.entries(project.filters).map(([key, patterns]) =>
+    [key, patterns.map(([source, flags]) => new RegExp(source, flags))]));
+  return titles.filter(title => {
+    const entry = registry.get(title);
+    const positions = project.locations?.[specFile];
+    if (positions && !positions.some(({line, column}) => [...entry.scopes, entry].some(item =>
+      item.location?.line === line && (!column || item.location.column === column)))) return false;
+    const text = [project.name, relative(project.testDir, specFile), ...entry.scopes.map(s => s.title),
+      entry.title, ...entry.scopes.flatMap(s => s.tags), ...entry.tags].filter(Boolean).join(' ');
+    const matches = patterns => patterns.some(re => { re.lastIndex = 0; return re.test(text); });
+    return (!matchers.include.length || matches(matchers.include)) && !matches(matchers.exclude) &&
+      (!matchers.cli.length || matches(matchers.cli)) && !matches(matchers.invert);
+  });
+}
 
 async function loadSpec() {
   resolveProject.validate(specFile);
@@ -167,6 +230,8 @@ async function loadSpec() {
 function formatErrors(errors) {
   if (!errors.length) return '';
   if (inline) return inline.formatErrors(errors);
+  if (!process.env.BLOOD_UPSTREAM_URL)
+    return failures(errors).map(error => diagnosticText(serialize(error))).join('\n\n').slice(0, 65536);
   if (errors.length === 1) return inspect(errors[0], { depth: 4 }).slice(0, 65536);
   return inspect(new AggregateError(errors, 'Multiple errors'), { depth: 4 }).slice(0, 65536);
 }
@@ -183,6 +248,11 @@ class WorkerSession {
     this.failedSerialScopes = new Set();
 
     this.fixtureRunner.setExternal('browserName', engineName);
+    if (project) {
+      this.fixtureRunner.setExternal('playwright', engines);
+      this.fixtureRunner.setExternal('_launchBrowser', options => this.ensureBrowser(options));
+      this.fixtureRunner.setExternal('browserType', engines[engineName]);
+    }
     this.fixtureRunner.setExternalLoader('browser', () => this.ensureBrowser());
     const upstream = buildUpstreamFixtures(engineName);
     if (upstream) {
@@ -200,15 +270,19 @@ class WorkerSession {
     }
   }
 
-  async ensureBrowser() {
-    if (this.browser) return this.browser;
+  async ensureBrowser(options) {
+    if (this.browser?.isConnected()) return this.browser;
+    if (project && this.browser) {
+      this.browser = null;
+      this.browserLaunchPromise = null;
+    }
     if (!this.browserLaunchPromise) {
       const launcher = engines[this.engineName];
       if (!launcher) throw new Error(`Unknown browser engine: ${this.engineName}`);
       this.browserLaunchPromise = (async () => {
         if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
           this.proxy = await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
-        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : {});
+        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : options);
         try { await this.proxy?.verify(browser); }
         catch (error) {
           await browser.close().catch(() => {});
@@ -232,7 +306,13 @@ class WorkerSession {
         }
         await this.fixtureRunner.setupTestAuto(pool, info, true);
         const {args} = await this.fixtureRunner.resolveArguments(pool, hook.deps, {hookName:kind, info});
-        await runCallback(info, kind, () => hook.fn(args, info), hook.location);
+        const step = info._reportStep?.('hook', kind + ' hook');
+        try {
+          await runCallback(info, kind, () => step ?
+            runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(args, info)) :
+            hook.fn(args, info), hook.location);
+        } catch (error) { step?.end(error); throw error; }
+        finally { step?.end(); }
       } catch (error) {
         if (error instanceof SkipSignal) return true;
         errors.push(error);
@@ -304,19 +384,38 @@ class WorkerSession {
     return errors;
   }
 
-  invoke(...args) {
-    return withSelectorScope(() => this.runCase(...args));
+  invoke(title, retry, options) {
+    return withSelectorScope(async () => {
+      const result = await this.runCase(title, retry, options);
+      if (project) {
+        const info = this.lastInfo;
+        info._captures.finish(result);
+        const errors = failures(result.errors).map(error => serialize(error));
+        writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
+        if (project.liveFile) {
+          const label = (project.name ? '[' + project.name + '] › ' : '') +
+            relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
+          const key = JSON.stringify([project.id, info.file, label, info.retry]);
+          appendFileSync(project.liveFile, JSON.stringify({key, testId:info.testId, finished:true, tags:info.tags,
+            duration:info.duration, status:info.status, expectedStatus:info.expectedStatus,
+            details:errors}) + '\n');
+        }
+      }
+      return result;
+    });
   }
 
-  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow } = {}) {
+  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow, repeat = 0 } = {}) {
     const entry = registry.get(testTitle);
     if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
 
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite) {
       if (!this.servers) {
-        this.servers = await (await import('../tools/reference-server.mjs')).createServers();
+        this.servers = await (await import('../tools/reference-server.mjs')).createServers(/proxy\.spec\.ts$/.test(specFile));
         this.fixtureRunner.setExternal('server',this.servers.server);
         this.fixtureRunner.setExternal('httpsServer',this.servers.httpsServer);
+        this.fixtureRunner.setExternal('proxyServer',this.servers.proxyServer);
+        this.fixtureRunner.setExternal('socksPort',this.servers.socksPort);
         this.fixtureRunner.setExternal('playwright',(await import('../tools/reference-playwright.mjs')).playwright);
       }
       this.servers.reset();
@@ -328,10 +427,22 @@ class WorkerSession {
       file: specFile,
       browserName: this.engineName,
     });
+    this.attemptInfo = info;
     if (notifySlow) info._notifySlow = notifySlow;
     if (project) {
       info.project = project;
-      info.config = { configFile: project.configFile, rootDir: project.rootDir };
+      info.config = project.config;
+      info.repeatEachIndex = repeat;
+      info.snapshotDir = resolvePath(project.snapshotDir, relative(project.testDir, specFile) + '-snapshots');
+      info.testId = testId(project, specFile, info.titlePath, repeat);
+      info.title = entry.title;
+      info.titlePath.unshift(relative(project.testDir, specFile));
+      info.line = entry.location?.line;
+      info.column = entry.location?.column;
+      info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
+      info._captures = captures(info, project.resultsDir);
+      info._steps = [];
+      engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     }
     inline?.configure(info, entry);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
@@ -340,8 +451,8 @@ class WorkerSession {
       info._referenceImageComparator = type => createRequire(import.meta.url)(
         '../bench/node_modules/playwright-core/lib/coreBundle.js').utils.getComparator(type);
     }
-    if (inline) {
-      Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline.debug)});
+    if (inline || project) {
+      Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
       this.lastInfo = info;
     }
     // Allocate on first use. Each worker and retry owns a unique directory.
@@ -357,8 +468,13 @@ class WorkerSession {
           // even when tmpdir() uses a symlink, such as /var on macOS.
           output = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-reference-'));
           (this.outputDirs ??= []).push(output);
+          // golden.spec.ts asserts the directory names of its upstream project.
+          if (specURL.endsWith('/tests/playwright-test/golden.spec.ts')) {
+            output = attemptDirectory(info, {testDir:dirname(specFile), outputDir:resolvePath(output, 'test-results'), id:'playwright-test'}, specFile);
+            mkdirSync(output, {recursive:true});
+          }
         } else {
-          const root = resolvePath('test-results');
+          const root = project?.outputDir ?? resolvePath('test-results');
           mkdirSync(root, {recursive:true});
           const label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
           output = mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
@@ -425,6 +541,10 @@ class WorkerSession {
     }
     if (workerChanged) {
       teardownErrors.push(...await this.fixtureRunner.teardownScope('worker'));
+      if (project) {
+        this.browser = null;
+        this.browserLaunchPromise = null;
+      }
     }
 
     const isWorkerModifier = mod => mod.deps.every(name => pool.get(name)?.scope === 'worker');
@@ -454,6 +574,8 @@ class WorkerSession {
     }
 
     const runCtx = { info, steps: [] };
+    const before = info._reportStep?.('hook', 'Before Hooks');
+    if (before) info._phase = before.record;
     try {
       await runWithTestContext(runCtx, async () => {
         // Set up worker-scoped auto fixtures and run beforeAll for newly entered scopes.
@@ -542,10 +664,9 @@ class WorkerSession {
             await withSoftAssertions(async () => {
               for (let i = 0; i < entry.scopes.length; i++) {
                 const scope = entry.scopes[i];
-                const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.beforeEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
+                  const hookPool = getScopePool(hook.pool, entry.scopes, projectUse);
                   let hookArgs;
                   try {
                     hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
@@ -584,6 +705,8 @@ class WorkerSession {
                 return;
               }
 
+              before?.end();
+              if (before) info._phase = undefined;
               try {
                 await runCallback(info, 'test', () => entry.callback(testArgs, info));
               } catch (error) {
@@ -606,18 +729,26 @@ class WorkerSession {
               skipped = false;
               if (bodyError) {
                 info.errors.push(bodyError);
-                bodyError = new AggregateError(info.errors, 'Multiple assertion failures');
+                bodyError = groupedErrors(info.errors, 'Multiple assertion failures');
               } else bodyError = softFailure;
             }
           }
         }
       });
     } finally {
+      before?.end(setupErrors[0]);
+      if (before) info._phase = undefined;
+      const after = info._reportStep?.('hook', 'After Hooks');
+      if (after) info._phase = after.record;
       // Teardown sees the real body status and gets a fresh test budget.
       if (info._clock) {
         info.duration = info._clock.duration;
         info.error ??= setupErrors[0] ?? bodyError ?? teardownErrors[0];
         if (info.error && !info.errors.length) info.errors.push(info.error);
+        if (info._reportError && info.error instanceof Error && info.error.cause !== undefined) {
+          info.errors = info.errors.map(error => info._reportError(error));
+          info.error = info.errors[0];
+        }
         if (info.status !== 'timedOut')
           info.status = info.error ? 'failed' : skipped ? 'skipped' : 'passed';
         info._clock.startCleanup();
@@ -629,10 +760,9 @@ class WorkerSession {
             withSoftAssertions(async () => {
               for (let i = entry.scopes.length - 1; i >= 0; i--) {
                 const scope = entry.scopes[i];
-                const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.afterEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
+                  const hookPool = getScopePool(hook.pool, entry.scopes, projectUse);
                   try {
                     const hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
                       scope: 'test',
@@ -687,6 +817,8 @@ class WorkerSession {
         while (keep < this.activeScopes.length && this.activeScopes[keep] === nextScopes[keep]) ++keep;
         await this.closeActiveScopes(keep, info, teardownErrors);
       }
+      after?.end(teardownErrors[0]);
+      if (after) info._phase = undefined;
     }
 
     info.duration = info._clock?.duration ?? Date.now() - info._startedAt;
@@ -774,7 +906,10 @@ async function serve() {
           : process.stderr.write(chunk, encoding, callback);
       }
       if (!inline && current && current[stream].length < 262144) {
-        current[stream] += String(chunk).slice(0, 262144 - current[stream].length);
+        const text = String(chunk).slice(0, 262144 - current[stream].length);
+        current[stream] += text;
+        if (project?.liveFile && !project.liveQuiet)
+          appendFileSync(project.liveFile, JSON.stringify({stream,text}) + '\n');
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
@@ -786,8 +921,10 @@ async function serve() {
   // Cache their registries separately, just like their Node module instances.
   const modules = new Map();
   async function switchModule(file) {
-    if (!inline || !file || file === specFile) return;
-    inline.selectFile(file);
+    if ((!inline && !project) || !file) return;
+    file = resolvePath(file);
+    if (file === specFile) return;
+    inline?.selectFile(file);
     modules.set(specFile, new Map(registry));
     resetRegistry();
     specFile = file;
@@ -799,26 +936,29 @@ async function serve() {
   let closing = false;
   const workerErrors = [];
   const stopCapture = inline && captureWorkerErrors(workerErrors);
-  if (inline) session.progress = ms => { if (!closing) write('!' + ms + '\n'); };
+  if (inline) session.progress = ms => { if (!closing) write('!' + Math.min(ms, 20000) + '\n'); };
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of inputs) {
-      const { title: testTitle, retry: testRetry, file, next } = JSON.parse(line);
+      const { title: testTitle, retry: testRetry, file, next, repeat } = JSON.parse(line);
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {
         await switchModule(file);
         // A late callback from a previous test must not extend the next attempt.
-        const notifySlow = inline ? undefined : () => {
+        if (project) session.progress = ms => {
+          if (!closing && activeOutput === output) write('#' + ms + '\n');
+        };
+        const notifySlow = inline || project ? undefined : () => {
           if (activeOutput === output) write('!');
         };
-        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow}));
+        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow, repeat}));
         if (result.blocked) output.blocked = result.blocked;
         if (inline) {
           if (session.lastInfo?._clock?.retire) output.retire = true;
           output.stderr += inline.record(undefined, result.ok, result.errors);
           if (!result.ok) output.retry_limit = inline.retryLimit(result.errors);
-        }
+        } else if (!result.ok && session.attemptInfo?._hasNonRetriableError) output.retry_limit = 0;
         if (session.browser && !session.browser.isConnected()) {
           throw new Error('A reused test closed the shared browser');
         }
@@ -839,7 +979,10 @@ async function serve() {
     closing = true;
     const tail = { stdout: '', stderr: '' };
     activeOutput = inline ? tail : undefined;
+    const cleanup = session.lastInfo?.status === 'failed' ?
+      session.lastInfo._reportStep?.('hook', 'Worker Cleanup') : undefined;
     const shutdownErrors = inline ? await logs.run(tail, () => session.shutdown()) : await session.shutdown();
+    cleanup?.end(shutdownErrors[0]);
     if (inline) {
       await new Promise(resolve => setImmediate(resolve));
       stopCapture();
@@ -862,7 +1005,7 @@ async function listProject() {
   const write = process.stdout.write.bind(process.stdout);
   for (const stream of ['stdout', 'stderr']) {
     process[stream].write = (chunk, encoding, callback) => {
-      inline.log(stream, chunk, encoding);
+      if (inline) inline.log(stream, chunk, encoding);
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
       return true;
@@ -871,11 +1014,21 @@ async function listProject() {
   const results = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
     resetRegistry();
-    inline.selectFile(path);
+    inline?.selectFile(path);
     specFile = path;
     try {
       await loadSpec();
-      results.push({path, titles:inline.titles(registry), error:''});
+      if (inline) {
+        results.push({path, titles:inline.titles(registry), error:''});
+      } else {
+        writeCatalog(project.resultsDir, specFile, registry);
+        const all = listTitles();
+        const titles = projectTitles(all).map(title => {
+          const entry = registry.get(title);
+          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
+        });
+        results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
+      }
     } catch (error) {
       results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
@@ -883,7 +1036,7 @@ async function listProject() {
   write(JSON.stringify(results));
 }
 
-if (action === 'project-list' && inline) {
+if (action === 'project-list' && (inline || project)) {
   await listProject();
 } else if (action === 'serve') {
   await serve();
@@ -892,16 +1045,21 @@ if (action === 'project-list' && inline) {
   await loadSpec();
   if (action === 'list') {
     let titles = inline ? inline.titles(registry) : listTitles();
+    const beforeFilter = titles.length;
+    if (project) {
+      writeCatalog(project.resultsDir, specFile, registry);
+      titles = projectTitles(titles);
+    }
     if (!inline && process.argv[7] === 'catalog' && titles.some(title => {
       const entry = registry.get(title);
       return entry.locks.length || entry.scopes.some(scope => scope.locks.length);
     })) titles = titles.map(title => ({title, locks:declaredLocks(registry.get(title))}));
-    process.stdout.write(JSON.stringify(titles));
+    process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
     let result;
     try {
-      result = await session.invoke(title, retry, { singleRun: true });
+      result = await session.invoke(title, retry, { singleRun: true, repeat:Number(process.argv[7] ?? 0) });
     } catch (error) {
       const shutdownErrors = await session.shutdown();
       const allErrors = [error, ...shutdownErrors];
@@ -918,7 +1076,7 @@ if (action === 'project-list' && inline) {
     } else if (result.status === 'unexpectedPass') {
       process.exitCode = EXIT_UNEXPECTED_PASS;
     } else if (!result.ok) {
-      process.exitCode = 1;
+      process.exitCode = session.attemptInfo?._hasNonRetriableError ? EXIT_NO_RETRY : 1;
     }
   }
 }

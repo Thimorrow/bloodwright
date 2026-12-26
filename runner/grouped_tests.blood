@@ -156,3 +156,13 @@ test "an exclusive group waits for unrelated work and a reused host cannot bypas
     q.pending.push(first)
     assert claim(mut q).is_none()
 }
+
+test "configured deadlines can extend past the inline fixture cap and disable timeouts" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#120000\n#9")
+    assert consume_deadlines(mut bytes, 5000000, 0, true) == .Some(120255000000)
+    assert bytes.to_str()? == "#9"
+    bytes.push_str("00\n#0\n{}\n")
+    assert consume_deadlines(mut bytes, 5000000, 1000000, true) == .Some(0)
+    assert bytes.to_str()? == "{}\n"
+}

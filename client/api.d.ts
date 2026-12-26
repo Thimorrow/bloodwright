@@ -99,6 +99,16 @@ export type SearchParamsInput =
   | URLSearchParams
   | string;
 
+export interface ProxySettings {
+  /** HTTP or SOCKS proxy, such as `http://localhost:3128` or `socks5://localhost:3128`. `localhost:3128` means HTTP. */
+  server: string;
+  /** Comma-separated hosts to reach without the proxy, such as `.example.test, localhost`. */
+  bypass?: string;
+  /** Credentials for an HTTP proxy. SOCKS proxies do not support them. */
+  username?: string;
+  password?: string;
+}
+
 export interface APIRequestContextOptions {
   baseURL?: string;
   extraHTTPHeaders?: Record<string, string | undefined>;
@@ -108,6 +118,8 @@ export interface APIRequestContextOptions {
   ignoreHTTPSErrors?: boolean;
   userAgent?: string;
   httpCredentials?: HTTPCredentials | HTTPCredentials[];
+  /** Requests use a CONNECT tunnel or SOCKS. Requires curl, also for `http://` addresses. */
+  proxy?: ProxySettings;
   storageState?: string | Partial<StorageState>;
   /** Override the standalone Blood API binary path (defaults to BLOOD_API_DRIVER or ../api/api). */
   driverPath?: string;

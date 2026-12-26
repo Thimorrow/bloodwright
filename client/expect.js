@@ -11,6 +11,11 @@ import { runLocatorHandlers } from './locator-handlers.js';
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
+// Mark groups created here, so that reports can list the failures themselves.
+export function groupedErrors(errors, message) {
+  return Object.defineProperty(new AggregateError(errors, message), '_grouped', {value:true});
+}
+
 export async function withSoftAssertions(callback) {
   const errors = [];
   const state = { errors, info: getActiveTestContext()?.info };
@@ -25,7 +30,7 @@ export async function withSoftAssertions(callback) {
     state.controller?.abort();
   }
   if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, errors.length + ' soft assertion failures');
+  if (errors.length) throw groupedErrors(errors, errors.length + ' soft assertion failures');
   return result;
 }
 
@@ -264,7 +269,12 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
 export async function pollAssertion(actual, spec, signal, failure) {
   const {timeout} = spec;
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
-  let delay = 15, last;
+  // Use Playwright's assertion retry schedule. No single delay should
+  // consume more than a fifth of the assertion budget. Short timeouts
+  // keep native observation slices to catch changes close to the deadline.
+  const backoff = [0, 20, 50, 100, 100, 500].filter(ms => !timeout || ms <= timeout / 5);
+  const singleProbe = backoff.at(-1) === 500;
+  let attempt = 0, last;
   const observe = raw => {
     const obs = JSON.parse(raw);
     if (obs.preview && obs.preview === last?.preview) obs.repetitions = (last.repetitions ?? 1) + 1;
@@ -282,7 +292,7 @@ export async function pollAssertion(actual, spec, signal, failure) {
     const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
     const final = timeout && (left <= 80 || timeout <= 100);
     const slice = {...spec, timeout: left, totalTimeout: timeout};
-    if (retryInClient) slice.retryInClient = true;
+    if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
     else if (!final) slice.sliceMs = 80;
     try {
       await actual._assert(slice);
@@ -305,8 +315,8 @@ export async function pollAssertion(actual, spec, signal, failure) {
         throw error;
       }
       if (failure && message.length > RETRY_PREFIX.length) last = observe(message.slice(RETRY_PREFIX.length));
-      if (!signal?.aborted) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
-      delay = Math.min(40, delay + 10);
+      const delay = backoff[Math.min(attempt++, backoff.length - 1)];
+      if (!signal?.aborted && delay) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
     }
   }
 }
@@ -643,14 +653,19 @@ function createExpect(defaults = {}, custom = {}) {
   function chain(actual, message, opts, origin) {
     const isNot = Boolean(opts.isNot);
     const fail = err => {
+      // A new baseline fails the test but does not interrupt it.
+      const soft = opts.soft || err?._soft;
       if (message && err instanceof Error && !err.message.startsWith(message)) {
         const original = err;
         err = new Error(message + '\n\n' + original.message);
         if (original.matcherResult) err.matcherResult = original.matcherResult;
         if (original.stack) err.stack = err.toString() + original.stack.slice(original.toString().length);
       }
-      const bucket = opts.soft && softErrors.getStore();
+      const bucket = soft && softErrors.getStore();
       if (!bucket) throw err;
+      const steps = getActiveTestContext()?.steps;
+      if (steps?.length && bucket.info?._steps && Object.isExtensible(err))
+        Object.defineProperty(err, '_stepPath', {value:steps, configurable:true});
       bucket.errors.push(err);
       if (bucket.info?.errors) {
         bucket.info.errors.push(err);
@@ -678,8 +693,10 @@ function createExpect(defaults = {}, custom = {}) {
           args = [name, options];
         }
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
-        const timeout = args[1]?.timeout ?? opts.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
-        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, args[1], timeout));
+        const project = getActiveTestContext()?.info?.project;
+        const defaults = project?.expect?.toHaveScreenshot;
+        const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout));
       }
       if (key === 'toPass') {
         if (typeof value !== 'function') throw TypeError('Expected a function');
@@ -710,6 +727,8 @@ function createExpect(defaults = {}, custom = {}) {
       if (key === 'not') return chain(actual, message, {...opts, isNot: !isNot}, origin);
       if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key}, origin);
       return (...args) => {
+        const ctx = getActiveTestContext();
+        const step = ctx?.info?._reportStep?.('expect', 'Expect "' + key + '"', ctx.activeStep);
         try {
           let result;
           if (opts.poll) {
@@ -730,9 +749,11 @@ function createExpect(defaults = {}, custom = {}) {
               error => { if (opts.promise === 'resolves') throw error; return run(error, key, args); },
             );
           } else result = run(actual, key, args);
-          if (result?.then) return result.catch(fail);
+          if (result?.then) return result.then(value => { step?.end(); return value; },
+            error => { step?.end(error); return fail(error); });
+          step?.end();
           return result;
-        } catch (e) { return fail(e); }
+        } catch (e) { step?.end(e); return fail(e); }
       };
     }});
   }

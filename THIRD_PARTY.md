@@ -6,6 +6,7 @@ Keep the [license](LICENSE) and [NOTICE](NOTICE) with the source archive. The re
 | --- | --- |
 | [In-page script](injected.blood) | [Generator](tools/browser-dom.mjs) extracts the pinned Playwright injected script from the locked core package and wraps it as a Blood string. Apache-2.0. |
 | [Device descriptors](client/third_party/device-descriptors.js) | [Generator](tools/device-descriptors.mjs) converts the upstream JSON table to an ES module. Apache-2.0. |
+| [Video encoder input](client/video.js) | Port of the ffmpeg arguments, frame timing and Matroska header from Playwright's videoRecorder.ts, screencast.ts and ebml.ts. Apache-2.0. |
 | [Pixel comparison](client/third_party/pixelmatch.js) | Playwright's copy of pixelmatch with an ES module export. Retain the Mapbox copyright and ISC license at the top of the file. |
 
 The source archive excludes the Blood compiler, installed npm packages, browsers and reference checkout. For a binary distribution, review the linked Blood runtime and its [upstream license and notices](https://github.com/anomalyco/blood/tree/v0.0.23) separately. Recheck all dependencies before bundling any additional software.

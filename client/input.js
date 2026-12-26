@@ -149,8 +149,10 @@ export function tapOptions(options) {
 
 export function installInput(page, request) {
   const send = async (method, payload) => {
-    await request(method, '', JSON.stringify(payload));
-    await page._bindingDispatch;
+    try {
+      await request(method, '', JSON.stringify(payload));
+      await page._bindingDispatch;
+    } finally { await page._driver?._doSlowMo?.(page); }
   };
 
   page.dragAndDrop = async (source, target, options = {}) => {

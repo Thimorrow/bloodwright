@@ -7,6 +7,9 @@ export function installRecorder(InjectedScript, options) {
     isUnderTest:options.underTest, sdkLanguage:'javascript', browserName:options.browserName, frameSeq:0,
     testIdAttributeName:options.testId, stableRafCount:1, customEngines:[],
   });
+  // The recorder also serves console queries while the debugger is running.
+  // install() preserves an existing window.playwright supplied by the page.
+  dom.consoleApi.install();
   const {builtins} = dom.utils;
   const binding = window[options.binding];
   const send = message => Promise.resolve(binding?.(JSON.stringify(message))).catch(() => {});
@@ -427,7 +430,6 @@ export function installRecorder(InjectedScript, options) {
       try { if (highlighted && isTop) list = [{selector:dom.parseSelector(highlighted)}]; } catch {}
       overlay.setElementHighlights(list);
     }
-    if (state.paused && !window.playwright) dom.consoleApi.install();
     if (state.paused) window.__pw_resume = () => send({type:'resume'});
     else delete window.__pw_resume;
     if (toolbar || highlighted || isRecording() || isPicking()) showOverlay();

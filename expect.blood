@@ -499,6 +499,7 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
 }
 
 fn context_gone(reason: str) -> bool {
+    reason.contains("Inspected target navigated or closed") ||
     reason.contains("Execution context was destroyed") || reason.contains("Cannot find context") ||
     reason.contains("Could not find object with given id") || reason.contains("Cannot find object with id") ||
     reason.contains("Cannot find execution context") || reason.contains("Execution context destroyed") ||

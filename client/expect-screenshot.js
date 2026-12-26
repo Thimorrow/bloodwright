@@ -1,12 +1,12 @@
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, basename } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { extname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, inflateSync, deflateSync } from 'node:zlib';
 import pixelmatch from './third_party/pixelmatch.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 import { TimeoutError } from './errors.js';
-import { readSnapshot } from './snapshot-baseline.js';
-import { anonymousSnapshotName } from './snapshot-name.js';
+import { missingNegated, missingSnapshot, negatedMatch, readSnapshot, snapshotArtifacts, snapshotMode, snapshotsIgnored, writeSnapshot } from './snapshot-baseline.js';
+import { snapshotTarget } from './snapshot-name.js';
 
 const signature = Buffer.from([137,80,78,71,13,10,26,10]);
 const screenshotCaptureOptions = new Set([
@@ -14,8 +14,10 @@ const screenshotCaptureOptions = new Set([
   'omitBackground', 'scale', 'style', 'timeout',
 ]);
 
-// Browser screenshots are non-interlaced, 8-bit RGB or RGBA. Decode only
-// these formats, with a bound on both the output image and the DEFLATE data.
+// Browser screenshots are non-interlaced, 8-bit RGB or RGBA. Baselines from
+// other tools can also be gray. Decode only these formats, with a bound on
+// both the output image and the DEFLATE data.
+const channelsByColorType = {0:1, 2:3, 4:2, 6:4};
 function decodePNG(bytes) {
   if (!bytes.subarray(0, 8).equals(signature)) throw Error('Expected PNG data');
   let width, height, channels;
@@ -30,9 +32,9 @@ function decodePNG(bytes) {
       width = body.readUInt32BE(0);
       height = body.readUInt32BE(4);
       if (!width || !height || width * height > 32_000_000 || body[8] !== 8 ||
-          ![2,6].includes(body[9]) || body[10] || body[11] || body[12])
+          !channelsByColorType[body[9]] || body[10] || body[11] || body[12])
         throw Error('Unsupported PNG format or dimensions');
-      channels = body[9] === 2 ? 3 : 4;
+      channels = channelsByColorType[body[9]];
     } else if (kind === 'IDAT') data.push(body);
     else if (kind === 'IEND') break;
     offset += 12 + length;
@@ -57,8 +59,11 @@ function decodePNG(bytes) {
         const a = Math.abs(up - corner), b = Math.abs(left - corner), c = Math.abs(left + up - 2 * corner);
         raw[i] += a <= b && a <= c ? left : b <= c ? up : corner;
       }
-      rgba[target++] = raw[i];
-      if (channels === 3 && target % 4 === 3) ++target;
+      const channel = (i - row - 1) % channels;
+      if (channels > 2) rgba[target + channel] = raw[i];
+      else if (channel) rgba[target + 3] = raw[i];
+      else rgba.fill(raw[i], target, target + 3);
+      if (channel === channels - 1) target += 4;
     }
   }
   return {width, height, rgba};
@@ -85,14 +90,30 @@ function encodePNG(width, height, rgba) {
   return Buffer.concat([signature, pngChunk('IHDR', header), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-export function comparePNG(expected, image, threshold = 0.2) {
-  const reference = decodePNG(expected);
-  const {width, height, rgba} = decodePNG(image);
-  if (width !== reference.width || height !== reference.height)
-    throw Error('Expected an image ' + reference.width + 'px by ' + reference.height + 'px, received ' + width + 'px by ' + height + 'px.');
-  const difference = Buffer.alloc(rgba.length);
-  const count = pixelmatch(reference.rgba, rgba, difference, width, height, {threshold});
-  return {count, width, height, difference};
+function pad({width, height, rgba}, size) {
+  const result = Buffer.alloc(size.width * size.height * 4);
+  for (let y = 0; y < height; ++y) rgba.copy(result, y * size.width * 4, y * width * 4, (y + 1) * width * 4);
+  return result;
+}
+
+function comparePNG(expected, image, threshold) {
+  const reference = decodePNG(expected), actual = decodePNG(image);
+  const size = {width:Math.max(reference.width, actual.width), height:Math.max(reference.height, actual.height)};
+  const resized = reference.width !== actual.width || reference.height !== actual.height;
+  const difference = Buffer.alloc(size.width * size.height * 4);
+  const count = pixelmatch(pad(reference, size), pad(actual, size), difference, size.width, size.height, {threshold});
+  return {...size, count, difference, sizes:resized ? 'Expected an image ' + reference.width + 'px by ' + reference.height +
+    'px, received ' + actual.width + 'px by ' + actual.height + 'px. ' : ''};
+}
+
+export function imageMismatch(expected, image, options, matcher) {
+  const {threshold, accepts} = imageTolerance(options, matcher);
+  if (expected.equals(image)) return;
+  const comparison = comparePNG(expected, image, threshold);
+  const {count, width, height, difference, sizes} = comparison;
+  const ratio = (Math.ceil(100 * count / (width * height)) / 100).toFixed(2);
+  const pixels = accepts(comparison) ? '' : count + ' pixels (ratio ' + ratio + ' of all image pixels) are different.';
+  if (sizes || pixels) return {message:sizes + pixels, image:encodePNG(width, height, difference)};
 }
 
 export function imageTolerance({threshold = 0.2, maxDiffPixelRatio, maxDiffPixels}, matcher) {
@@ -109,26 +130,60 @@ export function imageTolerance({threshold = 0.2, maxDiffPixelRatio, maxDiffPixel
   }};
 }
 
-export async function matchScreenshot(subject, filename, isNot, options = {}, timeout) {
-  if (filename !== undefined && (typeof filename !== 'string' || basename(filename) !== filename || !filename.endsWith('.png')))
-    throw TypeError('Expected a PNG snapshot filename');
+// Accept the first match. Otherwise only judge an image after two consecutive
+// captures agree, so a page that is still rendering is not a mismatch.
+async function capture(take, matches, isNot, timeout) {
+  const deadline = timeout ? performance.now() + timeout : Infinity;
+  const intervals = [0, 100, 250, 500];
+  const next = async () => {
+    await delay(intervals.shift() ?? 1000);
+    return take(deadline === Infinity ? 0 : Math.max(1, deadline - performance.now()));
+  };
+  let actual = await next(), previous;
+  if (matches && matches(actual) !== isNot) return {actual, accepted:true};
+  for (;;) {
+    if (performance.now() + (intervals[0] ?? 1000) >= deadline) return {actual, previous, unstable:!isNot};
+    previous = actual;
+    actual = await next();
+    if (isNot) {
+      if (!matches(actual)) return {actual, accepted:true};
+    } else if (!imageMismatch(previous, actual, {}, 'toHaveScreenshot'))
+      return {actual, accepted:Boolean(matches?.(actual))};
+  }
+}
+
+export async function matchScreenshot(subject, name, isNot, options = {}, timeout) {
+  const matcher = 'toHaveScreenshot';
   if (!options || typeof options !== 'object' || Array.isArray(options))
     throw TypeError('Expected object for toHaveScreenshot options');
-  const {threshold = 0.2, maxDiffPixelRatio, maxDiffPixels, ...captureOptions} = options;
+  const {threshold = 0.2, maxDiffPixelRatio, maxDiffPixels, stylePath, pathTemplate, ...captureOptions} = options;
   for (const [key, value] of Object.entries(captureOptions)) {
     if (value !== undefined && !screenshotCaptureOptions.has(key))
       throw TypeError('Unsupported toHaveScreenshot option: ' + key);
   }
-  const tolerance = imageTolerance({threshold, maxDiffPixelRatio, maxDiffPixels}, 'toHaveScreenshot');
+  const limits = {threshold, maxDiffPixelRatio, maxDiffPixels};
+  imageTolerance(limits, matcher);
+  if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('Expected a finite screenshot.timeout of at least zero');
   if (typeof subject?.screenshot !== 'function')
     throw TypeError('toHaveScreenshot requires a Page or Locator');
   const {test} = await import('./test.js');
   const info = test.info();
-  if (filename === undefined) filename = anonymousSnapshotName(info);
-  const stem = basename(filename, '.png');
-  const {path: expected, bytes: reference} = readSnapshot(info, [filename], 'screenshot');
-  if (reference === undefined)
-    throw Object.assign(Error('ENOENT: A snapshot does not exist at ' + expected), {code:'ENOENT', path:expected});
+  if (snapshotsIgnored(info)) return;
+  if (stylePath) {
+    const styles = await Promise.all([stylePath].flat().map(path => readFile(path, 'utf8')));
+    captureOptions.style = [...styles, captureOptions.style].filter(Boolean).join('\n');
+  }
+  const {parts, label} = snapshotTarget(info, name);
+  if (extname(label) !== '.png') throw TypeError('Expected a PNG snapshot filename');
+  const {path, bytes:reference} = readSnapshot(info, parts, 'screenshot');
+  const mode = isNot ? 'none' : snapshotMode(info);
+  if (reference === undefined) {
+    if (isNot) throw missingNegated(info, path, matcher);
+    if (mode === 'none') {
+      const message = "A snapshot doesn't exist at " + path + '.';
+      throw Object.assign(Error(message), {matcherResult:{name:matcher, pass:false, expected:path, message}});
+    }
+  }
   const page = subject._page ?? subject;
   if (page._locatorHandlers?.size) {
     const deadline = timeout ? performance.now() + timeout : Infinity;
@@ -137,24 +192,33 @@ export async function matchScreenshot(subject, filename, isNot, options = {}, ti
       return reason ? Error(reason + callLog) : new TimeoutError('Timeout ' + timeout + 'ms exceeded' + callLog);
     });
   }
-  const image = await subject.screenshot(captureOptions);
-  const {count, width, height, difference} = comparePNG(reference, image, threshold);
-  const pass = tolerance.accepts({width, height, count});
-  if (pass !== isNot) return;
-  const output = info.outputPath ? info.outputPath() : await mkdtemp(join(tmpdir(), 'blood-screenshot-'));
-  const actual = join(output, stem + '-actual.png');
-  const diff = join(output, stem + '-diff.png');
-  await writeFile(actual, image);
-  await writeFile(diff, encodePNG(width, height, difference));
-  const attachments = [expected, actual, diff].map(path => ({name:basename(path), path, contentType:'image/png'}));
-  for (const attachment of attachments) await info.attach(attachment.name, attachment);
-  const ratio = (Math.ceil(100 * count / (width * height)) / 100).toFixed(2);
+  const take = remaining => subject.screenshot({animations:'disabled', caret:'hide', scale:'css', ...captureOptions, timeout:remaining});
+  // "all" regenerates even a baseline that is within the tolerance.
+  const matches = reference && mode !== 'all' ? image => !imageMismatch(reference, image, limits, matcher) : undefined;
+  const {actual, previous, accepted, unstable} = await capture(take, matches, isNot, timeout);
+  if (accepted) return;
+  const contentType = 'image/png';
+  if (!unstable && !isNot) {
+    if (reference === undefined) return missingSnapshot(info, path, actual, {name:matcher, label, contentType});
+    if (mode === 'all' && reference.equals(actual)) return;
+    if (mode === 'all' || mode === 'changed') {
+      writeSnapshot(path, actual);
+      console.log(path + ' is re-generated, writing actual.');
+      return;
+    }
+  }
+  const mismatch = reference && imageMismatch(reference, actual, limits, matcher);
   const target = subject.mainFrame ? 'page' : 'locator';
-  const differenceDetail = count + ' pixels (ratio ' + ratio + ' of all image pixels) are different.';
-  const detail = count === 0 ? 'The images match at the selected threshold.' :
-    pass ? differenceDetail + ' The difference is within the allowed limit.' : differenceDetail;
-  const message = 'expect(' + target + ').' + (isNot ? 'not.' : '') + 'toHaveScreenshot(expected) failed\n\n  ' + detail + '\n';
-  const error = Error(message);
-  error.matcherResult = {actual, expected, diff, attachments, message, name:'toHaveScreenshot', pass, log:['comparing against ' + expected]};
-  throw error;
+  const message = isNot ? negatedMatch('Screenshot') : 'expect(' + target + ').toHaveScreenshot(expected) failed\n\n  ' +
+    [mismatch?.message, unstable && 'Failed to take two consecutive stable screenshots.'].filter(Boolean).join('\n  ') + '\n';
+  const result = {name:matcher, pass:isNot, expected:path, message, log:['comparing against ' + path]};
+  if (!isNot) {
+    const artifacts = snapshotArtifacts(info, label, contentType);
+    if (reference) artifacts.expected(path, reference);
+    if (unstable && previous) artifacts.write('-previous', previous);
+    result.actual = artifacts.write('-actual', actual);
+    if (mismatch) result.diff = artifacts.write('-diff', mismatch.image);
+    result.attachments = artifacts.attachments;
+  }
+  throw Object.assign(Error(message), {matcherResult:result});
 }

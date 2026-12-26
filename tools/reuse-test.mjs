@@ -64,7 +64,7 @@ try {
   assert.deepEqual(retried.stats, {expected:1, unexpected:0, flaky:1})
   const [failed, passed] = retried.specs[0].attempts
   assert.notEqual(failed.stdout, passed.stdout)
-  assert.match(failed.stderr, /AssertionError/)
+  assert.match(failed.stderr, /expect\(received\)\.toBe\(expected\)[\s\S]*> \d+ \|/)
   await writeFile(spec, `import { test } from '@playwright/test'
     test('stuck', async () => { await new Promise(() => {}) })
     test('healthy after timeout', async ({page}) => { await page.title() })

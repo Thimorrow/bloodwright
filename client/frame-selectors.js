@@ -53,7 +53,11 @@ export function installFrameSelectors(Locator) {
     Locator.prototype[method] = function(...args) {
       if (!entersFrame(this)) return read.apply(this, args);
       const options = args[method === 'getAttribute' ? 1 : 0];
-      const attempt = () => this._page[method](this._selector, ...args);
+      // Frame resolution already owns the deadline and formats the full
+      // locator. Keep each strict read to a single driver observation.
+      const attempt = method === 'textContent' || method === 'inputValue' || method === 'getAttribute'
+        ? () => this._page._readControlOnce(null, method, this._selector, method === 'getAttribute' ? args[0] : '')
+        : () => this._page[method](this._selector, ...args);
       return retry(this, deadline(this, options, 3000), attempt, error =>
         /^\w+: (Error: )?waiting for /.test(error.message) || /Execution context was destroyed/.test(error.message));
     };

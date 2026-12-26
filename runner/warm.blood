@@ -36,6 +36,7 @@ struct WarmAttempt {
 }
 
 struct WarmCase {
+    path: str
     title: str
     attempts: Vec<WarmAttempt>
 }
@@ -117,13 +118,14 @@ priv fn decode_host_reply(move reply: HostReply, expected_title: str, expected_r
     }
 }
 
-// A grouped host emits !<remaining ms> before callbacks and on changes
-// to test.setTimeout. Reads may join multiple headers, or split one. Keep
-// a 250ms allowance for delivery, never extending the fixture command cap.
-priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) -> Option<u64> {
+// The inline host emits !<remaining ms>, configured projects #<remaining ms>.
+// Reads can join or split updates sent before callbacks or by test.setTimeout.
+// Allow 250ms for delivery without extending the inline fixture command cap.
+priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64, configured: bool = false) -> Option<u64> {
+    let marker: u8 = if configured { 35 } else { 33 }
     let budget = initial
     let offset: u64 = 0
-    while offset < bytes.len() && bytes.view_of()[offset] == 33 {
+    while offset < bytes.len() && bytes.view_of()[offset] == marker {
         let end = std.bytes.find_byte(bytes, offset, bytes.len(), 10)
         if end - offset > 11 { return .None }
         if end == bytes.len() { break }
@@ -131,8 +133,15 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) 
             let line = std.text.from_utf8_slice(bytes.view_of()[offset + 1..end])?
             std.num.parse_u64(line)?
         } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        budget = if ms == 0 { 20000000000 }
-            else { std.num.min(20000000000, spent + (std.num.min(ms, 20000) + 250) * 1000000) }
+        // The reference adapter has an independent 20 s ceiling. Public
+        // projects use their own test timeout, including zero (no deadline).
+        if configured {
+            if ms > 4294967295 { return .None }
+            budget = if ms == 0 { 0 } else { spent + (ms + 250) * 1000000 }
+        } else {
+            budget = if ms == 0 { 20000000000 }
+                else { std.num.min(20000000000, spent + (std.num.min(ms, 20000) + 250) * 1000000) }
+        }
         offset = end + 1
     }
     if offset > 0 {
@@ -144,13 +153,13 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) 
 }
 
 priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u64, start: u64,
-    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64, grouped: bool = true)
     -> WarmAttempt needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry$extra}\n"
     worker.write_all(line)?
     let bytes = std.bytes.Bytes.new()
     // A project deadline starts with the callback, after module loading.
-    let budget = if extra.is_empty() { initial } else { 20000000000 }
+    let budget = if grouped { 20000000000 } else { initial }
     loop {
         let spent = std.sys.Clock.now() - start
         if budget > 0 && spent >= budget { fail std.sys.io(.TimedOut, "test") }
@@ -176,14 +185,14 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
         if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }
         // A warm host can prefix its JSON reply with one '!' for test.slow().
         // Keep the original start time even if both arrive in the same read.
-        if extra.is_empty() && bytes.view_of()[0] == 33 {
+        if !grouped && bytes.view_of()[0] == 33 {
             budget = initial * 3
             let rest = std.bytes.Bytes.new()
             rest.push_bytes(bytes.view_of()[1..bytes.len()])
             bytes = move rest
         }
-        if !extra.is_empty() {
-            let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget) else {
+        if grouped || (!bytes.is_empty() && bytes.view_of()[0] == 35) {
+            let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget, !grouped) else {
                 return WarmAttempt {retry, error: "Invalid test host deadline"}
             }
             budget = updated
@@ -202,10 +211,10 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
 }
 
 priv fn next_attempt(mut worker: std.sys.IoChild, title: str, retry: u64, timeout: u32, start: u64,
-    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64, grouped: bool = true)
     -> WarmAttempt needs { std.sys.Clock } {
     let value = try {
-        request(mut worker, title, retry, timeout.to_u64() * 1000000, start, extra, failures, limit)?
+        request(mut worker, title, retry, timeout.to_u64() * 1000000, start, extra, failures, limit, grouped)?
     } catch {
         std.sys.IoError { kind, .. } => WarmAttempt {
             retry,
@@ -242,17 +251,15 @@ priv fn max_failures_reached(failures: std.sync.Atomic<u64>, max_failures: u64) 
     max_failures > 0 && failures.load(.Acquire) >= max_failures
 }
 
-fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u32,
+fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32, retries: u32,
     max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
-    let cases: Vec<WarmCase> = []
-    for title in titles { cases.push(WarmCase { title: title.clone(), attempts: [] }) }
     let at: u64 = 0
     while at < cases.len() {
         if max_failures_reached(failures, max_failures) { break }
         let cmd = std.sys.command("/usr/bin/env")
         let worker_index = next_worker.fetch_add(1, .AcqRel)
-        cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
+        cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", cases[at].path.clone(), "serve", "", engine.clone(), "0"]
         let start = std.sys.Clock.now()
         let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
             std.sys.IoError { kind, .. } => {
@@ -268,7 +275,11 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
-            let result = next_attempt(mut child, cases[at].title, retry, timeout, start, "", failures, 0)
+            let next = if at + 1 < cases.len() && cases[at + 1].path == cases[at].path {
+                cases[at + 1].title.clone()
+            } else { "" }
+            let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
+            let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
             let last = at + 1 == cases.len()
             let stop_after = !result.ok || last || max_failures_reached(failures, max_failures)
             if stop_after {
@@ -280,8 +291,9 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u
             }
             let passed = result.ok
             let skip_retry = result.status is .Skipped
+            let max_retries = std.num.min(result.retry_limit ?? retries.to_u64(), retries.to_u64())
             cases[at].attempts.push(move result)
-            if passed || skip_retry || retry >= retries.to_u64() {
+            if passed || skip_retry || retry >= max_retries {
                 if !passed && !skip_retry {
                     let _ = failures.fetch_add(1, .AcqRel)
                 }

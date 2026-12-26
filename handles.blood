@@ -653,7 +653,10 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 if (method === 'handle.evaluate' || method === 'handle.evaluateHandle') {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
-                    const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    let result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    // An idle Firefox worker runs promise reactions only after
+                    // about five seconds. Do not await synchronous results.
+                    if (result && typeof result.then === 'function') result = await result
                     if (method === 'handle.evaluateHandle') return JSON.stringify({ ok: true, handle: register(result) })
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
@@ -667,7 +670,8 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
                     const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
-                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    let result = hasArg ? fn(target, arg) : fn(target)
+                    if (result && typeof result.then === 'function') result = await result
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
                 if (method === 'handle.callHandle') {
@@ -675,7 +679,8 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
                     const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
-                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    let result = hasArg ? fn(target, arg) : fn(target)
+                    if (result && typeof result.then === 'function') result = await result
                     return JSON.stringify({ ok: true, handle: register(result) })
                 }
                 if (method === 'handle.locatorEvaluate' || method === 'handle.locatorEvaluateHandle') {
@@ -1080,6 +1085,20 @@ priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock,
     }
     if std.json.Cursor.new(reply).opt_field("result")?.is_some() { let _ = remote_result(reply)? }
     ""
+}
+
+// Let Chromium deliver the resolved value in the original protocol reply.
+// Polling a promise stored in the document can lose an already resolved
+// result when the page navigates before the next poll. The pipe stays
+// available for bindings, routes and other actions via PageTask.
+fn Page.start_evaluation(mut p: Page, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    validate_handle_payload(value)?
+    let _ = p.run_handle("handle.adopt", "", "{}")?
+    let probe = std.json.encode(p.probe()?)
+    let source = "function(){return this.__bh.perform(this,'handle.evaluate','',JSON.parse(${std.json.encode(value)}),${p.frozen})}"
+    p.start_task("handle", "Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":${std.json.encode(source)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")?
 }
 
 fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
