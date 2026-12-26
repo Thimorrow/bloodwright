@@ -16,6 +16,8 @@ import { attachBrowser, attachPage, closeSessions, installCoverage } from './cov
 import { dropPayload, installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
+import { installHar } from './har.js';
+import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
@@ -106,6 +108,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
   if (emulation.locale) Intl.getCanonicalLocales(emulation.locale);
   if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
     throw new TypeError('userAgent contains invalid header characters');
+  const har = checkRecordHar(options.recordHar);
   const metrics = contextMetrics(options);
   const proxy = normalizeProxySettings(options.proxy);
   const media = contextMediaOptions(options);
@@ -129,6 +132,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
     context._httpCredentials = options.httpCredentials;
     context._proxy = proxy ?? context._browser._proxy;
     context._proxyLogin = proxyLogin(context._driver.engine, context._proxy);
+    if (har) recordHar(context, har);
     return context;
   }};
 }
@@ -317,6 +321,7 @@ class BrowserContext {
     this.clock = new Clock(this);
     installContextBindings(this);
     installRoutes(this);
+    installHar(this);
     installWebSocketRoutes(this);
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
       if (this.isClosed()) throw Error('Context is closed');
@@ -395,6 +400,7 @@ class BrowserContext {
   _addPage(id, opener = null, pending = false, viewport = this._viewport) {
     const page = new Page(this, id, opener, viewport);
     this._pages.add(page);
+    if (this._hars) observeHarPage(page);
     // Keep draining the new target until its first document arrives even
     // when the caller only inspects context.pages() and has no listeners.
     if (pending || this._watchTargets) page._listen();
@@ -445,6 +451,11 @@ class BrowserContext {
   _closeAfterCapture(options) {
     if (!this.isClosed()) this._closeReason ??= options?.reason;
     this.request._abort(this._closeReason ?? 'Request context disposed.');
+    const saved = saveHars(this);
+    if (!saved) return this.#stop();
+    return saved.then(error => this.#stop().then(() => { if (error) throw error; }));
+  }
+  #stop() {
     if (this._recorder) return this._recorder.stop().then(() => this.#close());
     return this.#close();
   }
@@ -541,6 +552,7 @@ class Page extends Queries {
     installUploads(this, request);
     installBindings(this);
     installRoutes(this);
+    installHar(this);
     installNetwork(this, request);
     installPageEvents(this, request);
     installWebSocketRoutes(this);
@@ -740,10 +752,45 @@ class Page extends Queries {
   goBack(options) { return this.#navigate('goBack', '', options); }
   goForward(options) { return this.#navigate('goForward', '', options); }
 
+  // HAR replay restarts a redirected navigation at its final URL, so that the
+  // document and the session history use it. The first request is cancelled.
+  _redirectNavigation(request, url) {
+    const redirect = this._redirect = request._redirect = {request, done:false};
+    const generation = this._generation, aborted = this._navigationAborted;
+    redirect.promise = this._driver.outsideRoute(async () => {
+      // WebKit reports only the navigation if it had started another process.
+      while (!request.failure() && this._navigationAborted === aborted) await this.#request('events');
+      // Another navigation has replaced the document in the meantime.
+      if (this._generation !== generation) return null;
+      const {referer} = request.headers();
+      if (request._main) return this.#navigate('goto', url, {waitUntil:'commit', timeout:0, referer});
+      const end = performance.now() + 5000;
+      while (this._networkFrames.has(request._frameId)) {
+        try { return await this._navigateChild(request._frameId, url, referer); }
+        catch (error) {
+          // The cancelled frame can be between two execution contexts.
+          if (!/Frame was detached/.test(error.message) || performance.now() > end) throw error;
+          await this.#request('events');
+        }
+      }
+    }).catch(error => { redirect.error = error; }).finally(() => { redirect.done = true; });
+  }
+  #followRedirect(run) {
+    const before = this._redirect;
+    return (wait, check) => run(wait, check).catch(async error => {
+      const redirect = this._redirect;
+      if (!redirect || redirect === before || !redirect.request._main) throw error;
+      const response = await redirect.promise;
+      if (redirect.error) throw redirect.error;
+      await wait(() => true);
+      return response;
+    });
+  }
+
   // Snapshot at command dispatch, before any interleaved protocol events.
   // Never occupy the serialized driver queue while waiting for load.
   async #navigate(method, value, options) {
-    return this.#withNavigationTimeout(this[method], options, async (wait, check) => {
+    return this.#withNavigationTimeout(this[method], options, this.#followRedirect(async (wait, check) => {
       let generation, navigations, previous, aborted, previousDownload, committedRequest;
       const started = await this._driver.run(() => {
         check();
@@ -808,7 +855,7 @@ class Page extends Queries {
         committedRequest = this._documentRequest;
       }
       return committedRequest?.existingResponse() ?? null;
-    });
+    }));
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];
@@ -1222,7 +1269,7 @@ class Page extends Queries {
   async waitForNavigation(options = {}) {
     const before = this._navigations;
     const previous = this._documentRequest;
-    const aborted = this._navigationAborted;
+    let aborted = this._navigationAborted, redirect = this._redirect;
     const visited = [];
     let last = before;
     try {
@@ -1231,6 +1278,12 @@ class Page extends Queries {
           last = this._navigations;
           if (visited.length === 20) visited.shift();
           visited.push(this.url());
+        }
+        if (redirect !== this._redirect) {
+          if (!this._redirect.done) return false;
+          redirect = this._redirect;
+          if (redirect.error) throw redirect.error;
+          aborted = this._navigationAborted;
         }
         const request = this._documentRequest;
         const failure = this._navigationAborted;
@@ -1444,6 +1497,14 @@ class Page extends Queries {
       });
     }
     this._closeReason ??= reason;
+    if (!this._context._hars?.size || this._closing || this.isClosed()) return this.#finishVideo();
+    if (!this._context._owned || this._popup) return settleHarPage(this).then(() => this.#finishVideo());
+    return saveHars(this._context).then(async error => {
+      await this.#finishVideo();
+      if (error) throw error;
+    });
+  }
+  #finishVideo() {
     this._beginClose();
     if (!this._video) return this.#close();
     const videos = this._driver.videos;
@@ -1641,7 +1702,7 @@ class Frame extends Queries {
     await this._page._navigateChild(this._id, target, options.referer);
     await this.#waitForDocument(options, () => {
       const request = this._documentRequest;
-      if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
+      if (request && request !== before && !request._redirect && request.failure()) throw Error(request.failure().errorText);
       return this._commits !== commit;
     });
     return before === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
@@ -1654,7 +1715,7 @@ class Frame extends Queries {
     try {
       await this.#waitForDocument(options, url => {
         const request = this._documentRequest;
-        if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
+        if (request && request !== before && !request._redirect && request.failure()) throw Error(request.failure().errorText);
         return this._commits !== commit && (pattern === undefined || urlMatches(pattern, url, this._page._context._baseURL));
       });
     } catch (error) {

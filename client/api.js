@@ -16,7 +16,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_REDIRECTS = 20;
 
 // The Playwright release this client is compatible with.
-const PLAYWRIGHT_VERSION = '1.66.1';
+export const PLAYWRIGHT_VERSION = '1.66.1';
 const CLOSED_MESSAGE = 'Target page, context or browser has been closed';
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const unbrotli = promisify(brotliDecompress);

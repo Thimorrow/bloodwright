@@ -83,7 +83,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeichnet Funktionen als `partial`, wenn es einen passenden Einstieg gibt. Das ist keine Aussage darüber, dass alle Optionen, Ereignisse und Fehlerfälle kompatibel sind. Die dokumentierten Methoden umfassen mehrere Sprachvarianten und nummerierte Überladungen.
 
-[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Geräteemulation und der Netzwerkfunktionen wie HAR-Wiedergabe und WebSocket-Routing, die vollständige Trace-Unterstützung und die Oberflächen von Playwright.
+[PORT.md](PORT.md) enthält den Prüfstand und die noch offenen Bereiche. Der Port ist kein vollständiger Ersatz für Playwright. Insbesondere fehlen die vollständige Ereignisverarbeitung, ein Großteil der Geräteemulation, die vollständige Trace-Unterstützung und die Oberflächen von Playwright.
 
 ## Laufzeit messen
 

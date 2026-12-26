@@ -150,6 +150,30 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   isMobile?: boolean;
   /** Requires the ffmpeg build installed by `./pw install`. */
   recordVideo?: RecordVideoOptions;
+  /** Written by context.close(). An unknown value is -1 or missing in the file. */
+  recordHar?: RecordHarOptions;
+}
+export interface RecordHarOptions {
+  /** A path ending in .zip creates an archive. Existing links are not followed. */
+  path: string;
+  /** Defaults to attach for archives and to embed otherwise. */
+  content?: 'embed' | 'attach' | 'omit';
+  /** Use content: 'omit' instead. */
+  omitContent?: boolean;
+  /** minimal leaves out sizes, timings, cookies, addresses and pages. Defaults to full. */
+  mode?: 'full' | 'minimal';
+  urlFilter?: string | RegExp;
+}
+export interface RouteFromHAROptions {
+  url?: string | RegExp;
+  /** Requests without a recording are aborted by default. fallback passes them on. */
+  notFound?: 'abort' | 'fallback';
+  /** Record into the file instead of replaying it. */
+  update?: boolean;
+  /** Defaults to attach. */
+  updateContent?: 'embed' | 'attach';
+  /** Defaults to minimal. */
+  updateMode?: 'full' | 'minimal';
 }
 
 export interface DeviceDescriptor {
@@ -498,6 +522,8 @@ export type RouteHandler = (route: Route, request: Request) => void | Promise<vo
 type RoutePattern = string | RegExp | import('node:url').URLPattern | ((url: URL) => boolean);
 interface RouteMethods {
   route(pattern: RoutePattern, handler: RouteHandler, options?: {times?: number}): Promise<void>;
+  /** Answers requests from a .har file or a .zip archive. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
   routeWebSocket(pattern: RoutePattern, handler: (route: WebSocketRoute) => unknown): Promise<void>;
   unroute(pattern: RoutePattern, handler?: RouteHandler): Promise<void>;
   unrouteAll(options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;

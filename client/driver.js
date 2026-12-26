@@ -201,6 +201,8 @@ export class Driver {
   // Background work belongs to no route, even when a route handler starts it.
   detached(operation) { return this.#inRoute.exit(() => this.run(operation)); }
 
+  outsideRoute(operation) { return this.#inRoute.exit(operation); }
+
   // Rule lists change immediately, including inside another handler. Queue
   // native enable/disable after the current command releases the pipe.
   updateRoutes(pages) {
@@ -341,6 +343,8 @@ export class Driver {
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
     const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    // A stalled request stays paused in the browser without a decision.
+    const decide = result => write(result.action === 'stall' ? {action:'defer'} : result);
     // A click can deliver a navigation request before mouse-up returns.
     // The caller may intentionally hold that route until the click resolves.
     // Chromium navigation is itself a pending task. Other requests can
@@ -369,7 +373,7 @@ export class Driver {
       // request paused. A synchronous navigation still needs a direct reply.
       if (pollable) {
         const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
-        if (ready) return write(ready);
+        if (ready) return decide(ready);
         deferred = true;
         write({action:'defer'});
       }
@@ -382,8 +386,8 @@ export class Driver {
       }));
       const result = await Promise.race(outcomes);
       await state.tail;
-      if (!deferred) return write(result);
-      if (!page._closing && !page.isClosed()) await this.#resumeRoute(page, event.id, result);
+      if (!deferred) return decide(result);
+      if (result.action !== 'stall' && !page._closing && !page.isClosed()) await this.#resumeRoute(page, event.id, result);
     } catch (error) {
       if (!deferred) {
         pending.routeError = error;

@@ -206,6 +206,30 @@ Bei aktiver Anfragebehandlung bricht der Client Aufrufe von `/favicon.ico` ab, b
 
 `page.request` und `context.request` verwenden dieselbe HTTP-Schnittstelle. Vor einem Aufruf liest sie die Cookies des Kontexts und überträgt anschließend Änderungen zurück. Gleichzeitig laufende Anfragen haben keine gemeinsame Transaktion. `httpCredentials` und `setHTTPCredentials` gelten nur für diese Schnittstelle, nicht für die Navigation von Seiten. `dispose()` und das Schließen des Kontexts brechen laufende Anfragen ab.
 
+### HAR aufzeichnen und wiedergeben
+
+```js
+const context = await browser.newContext({ recordHar: { path: 'shop.har', urlFilter: '**/api/**' } });
+// Seiten benutzen
+await context.close();
+
+await page.routeFromHAR('shop.har', { url: '**/api/**', notFound: 'fallback' });
+```
+
+`recordHar` schreibt die Datei bei `context.close()`. `browser.close()` allein speichert sie nicht. `content` legt fest, ob Inhalte eingebettet (`embed`), als eigene Dateien abgelegt (`attach`) oder ausgelassen werden (`omit`). Bei `.zip` ist `attach` voreingestellt. `mode: 'minimal'` beschränkt die Aufzeichnung auf die Angaben für die Wiedergabe. Mit `routeFromHAR(har, { update: true })` nimmt die Seite oder der Kontext die Datei neu auf.
+
+Die Wiedergabe vergleicht Methode, URL und bei `POST` den Inhalt. Unter mehreren Treffern gewinnt der Eintrag mit den meisten gleichen Headern. Weiterleitungen werden aufgelöst, bei Navigationen erhält das Dokument die Zieladresse. Ohne Treffer bricht `notFound: 'abort'` die Anfrage ab, `'fallback'` gibt sie an die nächste Route oder den Server weiter. Eine Anfrage, die ohne Antwort aufgezeichnet wurde, bleibt offen. Beschädigte Einträge gelten als nicht gefunden und lösen eine Warnung aus.
+
+HAR-Dateien enthalten Cookies und Antworten im Klartext und gehören nur mit Testdaten in Git. Neue Dateien sind nur für den eigenen Benutzer lesbar. Symbolische Links am Zielpfad werden abgelehnt. Bei der Wiedergabe dürfen angehängte Dateien das Verzeichnis der HAR-Datei nicht verlassen, auch nicht über Links. Entpackt sind 256 MiB für die HAR-Datei eines Archivs und 64 MiB je Anhang zulässig. ZIP64 fehlt, und eine Antwort darf höchstens 11 MB groß sein.
+
+Werte, die der Treiber nicht liefert, sind `-1`, leer oder fehlen:
+
+- `timings.send` ist immer `-1`. Die Sendezeit steckt in `wait`. `dns`, `connect` und `ssl` sind ohne neue Verbindung `-1`.
+- Bei WebSockets fehlen Handshake-Header, Status, Größen und die Zeitpunkte der Nachrichten.
+- Ohne Antwort ist `httpVersion` leer und der Status `-1`.
+- Größen ohne Angabe des Browsers sind `-1`. `content.compression` fehlt, wenn sich der Inhalt nicht lesen ließ.
+- Anfragen von `context.request` und von Service Workern werden nicht aufgezeichnet.
+
 ## Screenshots und Bildvergleiche
 
 `page.screenshot()` und `locator.screenshot()` können auf Schriftarten und stabile Elemente warten, während andere Seitenbefehle weiterlaufen. Je Seite wird nur ein Bild zurzeit aufgenommen. Auf macOS benötigt WebKit für WebP den Encoder `cwebp` aus `brew install webp`. PNG und JPEG erzeugt der Browser direkt.

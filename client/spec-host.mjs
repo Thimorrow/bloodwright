@@ -145,6 +145,8 @@ registerHooks({
         return {url:new URL(specifier + '/index.ts',context.parentURL).href,shortCircuit:true};
       if (specifier === 'debug' && context.parentURL.endsWith('/tests/third_party/proxy/index.ts'))
         return {url:new URL('../tools/reference-debug.mjs',import.meta.url).href,shortCircuit:true};
+      if (specifier === 'yazl' || source.endsWith('/packages/utils/third_party/extractZip'))
+        return {url:new URL('../tools/reference-zip.mjs',import.meta.url).href,shortCircuit:true};
       if (specifier === 'pngjs')
         return {url:new URL('../tools/reference-png.mjs',import.meta.url).href,shortCircuit:true};
       // The CLI family keeps its own fixture file. Only its MCP base is replaced.
