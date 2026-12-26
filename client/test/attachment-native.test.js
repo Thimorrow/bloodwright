@@ -190,20 +190,22 @@ test('unresponsive and crashed pages do not block a new CDP client', native, asy
   await (await context.newPage()).goto(url + '/live');
   const crashed = await context.newPage();
   await crashed.goto(url.replace('127.0.0.1', 'localhost') + '/crash');
-  const crash = crashed.waitForEvent('crash');
+  const crash = crashed.waitForEvent('crash', {timeout:8000});
   crashed.goto('chrome://crash').catch(() => {});
   await crash;
   const busy = await context.newPage();
   await busy.goto(url.replace('127.0.0.1', 'localhost') + '/busy');
-  const started = busy.waitForEvent('console');
-  busy.evaluate(() => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); }).catch(() => {});
-  await started;
+  const started = busy.waitForEvent('console', {predicate:message => message.text() === 'busy', timeout:8000});
+  const blocked = busy.evaluate(() => { console.log('busy'); const end = Date.now() + 2500; while (Date.now() < end); });
+  // Surface an evaluation failure immediately instead of waiting for a missing event.
+  await Promise.race([started, blocked.then(() => started)]);
 
-  const second = await chromium.connectOverCDP(endpoint, {maxPageAttachTime:300});
+  const second = await chromium.connectOverCDP(endpoint, {maxPageAttachTime:300, timeout:8000});
   t.after(() => second.close().catch(() => {}));
   const [late] = second.contexts();
   assert.deepEqual(late.pages().map(page => page.url()), [url + '/live']);
-  const page = await late.waitForEvent('page');
+  const page = await late.waitForEvent('page', {timeout:8000});
+  await blocked;
   assert.match(page.url(), /\/busy$/);
   assert.equal(await page.title(), 'ready');
 });

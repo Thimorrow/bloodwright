@@ -99,7 +99,9 @@ jobs:
           node tools/reference-inline-test.mjs
           node tools/reference-inline-plan-test.mjs
           node tools/reference-inline-locks-test.mjs
-          node --test --test-concurrency=2 client/test/*.test.js
+          # The CDP test deliberately crashes a renderer. Avoid writing a
+          # Linux core dump while the test waits for the crash notification.
+          (ulimit -c 0 && node --test --test-concurrency=2 client/test/*.test.js)
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
           ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts
