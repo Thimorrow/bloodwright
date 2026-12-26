@@ -21,7 +21,7 @@ def failure(stderr):
     return re.split(' imported from | Require stack:', error)[0][:360]
 
 
-def discover(command, path, timeout):
+def discover(command, path, timeout, titles=False):
     args = [*command, 'client/spec-host.mjs', str(ROOT / 'tests' / path), 'list', '', 'chromium', '0']
     env = {'BLOOD_UPSTREAM_REFERENCE': '1', 'BLOOD_UPSTREAM_URL': 'http://127.0.0.1'}
     try:
@@ -39,7 +39,7 @@ def discover(command, path, timeout):
         return {'status': 'blocked', 'error': 'Invalid test titles'}
     if not names:
         return {'status': 'empty', 'tests': 0}
-    return {'status': 'listed', 'tests': len(names)}
+    return {'status': 'listed', 'tests': len(names), **({'titles': names} if titles else {})}
 
 
 def main():
@@ -47,6 +47,7 @@ def main():
     parser.add_argument('--jobs', type=int, default=2, choices=range(1, 9))
     parser.add_argument('--timeout', type=int, default=20)
     parser.add_argument('--suite', action='append', help='Limit to one or more suite names')
+    parser.add_argument('--titles', action='store_true', help='Include the ordered titles for per-test comparisons')
     opts = parser.parse_args()
     inventory = json.load(sys.stdin)
     suites = inventory['counts']['suites']
@@ -75,7 +76,7 @@ def main():
     subprocess.run([*command, '-e', check], env={}, check=True)
     command.extend(['--import', './tools/discovery-resolver.mjs'])
     with ThreadPoolExecutor(opts.jobs) as pool:
-        results = dict(zip(paths, pool.map(lambda path: discover(command, path, opts.timeout), paths)))
+        results = dict(zip(paths, pool.map(lambda path: discover(command, path, opts.timeout, opts.titles), paths)))
     counts = Counter(item['status'] for item in results.values())
     report = {'reference': revision, 'phase': 'discovery', 'files': len(results), 'counts': counts,
               'executedTests': 0, 'results': results}

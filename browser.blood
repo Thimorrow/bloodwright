@@ -32,7 +32,7 @@ pub struct Page {
     priv loaded: Set<str>
     priv id: u64 = 0
     priv inputs: Map<str, InputState>
-    priv custom_engines: Map<str, str>
+    priv selector_settings: Map<str, SelectorSettings>
     priv context_scripts: Map<str, Vec<ContextScript>>
     priv scripts: Map<str, Vec<str>>
     priv chromium_scripts: Map<str, Vec<ChromiumScript>>
@@ -161,7 +161,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
         clock_sources: Map.new<str, str>(), clock_ids: Map.new<str, str>(), clock_pending: Map.new<u64, str>(),
-        custom_engines: Map.new<str, str>(),
+        selector_settings: Map.new<str, SelectorSettings>(),
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),

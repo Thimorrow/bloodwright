@@ -259,6 +259,8 @@ const entries = await page.coverage.stopJSCoverage();
 
 `./pw codegen --target=python -o test.py http://127.0.0.1:8080` zeichnet Aktionen auf und schreibt Quelltext. `--target` kennt JavaScript, Python, Java, C# und JSONL. `page.pickLocator()` liefert den Locator des angeklickten Elements, `page.cancelPickLocator()` bricht ab. `page.pause()` wartet bis zum Fortsetzen im Inspector oder bis `playwright.resume()` in der Seite.
 
+Bei aktivem Recorder stehen die Konsolenfunktionen `playwright.selector(element)` und `playwright.$(selector)` bereits während der Aufnahme zur Verfügung. Ein vorhandenes `window.playwright` bleibt erhalten. Bei mehrdeutigen Treffern verwendet die Diagnose das aktuelle Attribut aus `selectors.setTestIdAttribute()`. Ein Wechsel des Attributs erhält die Referenzen der letzten ARIA-Aufnahme.
+
 Der Treiber startet Browser ohne Fenster. Codegen und Inspector lassen sich daher nur automatisiert bedienen. Aufgezeichnet werden die Hauptseite und Frames desselben Ursprungs. Das Aufzeichnungsskript läuft im Kontext der Seite, die Meldungen fälschen kann. Der Recorder nimmt nur bekannte Aktionen mit einfachen Daten an. Prüfen Sie erzeugten Code vor der Ausführung. Mit `--device "Pixel 2"` wählst du ein Geräteprofil. Einzelne Optionen wie `--lang de-DE` können die Vorgaben überschreiben. `--http-credentials` schreibt Benutzername und Passwort in den Quelltext. Verwende ausschließlich Testdaten. HAR, Proxy und Browserkanäle lehnt `codegen` ab. Einzelschritte, Quelltextansicht und Aktionsprotokoll fehlen in `page.pause()`.
 
 ## Grenzen

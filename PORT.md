@@ -34,6 +34,10 @@ Nach `./pw install --reference` lässt sich der Umfang mit `./pw conformance --a
 
 Alle 136 Dateien in `tests/page`, 78 von 164 in `tests/library`, 38 von 100 in `tests/playwright-test` und 27 von 102 in `tests/mcp` sind in den Gruppen enthalten. Die übrigen Verzeichnisse umfassen Android, Electron, Erweiterungen, Installation, Bildwerkzeuge und Stresstests. Die TypeScript-Anbindung benötigt weiterhin Node.
 
+### Lokaler Vergleich mit der gepinnten Referenz
+
+Die [lokale Vergleichsmatrix](tools/parity.md) trennt die Testsuche von der Ausführung ausgewählter Dateien. Sie vergleicht dieselben Testfälle pro Browser und protokolliert fehlende Ergebnisse, Referenzfehler und Infrastrukturausfälle separat. Die DOM-Gruppe umfasst 231 Fälle in zehn Dateien je Browser, die Ereignisgruppe 57 Fälle in 20 Dateien. Acht DOM-Dateien und die Ereignisgruppe überschneiden sich mit der historischen Matrix. Die beiden Generator-Dateien mit 105 Fällen sind neu.
+
 ### Separater Linux-Lauf für `baseURL`
 
 Die Erweiterung baut auf Entwurf [#1](https://github.com/Thimorrow/bloodwright/pull/1) mit Stand `fedd39f303091ef6143055cc817c0fbdb00f972e` auf. Dieser Lauf ist in der historischen Matrix oben nicht enthalten. Mit den eingangs genannten Versionen bestanden in der unveränderten Datei `library/browsercontext-base-url.spec.ts` alle acht Fälle in Chromium und je sieben in Firefox und WebKit. Dort scheiterte jeweils `NA-091`, da `launchPersistentContext()` nur Chromium unterstützt. Die vollständige Datei gehört deshalb zur Chromium-Gruppe. Mit `./pw conformance library/browsercontext-base-url` lassen sich alle 24 Ausführungen prüfen.

@@ -52,6 +52,15 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       await page.waitForTimeout(150);
       await page.evaluate(() => { document.querySelector('iframe').srcdoc = '<button>new</button>'; });
       assert.deepEqual(await ready, [undefined, 'new']);
+      await page.setContent('<button data-qa="One"></button><button data-qa="Two"></button>');
+      const snapshot = await page.ariaSnapshot({mode:'ai'});
+      const buttonRef = page.getByRef(snapshot.match(/ref=(e\d+)/)[1]);
+      selectors.setTestIdAttribute('data-qa');
+      assert.equal(await buttonRef.count(), 1);
+      await assert.rejects(page.locator('byTag=button').hover(), /aka getByTestId\('One'\)/);
+      selectors.setTestIdAttribute('data-testid');
+      await assert.rejects(page.locator('button').hover(), error =>
+        /strict mode violation/.test(error.message) && !error.message.includes("getByTestId('One')"));
     } finally { await browser.close(); }
   }));
 }

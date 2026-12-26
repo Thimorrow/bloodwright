@@ -6,7 +6,7 @@ import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, seri
 import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
-import { Queries, Locator, selectors, customEngines } from './locators.js';
+import { Queries, Locator, selectors, customEngines, testIdAttribute } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
 export { devices } from './third_party/device-descriptors.js';
@@ -478,6 +478,12 @@ class Page extends Queries {
     this._driver.pages.set(id, this);
     const request = this.#request.bind(this);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      // Expose the local formatter through the upstream inspector protocol.
+      const localUtils = {_channel:{asLocatorDescription:async ({selector, sdkLanguage}) => {
+        const {locatorDescription} = await import('./recorder/locators.js');
+        return {description:locatorDescription(sdkLanguage, selector)};
+      }}};
+      this._connection = {localUtils:() => localUtils};
       // The pinned crash fixture uses this private inspector entry point on
       // Firefox and WebKit. It accepts no arbitrary protocol method or args.
       const _contextIdToContext = new Map();
@@ -504,6 +510,7 @@ class Page extends Queries {
   isClosed() { return !this._context._pages.has(this); }
 
   #engines = '[]';
+  #testId = 'data-testid';
   async #send(method, selector, value) {
     if (this.isClosed())
       throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
@@ -514,8 +521,10 @@ class Page extends Queries {
       throw error;
     }
     const custom = JSON.stringify(customEngines());
-    if (custom !== this.#engines) {
-      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
+    const testId = testIdAttribute();
+    if (custom !== this.#engines || testId !== this.#testId) {
+      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, selector:testId, value:custom});
+      this.#testId = testId;
       this.#engines = custom;
     }
     if (method === 'frameTree') {
@@ -1075,8 +1084,18 @@ class Page extends Queries {
     if (typeof ref !== 'string' || !/^(?:f\d+)?e\d+$/.test(ref)) throw TypeError('Invalid ARIA snapshot reference');
     return this.locator('aria-ref=' + ref);
   }
+  async _resolveSelector(selector, sdkLanguage) {
+    const result = JSON.parse(await this.#control('control.ariaSnapshotRef', selector, '{}'));
+    let locatorCode;
+    if (sdkLanguage === 'javascript') locatorCode = result.display;
+    else if (sdkLanguage) {
+      const {formatLocator} = await import('./recorder/locators.js');
+      locatorCode = formatLocator(sdkLanguage, result.selector);
+    }
+    return {resolvedSelector:result.selector, locatorCode};
+  }
   async _normalizeAriaSnapshotRef(ref) {
-    const {selector, display} = JSON.parse(await this.#control('control.ariaSnapshotRef', ref, '{}'));
+    const {resolvedSelector:selector, locatorCode:display} = await this._resolveSelector(ref, 'javascript');
     return this._query(selector, display);
   }
   _selectorVisible(handle) { return handle._visible(true); }
@@ -1487,6 +1506,8 @@ class Frame extends Queries {
     // The pinned implementation fixtures can inspect weak references in
     // either execution world. Keep this internal API off the public Frame.
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      this._channel = {resolveSelector:({selector, sdkLanguage}) =>
+        page._resolveSelector(this._targetSelector(selector), sdkLanguage)};
       this.context = async world => {
         if (world !== 'main' && world !== 'utility') throw Error('Unknown execution world');
         return { evaluate: (fn, arg) => this.evaluateExpression(undefined, String(fn),

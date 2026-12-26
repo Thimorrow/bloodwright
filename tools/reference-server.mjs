@@ -77,15 +77,27 @@ async function listenIPv6(server) {
   };
 }
 
+// The OS picks an available IPv4 port without reserving the IPv6 half.
+// Discard a conflicting pair before exposing any fixture to the test.
+async function openPair(secure) {
+  for (let attempt = 0; ; ++attempt) {
+    const server = await open(secure);
+    try {
+      return {server, ipv6:await listenIPv6(server)};
+    } catch (error) {
+      await server.stop();
+      if (error.code !== 'EADDRINUSE' || attempt >= 3) throw error;
+    }
+  }
+}
+
 export async function createServers() {
-  const server = await open(false);
-  let httpsServer, ipv6, secureIPv6;
+  const {server, ipv6} = await openPair(false);
+  let httpsServer, secureIPv6;
   try {
-    httpsServer = await open(true);
-    ipv6 = await listenIPv6(server);
-    secureIPv6 = await listenIPv6(httpsServer);
+    ({server:httpsServer, ipv6:secureIPv6} = await openPair(true));
   } catch (error) {
-    await Promise.all([ipv6?.close(), server.stop(), httpsServer?.stop()]);
+    await Promise.all([ipv6?.close(), server.stop()]);
     throw error;
   }
   return {

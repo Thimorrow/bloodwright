@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { chromium, firefox, webkit } from '../index.js';
-import { formatLocator, parseLocator } from '../recorder/locators.js';
+import { formatLocator, locatorDescription, parseLocator } from '../recorder/locators.js';
 
 test('locators are formatted per language and parsed without evaluation', () => {
   const selector = 'internal:role=button[name="Say \\"hi\\""i]';
@@ -14,6 +14,13 @@ test('locators are formatted per language and parsed without evaluation', () => 
   try { parseLocator('locator((globalThis.recorderEvaluated = true, "a"))')('data-testid'); } catch {}
   assert.equal(globalThis.recorderEvaluated, false);
   delete globalThis.recorderEvaluated;
+});
+
+test('locator descriptions preserve quoted separators and remove intermediate labels', () => {
+  assert.equal(locatorDescription('python', 'button >> internal:describe="A >> B"'), 'A >> B');
+  assert.equal(locatorDescription('javascript', 'main >> internal:describe="A" >> div'),
+    "locator('main').locator('div')");
+  assert.equal(locatorDescription('javascript', 'main >> internal:describe=bad'), 'main >> internal:describe=bad');
 });
 
 for (const type of [chromium, firefox, webkit]) {
@@ -32,6 +39,17 @@ for (const type of [chromium, firefox, webkit]) {
         assert(actions.some(a => a.name === 'click'));
         assert(!actions.some(a => a.name === 'evaluate'));
         await context._stopRecording();
+        await context.close();
+      });
+      await t.test('console selectors resolve in a running recorder', async () => {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        await context._showRecorder({window:false});
+        await page.setContent('<button>Save</button>');
+        assert.equal(await page.evaluate(() => {
+          const button = document.querySelector('button');
+          return window.playwright.$(window.playwright.selector(button)) === button;
+        }), true);
         await context.close();
       });
       await t.test('pickLocator resolves to the clicked element and can be cancelled', async () => {

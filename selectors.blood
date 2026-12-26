@@ -2,13 +2,13 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false) => {
+const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid') => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
     __DOM__
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
-        testIdAttributeName: 'data-testid', stableRafCount: 1, customEngines
+        testIdAttributeName, stableRafCount: 1, customEngines
     })
     probe.scriptsDisabled = scriptsDisabled
     probe.dom = dom
@@ -190,11 +190,31 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
     return probe
 })"#
 
+priv struct SelectorSettings {
+    engines: str = "[]"
+    test_id: str = "data-testid"
+}
+
+fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let previous = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
+    let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
+    // A snapshot stores live node references on the document helper.
+    // Updating the test-id attribute must not retire that helper.
+    if engines != previous.engines {
+        let _ = p.helpers.remove(p.session)
+    } else if p.helpers.get_cloned(p.session) is .Some(handle) {
+        let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+    }
+    p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
+}
+
 fn Page.dom_expression(p: Page) -> str {
     let source = SELECT.replace("__DOM__", DOM_SCRIPT)
-    let extra = p.custom_engines.get_cloned(p.session) ?? "[]"
+    let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
     let disabled = p.scripts_disabled()
-    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(extra)}),${p.under_test},$disabled)"
+    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)})"
 }
 
 struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }

@@ -1,0 +1,38 @@
+# Lokaler Paritätslauf
+
+Die Grundlage sind der saubere Playwright-Checkout `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd`, die bereits installierten Pakete von Playwright 1.66.1 im Benchmark-Verzeichnis und die zugehörigen lokalen Browser. Das Verfahren braucht weder einen Download noch eine Anmeldung. Bei fehlenden Voraussetzungen abbrechen. Die folgenden Befehle setzen den vorhandenen Checkout voraus.
+
+## Inventar und Ausführung
+
+```sh
+. ./tools/engines.sh
+./pw build
+run=$(mktemp -d "$PWD/.reference/parity-XXXXXXXX")
+python3 tools/upstream_inventory.py .reference/playwright --status tools/status.json > "$run/inventory.json"
+python3 tools/suite_discovery.py --jobs 3 --titles < "$run/inventory.json" > "$run/catalog.json"
+python3 tools/parity_matrix.py --catalog "$run/catalog.json" --suite dom --out "$run/dom"
+python3 tools/parity_matrix.py --catalog "$run/catalog.json" --suite events --out "$run/events"
+```
+
+Die Testsuche lädt Definitionen mit eingeschränkten Node-Rechten. Sie führt keine Testkörper aus. Der vollständige Katalog enthält je Fall eine stabile ID aus Dateipfad und Titelpfad. Die Matrix erhält zusätzlich die Playwright-ID für das jeweilige Projekt. Dateien mit auffälligen Namen oder Inhalten bleiben zurückgestellt. Die Suche nach Stichwörtern kann Fehlalarme liefern und niemals eine Ausführung freigeben. Nur die geprüften Dateien in `parity_matrix.py` werden gestartet. Neue Fälle erfordern die Prüfung der vollständigen Datei, der Fixtures, ihrer Kindprozesse und der geladenen Inhalte.
+
+Die DOM-Gruppe enthält zehn Dateien mit 231 Fällen pro Browser. Die 20 Dateien für Ereignisse laufen einmal unter dem Projektnamen Chromium und benötigen keinen Browser. Playwright Test arbeitet mit bytegleichen Kopien, eigenen Standard-Fixtures und dem lokalen Testserver. Bei der zusätzlichen Chromium-Instanz des Inspectors verhindert der Start-Hook eine Abschaltung der Sandbox. Bloodwright verwendet den nativen Runner und die Projektadapter für die Originaldateien. Teile der Generator-Tests prüfen die gemeinsam verwendeten Playwright-Helfer direkt. Ihr Bestehen ist kein Beleg für eine unabhängige Implementierung dieser Helfer.
+
+## Wiederholung
+
+```sh
+python3 tools/parity_matrix.py --catalog "$run/catalog.json" --browser firefox --shard 7/10 --out "$run/small"
+python3 tools/parity_matrix.py --catalog "$run/catalog.json" --browser firefox --shard 7/10 --reuse-reference "$run/small" --out "$run/recheck"
+```
+
+Shards verteilen vollständige, nach relativem Pfad sortierte Dateien zyklisch. In jeder Runde zuerst den passenden Shard und nach der Korrektur beide Gruppen vollständig prüfen. Der Referenzcache gilt für dieselbe Auswahl, Umgebung, Version und Workerzahl. Nur vollständige erfolgreiche Referenzberichte mit übereinstimmenden Fällen werden wiederverwendet. Für einen frischen Vergleich `--reuse-reference` weglassen. Jeder Lauf benötigt ein neues Zielverzeichnis. Fehlende Ergebnisse, unterschiedliche Status, Infrastrukturfehler und Referenzfehler bleiben von übereinstimmenden Passes, Skips und erwarteten Fehlern getrennt. Nur bei beiden Runnern erfolgreiche Fälle gelten als gemeinsame Passes.
+
+## Zeit und Speicher
+
+```sh
+python3 tools/parity_bench.py --catalog "$run/catalog.json" --pairs 4 --out "$run/bench"
+```
+
+Nur nach bestandenem Vergleich der betreffenden Fälle und ohne gleichzeitigen Testlauf messen. Der Benchmark startet beide vorkompilierten Projekt-CLIs direkt über Node. Er enthält weder den Blood-Build des Shell-Wrappers noch die Vorbereitung der Testkopien. Die fünf unveränderten Dateien verwenden dieselbe Projektkonfiguration, dieselben lokalen Server-Fixtures, Chromium 1260, einen Worker und keine Wiederholungen bei Fehlern. Jeder einzelne Lauf muss alle 38 Test-IDs in derselben Reihenfolge bestehen. Pro Paar wechseln die Runner ihre Startreihenfolge. Der erste Lauf verwendet neue lokale Compiler- und Transformationscaches, der zweite dieselben Caches. Browser und Runner starten jedes Mal neu. Betriebssystem-Caches bleiben unberührt.
+
+Die Messung erfasst die Dauer des gesamten CLI-Prozesses sowie den höchsten beobachteten Summenwert des RSS seines Prozessbaums. Zwischen zwei Abfragen von `ps` liegen 50 ms zuzüglich Abfragezeit. Gemeinsame Speicherseiten können mehrfach zählen, kurze Spitzen fehlen. Dieser Vergleich erlaubt keine Aussage über den Speicher einer einzelnen Sprache oder die Laufzeit anderer Suites.

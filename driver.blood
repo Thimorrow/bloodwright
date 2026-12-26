@@ -229,8 +229,7 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     }
     if c.method == "enableBindings" { p.enable_bindings()?; return "" }
     if c.method == "selectorEngines" {
-        let _ = p.helpers.remove(p.session)
-        p.custom_engines.insert(p.session.clone(), c.value.clone())
+        p.set_selector_settings(c.value, c.selector)?
         return ""
     }
     if c.method.starts_with("capture.") { return p.capture_command(c.method, c.selector, c.value)? }

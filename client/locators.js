@@ -35,6 +35,7 @@ export const selectors = {
   },
 };
 export const customEngines = () => [...config().engines.values()];
+export const testIdAttribute = () => config().testId;
 const quoted = v => typeof v === 'string' ? "'" + v.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replaceAll('\n', '\\n') + "'" : String(v);
 const preview = (method, v, opts) => method + '(' + quoted(v) +
   (opts && Object.keys(opts).length ? ', { ' + Object.entries(opts).map(([k, v]) => k + ': ' + quoted(v)).join(', ') + ' }' : '') + ')';
