@@ -11,6 +11,11 @@ import { runLocatorHandlers } from './locator-handlers.js';
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
+// Mark groups created here, so that reports can list the failures themselves.
+export function groupedErrors(errors, message) {
+  return Object.defineProperty(new AggregateError(errors, message), '_grouped', {value:true});
+}
+
 export async function withSoftAssertions(callback) {
   const errors = [];
   const state = { errors, info: getActiveTestContext()?.info };
@@ -25,7 +30,7 @@ export async function withSoftAssertions(callback) {
     state.controller?.abort();
   }
   if (errors.length === 1) throw errors[0];
-  if (errors.length) throw new AggregateError(errors, errors.length + ' soft assertion failures');
+  if (errors.length) throw groupedErrors(errors, errors.length + ' soft assertion failures');
   return result;
 }
 

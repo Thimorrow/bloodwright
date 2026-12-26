@@ -8,6 +8,7 @@ import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
 import { resolve as resolvePath, dirname, sep, relative } from 'node:path';
 import { attemptDirectory } from './test-artifacts.js';
+import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
@@ -28,7 +29,7 @@ import {
 import { captures } from './project-artifacts.mjs';
 import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
 import { withSelectorScope } from './locators.js';
-import { withSoftAssertions } from './expect.js';
+import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
 import { CallbackClock, captureWorkerErrors, runCallback } from './test-clock.js';
 import * as engines from './index.js';
@@ -77,6 +78,20 @@ const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : 
 const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? process.env.BLOOD_TEST_TSCONFIG,
   inline?.configFile ?? project?.configSource);
 delete process.env.BLOOD_TEST_TSCONFIG;
+// Report the user's code, not the frames of this host. The upstream
+// comparison keeps the complete inspected error for its triage.
+const sources = new Map();
+const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
+const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+
+// Soft assertions and several independent failures arrive in one
+// AggregateError. List the failures themselves.
+function failures(errors) {
+  return [...new Set(errors.flatMap(function unwrap(error) {
+    return error instanceof AggregateError && error._grouped ? error.errors.flatMap(unwrap) : [error];
+  }))];
+}
+
 registerHooks({
   resolve(specifier, context, next) {
     if (inlineSuite && !process.permission && context.parentURL?.endsWith('/playwright-test/reporter-only-failures.spec.ts') &&
@@ -158,6 +173,9 @@ registerHooks({
     return resolveProject(specifier, context, next);
   },
   load(url, context, next) {
+    if (action !== 'list' && url.startsWith('file:') && !url.includes('/node_modules/') && !hostFrames.some(path => url.startsWith(path + '/')) &&
+        /\.[cm]?[jt]sx?$/.test(url))
+      sources.set(fileURLToPath(url), readFileSync(fileURLToPath(url), 'utf8'));
     // Node only strips types. This one upstream fixture also uses decorators.
     if (process.env.BLOOD_UPSTREAM_URL && url.endsWith('/.reference/playwright/tests/library/inspector/inspectorTest.ts')) {
       const ts = createRequire(new URL('../bench/package.json', import.meta.url))('typescript');
@@ -206,6 +224,8 @@ async function loadSpec() {
 function formatErrors(errors) {
   if (!errors.length) return '';
   if (inline) return inline.formatErrors(errors);
+  if (!process.env.BLOOD_UPSTREAM_URL)
+    return failures(errors).map(error => diagnosticText(serialize(error))).join('\n\n').slice(0, 65536);
   if (errors.length === 1) return inspect(errors[0], { depth: 4 }).slice(0, 65536);
   return inspect(new AggregateError(errors, 'Multiple errors'), { depth: 4 }).slice(0, 65536);
 }
@@ -364,14 +384,15 @@ class WorkerSession {
       if (project) {
         const info = this.lastInfo;
         info._captures.finish(result);
-        writeAttempt(project.resultsDir, info, this.engineName, title, result, initialEnv);
+        const errors = failures(result.errors).map(error => serialize(error));
+        writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
         if (project.liveFile) {
           const label = (project.name ? '[' + project.name + '] › ' : '') +
             relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
           const key = JSON.stringify([project.id, info.file, label, info.retry]);
           appendFileSync(project.liveFile, JSON.stringify({key, testId:info.testId, finished:true, tags:info.tags,
             duration:info.duration, status:info.status, expectedStatus:info.expectedStatus,
-            details:result.errors.map(error => ({message:String(error),stack:error?.stack}))}) + '\n');
+            details:errors}) + '\n');
         }
       }
       return result;
@@ -700,7 +721,7 @@ class WorkerSession {
               skipped = false;
               if (bodyError) {
                 info.errors.push(bodyError);
-                bodyError = new AggregateError(info.errors, 'Multiple assertion failures');
+                bodyError = groupedErrors(info.errors, 'Multiple assertion failures');
               } else bodyError = softFailure;
             }
           }

@@ -183,11 +183,13 @@ export async function reporters(setting, config, values) {
     custom.push(instance);
   }
   let model;
+  // The other terminal formats list results as they arrive and explain them once at the end.
+  const summary = setting && !values.json && !values.list && !names.has('null') && !names.has('failures');
   const live = names.has('failures') && !values.json && !values.list && !values['isolate-tests'];
   const seen = new Set();
   return {
     live,
-    reportsErrors:names.has('failures') && !values.json && !values.list,
+    reportsErrors:summary || names.has('failures') && !values.json && !values.list,
     follow(file) {
       writeFileSync(file, '', {mode:0o600});
       const options = entries.find(([name]) => name === 'failures')?.[1];
@@ -216,12 +218,10 @@ export async function reporters(setting, config, values) {
         if (values.list && names.has('list')) process.stdout.write(label + '\n');
         else if (names.has('list') || names.has('line')) console.error(spec.outcome ?? '', label);
         if (names.has('dot')) process.stderr.write(({expected:'.', skipped:'-', flaky:'±', unexpected:'F'})[spec.outcome] ?? '.');
-        if (spec.outcome === 'unexpected' && !names.has('null') && (!names.has('failures') || names.has('github'))) {
+        if (spec.outcome === 'unexpected' && names.has('github')) {
           const last = spec.attempts.at(-1);
           const message = last?.errors?.[0]?.message ?? last?.stderr ?? last?.error ?? '';
-          if (names.has('github'))
-            console.error('::error file=' + githubEscape(spec.path) + ',line=' + (spec.location?.line ?? 1) + '::' + githubEscape(message));
-          else console.error(label, message);
+          console.error('::error file=' + githubEscape(spec.path) + ',line=' + (spec.location?.line ?? 1) + '::' + githubEscape(message));
         }
       }
     },
@@ -229,6 +229,7 @@ export async function reporters(setting, config, values) {
       if (names.has('dot') && !values.json) console.error();
       for (const error of report.errors ?? []) await notify(custom, 'onError', error);
       const data = jsonReport(config, report, start);
+      if (summary) process.stderr.write(failureOutput(data, {quiet:true, slow:config.reportSlowTests}));
       for (const [name, options] of entries) {
         if (name === 'blob') {
           const { writeBlob } = await import('./project-blob.mjs');

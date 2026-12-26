@@ -84,6 +84,26 @@ try {
   assert.equal(await readFile(join(configured, 'shots/one/deep/b.spec.ts/uses-the-template-1.txt'), 'utf8'), 'ready')
   assert.equal(existsSync(join(configured, 'shots/two')), false)
   assert.equal(run(0, configured).stats.expected, 2)
+  // Terminal and JSON reports list each failure at its place in the spec.
+  await writeFile(join(configured, 'tests/deep/b.spec.ts'), `import { test, expect } from '@playwright/test'
+    interface Order { id: number }
+    test('two failures', () => {
+      const order: Order = {id:1}
+      expect.soft(order.id).toBe(2)
+      expect('new').toMatchSnapshot('fresh.txt')
+    })`)
+  for (const reporter of ['list', 'json']) {
+    const report = spawnSync(process.execPath, ['client/project-cli.mjs', configured, '--project=one', '--retries=0', '--reporter=' + reporter],
+      {env, encoding:'utf8'})
+    assert.equal(report.status, 1, report.stderr)
+    if (reporter === 'list') {
+      assert.match(report.stderr, /1\) \[one\] › deep\/b\.spec\.ts:3:5 › two failures\n[\s\S]*Expected: 2[\s\S]*> 5 \| +expect\.soft[\s\S]*fresh\.txt[\s\S]*> 6 \|[\s\S]*1 failed/)
+      assert.doesNotMatch(report.stderr, /AggregateError|spec-host/)
+    } else {
+      const {errors} = JSON.parse(report.stdout).suites[0].specs[0].tests[0].results[0]
+      assert.deepEqual(errors.map(e => e.location.line), [5, 6])
+    }
+  }
   const invalid = spawnSync(process.execPath, ['client/project-cli.mjs', configured, '--update-snapshots=some'], {env, encoding:'utf8'})
   assert.equal(invalid.status, 2)
   assert.match(invalid.stderr, /Invalid snapshot update mode: some/)

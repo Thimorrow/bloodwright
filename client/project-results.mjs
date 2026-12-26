@@ -33,13 +33,12 @@ export function writeCatalog(dir, path, registry) {
   writeFileSync(recordPath(dir, path), JSON.stringify(catalog));
 }
 
-export function writeAttempt(dir, info, engine, title, result, initialEnv) {
+export function writeAttempt(dir, info, engine, title, errors, initialEnv) {
   const {file, repeatEachIndex, retry, workerIndex, parallelIndex, timeout, expectedStatus, annotations} = info;
   const attachments = info.attachments.map(item => ({...item, body:item.body?.toString('base64')}));
   const env = Object.create(null);
   if (initialEnv) for (const key of new Set([...Object.keys(initialEnv), ...Object.keys(process.env)]))
     if (initialEnv[key] !== process.env[key]) env[key] = process.env[key] ?? null;
-  const errors = result.errors.map(error => ({message:String(error), stack:error?.stack}));
   writeFileSync(recordPath(dir, file, engine, title, repeatEachIndex, retry), JSON.stringify({
     env, workerIndex, parallelIndex, timeout, expectedStatus, annotations, attachments, errors,
     startTime:new Date(info._startedAt), steps:info._steps,

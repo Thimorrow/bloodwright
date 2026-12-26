@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { diagnosticText } from './report-filter.mjs';
 
 const escape = text => String(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
   .replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -10,7 +11,7 @@ function cases(suite, prefix = []) {
   return tests.concat((suite.suites ?? []).flatMap(child => cases(child, [...prefix, child.title])));
 }
 const duration = test => test.results.reduce((n, r) => n + r.duration, 0);
-const message = error => error?.stack ?? error?.message ?? '';
+const message = error => error ? diagnosticText(error) : '';
 
 export function junitReport(report, options = {}) {
   const groups = report.suites.map(s => ({name:s.file, tests:cases(s)}));
