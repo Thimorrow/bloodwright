@@ -9,6 +9,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, versionURL } from './cdp-endpoint.js';
+import { driverProxy, launchProxy } from './proxy.js';
 
 const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
   '--no-proxy-server', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
@@ -155,9 +156,10 @@ export async function launchPersistent(Browser, type, userDataDir, options = {})
   const timeout = checkTimeout(options.timeout);
   const args = checkLaunchArgs(engine, options.args) ?? [];
   const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+  const proxy = launchProxy(options.proxy);
   await requireFreePort(args);
   const profile = checkProfile(userDataDir);
-  const browser = new Browser(type, {...options, engine, setup:{args, profile, persistent:true, showScrollbars:visible}});
+  const browser = new Browser(type, {...options, proxy, engine, setup:{args, profile, persistent:true, showScrollbars:visible, proxy:driverProxy(proxy)}});
   return within(browser, timeout, 'launchPersistentContext', async () => {
     await browser._driver.ready();
     const context = await browser._attachContext(options);
@@ -209,6 +211,7 @@ export async function connect(Browser, type, endpoint, options = {}) {
     endpoint = options.endpointURL ?? options.wsEndpoint;
   }
   if (typeof endpoint !== 'string') throw TypeError('connectOverCDP requires an endpoint URL');
+  if (options.proxy !== undefined) throw Error('connectOverCDP does not support a proxy. Pass it to launch() or newContext()');
   const timeout = checkTimeout(options.timeout);
   const maxPageAttachTime = checkTimeout(options.maxPageAttachTime ?? 5000);
   const headers = {'User-Agent':'Playwright-Blood/0.1'};

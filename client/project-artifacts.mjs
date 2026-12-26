@@ -3,7 +3,7 @@
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-const traceModes = ['off','on','on-first-retry','on-all-retries','retain-on-failure',
+const recordingModes = ['off','on','on-first-retry','on-all-retries','retain-on-failure',
   'retain-on-first-failure','retain-on-failure-and-retries'];
 const screenshotModes = ['off','on','only-on-failure','on-first-failure'];
 function normalize(value, modes, name) {
@@ -12,14 +12,28 @@ function normalize(value, modes, name) {
   return options;
 }
 
+// Traces and videos share their modes.
+const records = (mode, retry) => mode === 'on' || mode === 'retain-on-failure' || mode === 'retain-on-failure-and-retries' ||
+  (mode === 'retain-on-first-failure' && retry === 0) || (mode === 'on-first-retry' && retry === 1) ||
+  (mode === 'on-all-retries' && retry > 0);
+const retains = (mode, retry) => !mode.startsWith('retain-') || (mode === 'retain-on-failure-and-retries' && retry > 0);
+
+function videoOptions(value) {
+  const {mode, size, fps, ...unknown} = normalize(value === 'retry-with-video' ? 'on-first-retry' : value, recordingModes, 'video');
+  const [name] = Object.keys(unknown);
+  if (name) throw Error('Unsupported video option: ' + name);
+  return {mode, size, fps};
+}
+
 export function validateCaptures(use) {
-  normalize(use.trace, traceModes, 'trace');
+  normalize(use.trace, recordingModes, 'trace');
+  videoOptions(use.video);
   normalize(use.screenshot, screenshotModes, 'screenshot');
 }
 
 export function captures(info, dir) {
   const pending = [];
-  let folder, traces = 0, number = 0;
+  let folder, traces = 0, number = 0, videos = 0;
   const stage = (name, contentType, file, retain) => {
     folder ??= mkdtempSync(join(dir, 'capture-'));
     const path = join(folder, file);
@@ -27,21 +41,37 @@ export function captures(info, dir) {
     return path;
   };
   return {
+    // Only the context fixture records. Its files are complete after the context has closed.
+    video(value) {
+      const {mode, ...options} = videoOptions(value);
+      if (!records(mode, info.retry)) return;
+      const pages = [];
+      return {
+        options:{...options, dir:folder ??= mkdtempSync(join(dir, 'capture-'))},
+        follow: context => context.on('page', page => pages.push(page)),
+        async save() {
+          for (const page of pages) {
+            const file = 'video' + (videos ? '-' + videos : '') + '.webm';
+            videos++;
+            // A failed encoder has already issued a warning. It must not fail the test.
+            await page.video().saveAs(join(folder, file)).then(
+              () => stage('video', 'video/webm', file, retains(mode, info.retry)), () => {});
+          }
+        },
+      };
+    },
     async start(context, trace, screenshot) {
-      const {mode, ...options} = normalize(trace, traceModes, 'trace');
+      const {mode, ...options} = normalize(trace, recordingModes, 'trace');
       const {mode:shot, ...shotOptions} = normalize(screenshot, screenshotModes, 'screenshot');
       const retry = info.retry;
-      const recording = mode === 'on' || mode === 'retain-on-failure' || mode === 'retain-on-failure-and-retries' ||
-        (mode === 'retain-on-first-failure' && retry === 0) || (mode === 'on-first-retry' && retry === 1) ||
-        (mode === 'on-all-retries' && retry > 0);
+      const recording = records(mode, retry);
       if (recording) await context.tracing.start({title:info.title, screenshots:true, snapshots:true, ...options});
       return async () => {
         if (context.isClosed()) return;
         const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
         if (recording) {
-          const retain = !mode.startsWith('retain-') || (mode === 'retain-on-failure-and-retries' && retry > 0);
           const file = ++traces === 1 ? 'trace.zip' : 'trace-' + traces + '.zip';
-          const path = stage('trace', 'application/zip', file, retain);
+          const path = stage('trace', 'application/zip', file, retains(mode, retry));
           await context.tracing.stop({path});
         }
         if (shot === 'on' || (failed && (shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0)))) {

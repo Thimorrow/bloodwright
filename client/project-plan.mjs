@@ -88,10 +88,8 @@ export function projectPlan(config, dir, values) {
     validateCaptures(use);
     if (use.headless === false || use.launchOptions?.headless === false)
       throw Error('Headed browser projects are unsupported');
-    if (use.video && (use.video.mode ?? use.video) !== 'off')
-      throw Error('Automatic video recording is unsupported');
-    if (use.channel || use.connectOptions || use.proxy)
-      throw Error('Browser channels, remote connections and proxies are unsupported in configured projects');
+    if (use.channel || use.connectOptions)
+      throw Error('Browser channels and remote connections are unsupported in configured projects');
     if (values['no-deps']) { entry.deps = []; entry.owners = []; entry.teardown = undefined; return; }
     for (const dep of entry.deps) include(dep, true);
     if (entry.teardown) include(entry.teardown, true);

@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer';
 import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, DeviceDescriptor, Page } from './index.js';
-import type { ScreenshotOptions } from './capture.js';
+import type { ScreenshotOptions, ViewportSize } from './capture.js';
 import type { TracingStartOptions } from './tracing.js';
 import type { Fixtures } from './fixtures.js';
 import type { Expect } from './expect.js';
@@ -65,11 +65,13 @@ export interface PlaywrightWorkerArgs {
 
 export type TraceMode = 'off' | 'on' | 'retain-on-failure' | 'retain-on-first-failure' |
   'retain-on-failure-and-retries' | 'on-first-retry' | 'on-all-retries';
+export type VideoMode = TraceMode | 'retry-with-video';
 export type ScreenshotMode = 'off' | 'on' | 'only-on-failure' | 'on-first-failure';
 export interface ProjectOptions {
   testIdAttribute?: string;
   trace?: TraceMode | ({mode: TraceMode} & Pick<TracingStartOptions, 'screenshots' | 'snapshots'>);
   screenshot?: ScreenshotMode | ({mode: ScreenshotMode} & Omit<ScreenshotOptions, 'path' | 'type' | 'quality' | 'mask'>);
+  video?: VideoMode | {mode: TraceMode; size?: ViewportSize; fps?: number};
   launchOptions?: import('./index.js').LaunchOptions;
   headless?: true;
   actionTimeout?: number;

@@ -10,5 +10,9 @@ for root in "$PW_BROWSER_DIR" "$HOME/Library/Caches/ms-playwright" "${XDG_CACHE_
     done
     exe="$root/webkit-2413/pw_run.sh"
     if [ -x "$exe" ]; then : "${WEBKIT:=$exe}"; fi
+    for exe in "$root"/ffmpeg-1013/ffmpeg-mac "$root"/ffmpeg-1013/ffmpeg-linux; do
+        if [ -x "$exe" ]; then : "${BLOOD_FFMPEG:=$exe}"; fi
+    done
 done
 export CHROMIUM FIREFOX WEBKIT
+if [ -n "${BLOOD_FFMPEG:-}" ]; then export BLOOD_FFMPEG; fi

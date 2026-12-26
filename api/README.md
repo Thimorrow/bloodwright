@@ -21,7 +21,8 @@ node --test client/test/api.test.js client/test/api-form-native.test.js client/t
 ## Transport Design
 
 - **`http://` (primary):** 100% native Blood HTTP/1.1 client over `std.sys.Net`, `std.sys.Dns`, `std.sys.Poll`, and `std.sys.Clock`. No subprocesses. Supports IPv4/IPv6 (including loopback failover), non-blocking connect/read/write deadlines, `1xx` informational skip, `Content-Length`, `Transfer-Encoding: chunked` (extensions and trailers), EOF-delimited bodies, binary payloads, and `Content-Encoding: gzip` or `deflate` via `std.compress`. The client decodes `br`, because Blood 0.0.23 has no Brotli decoder. Names below `.localhost` resolve to loopback without DNS.
-- **`https://` (TLS fallback):** Blood 0.0.23's standard library does not ship a userspace TLS handshake or X.509 stack (only `ktls_*` kernel record primitives after an external handshake). For `https://` URLs only, Blood invokes `curl` directly via `std.sys.spawn_io` with constant argv flags (`-q --silent --show-error --verbose --http1.1 --proto =https --max-redirs 0 --include --write-out FORMAT --config -`) and passes URL, method, and headers over stdin (zero shell invocation; non-empty request bodies use a private temporary file removed via `defer`). Blood still owns URL resolution, query params, cookies, redirects, `ignoreHTTPSErrors` (`--insecure`), header validation, status parsing, decompression, timeouts, and error mapping. The write-out report on stderr supplies timings and the certificate chain.
+- **Proxied requests:** With `proxy`, `curl` also carries `http://` URLs. HTTP proxies always get a `CONNECT` request, as in Playwright, and SOCKS proxies resolve the target name. The proxy address and credentials go to stdin, and proxy variables in the environment are ignored. Blood checks `bypass` again for every redirect target.
+- **`https://` (TLS fallback):** Blood 0.0.23's standard library does not ship a userspace TLS handshake or X.509 stack (only `ktls_*` kernel record primitives after an external handshake). For `https://` URLs, Blood invokes `curl` directly via `std.sys.spawn_io` with constant argv flags (`-q --silent --show-error --verbose --http1.1 --proto =https --max-redirs 0 --include --write-out FORMAT --config -`) and passes URL, method, and headers over stdin (zero shell invocation; non-empty request bodies use a private temporary file removed via `defer`). Blood still owns URL resolution, query params, cookies, redirects, `ignoreHTTPSErrors` (`--insecure`), header validation, status parsing, decompression, timeouts, and error mapping. The write-out report on stderr supplies timings and the certificate chain.
 - **No browser launch:** `api` runs as an independent JSON-lines stdio process.
 
 ## JSON-Lines Protocol
@@ -34,7 +35,7 @@ One JSON request per line on stdin, one JSON response per line on stdout (up to 
 
 Supported methods:
 
-- `newContext` — create an isolated context with its own `baseURL`, `extraHTTPHeaders`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, and optional `storageState`.
+- `newContext` — create an isolated context with its own `baseURL`, `extraHTTPHeaders`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, optional `proxy` (`server`, `bypass`, `username`, `password`) and optional `storageState`.
 - `fetch` — execute an HTTP/HTTPS request (`url`, `method`, `headers`, `params`, `bodyBase64`, `hasBody`, `defaultContentType`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, `maxRetries`). Returns `{ url, status, statusText, headers, bodyBase64, serverAddr, timing, tls }`. An HTTP status error may include a bounded `bodyPreviewBase64` field. Two event lines can precede the reply: `{"event":"child","pid":N}` names the curl process, and with `lookup: true`, `{"event":"lookup","host":"..."}` asks the client for `{"addresses":[...]}` or `{"error":"..."}` on the next stdin line.
 - `storageState` — export non-expired cookies as `{ cookies, origins: [] }`.
 - `addCookies` — import Playwright-format cookies into the context jar (integration hook for browser context cookie sharing).
@@ -70,4 +71,5 @@ Blood supplies the generated form or multipart Content-Type unless the context o
 - **Response/request size cap:** 64 MiB per message/body.
 - **Cookie jar:** Implements domain/path/secure/expires/max-age/httpOnly/sameSite storage and matching, but does not include a public suffix list (PSL) check.
 - **Credentials:** Basic authentication only. By default the header is sent after a 401 Basic challenge. Set `send` to `always` for preemptive authentication.
-- **Proxy / client certs / `maxRetries`:** `proxy` and `clientCertificates` are not implemented yet. `maxRetries` retries only connection resets, before or during the response.
+- **Proxy:** If the proxy refuses a tunnel, the response has its status and headers but no body. Certificates of HTTPS proxies are always checked, and no ALPN protocol is offered to them for `http://` URLs.
+- **Client certs / `maxRetries`:** `clientCertificates` is not implemented yet. `maxRetries` retries only connection resets, before or during the response.

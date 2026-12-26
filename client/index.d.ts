@@ -2,7 +2,7 @@ import type { Download } from './downloads.js';
 export type { Download } from './downloads.js';
 import type { Buffer } from 'node:buffer';
 import type { ElementHandle, JSHandle, PageHandles, SelectorWaitOptions } from './handles.js';
-import type { APIRequestContext, APIResponse, HTTPCredentials } from './api.js';
+import type { APIRequestContext, APIResponse, HTTPCredentials, ProxySettings } from './api.js';
 import type { FileChooser, InputFiles, SetInputFilesOptions } from './uploads.js';
 import type { CaptureMethods, EmulateMediaOptions, ViewportSize } from './capture.js';
 import type { CDPSession, Coverage } from './coverage.js';
@@ -13,7 +13,7 @@ import type { Mouse, MouseButton, Keyboard, Touchscreen, DragOptions, DragAndDro
 export type { JSHandle, ElementHandle } from './handles.js';
 export type { Cookie, Geolocation, StorageState, StorageStateInput, VirtualCredential, WebStorage } from './storage.js';
 export type { FileChooser, FilePayload } from './uploads.js';
-export type { APIRequestContext, APIResponse } from './api.js';
+export type { APIRequestContext, APIResponse, ProxySettings } from './api.js';
 export { request } from './api.js';
 export { errors } from './errors.js';
 
@@ -58,6 +58,8 @@ export interface AriaSnapshotNode {
 export interface LaunchOptions {
   /** Milliseconds to wait after each browser action. Defaults to 0. */
   slowMo?: number;
+  /** Used by every context without a proxy of its own. */
+  proxy?: ProxySettings;
   downloadsPath?: string;
   artifactsDir?: string;
   driverPath?: string;
@@ -101,9 +103,29 @@ export const chromium: BrowserType;
 export const firefox: BrowserType;
 export const webkit: BrowserType;
 
+export interface RecordVideoOptions {
+  /** Directory for one WebM file per page. Defaults to `artifactsDir` or a directory removed with the browser. */
+  dir?: string;
+  /** Defaults to the viewport scaled down to fit into 800 by 800, or 800 by 600 with a null viewport. */
+  size?: ViewportSize;
+  /** Frames per second. Defaults to 25. */
+  fps?: number;
+}
+/** The file is complete once the page or its context has closed. */
+export interface Video {
+  /** Available at once, before the recording ends. */
+  path(): Promise<string>;
+  /** Waits for the end of the recording. Rejects after the browser has closed. */
+  saveAs(path: string): Promise<void>;
+  /** Waits for the end of the recording and pending copies. */
+  delete(): Promise<void>;
+}
+
 export type BrowserHTTPCredentials = HTTPCredentials;
 export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'> {
   httpCredentials?: BrowserHTTPCredentials | BrowserHTTPCredentials[];
+  /** Replaces the browser's proxy. Also applies to `context.request`. */
+  proxy?: ProxySettings;
   strictSelectors?: boolean;
   serviceWorkers?: 'allow' | 'block';
   acceptDownloads?: boolean;
@@ -126,6 +148,8 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   screen?: ViewportSize;
   deviceScaleFactor?: number;
   isMobile?: boolean;
+  /** Requires the ffmpeg build installed by `./pw install`. */
+  recordVideo?: RecordVideoOptions;
 }
 
 export interface DeviceDescriptor {
@@ -497,6 +521,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   waitForRequest(pattern: string | RegExp | EventPredicate<Request>, options?: WaitOptions): Promise<Request>;
   waitForResponse(pattern: string | RegExp | EventPredicate<Response>, options?: WaitOptions): Promise<Response>;
   requests(): Promise<Request[]>;
+  /** Null unless the context was created with `recordVideo`. */
+  video(): Video | null;
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number | undefined): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;

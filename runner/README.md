@@ -68,6 +68,10 @@ export default defineConfig({
 
 `use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
 
+`use.video` kennt dieselben Modi wie `use.trace` und den älteren Namen `retry-with-video`. In der Objektform legen `size` und `fps` Größe und Bildrate fest, zum Beispiel `{ mode: 'retain-on-failure', size: { width: 1280, height: 720 } }`. Jede Seite der Fixture `context` erhält eine Datei, also `video.webm`, `video-1.webm` und so weiter. Die Aufnahme benötigt das ffmpeg aus `./pw install`. Schlägt ffmpeg fehl, erscheint eine Warnung und der Anhang fehlt. `show` wird abgelehnt.
+
+`use.proxy` gilt für die Kontexte und die Fixture `request`. `use.launchOptions.proxy` gilt für den Browser. Die Regeln stehen in der [Client-Dokumentation](../client/README.md#proxy).
+
 ### Snapshots
 
 ```sh
@@ -81,13 +85,13 @@ Weitere Modi sind `all`, `changed` und `missing`. `changed` ist der Wert von `-u
 
 `snapshotDir` ändert den Ordner und `snapshotPathTemplate` den ganzen Pfad, zum Beispiel `{testDir}/bilder/{testFilePath}/{arg}{-projectName}{ext}`. Relative Pfade beginnen im Konfigurationsordner. Verfügbar sind `testDir`, `snapshotDir`, `snapshotSuffix`, `testFileDir`, `testFileName`, `testFileBaseName`, `testFilePath`, `testName`, `projectName`, `platform`, `arg` und `ext`. `expect.toHaveScreenshot` kann mit `pathTemplate` und `stylePath` davon abweichen. Eine [Prüfung mit Chromium](../tools/runner-snapshots-test.mjs) deckt Anlegen, Aktualisieren, Wiederholungen und Pfadvorlagen ab.
 
-Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seiten. Sie endet vor dem Schließen des Kontexts. Manuell erzeugte oder vorzeitig geschlossene Kontexte und hart beendete Worker können Aufzeichnungen verlieren. Die ZIP-Datei enthält Treiberaktionen, Netzwerkereignisse und je nach Optionen Bildschirmbilder. Vollständige DOM-Zeitreisen, eingebettete Quellen und automatische Videoaufnahmen fehlen. Bilder, URLs, Logs und Anhänge können vertrauliche Daten enthalten. Bewahre die Berichte lokal auf.
+Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seiten. Sie endet vor dem Schließen des Kontexts. Manuell erzeugte oder vorzeitig geschlossene Kontexte und hart beendete Worker können Aufzeichnungen verlieren. Die ZIP-Datei enthält Treiberaktionen, Netzwerkereignisse und je nach Optionen Bildschirmbilder. Vollständige DOM-Zeitreisen und eingebettete Quellen fehlen. Bilder, URLs, Logs und Anhänge können vertrauliche Daten enthalten. Bewahre die Berichte lokal auf.
 
 `--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie Terminalberichte über `list`, `line`, `dot`, `failures` und `null`. Am Ende stehen alle Fehler einzeln mit Erwartung und Codeausschnitt sowie eine Zusammenfassung. `null` lässt beides weg. `list` und `line` zeigen die Ergebnisse erst nach dem Ende eines Projekts.
 
 Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder und der Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
 
-Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Proxy, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
+Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
 
 ### Fehlgeschlagene und instabile Tests anzeigen
 

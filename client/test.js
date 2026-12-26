@@ -261,14 +261,15 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     navigationTimeout: { isOption: true, value: undefined },
     trace: { isOption:true, value:'off' },
     screenshot: { isOption:true, value:'off' },
+    video: { isOption:true, value:'off' },
     testIdAttribute: { isOption:true, value:'data-testid' },
     ...(captureLocations ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
     ...(process.env.BLOOD_INLINE_PROJECT || captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
-      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent }, use) => {
+      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent }, use) => {
         // This fixture owns a separate cookie jar and never launches a browser.
-        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent});
+        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent});
         try { await use(request); }
         finally { await request.dispose(); }
       },
@@ -280,13 +281,13 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
         javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
-        colorScheme, reducedMotion, contrast, forcedColors, trace, screenshot,
+        colorScheme, reducedMotion, contrast, forcedColors, proxy, trace, screenshot,
       }, use, info) => {
         const options = {
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
           javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
           viewport, screen, deviceScaleFactor, isMobile,
-          colorScheme, reducedMotion, contrast, forcedColors,
+          colorScheme, reducedMotion, contrast, forcedColors, proxy,
         };
         if (captureLocations) info._contextDefaults = {
           options, actionTimeout, navigationTimeout,
@@ -298,9 +299,11 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     },
     context: {
       scope: 'test',
-      fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot}, use, info) => {
-        const context = await browser.newContext(_combinedContextOptions);
+      fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot, video}, use, info) => {
+        const recording = info?._captures?.video(video);
+        const context = await browser.newContext(_combinedContextOptions, recording?.options);
         try {
+          recording?.follow(context);
           await configureReferenceClock(context);
           if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
           if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
@@ -309,6 +312,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           finally { await stop?.(); }
         } finally {
           await context.close();
+          await recording?.save();
         }
       },
     },
@@ -324,13 +328,13 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
   // when its value is false. Resolve through the pool to honor nested scopes.
   for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
     'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
-    'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors']) {
+    'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors','proxy']) {
     defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option])};
   }
   if (reference) {
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
-    for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
+    for (const key of ['httpsServer','proxyServer','socksPort','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
     defs.createUserDataDir = {scope:'test',external:true};
     defs.contextFactory = {scope:'test',fn:async ({browser},use) => {
       const owned = new Set();
@@ -342,6 +346,16 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           return context;
         });
       } finally { for (const context of owned) await context.close(); }
+    }};
+    defs.launchPersistent = {scope:'test',fn:async ({createUserDataDir, browserType},use) => {
+      let context;
+      try {
+        await use(async options => {
+          if (context) throw Error('can only launch one persistent context');
+          context = await browserType.launchPersistentContext(await createUserDataDir(), {...options});
+          return {context, page:context.pages()[0]};
+        });
+      } finally { await context?.close(); }
     }};
     defs.asset = {scope:'worker',external:true};
     defs.browserVersion = {scope:'worker',external:true};

@@ -23,6 +23,8 @@ import { browserRequests } from './api.js';
 import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
+import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
+import { Videos } from './video.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 
 function httpCredentials(input) {
@@ -49,9 +51,11 @@ function browserType(engine) {
     async launch(options = {}) {
       const args = checkLaunchArgs(engine, options.args);
       const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+      const proxy = launchProxy(options.proxy);
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      const browser = new Browser(type, { ...options, engine, setup: args || visible ? {args, showScrollbars:visible} : undefined });
+      const browser = new Browser(type, { ...options, proxy, engine,
+        setup: args || visible || proxy ? {args, showScrollbars:visible, proxy:driverProxy(proxy)} : undefined });
       await browser._driver.ready();
       if (args) await watchBrowser(browser, args);
       return browser;
@@ -83,7 +87,7 @@ function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
   };
 }
 
-function contextSettings(options, downloadsPath) {
+function contextSettings(options, downloadsPath, recordVideo) {
   if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
     throw TypeError('serviceWorkers must be "allow" or "block"');
   if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
@@ -103,14 +107,18 @@ function contextSettings(options, downloadsPath) {
   if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
     throw new TypeError('userAgent contains invalid header characters');
   const metrics = contextMetrics(options);
+  const proxy = normalizeProxySettings(options.proxy);
   const media = contextMediaOptions(options);
   if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
-  const settings = { ...emulation, ...metrics, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch };
+  const video = options.recordVideo ? recordVideo(options.recordVideo, metrics.viewport) : undefined;
+  const settings = { ...emulation, ...metrics, video, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy) };
   return {settings, credentials, headers, apply(context) {
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.
     context._strictSelectors = options.strictSelectors ?? false;
-    context._watchTargets = !!context._driver.version && context._driver.engine !== 'firefox';
+    // Recording also needs the frames while the test is idle.
+    context._watchTargets = !!video || (!!context._driver.version && context._driver.engine !== 'firefox');
+    context._video = video?.key;
     context._viewport = metrics.viewport ?? null;
     context._media = media;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
@@ -119,6 +127,8 @@ function contextSettings(options, downloadsPath) {
     context._baseURL = baseURL;
     context._userAgent = emulation.userAgent;
     context._httpCredentials = options.httpCredentials;
+    context._proxy = proxy ?? context._browser._proxy;
+    context._proxyLogin = proxyLogin(context._driver.engine, context._proxy);
     return context;
   }};
 }
@@ -132,10 +142,13 @@ class Browser {
     this.#type = type;
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
+    this._proxy = options.proxy;
+    this._recordVideo = (video, viewport) => (this._driver.videos ??= new Videos(this._driver)).configure(video, viewport, options.artifactsDir);
     installEvents(this);
     this._driver = new Driver(options, () => {
       fixtureBrowsers?.delete(this);
       this.#closed = true;
+      this._driver.videos?.disconnect();
       for (const context of this._contexts)
         context._didClose();
       closeSessions(this._driver);
@@ -157,7 +170,7 @@ class Browser {
   // The browser already owns this context and possibly some of its pages.
   _attachContext(options = {}, connection) {
     return this._driver.run(async () => {
-      const {settings, credentials, headers, apply} = contextSettings(connection ? {viewport:null, ...options} : options, this._downloadsPath);
+      const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo);
       const value = JSON.stringify({...settings, ...connection});
       const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
       this._version = version;
@@ -185,7 +198,7 @@ class Browser {
   async #createContext(owned, options = {}) {
     const defaults = this._contextDefaults?.();
     if (defaults) options = {...defaults.options, ...options};
-    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath);
+    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
@@ -194,7 +207,8 @@ class Browser {
       if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
-      if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
+      const initial = [...(headers ?? []), ...context._proxyLogin];
+      if (initial.length) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(initial)});
       await initializeStorage(context, options, (method, value) => this._driver.send(method, { context: id, value }));
       if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
       this._contexts.add(context);
@@ -210,14 +224,16 @@ class Browser {
       return context;
     } catch (error) {
       this._contexts.delete(context);
+      if (context._video) this._driver.videos.release(context._video);
       await this._driver.send('closeContext', { context: id }).catch(() => {});
       throw error;
     }
   }
 
-  async newContext(options) {
+  // Only the context fixture of the test runner passes recordVideo separately.
+  async newContext(options, recordVideo) {
     const defaults = this._contextDefaults?.();
-    const context = await this._driver.run(() => this.#createContext(false, options));
+    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options));
     // The test fixture manages its own capture. Extra contexts created by
     // tests need a separate trace, including ones they close themselves.
     if (defaults && defaults.options !== options) {
@@ -280,7 +296,8 @@ class Browser {
   close() {
     this._closing = true;
     for (const context of this._contexts) for (const page of context._pages) page._beginClose();
-    return this._driver.close();
+    const videos = this._driver.videos?.close();
+    return videos ? this._driver.close().finally(() => videos) : this._driver.close();
   }
 }
 
@@ -323,7 +340,7 @@ class BrowserContext {
     const next = headerList(headers);
     return this._driver.run(async () => {
       if (this.isClosed()) throw Error('Context is closed');
-      await this._driver.send('setContextHeaders', {context:this._id, value:JSON.stringify(next)});
+      await this._driver.send('setContextHeaders', {context:this._id, value:JSON.stringify([...next, ...this._proxyLogin])});
       if (this._driver.engine === 'chromium') this._watchTargets = true;
       for (const page of this._pages) {
         if (this._watchTargets) page._listen();
@@ -372,7 +389,7 @@ class BrowserContext {
   async _preparePage(page) {
     if (this._routes.length) await page._syncRoutes();
     if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
-    if (this._headers && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
+    if ((this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
   }
 
   _addPage(id, opener = null, pending = false, viewport = this._viewport) {
@@ -410,6 +427,7 @@ class BrowserContext {
         });
       } else announce();
     };
+    if (this._video) page._video = this._driver.videos.of(id);
     if (!pending) page._publish();
     return page;
   }
@@ -434,6 +452,8 @@ class BrowserContext {
     for (const page of this._pages) page._beginClose();
     // The default context lives as long as its browser or the connection.
     if (this._default) return this.isClosed() ? Promise.resolve() : this._browser.close();
+    // Finish the files first, without holding up commands of other contexts.
+    if (this._video) return this._driver.videos.finish(this._video).then(() => this._driver.run(() => this._close()));
     return this._driver.run(() => this._close());
   }
 
@@ -451,6 +471,7 @@ class BrowserContext {
   _didClose() {
     if (this.isClosed()) return;
     this._browser._contexts.delete(this);
+    if (this._video) this._driver.videos.release(this._video);
     // Release response bodies even if user code removed all close listeners.
     this.request.dispose().catch(() => {});
     for (const page of this._pages) {
@@ -529,6 +550,7 @@ class Page extends Queries {
   context() { return this._context; }
   async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
+  video() { return this._video ?? null; }
 
   #engines = '[]';
   #testId = 'data-testid';
@@ -791,7 +813,7 @@ class Page extends Queries {
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];
     const merged = new Map();
-    for (const field of [...(contextHeaders || []), ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
+    for (const field of [...(contextHeaders || []), ...this._context._proxyLogin, ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
     await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
   }
   async setExtraHTTPHeaders(headers) {
@@ -1423,6 +1445,12 @@ class Page extends Queries {
     }
     this._closeReason ??= reason;
     this._beginClose();
+    if (!this._video) return this.#close();
+    const videos = this._driver.videos;
+    const owner = this._context._owned && !this._popup;
+    return (owner ? videos.finish(this._context._video) : videos.finishPage(this._id)).then(() => this.#close());
+  }
+  #close() {
     return this._driver.closePage(this, async () => {
       if (this.isClosed())
         return;

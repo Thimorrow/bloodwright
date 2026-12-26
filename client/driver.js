@@ -58,6 +58,8 @@ export class Driver {
   routes = new Map();
   pages = new Map();
   sessions = new Map();
+  // Set by the first context with recordVideo.
+  videos;
   #userAgent;
   #inRoute = new AsyncLocalStorage();
   #routeStorage = new Map();
@@ -272,6 +274,10 @@ export class Driver {
         if (response.name === 'crash' && pending.page === response.page && pending.method !== 'closePage')
           pending.routeError = Error('Page crashed');
       } catch (err) { pending.routeError = err; }
+      return;
+    }
+    if (pending && (response?.event === 'video' || response?.event === 'frame')) {
+      try { this.videos?.receive(response); } catch (err) { pending.routeError = err; }
       return;
     }
     if (pending && response?.event === 'cdp') {

@@ -134,19 +134,23 @@ registerHooks({
         if (['./inspectorTest','./pause-helper'].includes(specifier))
           return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       }
-      const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator)$/)?.[1];
+      const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator|proxy)$/)?.[1];
       if (config === 'browserTest' || source.endsWith('/tests/page/pageTest'))
         return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
       if (config === 'testserver')
         return {url:new URL('../tools/reference-server.mjs',import.meta.url).href,shortCircuit:true};
       if (config)
         return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      if (source.endsWith('/tests/third_party/proxy'))
+        return {url:new URL(specifier + '/index.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === 'debug' && context.parentURL.endsWith('/tests/third_party/proxy/index.ts'))
+        return {url:new URL('../tools/reference-debug.mjs',import.meta.url).href,shortCircuit:true};
       if (specifier === 'pngjs')
         return {url:new URL('../tools/reference-png.mjs',import.meta.url).href,shortCircuit:true};
       // The CLI family keeps its own fixture file. Only its MCP base is replaced.
       if (specifier === './cli-fixtures' && context.parentURL.includes('/tests/mcp/'))
         return {url:new URL('./cli-fixtures.ts',context.parentURL).href,shortCircuit:true};
-      if (source.endsWith('/tests/config/commonFixtures'))
+      if (/\/tests\/(config\/commonFixtures|library\/videoPlayer)$/.test(source))
         return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       if (/\/tests\/mcp\/cli-[\w-]+(?:\.spec)?\.ts$/.test(context.parentURL)) {
         if (specifier === './fixtures' || specifier === '../../packages/playwright-core')
@@ -156,7 +160,7 @@ registerHooks({
         return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
       if (specifier === 'ws')
         return {url:new URL('../tools/reference-ws.mjs',import.meta.url).href,shortCircuit:true};
-      if (/\/packages\/playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source)) {
+      if (/(^|\/packages\/)playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source || specifier)) {
         const name = specifier.split('/').pop();
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
       }
@@ -405,9 +409,11 @@ class WorkerSession {
 
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite) {
       if (!this.servers) {
-        this.servers = await (await import('../tools/reference-server.mjs')).createServers();
+        this.servers = await (await import('../tools/reference-server.mjs')).createServers(/proxy\.spec\.ts$/.test(specFile));
         this.fixtureRunner.setExternal('server',this.servers.server);
         this.fixtureRunner.setExternal('httpsServer',this.servers.httpsServer);
+        this.fixtureRunner.setExternal('proxyServer',this.servers.proxyServer);
+        this.fixtureRunner.setExternal('socksPort',this.servers.socksPort);
         this.fixtureRunner.setExternal('playwright',(await import('../tools/reference-playwright.mjs')).playwright);
       }
       this.servers.reset();

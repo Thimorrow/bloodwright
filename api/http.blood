@@ -870,10 +870,10 @@ priv fn escape_curl_config_value(s: str) -> str {
 }
 
 // Blood 0.0.23 stdlib does not ship a userspace TLS handshake / X.509 stack.
-// For https:// URLs only, delegate TLS framing to curl via safe argv + stdin config
+// For https:// URLs and proxied hops, delegate the connection to curl via safe argv + stdin config
 // (no shell invocation; Blood still owns redirects, cookies, headers, params,
 // status parsing, decompression, and error mapping).
-priv fn send_https_via_curl(
+priv fn send_via_curl(
     method: str,
     url: std.url.Url,
     headers: [NameValue],
@@ -881,6 +881,7 @@ priv fn send_https_via_curl(
     ignore_https_errors: bool,
     deadline_ns: Option<u64>,
     lookup: bool,
+    route: ProxyRoute,
 ) -> HttpResponse needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let rem_ns = remaining_timeout_ns(deadline_ns)?
     let temp_path = ""
@@ -892,7 +893,7 @@ priv fn send_https_via_curl(
     std.sys.arg(mut cmd, "--show-error")
     std.sys.arg(mut cmd, "--http1.1")
     std.sys.arg(mut cmd, "--proto")
-    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "=${std.text.lower(url.scheme)}")
     std.sys.arg(mut cmd, "--max-redirs")
     std.sys.arg(mut cmd, "0")
     std.sys.arg(mut cmd, "--include")
@@ -900,7 +901,8 @@ priv fn send_https_via_curl(
     std.sys.arg(mut cmd, "--verbose")
     std.sys.arg(mut cmd, "--write-out")
     std.sys.arg(mut cmd, "%{stderr}\n$CURL_REPORT%{json}\n")
-    if lookup && !is_ip_literal(normalize_host(url.host)) {
+    // A proxy resolves the target itself.
+    if lookup && !route.proxied && !is_ip_literal(normalize_host(url.host)) {
         std.sys.arg(mut cmd, "--resolve")
         std.sys.arg(mut cmd, curl_resolve_rule(url.host, effective_port(url))?)
     }
@@ -918,6 +920,7 @@ priv fn send_https_via_curl(
 
     let cfg = "url = \"${escape_curl_config_value(url.href())}\"\n"
     cfg.push("request = \"${escape_curl_config_value(method)}\"\n")
+    cfg.push(route.config)
     for h in headers {
         if std.text.eq_ignore_ascii_case(h.name, "host") ||
             std.text.eq_ignore_ascii_case(h.name, "content-length") ||
@@ -1018,6 +1021,21 @@ priv fn send_https_via_curl(
     let exit = try { child.wait()? } catch {
         std.sys.IoError { kind, .. } => fail api_code_err("https_error", "Failed waiting for curl: ${kind.message()}")
     }
+    // With a tunnel, curl first prints the proxy's answer to CONNECT.
+    let output = stdout.view_of()
+    if route.tunnel && parse_response_head(output)? is .Some(connected) {
+        if connected.status < 200 || connected.status >= 300 {
+            // Playwright returns the proxy's refusal as the response.
+            let refused = HttpResponse {
+                url: url.href(), status: connected.status, status_text: connected.status_text,
+                headers: connected.headers, body: [], timing: Timing { startTime: started_at },
+            }
+            read_curl_report(header_text(stderr.view_of()), mut refused)
+            refused.tls = .None
+            return refused
+        }
+        output = output[connected.body_offset..output.len()]
+    }
     match exit {
         .Code { code: 0 } => {},
         .Code { code } => {
@@ -1032,13 +1050,13 @@ priv fn send_https_via_curl(
         .Unknown => fail api_code_err("https_error", "curl exited unexpectedly"),
     }
 
-    let .Some(head) = parse_response_head(stdout.view_of())? else {
+    let .Some(head) = parse_response_head(output)? else {
         fail api_code_err("bad_response", "Invalid HTTP response from curl")
     }
     let raw_body: Vec<u8> = []
-    if !bodyless_status(method, head.status) && head.body_offset <= stdout.len() {
+    if !bodyless_status(method, head.status) && head.body_offset <= output.len() {
         let b = std.bytes.Bytes.new()
-        b.push_bytes(stdout.view_of()[head.body_offset..stdout.len()])
+        b.push_bytes(output[head.body_offset..output.len()])
         raw_body = std.bytes.Bytes.into_vec(move b)
     }
     let final_body = maybe_decompress_body(head.headers.view_of(), move raw_body)?
@@ -1051,6 +1069,11 @@ priv fn send_https_via_curl(
         timing: Timing { startTime: started_at },
     }
     read_curl_report(header_text(stderr.view_of()), mut resp)
+    if std.text.eq_ignore_ascii_case(url.scheme, "http") {
+        // Only the connection to an HTTPS proxy could have used TLS.
+        resp.tls = .None
+        resp.timing.secureConnectionStart = -1.0
+    }
     resp
 }
 
@@ -1175,9 +1198,11 @@ priv fn execute_fetch(
         }
 
         let attempt: u64 = 0
+        // Each redirect target is matched against the bypass list again.
+        let route = proxy_route(ctx.proxy, url)?
         let resp = loop {
-            let res = if is_https {
-                try send_https_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns, req.lookup)
+            let res = if is_https || route.proxied {
+                try send_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns, req.lookup, route)
             } else {
                 try send_http1_native(method, url, headers.view_of(), body.view_of(), deadline_ns, req.lookup)
             }

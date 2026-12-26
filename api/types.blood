@@ -64,6 +64,15 @@ pub struct HttpCredentials {
     pub send: str = "",
 }
 
+// Normalized by the client. An empty username means no credentials.
+@derive(std.Json)
+pub struct ProxySettings {
+    pub server: str,
+    pub bypass: str = "",
+    pub username: str = "",
+    pub password: str = "",
+}
+
 // Milliseconds since the start of the final hop. -1 means not applicable.
 @derive(std.Json)
 pub struct Timing {
@@ -94,6 +103,7 @@ priv struct ApiContext {
     cookies: Vec<StoredCookie>,
     next_cookie_order: u64,
     http_credentials: Vec<HttpCredentials> = [],
+    proxy: Option<ProxySettings> = .None,
 }
 
 @derive(std.Json)
@@ -130,6 +140,7 @@ priv struct ContextOptionsJson {
     ignoreHTTPSErrors: bool = false,
     storageState: Option<StorageState> = .None,
     httpCredentials: Vec<HttpCredentials> = [],
+    proxy: Option<ProxySettings> = .None,
 }
 
 @derive(std.Json)

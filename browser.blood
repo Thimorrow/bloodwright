@@ -13,6 +13,7 @@ pub struct Page {
     priv wait_for_worker_script: bool = true
     priv downloads: DownloadStore
     priv tracing: TraceStore
+    priv video: VideoStore
     // CDP performance traces are independent of context tracing archives.
     priv trace_session: Option<str> = .None
     priv trace_stream: str = ""
@@ -55,6 +56,9 @@ pub struct Page {
     priv popup_sizes: Map<str, ViewportSize>
     priv touch_contexts: Set<str>
     priv offline_states: Map<str, bool>
+    priv proxy: ProxySettings
+    priv context_proxies: Map<str, ProxySettings>
+    priv proxies_loopback: bool = true
     priv http_credentials: Map<str, str>
     priv auth_attempts: Set<str>
     priv route_types: Map<str, str>
@@ -105,8 +109,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     }
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
+    // The setup value can hold a proxy password. The browser does not need it.
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
+    cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
         executable.clone(), "--remote-debugging-pipe", "--headless", "--hide-scrollbars", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
         "--user-data-dir=${dir.path()}", "--no-startup-window",
@@ -121,16 +126,18 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
     if engine == "firefox" {
-        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
             "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
     } else if engine == "webkit" {
-        cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
+        cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
     }
     if engine == "chromium" && !reference_proxy.is_empty() {
         cmd.args.push("--proxy-server=http://127.0.0.1:$reference_proxy")
         cmd.args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
     }
+    let proxies_loopback = (std.sys.Env.var("PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK") ?? "").is_empty()
+    for arg in proxy_arguments(engine, setup.proxy, proxies_loopback) { cmd.args.push(arg.clone()) }
     // Opt in for functional tests only. Animation timing and CPU use can change.
     if engine == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
         cmd.args.push("--disable-frame-rate-limit")
@@ -151,13 +158,14 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         }
     }
     Page {
+        proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
         page_tasks: Map.new<u64, PageTask>(),
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
         service_workers: Map.new<str, str>(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
-        tracing: TraceStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
+        tracing: TraceStore.new(), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
@@ -245,6 +253,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     }
     if p.worker_reply(msg)? { return }
     if p.observe_inspector(source, method, msg)? { return }
+    if p.video_message(source, msg)? { return }
     if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
         p.trace_stream = msg.field("params")?.field("stream")?.as_str()?
         return
@@ -293,7 +302,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     if (method == "Network.loadingFinished" || method == "Network.loadingFailed") && (!p.auth_requests.is_empty() || !p.route_types.is_empty()) {
         let id = msg.field("params")?.field("requestId")?.as_str()?
         let _ = p.route_types.remove("$source $id")
-        if p.auth_requests.remove("$source $id") is .Some(key) { let _ = p.auth_attempts.remove(key) }
+        if p.auth_requests.remove("$source $id") is .Some(key) { p.forget_challenges(key) }
     }
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?, "")? }
     if msg.opt_field("error")? is .Some(err) {

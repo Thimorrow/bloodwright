@@ -9,6 +9,7 @@ import { inspect, promisify } from 'node:util';
 import { brotliDecompress } from 'node:zlib';
 import { BrowserCookies, cookieChanges, CookieJar, loadStorageState } from './api-cookies.js';
 import { acquirePool } from './api-worker.js';
+import { normalizeProxySettings } from './proxy.js';
 
 const DEFAULT_API_DRIVER = fileURLToPath(new URL('../api/api', import.meta.url));
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -603,6 +604,7 @@ function requestDefaults(options) {
     // Node's own switch for test environments with self-signed certificates.
     ignoreHTTPSErrors: Boolean(options.ignoreHTTPSErrors) || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0',
     httpCredentials: normalizeCredentials(options.httpCredentials),
+    proxy: normalizeProxySettings(options.proxy),
   };
 }
 
@@ -638,6 +640,7 @@ export function browserRequests(context) {
       timeout: context._timeout,
       ignoreHTTPSErrors: context._ignoreHTTPSErrors,
       httpCredentials: context._httpCredentials,
+      proxy: context._proxy,
       userAgent: context._userAgent || await context._driver.userAgent(),
     }),
   });

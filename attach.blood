@@ -10,6 +10,7 @@ struct BrowserSetup {
     persistent: bool = false
     node: str = ""
     transport: str = ""
+    proxy: ProxySettings = ProxySettings {}
 }
 
 struct AttachedPage { session: str, target: str, url: str, opener: str = "", waiting: bool = false, probe: u64 = 0 }
@@ -101,6 +102,7 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
             persistent: options.bool_or("persistent", false)?,
             node: options.str_or("node", "")?,
             transport: options.str_or("transport", "")?,
+            proxy: read_proxy(options)?,
         }
     } catch {
         std.json.Bad { .. } => fail std.sys.io(.Invalid, "Invalid browser setup"),
@@ -245,6 +247,7 @@ fn Page.create_target(mut p: Page, params: str) -> str needs { std.sys.Clock, st
 priv fn Page.adopt_page(mut p: Page, page: AttachedPage) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let context = p.attachment.context.clone()
     p.tabs.insert(page.session.clone(), Tab { context: context.clone(), target: page.target.clone() })
+    p.start_video(page.session)?
     p.prepare_attached_page(page.session)?
     p.apply_popup_storage_overrides(context, page.session)?
     p.tracing.on_page_open(context, page.session)

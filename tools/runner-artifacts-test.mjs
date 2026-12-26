@@ -147,5 +147,48 @@ try {
   assert.notEqual(archives[0].path, archives[1].path);
   for (const archive of archives) execFileSync('python3',['-c',
     'import sys,zipfile; assert zipfile.ZipFile(sys.argv[1]).testzip() is None',archive.path]);
+  // Videos and proxies reach the context fixture in every browser.
+  writeFileSync(join(dir,'playwright.config.ts'), `
+    export default {retries:1, use:{video:{mode:'retain-on-failure', size:{width:320, height:240}}, proxy:{server:'127.0.0.1:9', bypass:'127.0.0.1'}},
+      projects:['chromium','firefox','webkit'].map(name => ({name, use:{browserName:name}}))};
+  `);
+  writeFileSync(join(dir,'checkout.spec.ts'), `
+    import {createServer} from 'node:http';
+    import {test, expect} from '@playwright/test';
+    test('two pages', async ({page, context, browser}, info) => {
+      const other = await context.newPage();
+      await other.setContent('<h1>second</h1>');
+      const manual = await browser.newContext();
+      expect((await manual.newPage()).video()).toBe(null);
+      await manual.close();
+      expect(info.retry).toBe(1);
+    });
+    test.describe('own proxy', () => {
+      test.use({proxy: async ({}, use) => {
+        const server = createServer((request, response) => response.setHeader('content-type','text/html').end('<title>' + request.url + '</title>'));
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+        await use({server:'127.0.0.1:' + server.address().port});
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }});
+      test('page', async ({page}) => {
+        await page.goto('http://shop.test/cart');
+        await expect(page).toHaveTitle('http://shop.test/cart');
+      });
+    });
+  `);
+  const recorded = run(['--output=videos']);
+  assert.deepEqual(recorded.stats, {expected:3, unexpected:0, flaky:3});
+  for (const {title, attempts} of recorded.specs) {
+    const [failed, passed] = attempts.map(a => a.attachments);
+    assert.deepEqual(failed.map(a => a.name), title === 'two pages' ? ['video','video'] : []);
+    assert.deepEqual(passed ?? [], []);
+    for (const {path, contentType} of failed) {
+      assert.equal(contentType, 'video/webm');
+      assert.equal(readFileSync(path).subarray(0,4).toString('hex'), '1a45dfa3');
+    }
+  }
+  assert.match(run(['--output=again','--project=chromium','-g','two pages']).specs[0].attempts[0].attachments[1].path, /video-1\.webm$/);
+  console.log('Project videos and proxies passed in three browsers');
   console.log('Chromium project trace, screenshot, nested use, expected failure and retry retention passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

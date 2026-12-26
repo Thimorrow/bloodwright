@@ -113,6 +113,25 @@ await download.saveAs('export/daten.csv');
 
 Der Treiber legt pro Kontext einen privaten Ordner an. Mit `launch({ downloadsPath })` lässt sich dessen übergeordnetes Verzeichnis festlegen. Ohne `downloadsPath` verwendet der Treiber `artifactsDir` oder das temporäre Browserprofil. Beim Schließen des Kontexts oder Browsers entfernt er den privaten Ordner. Separat gespeicherte Kopien außerhalb des Ordners bleiben bestehen. Mit `acceptDownloads: false` meldet der Kontext weiterhin Ereignisse, verweigert aber den Dateizugriff. Das gilt auch für den Standardkontext eines persistenten Profils oder einer CDP-Verbindung.
 
+## Videos
+
+`recordVideo` zeichnet jede Seite eines Kontexts in eine eigene WebM-Datei auf, auch Popups. Die Option funktioniert mit `browser.newContext()`, `browser.newPage()` und in Chromium mit `launchPersistentContext()`.
+
+```js
+const context = await browser.newContext({ recordVideo: { dir: 'artifacts/videos' } });
+const page = await context.newPage();
+await page.goto('http://127.0.0.1:8080/');
+await context.close();
+if (behalten) await page.video().saveAs('artifacts/ablauf.webm');
+await page.video().delete();
+```
+
+`page.close()` und `context.close()` warten, bis die Datei vollständig ist. `path()` liefert den Pfad sofort. `saveAs()` und `delete()` warten auf das Ende der Aufnahme. Rufe `saveAs()` auf, solange der Browser läuft. `delete()` funktioniert auch danach. Ohne `recordVideo` liefert `page.video()` den Wert `null`. Ohne `dir` landen die Dateien in `artifactsDir` oder in einem temporären Ordner, der mit dem Browser verschwindet.
+
+Ohne `size` wird der Viewport auf höchstens 800 × 800 verkleinert, bei `viewport: null` sind es 800 × 600. `fps` steht auf 25. `showActions` ist nicht umgesetzt und wird abgelehnt. In Firefox zeigt das Video der öffnenden Seite ab dem Öffnen eines Popups dessen Inhalt, wie bei Playwright 1.66.1.
+
+Die Aufnahme verwendet das ffmpeg aus `./pw install`. `BLOOD_FFMPEG` legt einen anderen Pfad fest. Schlägt ffmpeg fehl, schließt die Seite trotzdem. Der Client gibt eine Warnung aus und `saveAs()` meldet den Fehler. Videos zeigen den vollständigen Seiteninhalt. Verwende nur Testdaten.
+
 ## Persistente Profile und CDP
 
 Beides ist nur in Chromium verfügbar und für lokale Tests mit synthetischen Daten gedacht.
@@ -135,9 +154,26 @@ Chromium blendet im Headless-Modus Scrollleisten standardmäßig aus. Mit `ignor
 
 Für lokale Chromium-Tests sind `--use-mock-keychain`, `--password-store=basic`, `--no-proxy-server` und `--test-third-party-cookie-phaseout` zulässig. Der Referenzproxy bleibt verpflichtend, wenn er eingerichtet ist. Mit `--host-resolver-rules=MAP app.test 127.0.0.1, MAP docs.example 127.0.0.1` lassen sich einzelne Namen unter `.test` und `.example` auf den lokalen Server abbilden. Wildcards und andere Zieladressen werden abgelehnt. Popups übernehmen `ignoreHTTPSErrors` aus ihrem Browserkontext.
 
-Weitere zulässige Werte für `args` sind `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` und `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`. Ist der Port belegt, schlägt der Start fehl. `connectOverCDP` verlangt eine Loopback-Adresse mit Port, entweder über `http(s)://` oder direkt über `ws(s)://`. Weiterleitungen, Proxys, eigene Transportobjekte und die Suche nach laufenden Browsern sind nicht unterstützt. `headers`, `timeout`, `noDefaults` und `artifactsDir` sind möglich.
+Weitere zulässige Werte für `args` sind `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` und `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`. Ist der Port belegt, schlägt der Start fehl. `connectOverCDP` verlangt eine Loopback-Adresse mit Port, entweder über `http(s)://` oder direkt über `ws(s)://`. Weiterleitungen, eine Proxy-Option, eigene Transportobjekte und die Suche nach laufenden Browsern sind nicht unterstützt. `headers`, `timeout`, `noDefaults` und `artifactsDir` sind möglich.
 
 Der erste Kontext einer Verbindung enthält alle vorhandenen Seiten, auch die aus Kontexten anderer Clients. Abgestürzte Seiten fehlen. Eine ausgelastete Seite erscheint später über das Ereignis `page`. Selbst angelegte Kontexte verschwinden beim Trennen, Seiten im Standardkontext bleiben offen. `context.close()` auf dem Standardkontext trennt die Verbindung.
+
+## Proxy
+
+`launch()` und `launchPersistentContext()` legen den Proxy für alle Kontexte fest. `newContext()` und `newPage()` können ihn samt Zugangsdaten für den eigenen Kontext ersetzen.
+
+```js
+const browser = await firefox.launch({ proxy: { server: 'http://localhost:3128' } });
+const context = await browser.newContext({
+  proxy: { server: 'localhost:3129', bypass: '.intern.test, localhost', username: 'test', password: 'geheim' },
+});
+```
+
+Unterstützt sind HTTP- und SOCKS-Proxys in allen drei Browsern. Ohne Schema gilt `http://`. Eine Anmeldung ist nur bei HTTP-Proxys möglich, bei SOCKS4 und SOCKS5 schlägt der Aufruf fehl. Anfragen an `localhost` laufen ebenfalls über den Proxy, außer `bypass` nennt eine Loopback-Adresse. Firefox verlangt bei SOCKS einen Port. Ist der Proxy nicht erreichbar, schlägt die Navigation fehl. Eine direkte Verbindung als Ersatz gibt es nicht.
+
+`context.request` und `page.request` verwenden den Proxy des Kontexts, `request.newContext({ proxy })` einen eigenen. Diese Anfragen laufen auch bei `http://` über einen CONNECT-Tunnel oder SOCKS und benötigen `curl`. Jeder Eintrag in `bypass` gilt hier für die Domain und ihre Subdomains, auch nach einer Weiterleitung. Lehnt der Proxy den Tunnel ab, enthält die Antwort dessen Status und Header, aber keinen Inhalt.
+
+WebKit unter Linux sendet die Proxy-Anmeldung nach der ersten Rückfrage des Proxys auch an direkt aufgerufene Hosts aus `bypass`. Das Verhalten stammt aus dem Browser. Unter macOS sendet der Client die Anmeldung in WebKit wie Playwright mit jeder Anfrage der Seiten, auch an direkt aufgerufene Hosts. Verwende ausschließlich Testdaten.
 
 ## HTTP und Browserkontexte
 

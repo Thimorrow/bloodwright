@@ -307,6 +307,7 @@ export function installPageEvents(page, request) {
     page._clearDocumentCallbacks();
     page._remotes.clear();
     page._closeSessions();
+    if (page._video) page._driver.videos.finishPage(page._id);
   }
   page._closed = () => {
     page._beginClose();
