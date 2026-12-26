@@ -22,6 +22,8 @@ Das Startskript baut Treiber, Runner und HTTP-Client im Projektordner. Es akzept
 
 `./pw test --workers 2 --reuse-browser bench/workflows.spec.ts` führt sechs Tests parallel mit getrennten Browserkontexten aus. Der JS-Modulzustand bleibt innerhalb eines Workers erhalten. [Messwerte](evidence/suite.json)
 
+Mit `./pw mcp chromium --origin http://127.0.0.1:3000` stehen für eine vertrauenswürdige lokale App 17 einzelne Werkzeuge zur Verfügung. Darunter sind `browser_navigate`, `browser_type` und `browser_snapshot`. Ergebnisse kommen direkt über die Standardausgabe zurück. Die Option beschränkt direkte Navigationsbefehle. Skripte und Weiterleitungen der Seite können andere Adressen aufrufen.
+
 ## Neu einrichten
 
 Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Andere Plattformen sind nicht verifiziert. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
@@ -35,7 +37,13 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 - `verify` führt die Tests für den Treiber, Runner, HTTP-Client, API-Liste und TypeScript-Bindung aus. Es prüft die TypeScript-Typen, das Verhalten bei absichtlichen Fehlern und Wiederholungen sowie dieselben Tests mit Blood und Microsoft Playwright. Das [Importbeispiel](examples/import.spec.ts) prüft Datei-Uploads, getrennte Cookies und einen zweiten Versuch nach einem Serverfehler über einen lokalen HTTP-Server.
 - `conformance` holt bei Bedarf den öffentlichen Referenzstand, prüft die Commit-ID und führt die vollständigen Dateien `locator-list.spec.ts`, `locator-evaluate.spec.ts` und `locator-click.spec.ts` aus. Die Dateien bleiben unverändert. Der lokale Test-Host stellt die Fixtures für `./pageTest` und einen lokalen Asset-Server. Er verwendet nicht die vollständige Microsoft-Testumgebung.
-- `./pw conformance --extended` prüft 109 vollständige Microsoft-Dateien mit insgesamt 2.084 Fällen pro Browser. Dazu gehören Verlauf und Navigation, Frames, Downloads, WebSockets, Routing, Browser-Speicher, Eingaben, ARIA-Snapshots und Assertions. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus. `--browser firefox` wählt einen einzelnen Browser aus.
+- `./pw install --reference` installiert zusätzlich die Hilfspakete für das Einlesen der Originaltests. `./pw discovery --jobs 2` erfasst alle 549 Dateien. Dafür werden Module in eigenen Node-Prozessen geladen. Testkörper werden dabei nicht ausgeführt.
+- `./pw conformance --extended` umfasst alle 136 Dateien aus `tests/page` und 54 Dateien aus `tests/library`. Das sind 3.523 Fälle pro Browser. `--browser firefox` wählt eine einzelne Engine. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus.
+- `./pw conformance --all-suites --workers 4 --report matrix` prüft zusätzlich Runner, CLI, MCP und Chromium-spezifische Funktionen. [Der Bericht pro Datei](evidence/test-files.json) trennt erfasste und ausgeführte Tests. Die [Anleitung](tools/upstream_inventory.md) beschreibt die fünf Gruppen und ihre Grenzen.
+- `./pw cli --help` zeigt die [Terminalbefehle](client/cli/README.md) für wiederverwendbare Sitzungen. `./pw codegen --help` beschreibt die Aufzeichnung im Browser ohne Fenster. `--http-credentials` schreibt Zugangsdaten in den erzeugten Code. Nur Testdaten verwenden.
+- WebKit braucht auf macOS für WebP den Encoder `cwebp` aus `brew install webp`. Für die anderen Browser und Bildformate genügt die Standardinstallation.
+- Der [Prüfverlauf](evidence/follow-up.json) zeigt sechs unerwartete Ergebnisse in vier Dateien des großen Laufs. Alle vier bestanden bei der Nachprüfung und bleiben bis zum erfolgreichen Gesamtlauf im Inventar offen.
+- `./pw gaps` gruppiert offene Testdateien nach Imports und Fixtures. `--json` liefert die vollständige Liste. Diese statische Analyse führt keine Tests aus.
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 

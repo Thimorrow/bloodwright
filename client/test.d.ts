@@ -1,14 +1,16 @@
 import type { Buffer } from 'node:buffer';
-import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page } from './index.js';
+import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, DeviceDescriptor, Page } from './index.js';
 import type { Fixtures } from './fixtures.js';
+import type { Expect } from './expect.js';
 
-export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
-export type { Dialog, WebError, Disposable, EvaluationOptions, LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, Download, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, WebSocket, BindingSource } from './index.js';
-export { expect } from './expect.js';
+export { chromium, firefox, webkit, selectors, request, errors, devices } from './index.js';
+export type { Dialog, WebError, Disposable, EvaluationOptions, LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, Download, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, WebSocket, WebSocketRoute, Worker, BindingSource, Clock } from './index.js';
+export { expect, mergeExpects } from './expect.js';
 export type { Expect } from './expect.js';
 export type { FixtureOptions, Fixtures, TestFixture, TestFixtureValue, WorkerFixture, WorkerFixtureValue } from './fixtures.js';
 
 export interface TestAnnotation {
+  location?: {file: string; line: number; column: number};
   type: string;
   description?: string;
 }
@@ -20,14 +22,22 @@ export interface TestAttachment {
   body?: Buffer;
 }
 
+export interface TestAttachmentOptions {
+  contentType?: string;
+  path?: string;
+  body?: string | Buffer;
+}
+
 export interface TestDetails {
+  lock?: string | string[];
   tag?: string | string[];
   annotation?: TestAnnotation | TestAnnotation[];
 }
 
 export interface DescribeConfigureOptions {
+  lock?: string | string[];
   mode?: 'default' | 'parallel' | 'serial';
-  retries?: number;
+  retries?: number | { count: number; condition?: RegExp }[];
   timeout?: number;
 }
 
@@ -80,10 +90,15 @@ export interface TestInfo {
   error?: unknown;
   annotations: TestAnnotation[];
   tags: string[];
+  readonly locks: string[];
   attachments: TestAttachment[];
   readonly outputDir: string;
   outputPath(...segments: string[]): string;
-  attach(name: string, options?: Omit<TestAttachment, 'name'>): void;
+  readonly snapshotDir: string;
+  snapshotSuffix: string;
+  snapshotPath(...segments: string[]): string;
+  snapshotPath(name: string, options: { kind: 'snapshot' | 'screenshot' | 'aria' }): string;
+  attach(name: string, options?: TestAttachmentOptions): Promise<void>;
   setTimeout(timeout: number): void;
   skip(condition?: boolean, description?: string): void;
   fixme(condition?: boolean, description?: string): void;
@@ -94,7 +109,7 @@ export interface TestInfo {
 export interface TestStepInfo {
   titlePath: string[];
   skip(condition?: boolean, description?: string): void;
-  attach(name: string, options?: Omit<TestAttachment, 'name'>): void;
+  attach(name: string, options?: TestAttachmentOptions): Promise<void>;
 }
 
 export interface DescribeFunction {
@@ -124,6 +139,7 @@ type TestCallback<Args> = (fixtures: Args, testInfo: TestInfo) => Promise<void> 
 type ModifierCallback<Args> = (fixtures: Args) => Promise<boolean> | boolean;
 
 export interface TestType<TestArgs extends Record<string, any>, WorkerArgs extends Record<string, any>> {
+  readonly expect: Expect;
   (title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
   (title: string, details: TestDetails, callback: TestCallback<TestArgs & WorkerArgs>): void;
 
@@ -144,6 +160,7 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
 
   fail: {
     (): void;
+    (description: string): void;
     (condition: boolean, description?: string): void;
     (callback: ModifierCallback<TestArgs & WorkerArgs>, description?: string): void;
     (title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
@@ -154,7 +171,9 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
     skip(title: string, details: TestDetails, callback?: TestCallback<TestArgs & WorkerArgs>): void;
   };
 
+  abort(message?: string): never;
   slow(): void;
+  slow(description: string): void;
   slow(condition: boolean, description?: string): void;
   slow(callback: ModifierCallback<TestArgs & WorkerArgs>, description?: string): void;
 
@@ -188,4 +207,9 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
 }
 
 export const test: TestType<PlaywrightTestArgs, PlaywrightWorkerArgs>;
+type MergeTests<T extends readonly TestType<any, any>[], A = {}, W = {}> =
+  T extends readonly [TestType<infer B, infer V>, ...infer Rest extends TestType<any, any>[]]
+    ? MergeTests<Rest, A & B, W & V>
+    : TestType<A & PlaywrightTestArgs, W & PlaywrightWorkerArgs>;
+export function mergeTests<T extends TestType<any, any>[]>(...tests: T): MergeTests<T>;
 export default test;

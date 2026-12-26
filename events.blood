@@ -29,6 +29,8 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(params.field("dialogId")?.as_str()?)}" } else { "" }
     let session_key = if p.engine == "webkit" { "pageProxyId" } else { "sessionId" }
     p.id += 1
+    // Another client can answer the same dialog first.
+    if p.attachment.shared { let _ = p.quiet.insert(p.id) }
     let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
     p.process.write_all(cmd)?
 }
@@ -44,17 +46,39 @@ priv fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> boo
     doc.frame.is_empty() || doc.frame == id
 }
 
-fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
+fn Page.has_crashed(p: Page, session: str) -> bool {
+    if p.tabs.get_view(session) is .Some(tab) { return tab.crashed }
+    false
+}
+
+fn Page.renderer_crashed(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(tab) = p.tabs.get_cloned(session) else { return }
+    if tab.crashed { return }
+    tab.crashed = true
+    p.tabs.insert(session.clone(), tab)
+    p.forget_tasks(session)
+    p.remove_page_workers(session)?
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"crash\",\"page\":${std.json.encode(session)},\"data\":{}}\n")?
+}
+
+fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = false)
     needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
     let method = msg.str_or("method", "")?
     if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
         return p.download_event(method, msg.field("params")?)?
     }
     if method.is_empty() || source.is_empty() { return }
+    if p.interactive && (method == "Inspector.targetCrashed" || method == "Page.crashed") {
+        return p.renderer_crashed(source)?
+    }
+    if method == "Page.ready" && p.interactive && p.tabs.contains(source) {
+        return std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"pageready\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
+    }
     if p.interactive && p.tabs.contains(source) && (method == "Dialog.javascriptDialogClosed" || method == "Page.loadEventFired" || method == "Page.domContentEventFired") {
         if p.engine == "webkit" && method != "Dialog.javascriptDialogClosed" && !p.is_main_frame(source, msg.field("params")?)? { return }
         let signal = if method == "Dialog.javascriptDialogClosed" { "dialogclosed" } else if method == "Page.loadEventFired" { "load" } else { "domcontentloaded" }
-        std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"$signal\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
+        let contexts = if signal == "load" { p.execution_contexts(source) } else { "" }
+        std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"$signal\"$contexts,\"page\":${std.json.encode(source)},\"data\":{}}\n")?
         return
     }
     let .Some(params) = msg.opt_field("params")? else { return }
@@ -69,7 +93,8 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         }
         return
     }
-    let main = p.is_main_frame(source, params)?
+    let main = !embedded && p.is_main_frame(source, params)?
+    if method == "Playwright.provisionalLoadFailed" { p.provisional_request_failed(source, params)? }
     if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
     let page = std.json.encode(source)
     if method == "Page.fileChooserOpened" {
@@ -85,8 +110,12 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         "Runtime.bindingCalled" | "Page.bindingCalled" => "binding",
         "Runtime.exceptionThrown" | "Page.uncaughtError" => "pageerror",
         "Page.javascriptDialogClosed" | "Page.dialogClosed" | "Dialog.javascriptDialogClosed" => "dialogclosed",
+        "Inspector.targetCrashed" => "crash",
         "Page.frameAttached" => "frameattached",
         "Page.frameDetached" => "framedetached",
+        "Page.willCheckNavigationPolicy" | "Page.navigationStarted" => if main { "navigationpending" } else { "" },
+        "Page.didCheckNavigationPolicy" => if main && params.bool_or("cancel", false)? { "navigationcancelled" } else { "" },
+        "Target.targetCreated" => if params.field("targetInfo")?.bool_or("isProvisional", false)? { "provisional" } else { "" },
         "Playwright.provisionalLoadFailed" => "navigationaborted",
         "Page.navigationAborted" => if main { "navigationaborted" } else { "" },
         "Page.eventFired" => if main { params.str_or("name", "")? } else { "" },
@@ -101,12 +130,26 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor)
         _ => ""
     }
     if name.is_empty() { return }
-    let metadata = if name == "request" {
+    if name == "childnavigation" { p.frame_commits += 1 }
+    let metadata = if name == "load" { p.execution_contexts(source) } else { "" }
+    if method.starts_with("Network.") {
+        // Chromium can send requestWillBeSent on the parent and the response
+        // and body on the newly attached worker session.
+        let origin = msg.str_or("sessionId", "")?
+        if embedded {
+            metadata = ",\"frameSession\":${std.json.encode(origin)}"
+        } else if p.workers.get_view(origin) is .Some(worker) {
+            main = worker.frame.is_empty()
+            if p.tabs.get_view(source) is .Some(owner) && owner.target == worker.frame { main = true }
+            metadata = ",\"workerSession\":${std.json.encode(origin)},\"workerFrame\":${std.json.encode(worker.frame)}"
+        }
+    }
+    if name == "request" {
         let kind = resource_type(params)?
         if kind == "document" && source == p.session { p.navigations += 1 }
         let resource = std.json.encode(kind)
-        ",\"mainFrame\":$main,\"resource\":$resource"
-    } else { "" }
+        metadata = "$metadata,\"mainFrame\":$main,\"resource\":$resource"
+    }
     let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
         std.Malformed { .. } => fail BrowserError { message: "Invalid browser event" },
         _ => ?

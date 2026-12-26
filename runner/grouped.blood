@@ -1,0 +1,462 @@
+namespace runner
+
+// A JS test host can describe the groups collected from trusted project
+// files. Blood owns the queue, process slots, deadlines and all outcomes.
+// Only discovered JS/TS callbacks are accepted, never executable programs.
+@derive(std.Json)
+priv struct GroupTest {
+    title: str
+    timeout: u32
+    retries: u64
+    crash_retries: u64
+    serial: u64
+    scopes: Vec<u64>
+    skip: bool
+}
+
+@derive(std.Json)
+priv struct TestGroup {
+    path: str
+    project: u64
+    pool: str
+    locks: Vec<str> = []
+    tests: Vec<GroupTest>
+}
+
+@derive(std.Json)
+priv struct GroupProject {
+    manifest: str
+    limit: u64
+}
+
+@derive(std.Json)
+priv struct GroupPlan {
+    projects: Vec<GroupProject>
+    groups: Vec<TestGroup>
+    strategy: str
+    workers: u64
+    first_worker: u64
+    max_failures: u64
+}
+
+priv fn valid_group_plan(plan: GroupPlan) -> bool {
+    if plan.workers < 1 || plan.workers > 16 || plan.groups.is_empty() { return false }
+    if plan.strategy != "immediate" && plan.strategy != "deferred" && plan.strategy != "isolated" { return false }
+    for project in plan.projects {
+        if project.limit < 1 || project.limit > 16 || project.manifest.is_empty() { return false }
+    }
+    for group in plan.groups {
+        if group.project >= plan.projects.len() || !is_js_spec(group.path) || group.tests.is_empty() { return false }
+        for item in group.tests {
+            if item.title.is_empty() || item.retries > 10 || item.crash_retries > 10 { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Piece {
+    group: u64
+    first: u64
+    end: u64
+    retry: u64 = 0
+}
+
+priv struct GroupAccess {
+    project: u64
+    locks: Vec<str>
+}
+
+priv struct Dispatch {
+    access: Vec<GroupAccess> = []
+    limits: Vec<u64> = []
+    isolated: bool = false
+    pending: Vec<Piece>
+    active: Vec<u64>
+    running: Vec<Piece> = []
+    waiting: Vec<u64> = []
+    busy: u64 = 0
+}
+
+priv fn new_dispatch(plan: GroupPlan) -> Dispatch {
+    let queue = Dispatch { pending: [], active: [], isolated: plan.strategy == "isolated" }
+    for project in plan.projects {
+        queue.active.push(0)
+        queue.limits.push(project.limit)
+    }
+    for i in 0..plan.groups.len() {
+        let group = plan.groups[i]
+        queue.access.push(GroupAccess { project: group.project, locks: group.locks.clone() })
+        let runnable = for item in group.tests {
+            if !item.skip { break true }
+        } else { false }
+        if runnable {
+            queue.pending.push(Piece { group: i, first: 0, end: group.tests.len() })
+        }
+    }
+    queue
+}
+
+// Compare the entire group's locks, including those from other projects.
+// An isolated retry holds the exclusive lock for its whole lifetime.
+priv fn conflicts(queue: Dispatch, part: Piece, replacing: Option<u64>) -> bool {
+    let locks = queue.access[part.group].locks
+    for i in 0..queue.running.len() {
+        if replacing == .Some(i) { continue }
+        let other = queue.running[i]
+        if queue.isolated && (part.retry > 0 || other.retry > 0) { return true }
+        let held = queue.access[other.group].locks
+        if locks.contains("-exclusive-") || held.contains("-exclusive-") { return true }
+        for lock in locks {
+            if held.contains(lock) { return true }
+        }
+    }
+    false
+}
+
+// Lease the earliest runnable group without exceeding a project's cap.
+// Isolated retries wait for every first attempt and share one slot.
+priv fn claim(mut queue: Dispatch) -> Option<Piece> {
+    for index in 0..queue.pending.len() {
+        let part = queue.pending[index]
+        let project = queue.access[part.group].project
+        if conflicts(queue, part, .None) { continue }
+        if queue.active[project] >= queue.limits[project] { continue }
+        let work = try { queue.pending.remove(index)? } catch { std.NotFound { .. } => return .None }
+        queue.active[project] += 1
+        queue.running.push(work)
+        queue.busy += 1
+        return .Some(work)
+    }
+    .None
+}
+
+priv fn active_piece(queue: Dispatch, part: Piece) -> Option<u64> {
+    for i in 0..queue.running.len() {
+        let current = queue.running[i]
+        if current.group == part.group && current.first == part.first && current.end == part.end && current.retry == part.retry {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn release_piece(mut queue: Dispatch, part: Piece) {
+    let .Some(index) = active_piece(queue, part) else { return }
+    let _ = queue.running.remove(index) ?? part
+    queue.active[queue.access[part.group].project] -= 1
+    queue.busy -= 1
+}
+
+priv fn push_first(mut queue: Dispatch, part: Piece) {
+    queue.pending.push(part)
+    let i = queue.pending.len() - 1
+    while i > 0 {
+        queue.pending.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+// A failure cuts the current host short. Remaining independent tests keep
+// their queue position. Retry a serial subtree as a unit, including its
+// already successful prefix. A failed beforeAll blocks only its descendants.
+priv fn reschedule(mut queue: Dispatch, plan: GroupPlan, part: Piece, at: u64, depth: u64, retry: bool) {
+    let tests = plan.groups[part.group].tests
+    let serial = tests[at].serial
+    let first = at
+    let end = at + 1
+    if serial != 0 {
+        while first > part.first && tests[first - 1].serial == serial { first -= 1 }
+        while end < part.end && tests[end].serial == serial { end += 1 }
+    }
+    if depth > 0 && depth <= tests[at].scopes.len() {
+        let scope = tests[at].scopes[depth - 1]
+        while end < part.end && depth <= tests[end].scopes.len() && tests[end].scopes[depth - 1] == scope { end += 1 }
+    }
+    if end < part.end {
+        push_first(mut queue, Piece { group: part.group, first: end, end: part.end, retry: part.retry })
+    }
+    if retry {
+        let again = Piece { group: part.group, first, end, retry: part.retry + 1 }
+        if plan.strategy == "immediate" { push_first(mut queue, again) }
+        else { queue.pending.push(again) }
+    }
+}
+
+@derive(std.Json)
+priv struct GroupAttempt {
+    group: u64
+    at: u64
+    worker: u64
+    slot: u64
+    interrupted: bool
+    worker_error: bool
+    blocked: u64
+    attempt: Attempt
+}
+
+@derive(std.Json)
+priv struct GroupCase {
+    title: str
+    outcome: str = "didNotRun"
+    attempts: Vec<GroupAttempt>
+}
+
+@derive(std.Json)
+priv struct GroupReport {
+    groups: Vec<Vec<GroupCase>>
+    workers: u64
+    next_worker: u64
+    failed: u64 = 0
+    worker_errors: u64 = 0
+    flaky: u64 = 0
+}
+
+priv fn group_outcome(attempts: Vec<GroupAttempt>) -> str {
+    let expected = false
+    let unexpected = false
+    let skipped = false
+    for result in attempts {
+        if result.interrupted { return "interrupted" }
+        match result.attempt.status {
+            .Skipped => skipped = true,
+            .Passed | .ExpectedFailure => expected = true,
+            .Failed | .TimedOut | .UnexpectedPass => unexpected = true,
+        }
+    }
+    if unexpected && (expected || skipped) { return "flaky" }
+    if unexpected { return "unexpected" }
+    if expected { return "expected" }
+    if skipped { "skipped" } else { "didNotRun" }
+}
+
+priv fn add_attempt(mut attempts: Vec<GroupAttempt>, move result: GroupAttempt) {
+    let retry = result.attempt.retry
+    let pos = attempts.len()
+    attempts.push(move result)
+    while pos > 0 && attempts[pos - 1].attempt.retry > retry {
+        attempts.swap(pos, pos - 1)
+        pos -= 1
+    }
+}
+
+priv fn group_report(plan: GroupPlan, move batches: Vec<Vec<GroupAttempt>>, width: u64, next_worker: u64) -> GroupReport {
+    let report = GroupReport { groups: [], workers: width, next_worker }
+    for group in plan.groups {
+        let cases: Vec<GroupCase> = []
+        for item in group.tests {
+            cases.push(GroupCase { title: item.title.clone(), attempts: [] })
+        }
+        report.groups.push(move cases)
+    }
+    for batch in move batches {
+        for result in move batch {
+            let g = result.group
+            let i = result.at
+            if result.worker_error { report.worker_errors += 1 }
+            add_attempt(mut report.groups[g][i].attempts, move result)
+        }
+    }
+    for g in 0..plan.groups.len() {
+        for i in 0..plan.groups[g].tests.len() {
+            let status = if report.groups[g][i].attempts.is_empty() && plan.groups[g].tests[i].skip {
+                "skipped"
+            } else {
+                group_outcome(report.groups[g][i].attempts)
+            }
+            if status == "unexpected" { report.failed += 1 }
+            if status == "flaky" { report.flaky += 1 }
+            report.groups[g][i].outcome = move status
+        }
+    }
+    report
+}
+
+// Retain the process only for compatible work. The queue stays locked here
+// just for the assignment, never while talking to the test host.
+priv fn same_host(mut queue: Dispatch, plan: GroupPlan, part: Piece) -> Option<Piece> {
+    if queue.pending.is_empty() { return .None }
+    let next = queue.pending[0]
+    let group = plan.groups[part.group]
+    let target = plan.groups[next.group]
+    if group.project != target.project || group.pool != target.pool { return .None }
+    if plan.strategy == "isolated" && next.retry > 0 && part.retry == 0 { return .None }
+    let .Some(i) = active_piece(queue, part) else { return .None }
+    if conflicts(queue, next, .Some(i)) { return .None }
+    let following = try { queue.pending.remove(0)? } catch { std.NotFound { .. } => return .None }
+    queue.running[i] = following
+    .Some(following)
+}
+
+priv fn finish_failure(queue: std.sync.Mutex<Dispatch>, plan: GroupPlan, part: Piece, at: u64,
+    mut result: WarmAttempt, failures: std.sync.Atomic<u64>) {
+    let item = plan.groups[part.group].tests[at]
+    let fallback = if result.error.contains("worker process exited unexpectedly") { item.crash_retries } else { item.retries }
+    let retry = part.retry < std.num.min(result.retry_limit ?? fallback, 10)
+    if !retry && !result.interrupted {
+        // Several hosts may finish at once. Only the first N failures own
+        // a slot in the budget. Any further in-flight work was interrupted.
+        let previous = failures.fetch_add(1, .AcqRel)
+        if plan.max_failures != 0 && previous >= plan.max_failures { result.interrupted = true }
+    }
+    queue.with { mut state =>
+        release_piece(mut state, part)
+        if !result.interrupted && !max_failures_reached(failures, plan.max_failures) {
+            reschedule(mut state, plan, part, at, result.blocked, retry)
+        }
+    }
+}
+
+priv fn to_group_attempt(part: Piece, at: u64, worker: u64, slot: u64, move result: WarmAttempt) -> GroupAttempt {
+    GroupAttempt {
+        group: part.group, at, worker, slot, interrupted: result.interrupted, blocked: result.blocked,
+        worker_error: result.worker_error,
+        attempt: Attempt {retry: part.retry, status: result.status, duration: result.duration,
+            stdout: move result.stdout, stderr: move result.stderr, error: move result.error}
+    }
+}
+
+// A release can make several groups runnable. Park unused slots until
+// the next change, outside the queue mutex and before starting any timers.
+priv fn wake_slots(mut queue: Dispatch, signals: Vec<std.sync.Semaphore>) {
+    for slot in queue.waiting { signals[slot].release(1) }
+    queue.waiting.clear()
+}
+
+priv fn next_piece(queue: std.sync.Mutex<Dispatch>, limit: u64, signals: Vec<std.sync.Semaphore>,
+    slot: u64, failures: std.sync.Atomic<u64>) -> Option<Piece> {
+    loop {
+        let (part, wait) = queue.with { mut state =>
+            if max_failures_reached(failures, limit) { (Option.None<Piece>, false) }
+            else {
+                let part = claim(mut state)
+                let wait = part.is_none() && !state.pending.is_empty() && state.busy > 0
+                if wait { state.waiting.push(slot) }
+                (part, wait)
+            }
+        }
+        if !wait { return part }
+        signals[slot].acquire(1)
+    }
+}
+
+priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals: Vec<std.sync.Semaphore>, initial: Piece,
+    worker: u64, slot: u64, failures: std.sync.Atomic<u64>, mut output: Vec<GroupAttempt>)
+    needs { std.sys.Process, std.sys.Clock } {
+    let group = plan.groups[initial.group]
+    let manifest = plan.projects[group.project].manifest
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker", "TEST_PARALLEL_INDEX=$slot",
+        "BLOOD_INLINE_PROJECT=$manifest", "node", "client/spec-host.mjs", group.path.clone(),
+        "serve", "", "chromium", "0"]
+    let start = std.sys.Clock.now()
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { kind, .. } => {
+            let result = WarmAttempt {retry: initial.retry, error: kind.message()}
+            finish_failure(queue, plan, initial, initial.first, mut result, failures)
+            output.push(to_group_attempt(initial, initial.first, worker, slot, move result))
+            return
+        }
+    }
+    defer child.abort()
+    let part = initial
+    let at = part.first
+    loop {
+        let current = plan.groups[part.group]
+        let last = at + 1 == part.end
+        let item = current.tests[at]
+        let next = if last { "" } else { current.tests[at + 1].title.clone() }
+        let extra = ",\"file\":${std.json.encode(current.path)},\"next\":${std.json.encode(next)}"
+        let result = next_attempt(mut child, item.title, part.retry, item.timeout, start, extra, failures, plan.max_failures)
+        let stopped = max_failures_reached(failures, plan.max_failures)
+        if stopped {
+            result.ok = false
+            result.interrupted = true
+        }
+        let follow = if result.ok && last && !stopped && !result.retire {
+            queue.with { mut state =>
+                let next = same_host(mut state, plan, part)
+                if !next.is_none() { wake_slots(mut state, signals) }
+                next
+            }
+        } else { Option.None<Piece> }
+        let done = !result.ok || result.retire || stopped || (last && follow.is_none())
+        if done && !result.timed_out && !result.interrupted {
+            child.close_stdin()
+            let exit = child.wait_within(10000000000) ?? .None
+            // Code 80 indicates an error after the last callback reply.
+            // Report the worker failure separately from the test outcome.
+            if exit == .Some(.Code(80)) { result.worker_error = true }
+            else { apply_teardown(mut result, exit) }
+        }
+        if !result.ok {
+            finish_failure(queue, plan, part, at, mut result, failures)
+        } else if done {
+            queue.with { mut state =>
+                release_piece(mut state, part)
+                // An unhandled exception can satisfy test.fail() but still
+                // leave the process unsafe for another callback.
+                if result.retire && !last {
+                    push_first(mut state, Piece {group:part.group, first:at + 1, end:part.end, retry:part.retry})
+                }
+            }
+        }
+        output.push(to_group_attempt(part, at, worker, slot, move result))
+        if done { return }
+        if follow is .Some(work) {
+            part = work
+            at = work.first
+        } else { at += 1 }
+        start = std.sys.Clock.now()
+    }
+}
+
+priv fn run_group_plan(plan: GroupPlan) -> GroupReport needs {std.tasks.Tasks, std.sys.Process, std.sys.Clock} {
+    let state = new_dispatch(plan)
+    let capacity = std.num.min(plan.workers, state.pending.len())
+    let initial: Vec<Piece> = []
+    // Assign the first wave in declaration order, independent of OS thread startup.
+    for _ in 0..plan.workers {
+        let .Some(work) = claim(mut state) else { break }
+        initial.push(work)
+    }
+    let locked = for group in plan.groups {
+        if !group.locks.is_empty() { break true }
+    } else { false }
+    let width = if locked { capacity } else { initial.len() }
+    let next_worker = std.sync.Atomic.new<u64>(plan.first_worker + initial.len())
+    let failures = std.sync.Atomic.new<u64>(0)
+    let signals: Vec<std.sync.Semaphore> = []
+    for _ in 0..width { signals.push(std.sync.Semaphore.new(0)) }
+    let queue = std.sync.Mutex.new(move state)
+    let batches = std.tasks.for_n_bounded<Vec<GroupAttempt>>(width, plan.workers) { slot =>
+        let output: Vec<GroupAttempt> = []
+        let first = slot < initial.len()
+        loop {
+            let work = if first { Option.Some(initial[slot]) } else { next_piece(queue, plan.max_failures, signals, slot, failures) }
+            let .Some(part) = work else { break }
+            let worker = if first { plan.first_worker + slot } else { next_worker.fetch_add(1, .AcqRel) }
+            first = false
+            run_group_host(plan, queue, signals, part, worker, slot, failures, mut output)
+            queue.with { mut state => wake_slots(mut state, signals) }
+        }
+        move output
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    group_report(plan, move batches, width, next_worker.load(.Acquire))
+}
+
+priv fn execute_group_plan(path: str) -> u8
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails {std.sys.IoError} {
+    let plan = try { std.json.decode<GroupPlan>(std.sys.Fs.read_text(path)?)? } catch {
+        _ => { std.sys.Stdio.eprintln("Invalid Blood test group manifest"); return 2 }
+    }
+    if !valid_group_plan(plan) {
+        std.sys.Stdio.eprintln("Invalid Blood test group options")
+        return 2
+    }
+    let report = run_group_plan(plan)
+    std.sys.Stdio.write_out(std.json.encode(report))?
+    std.sys.Stdio.write_out("\n")?
+    if report.failed != 0 || report.worker_errors != 0 { 1 } else { 0 }
+}

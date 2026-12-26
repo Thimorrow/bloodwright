@@ -1,0 +1,397 @@
+namespace playwright
+
+// A selector may cross into documents that the current page cannot read.
+// Same-origin boundaries are followed in one renderer task by probe.select.
+// This module follows the remaining ones through the browser protocol and
+// lets the ordinary commands run inside the document that owns the match.
+
+/// Where commands run: a protocol session, an execution world and its key.
+struct FramePlace { session: str = "", world: str = "", scope: str = "" }
+
+fn Page.place(p: Page) -> FramePlace {
+    FramePlace { session: p.session.clone(), world: p.world.clone(), scope: p.scope.clone() }
+}
+
+fn Page.go_to(mut p: Page, place: FramePlace) {
+    p.session = place.session.clone()
+    p.world = place.world.clone()
+    p.scope = place.scope.clone()
+}
+
+// Return to the document where the selector started.
+fn Page.leave_frames(mut p: Page, depth: u64) {
+    if p.hops.len() <= depth { return }
+    let start = p.hops[depth].clone()
+    let kept: Vec<FramePlace> = []
+    for i in 0..depth { kept.push(p.hops[i].clone()) }
+    p.hops = kept
+    p.go_to(start)
+}
+
+fn Page.forget_probe(mut p: Page) {
+    let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+}
+
+// The client addresses an element handle outside the main document by the
+// IDs of its frame and all outer frames, never by a position in the page.
+priv const FRAME_CHAIN: str = "internal:frames="
+
+fn has_frame_control(selector: str) -> bool { selector.contains("internal:control=") || selector.starts_with(FRAME_CHAIN) }
+
+test "only frame selectors leave the current document" {
+    assert has_frame_control("iframe >> internal:control=enter-frame >> button")
+    assert has_frame_control("internal:control=any-frame >> button")
+    assert has_frame_control("internal:frames={}")
+    assert !has_frame_control("text=internal:frames=")
+    assert !has_frame_control("iframe >> button")
+    assert frame_gone("DOM.getFrameOwner: Frame with the given id was not found.")
+    assert context_gone(FRAME_REPLACED)
+    assert !frame_gone("strict mode violation: resolved to 2 elements")
+}
+
+// Collect the opaque owners that the selector reaches, with the remainder of
+// the selector for each one. An empty reply means that ordinary selection in
+// this document gives the complete answer, including every selector error.
+priv const FRAME_ROUTE: str = r#"(function(selector, rootId) {
+    const {dom} = this
+    let wait
+    if (selector.startsWith('internal:wait=')) {
+        wait = JSON.parse(selector.slice('internal:wait='.length))
+        selector = wait.selector
+    }
+    if (selector.startsWith('handle:') || selector.startsWith('ref:')) return ''
+    const boundaries = [], matched = new Set()
+    let any = false
+    const tail = (parts, capture, prefix = '') => {
+        const text = prefix + parts.map((part, i) => (i === capture ? '*' : '') + part.name + '=' + part.source).join(' >> ')
+        return wait ? 'internal:wait=' + JSON.stringify({...wait, selector:text}) : text
+    }
+    const walk = (root, parts, capture) => {
+        const at = parts.findIndex(part => part.name === 'internal:control')
+        if (at < 0) {
+            if (any) for (const node of dom.querySelectorAll({parts, capture}, root)) matched.add(node.ownerDocument)
+            return
+        }
+        const rest = parts.slice(at + 1)
+        const next = capture === undefined ? undefined : capture - at - 1
+        if (parts[at].body === 'enter-frame') {
+            const owner = dom.querySelector({parts:parts.slice(0, at)}, root, true)
+            if (!owner?.matches('iframe, frame')) return
+            if (owner.contentDocument) walk(owner.contentDocument, rest, next)
+            else if (owner.contentWindow) boundaries.push({owner, tail:tail(rest, next)})
+            return
+        }
+        any = true
+        const visit = doc => {
+            walk(doc, rest, next)
+            for (const owner of dom.querySelectorAll(dom.parseSelector('iframe, frame'), doc)) {
+                if (owner.contentDocument) visit(owner.contentDocument)
+                else if (owner.contentWindow) boundaries.push({owner, tail:tail(rest, next, 'internal:control=any-frame >> ')})
+            }
+        }
+        visit(root)
+    }
+    try {
+        const parsed = this.parseFrames(selector)
+        const root = rootId ? this.__bh.getHandle(rootId) : document
+        walk(root, parsed.parts, parsed.capture)
+    } catch { return '' }
+    if (!boundaries.length || matched.size > 1) return ''
+    this.boundaries = boundaries.map(b => b.owner)
+    return JSON.stringify({any, local:matched.size, tails:boundaries.map(b => b.tail)})
+})"#
+
+// Protocol replies for a frame that navigated or detached between two steps.
+priv fn frame_gone(message: str) -> bool {
+    context_gone(message) || message.contains("Frame was detached") || message.contains("Frame has no execution context") ||
+    message.contains("Frame owner lost") || message.contains("Frame with the given id") || message.contains("No target with given id") ||
+    message.contains("Inspected target navigated or closed") || message.contains("Node not found") || message.contains("No node with given id") ||
+    message.contains("Node with given id does not belong") || message.contains("Session with given id not found") ||
+    message.contains("Failed to find frame") || message.contains("Missing node for given")
+}
+
+/// Every later retry starts from the main document again.
+const FRAME_REPLACED: str = "Execution context was destroyed while resolving a frame"
+
+priv fn Page.current_frame(p: Page) -> str fails { BrowserError } {
+    if p.scope.is_empty() { return p.main_frame_id()? }
+    let parts = p.scope.split(" ")
+    parts[parts.len() - 1].clone()
+}
+
+// Enter one of the owners collected by FRAME_ROUTE. The child cannot see its
+// embedding elements, so tell it whether all of them are visible.
+priv fn Page.hop(mut p: Page, index: u64) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let probe = p.probe()?
+    let raw = p.invoke_reference(probe, "function(){this.owner=this.boundaries?.[$index];return this.owner?.isConnected?this.owner:null}")?
+    let .Some(owner) = remote_result(raw)?.opt_str("objectId")? else { fail BrowserError { message: "Frame was detached" } }
+    let visible = p.invoke(probe, "function(){return String(this.frameVisible(this.owner)&&this.dom.utils.isElementVisible(this.owner))}")?
+    let frame = p.node_frame(owner, p.current_frame()?, true)?
+    p.release_remote(owner)?
+    if frame.is_empty() { fail BrowserError { message: "Frame was detached" } }
+    p.hops.push(p.place())
+    p.enter_handle_frame(frame)?
+    let inner = p.probe()?
+    let _ = p.invoke(inner, "function(){this.outerVisible=${visible == "true"};return ''}")?
+}
+
+priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let desc = p.frame_element(frame, p.current_frame()?, .None)?
+    let id = std.json.encode(std.json.Cursor.new(desc).field("id")?.as_str()?)
+    let probe = p.probe()?
+    let _ = p.invoke(probe, "function(){this.boundaries=[this.__bh.getHandle($id)];this.__bh.drop($id);return ''}")?
+    p.hop(0)?
+}
+
+// Move to the document that contains the selected elements and return the
+// selector to use there. The caller must call leave_frames afterwards.
+// Nothing is dispatched to the page here, so a lost frame can be retried.
+fn Page.descend(mut p: Page, selector: str, root: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !has_frame_control(selector) { return selector.clone() }
+    let depth = p.hops.len()
+    try { p.follow(selector, root)? } catch {
+        BrowserError { message } => {
+            p.forget_probe()
+            p.leave_frames(depth)
+            if !frame_gone(message) { fail BrowserError { message } }
+            // A locator can match in the next document, a handle cannot.
+            if selector.starts_with(FRAME_CHAIN) { fail BrowserError { message: "Element is not attached to the DOM" } }
+            fail BrowserError { message: FRAME_REPLACED.clone() }
+        },
+        _ => ?
+    }
+}
+
+priv fn Page.follow(mut p: Page, selector: str, root: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !has_frame_control(selector) { return selector.clone() }
+    if selector.starts_with(FRAME_CHAIN) {
+        let target = std.json.Cursor.new(selector[FRAME_CHAIN.len()..selector.len()].clone())
+        for child in target.field("chain")?.decode<Vec<str>>()? { p.hop_into(child)? }
+        return target.field("selector")?.as_str()?
+    }
+    if p.hops.len() >= 64 { fail BrowserError { message: "Too many nested frames in selector" } }
+    let probe = p.probe()?
+    let raw = p.invoke(probe, "function(){return $FRAME_ROUTE.call(this,${std.json.encode(selector)},${std.json.encode(root)})}")?
+    if raw.is_empty() { return selector.clone() }
+    let route = std.json.Cursor.new(raw)
+    let tails = route.field("tails")?.decode<Vec<str>>()?
+    if !route.field("any")?.as_bool()? {
+        p.hop(0)?
+        return p.follow(tails[0], "")?
+    }
+    let found = route.field("local")?.as_u64()?
+    let chosen: Option<u64> = .None
+    for i in 0..tails.len() {
+        let depth = p.hops.len()
+        let count = try {
+            p.hop(i)?
+            let inner = p.follow(tails[i], "")?
+            let id = p.probe()?
+            p.invoke(id, "function(){return String(this.select(${std.json.encode(inner)}).length)}")?
+        } catch {
+            BrowserError { message } => {
+                // A sibling that is loading or closing has no elements yet.
+                if !frame_gone(message) { fail BrowserError { message } }
+                p.forget_probe()
+                "0"
+            },
+            _ => ?
+        }
+        p.leave_frames(depth)
+        if count == "0" { continue }
+        found += 1
+        if found > 1 { fail BrowserError { message: "Error: frameLocator() matched elements in multiple frames." } }
+        chosen = .Some(i)
+    }
+    let .Some(index) = chosen else { return selector.clone() }
+    p.hop(index)?
+    p.follow(tails[index], "")?
+}
+
+// Frame.click addresses a frame by its position under each parent window.
+priv const FRAME_AT: str = r#"(function(path) {
+    let doc = document, owner
+    const rest = path.split('.')
+    while (rest.length && doc) {
+        const view = doc.defaultView.frames[rest.shift()]
+        const find = root => {
+            for (const el of root.querySelectorAll('*')) {
+                if (['iframe','frame'].includes(el.localName) && el.contentWindow === view) return el
+                const inner = el.shadowRoot && find(el.shadowRoot)
+                if (inner) return inner
+            }
+        }
+        owner = view && find(doc)
+        if (!owner) throw Error('Frame was detached')
+        doc = owner.contentDocument
+    }
+    this.boundaries = [owner]
+    return rest.join('.')
+})"#
+
+fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64, retry_in_client: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    let rest = path.clone()
+    while !rest.is_empty() {
+        let probe = p.probe()?
+        rest = p.invoke(probe, "function(){return $FRAME_AT.call(this,${std.json.encode(rest)})}")?
+        p.hop(0)?
+    }
+    p.wait_for(selector, "click", options, timeout, retry_in_client)?
+}
+
+// Translate a point through the embedding elements of one renderer, and
+// verify that none of them is covered at that point.
+priv const OUTER_POINT: str = r#"(function(point, options) {
+    let el = this.owner
+    if (!el?.isConnected) return 'replaced'
+    if (options.scroll !== 'none') el.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'})
+    const measure = () => {
+        let {x, y} = point
+        const path = []
+        for (let owner = el; owner; owner = owner.ownerDocument.defaultView.frameElement) {
+            const rect = owner.getBoundingClientRect()
+            const style = owner.ownerDocument.defaultView.getComputedStyle(owner)
+            x += rect.left + owner.clientLeft + (parseFloat(style.paddingLeft) || 0)
+            y += rect.top + owner.clientTop + (parseFloat(style.paddingTop) || 0)
+            path.push({owner, x, y})
+        }
+        return {x, y, path}
+    }
+    let result = measure()
+    // A frame larger than the window can be aligned while the point is not.
+    const outside = ({x, y}) => x < 0 || y < 0 || x >= innerWidth || y >= innerHeight
+    if (window === top && outside(result) && options.scroll !== 'none') {
+        scrollBy({left:result.x - innerWidth / 2, top:result.y - innerHeight / 2, behavior:'instant'})
+        result = measure()
+    }
+    if (window === top && outside(result)) return 'element is outside of the viewport'
+    if (!options.force)
+        for (const {owner, x, y} of result.path)
+            if (this.dom.expectHitTarget({x, y}, owner) !== 'done') return 'covered'
+    return JSON.stringify({...point, x:result.x, y:result.y})
+})"#
+
+fn Page.outer_point(mut p: Page, local: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let here = p.place()
+    defer p.go_to(here)
+    let opts = if options.is_empty() { "{}" } else { options.clone() }
+    let point = local.clone()
+    let i = p.hops.len()
+    while i > 0 {
+        i -= 1
+        let outer = p.hops[i].clone()
+        p.go_to(outer)
+        let probe = p.probe()?
+        point = p.invoke(probe, "function(){return $OUTER_POINT.call(this,JSON.parse(${std.json.encode(point)}),JSON.parse(${std.json.encode(opts)}))}")?
+        if !point.starts_with("{") { return point }
+    }
+    point
+}
+
+// Trusted input always goes through the top-level page. The renderer that
+// owns the element still decides whether it received the pointer.
+fn Page.frame_action(mut p: Page, probe: str, local: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = p.outer_point(local, options)?
+    if target.starts_with("{") {
+        let point = std.json.Cursor.new(target)
+        if !point.bool_or("trial", false)? {
+            let here = p.place()
+            defer p.go_to(here)
+            let main = p.hops[0].clone()
+            p.go_to(main)
+            p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, 1)?
+        }
+    }
+    // Always confirm, to remove the listeners of this attempt.
+    let checked = p.invoke(probe, "function(){return this.confirm()}")?
+    if !target.starts_with("{") || !checked.starts_with("{") { return if target.starts_with("{") { checked } else { target } }
+    if checked != local || p.outer_point(local, options)? != target { return "moving" }
+    target
+}
+
+// A handle command names its frame directly. Compute the visibility of the
+// embedding elements from the main document down to that frame.
+fn Page.sync_outer_visibility(mut p: Page, chain: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let parent = p.main_frame_id()?
+    for child in chain {
+        let desc = p.frame_element(child, parent, .None)?
+        let id = std.json.encode(std.json.Cursor.new(desc).field("id")?.as_str()?)
+        let probe = p.probe()?
+        let visible = p.invoke(probe, "function(){const el=this.__bh.getHandle($id);this.__bh.drop($id);return String(this.frameVisible(el)&&this.dom.utils.isElementVisible(el))}")?
+        p.enter_handle_frame(child)?
+        let inner = p.probe()?
+        let _ = p.invoke(inner, "function(){this.outerVisible=${visible == "true"};return ''}")?
+        parent = child.clone()
+    }
+}
+
+// Run a handle command in the frame that owns its selector. The reply names
+// that frame, because its handles are only valid there. Page code can outlive
+// one command, so later polls must return to the same execution world.
+fn Page.run_framed_handle(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let start = p.place()
+    if method == "handle.poll" || method == "handle.cancelWait" {
+        let key = std.json.Cursor.new(value).str_or("key", "")?
+        let .Some(place) = p.framed_runs.remove(key) else { return p.run_handle(method, selector, value)? }
+        defer p.go_to(start)
+        p.go_to(place)
+        return p.framed_reply(p.run_handle(method, selector, value)?)?
+    }
+    if !has_frame_control(selector) { return p.run_handle(method, selector, value)? }
+    let scoped = method.starts_with("handle.querySelector") || method.starts_with("handle.evalOnElement")
+    let root = if scoped { std.json.Cursor.new(value).field("id")?.as_str()? } else { "" }
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    let inner = p.descend(selector, root)?
+    if p.hops.len() == depth { return p.run_handle(method, selector, value)? }
+    if method == "handle.wait" { return p.framed_wait(start, inner, value)? }
+    if !scoped { return p.framed_reply(p.run_handle(method, inner, value)?)? }
+    // The scope element belongs to an outer document. The remaining selector
+    // starts at the root of this one.
+    let command = match method {
+        "handle.querySelector" => "handle.elementHandle",
+        "handle.querySelectorAll" => "handle.elementHandles",
+        "handle.evalOnElement" => "handle.locatorEvaluate",
+        _ => "handle.locatorEvaluateAll"
+    }
+    let payload = "{\"strict\":false,\"timeout\":0,${value.trim().strip_prefix("{") ?? "}"}"
+    p.framed_reply(p.run_handle(command, inner, payload)?)?
+}
+
+// The first polls can precede the frame. Stop their loop in the document
+// that received them, once the condition moves into the frame itself.
+priv fn Page.framed_wait(mut p: Page, start: FramePlace, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let key = std.json.Cursor.new(value).field("key")?.as_str()?
+    if p.framed_runs.remove(key).is_none() {
+        let here = p.place()
+        defer p.go_to(here)
+        p.go_to(start)
+        let _ = p.run_handle("handle.cancelWait", "", "{\"key\":${std.json.encode(key)}}")?
+    }
+    p.framed_reply(p.run_handle("handle.wait", selector, value)?)?
+}
+
+priv fn Page.framed_reply(mut p: Page, reply: str) -> str fails { std.json.Bad, BrowserError } {
+    let prefix = "{\"ok\":true"
+    if !reply.starts_with(prefix) { return reply.clone() }
+    let rest = reply[prefix.len()..reply.len()].clone()
+    if rest.starts_with(",\"pending\":true") {
+        let key = std.json.Cursor.new(reply).str_or("key", "")?
+        if !key.is_empty() { p.framed_runs.insert(key, p.place()) }
+    }
+    "$prefix,\"frame\":${std.json.encode(p.current_frame()?)}$rest"
+}

@@ -1,5 +1,8 @@
 import { test, expect } from '@playwright/test';
 
+// Both runners use the native window size in the suite benchmark.
+test.use({ viewport: null });
+
 test.beforeEach(async ({ page }) => {
   await page.setContent(`<!doctype html>
     <title>Packing list</title>

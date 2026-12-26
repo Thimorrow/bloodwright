@@ -369,13 +369,13 @@ priv fn Page.upload_release_quiet(mut p: Page, object_id: str)
 }
 
 // Keep the remote object in its original execution world for inspector calls.
-fn Page.invoke_reference(mut p: Page, object_id: str, function: str) -> str
+fn Page.invoke_reference(mut p: Page, object_id: str, function: str, gesture: bool = true) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.invoke_object(object_id, function, false, false)?
+    p.invoke_object(object_id, function, false, false, gesture)?
 }
 
-priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool) -> str
+priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool, gesture: bool = true) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
@@ -385,7 +385,7 @@ priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by
         let wrapped = std.json.encode("handle => ($function).call(handle)")
         let reply = p.send_engine(
             "Runtime.callFunction",
-            "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":${std.json.encode(object_id)}}],\"returnByValue\":$return_by_value,\"userGesture\":true}"
+            "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":${std.json.encode(object_id)}}],\"returnByValue\":$return_by_value,\"userGesture\":$gesture}"
         )?
         return reply
     }
@@ -419,6 +419,7 @@ priv fn Page.upload_release_object(mut p: Page, object_id: str)
 // Resolves labels, enforces strictness and file-input constraints, and never
 // receives host file paths.
 priv const UPLOAD_RESOLVE_JS: str = r#"async function(selector, fileCount, isDir, isClear, timeout) {
+    const {performance, setTimeout, clearTimeout} = this.dom.utils.builtins
     const end = performance.now() + timeout
     const retarget = node => {
         if (!node || node.nodeType !== 1) return null
@@ -613,7 +614,7 @@ priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str
     // Directory uploads traverse asynchronously inside the browser. Register a
     // one-shot input listener before invoking the protocol command.
     if is_dir {
-        let arm_js = "function(){let timer;const pr=new Promise((resolve,reject)=>{const onInput=()=>{if(timer)clearTimeout(timer);this.__bloodDirCancel=null;resolve('ok')};this.addEventListener('input',onInput,{once:true});this.__bloodDirCancel=()=>{if(timer)clearTimeout(timer);this.removeEventListener('input',onInput);resolve('cancelled')};if($timeout_ms>0){timer=setTimeout(()=>{this.removeEventListener('input',onInput);this.__bloodDirCancel=null;reject(Error('Timed out waiting for directory upload input event'))},$timeout_ms)}});pr.catch(()=>{});this.__bloodDirPromise=pr;return 'armed'}"
+        let arm_js = "function(){const {setTimeout,clearTimeout}=globalThis.__pwClock?.builtins ?? globalThis;let timer;const pr=new Promise((resolve,reject)=>{const onInput=()=>{if(timer)clearTimeout(timer);this.__bloodDirCancel=null;resolve('ok')};this.addEventListener('input',onInput,{once:true});this.__bloodDirCancel=()=>{if(timer)clearTimeout(timer);this.removeEventListener('input',onInput);resolve('cancelled')};if($timeout_ms>0){timer=setTimeout(()=>{this.removeEventListener('input',onInput);this.__bloodDirCancel=null;reject(Error('Timed out waiting for directory upload input event'))},$timeout_ms)}});pr.catch(()=>{});this.__bloodDirPromise=pr;return 'armed'}"
         let arm_reply = p.invoke_object(object_id, arm_js, true, false)?
         let _ = remote_result(arm_reply)?.field("value")?.as_str()?
     }
@@ -774,7 +775,10 @@ pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) 
     if method == "upload.setInputFiles" {
         let req = parse_upload_request(value, false)?
         let (file_count, is_dir, is_clear) = upload_counts(req)
-        let obj_id = p.resolve_upload_object_from_selector(selector, file_count, is_dir, is_clear, req.timeout_ms)?
+        let depth = p.hops.len()
+        defer p.leave_frames(depth)
+        let inner = p.descend(selector, "")?
+        let obj_id = p.resolve_upload_object_from_selector(inner, file_count, is_dir, is_clear, req.timeout_ms)?
         defer p.upload_release_quiet(obj_id)
         return p.apply_upload(obj_id, req)?
     }

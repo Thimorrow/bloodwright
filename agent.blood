@@ -7,6 +7,8 @@ priv struct Step { op: str, target: str, value: str }
 struct AgentState {
     context: str
     mcp: bool = false
+    reference: str = ""
+    media: str = "{}"
     initialized: bool = false
     ready: bool = false
     previous: Option<Observation> = .None
@@ -133,7 +135,7 @@ fn agent_answer(mut p: Page, mut state: AgentState, line: str) -> Answer
 }
 
 priv fn agent_request(mut p: Page, mut state: AgentState, line: str) -> bool
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if state.mcp {
         let reply = mcp_reply(mut p, mut state, line)
         if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
@@ -150,7 +152,10 @@ fn agent() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
     defer p.close()?
     let context = p.new_context()?
     let _ = p.new_page(context)?
-    let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp") }
+    let tools = if std.sys.Env.var("BLOOD_MCP_ORIGIN") is .Some(origin) {
+        "{\"origin\":${std.json.encode(origin)},\"inlineOnly\":true,\"testing\":true,\"network\":true,\"vision\":true}"
+    } else { std.sys.Env.var("BLOOD_MCP_REFERENCE") ?? "" }
+    let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp"), reference: tools }
     let buffer = std.bytes.Bytes.new()
     let offset: u64 = 0
     loop {

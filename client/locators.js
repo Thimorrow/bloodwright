@@ -1,4 +1,5 @@
 import { waitForSelector } from './selector-wait.js';
+import { installFrameSelectors } from './frame-selectors.js';
 import { TimeoutError } from './errors.js';
 import { inspect } from 'node:util';
 
@@ -157,33 +158,49 @@ export class Locator extends Queries {
     if (!Number.isSafeInteger(index)) throw new TypeError('Expected integer index');
     return this._query('nth=' + index, 'nth(' + index + ')');
   }
+  textContent() { return this._page.textContent(this._selector, {strict:true}); }
   first() { return this._query('nth=0', 'first()'); }
   last() { return this._query('nth=-1', 'last()'); }
   async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
   pressSequentially(text,options) { return this.type(text,options); }
+  drop(payload, options) { return this._page._drop(this._selector, payload, options); }
+  async highlight({style} = {}) {
+    if (style && typeof style === 'object')
+      style = Object.entries(style).map(([name,value]) =>
+        name.replace(/[A-Z]/g, c => '-' + c.toLowerCase()) + ':' + value).join(';');
+    if (style !== undefined && typeof style !== 'string') throw TypeError('Expected CSS style');
+    await this._page._highlight(this._frame, this._selector.slice(this._frame._prefix.length), true, style);
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      if (!this._page.isClosed()) await this.hideHighlight();
+    };
+    return {dispose, [Symbol.asyncDispose]:dispose};
+  }
+  hideHighlight() { return this._page._highlight(this._frame, this._selector.slice(this._frame._prefix.length), false); }
   async dragTo(target, options) {
     if (!(target instanceof Locator)) throw new TypeError('Expected a target Locator');
     this._check(target);
     await this._page.dragAndDrop(this._selector, target._selector, {...options, strict:true});
   }
+  click(options) {
+    let selector = this._selector;
+    if (this._frame._protocolOnly) {
+      // Closed shadow roots hide the owner from a DOM selector. A locator
+      // created on a known Frame can follow its inspector identities.
+      selector = this._frame._targetSelector(selector.slice(this._frame._prefix.length));
+    }
+    return this._page.click(selector, {...options, strict:true});
+  }
+  dblclick(options) { return this._page.dblclick(this._selector, {...options, strict:true}); }
   tap(options) { return this._page.tap(this._selector, { ...options, strict: true }); }
   clear(options) { return this.fill('', options); }
   async isHidden() { return !await this.isVisible(); }
   async boundingBox(options) {
-    return this.evaluate(element => {
-      // A laid-out element can have zero height or width. Its position still
-      // matters for scrolling and intersection observers.
-      if (!element.getClientRects().length) return null;
-      let {x, y, width, height} = element.getBoundingClientRect();
-      for (let view = element.ownerDocument.defaultView; view?.frameElement; view = view.parent) {
-        const owner = view.frameElement;
-        if (!owner.getClientRects().length) return null;
-        const rect = owner.getBoundingClientRect();
-        x += rect.x + owner.clientLeft;
-        y += rect.y + owner.clientTop;
-      }
-      return {x, y, width, height};
-    }, undefined, options);
+    const handle = await this._page.waitForSelector(this._selector, {...options, strict:true, state:'attached'});
+    try { return await handle.boundingBox(); }
+    finally { await handle.dispose(); }
   }
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
   async _evaluate(method, fn, arg, options) {
@@ -229,8 +246,8 @@ export class Locator extends Queries {
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
-  'getAttribute','hover','check','uncheck','press','type','dblclick','click','fill',
-  'textContent','inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
+  'getAttribute','hover','check','uncheck','press','type','fill',
+  'inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
   Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };
@@ -243,6 +260,8 @@ for (const method of ['focus','blur']) {
     await this._page._bindingDispatch;
   };
 }
+
+installFrameSelectors(Locator);
 
 export class FrameLocator extends Queries {
   constructor(locator, any = false) {

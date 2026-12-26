@@ -1,9 +1,104 @@
 namespace playwright
 
 struct ContextEmulation {
+    media: Vec<WebKitCommand> = []
     locale: str = ""
     timezone: str = ""
     user_agent: str = ""
+    // Without a viewport the page keeps the size of its native window.
+    viewport: Option<ViewportSize> = .None
+    screen: Option<ViewportSize> = .None
+    scale: f64 = 1.0
+    mobile: bool = false
+}
+
+@derive(Copy)
+struct PageSize { viewport: ViewportSize, screen: ViewportSize }
+
+fn context_size(c: std.json.Cursor, key: str) -> Option<ViewportSize> fails { std.json.Bad, BrowserError } {
+    let .Some(field) = c.opt_field(key)? else { return .None }
+    if field.kind()? == .Null { return .None }
+    .Some(viewport_size(field, key)?)
+}
+
+fn context_scale(c: std.json.Cursor) -> f64 fails { std.json.Bad, BrowserError } {
+    let scale = c.f64_or("deviceScaleFactor", 1.0)?
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail BrowserError { message: "Expected deviceScaleFactor to be a positive number" }
+    }
+    scale
+}
+
+priv fn size_fields(size: ViewportSize) -> str { "\"width\":${size.width},\"height\":${size.height}" }
+
+@derive(Copy)
+priv struct VersionShape { separator: std.text.Char, parts: u64 }
+
+// Read the version at the start of the text, such as 14.0 or 17_5.
+priv fn leading_version(text: str, shape: VersionShape) -> str {
+    let version = ""
+    let pending = false
+    let parts: u64 = 1
+    for ch in std.text.chars(text) {
+        if ch >= 48 && ch <= 57 {
+            if pending { std.text.push_char(mut version, shape.separator) }
+            pending = false
+            std.text.push_char(mut version, ch)
+        } else if ch == shape.separator && !version.is_empty() && !pending && parts < shape.parts {
+            pending = true
+            parts += 1
+        } else { break }
+    }
+    version
+}
+
+priv fn version_after(ua: str, marker: str, shape: VersionShape) -> str {
+    let sections = ua.split(marker)
+    for i in 1..sections.len() {
+        let version = leading_version(sections[i], shape)
+        if !version.is_empty() { return version }
+    }
+    ""
+}
+
+priv fn windows_version(ua: str) -> str {
+    let sections = ua.split("Windows")
+    if sections.len() < 2 { return "" }
+    let tail = ""
+    for ch in std.text.chars(sections[1]) {
+        if !tail.is_empty() || (ch >= 48 && ch <= 57) { std.text.push_char(mut tail, ch) }
+    }
+    leading_version(tail, VersionShape { separator: std.text.Char(46), parts: 3 })
+}
+
+// Client hints have to agree with a custom user agent. This follows the
+// platform rules in Playwright 1.66.1. Chromium fills in its own brands.
+fn user_agent_metadata(ua: str, mobile: bool) -> str {
+    let dots = VersionShape { separator: std.text.Char(46), parts: 3 }
+    let android = version_after(ua, "Android ", dots)
+    let iphone = version_after(ua, "iPhone OS ", VersionShape { separator: std.text.Char(95), parts: 2 })
+    let ipad = version_after(ua, "iPad; CPU OS ", VersionShape { separator: std.text.Char(95), parts: 2 })
+    let mac = version_after(ua, "Mac OS X ", VersionShape { separator: std.text.Char(95), parts: 3 })
+    let windows = windows_version(ua)
+    let (platform, version, arm) = if !android.is_empty() { ("Android", android, true) }
+        else if !iphone.is_empty() { ("iOS", iphone, true) }
+        else if !ipad.is_empty() { ("iOS", ipad, true) }
+        else if !mac.is_empty() { ("macOS", mac, !ua.contains("Intel")) }
+        else if !windows.is_empty() { ("Windows", windows, false) }
+        else if std.text.ascii_lower_str(ua).contains("linux") { ("Linux", "", false) }
+        else { ("Windows", "", false) }
+    let architecture = if arm || ua.contains("ARM") { "arm" } else { "x86" }
+    "{\"mobile\":$mobile,\"model\":\"\",\"architecture\":\"$architecture\",\"platform\":\"$platform\",\"platformVersion\":${std.json.encode(version)}}"
+}
+
+const WEBKIT_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
+
+// What navigator.userAgent reports in a context without a userAgent option.
+fn Page.default_user_agent(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "webkit" { return WEBKIT_USER_AGENT.clone() }
+    let reply = if p.engine == "firefox" { p.send_engine("Browser.getInfo", "{}")? } else { p.call("Browser.getVersion", "{}")? }
+    std.json.Cursor.new(reply).field("userAgent")?.as_str()?
 }
 
 fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextEmulation)
@@ -11,7 +106,15 @@ fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextE
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = std.json.encode(context)
     let locale = std.json.encode(options.locale)
+    // Browser and page commands read the same record, so popups and new
+    // renderers start with the settings of their context.
+    p.context_emulation.insert(context.clone(), options.clone())
     if p.engine == "firefox" {
+        for setting in options.media { let _ = p.send_engine(setting.method, setting.params)? }
+        if options.viewport is .Some(viewport) {
+            let screen = if options.screen is .Some(size) { ",\"screenSize\":{${size_fields(size)}}" } else { "" }
+            let _ = p.send_engine("Browser.setDefaultViewport", "{\"browserContextId\":$id,\"viewport\":{\"viewportSize\":{${size_fields(viewport)}}$screen,\"deviceScaleFactor\":${std.json.encode(options.scale)},\"isMobile\":${options.mobile}}}")?
+        }
         if !options.locale.is_empty() {
             let _ = p.send_engine("Browser.setLocaleOverride", "{\"browserContextId\":$id,\"locale\":$locale}")?
         }
@@ -26,9 +129,156 @@ fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextE
     if p.engine == "webkit" && !options.locale.is_empty() {
         let _ = p.send_engine("Playwright.setLanguages", "{\"browserContextId\":$id,\"languages\":[$locale]}")?
     }
-    if !options.locale.is_empty() || !options.timezone.is_empty() || !options.user_agent.is_empty() {
-        p.context_emulation.insert(context.clone(), options.clone())
+}
+
+// Separate frame renderers need these settings too. A viewport belongs to the tab.
+fn Page.has_renderer_emulation(p: Page, context: str) -> bool {
+    let .Some(options) = p.context_emulation.get_view(context) else { return false }
+    !options.locale.is_empty() || !options.timezone.is_empty() || !options.user_agent.is_empty()
+}
+
+fn Page.page_is_mobile(p: Page, session: str) -> bool {
+    let .Some(tab) = p.tabs.get_view(session) else { return false }
+    let .Some(options) = p.context_emulation.get_view(tab.context) else { return false }
+    options.mobile
+}
+
+priv fn Page.page_size(p: Page, session: str) -> Option<PageSize> {
+    if p.page_sizes.get_cloned(session) is .Some(size) { return .Some(size) }
+    let .Some(tab) = p.tabs.get_view(session) else { return .None }
+    let .Some(options) = p.context_emulation.get_view(tab.context) else { return .None }
+    let .Some(viewport) = options.viewport else { return .None }
+    .Some(PageSize { viewport, screen: options.screen ?? viewport })
+}
+
+fn Page.emulated_scale(p: Page, session: str) -> Option<f64> {
+    if p.page_size(session).is_none() { return .None }
+    let .Some(tab) = p.tabs.get_view(session) else { return .None }
+    let .Some(options) = p.context_emulation.get_view(tab.context) else { return .None }
+    .Some(options.scale)
+}
+
+priv fn Page.metrics_for(p: Page, session: str, size: PageSize) -> Vec<WebKitCommand> {
+    let settings: Vec<WebKitCommand> = []
+    let context = if p.tabs.get_view(session) is .Some(tab) { tab.context.clone() } else { "" }
+    let options = p.context_emulation.get_cloned(context) ?? ContextEmulation {}
+    let scale = std.json.encode(options.scale)
+    let viewport = size_fields(size.viewport)
+    if p.engine == "chromium" {
+        let orientation = if options.mobile && size.screen.width <= size.screen.height { "{\"angle\":0,\"type\":\"portraitPrimary\"}" }
+            else if options.mobile { "{\"angle\":90,\"type\":\"landscapePrimary\"}" }
+            else { "{\"angle\":0,\"type\":\"landscapePrimary\"}" }
+        settings.push(WebKitCommand { method: "Emulation.setDeviceMetricsOverride",
+            params: "{$viewport,\"deviceScaleFactor\":$scale,\"mobile\":${options.mobile},\"screenWidth\":${size.screen.width},\"screenHeight\":${size.screen.height},\"screenOrientation\":$orientation}" })
+    } else if p.engine == "webkit" {
+        settings.push(WebKitCommand { method: "Emulation.setDeviceMetricsOverride",
+            params: "{$viewport,\"fixedLayout\":${options.mobile},\"deviceScaleFactor\":$scale}" })
+        if options.mobile {
+            let angle: u64 = if size.viewport.width > size.viewport.height { 90 } else { 0 }
+            settings.push(WebKitCommand { method: "Emulation.setOrientationOverride", params: "{\"angle\":$angle}" })
+        }
     }
+    settings
+}
+
+// Commands for the tab itself. WebKit keeps them when a navigation changes the
+// renderer. The matching screen size is one of the renderer settings.
+fn Page.page_metrics(p: Page, session: str) -> Vec<WebKitCommand> {
+    let .Some(size) = p.page_size(session) else { return [] }
+    p.metrics_for(session, size)
+}
+
+priv fn webkit_screen(size: PageSize) -> WebKitCommand {
+    WebKitCommand { method: "Page.setScreenSizeOverride", params: "{${size_fields(size.screen)}}" }
+}
+
+// Chromium's window has to be at least as large as the page it displays.
+// Resize it before the viewport override, as Playwright does.
+priv fn Page.fit_window(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(tab) = p.tabs.get_cloned(p.session) else { return }
+    let reply = p.call("Browser.getWindowForTarget", "{\"targetId\":${std.json.encode(tab.target)}}")?
+    let window = std.json.Cursor.new(reply).field("windowId")?.as_u64()?
+    let _ = p.call("Browser.setWindowBounds", "{\"windowId\":$window,\"bounds\":{${size_fields(viewport)}}}")?
+}
+
+fn Page.resize_page(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let session = p.session.clone()
+    let size = PageSize { viewport, screen: viewport }
+    if p.engine == "firefox" {
+        let fields = size_fields(viewport)
+        let _ = p.send_engine("Page.setViewportSize", "{\"viewportSize\":{$fields},\"screenSize\":{$fields},\"isMobile\":${p.page_is_mobile(session)}}")?
+        return
+    }
+    let previous = p.page_sizes.get_cloned(session)
+    // A renderer created during the resize has to start with the new screen.
+    p.page_sizes.insert(session.clone(), size)
+    try {
+        if p.engine == "chromium" { p.fit_window(viewport)? }
+        for setting in p.metrics_for(session, size) {
+            let _ = if p.engine == "chromium" { p.call(setting.method, setting.params)? }
+                else { p.send_engine(setting.method, setting.params)? }
+        }
+        if p.engine == "webkit" {
+            let screen = webkit_screen(size)
+            let _ = p.send_engine(screen.method, screen.params)?
+        }
+    } catch {
+        e => {
+            if previous is .Some(old) { p.page_sizes.insert(session, old) }
+            else { let _ = p.page_sizes.remove(session) }
+            fail e
+        }
+    }
+}
+
+// window.open() can ask for a size. Playwright applies it to the popup's viewport.
+fn window_features_size(features: Vec<str>) -> Option<ViewportSize> {
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    for feature in features {
+        let parts = feature.split("=")
+        if parts.len() != 2 { continue }
+        let value = try { std.text.parse_u64(parts[1])? } catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue
+        }
+        if value == 0 || value > 10000000 { continue }
+        if parts[0] == "width" { width = .Some(value) }
+        if parts[0] == "height" { height = .Some(value) }
+    }
+    let .Some(w) = width else { return .None }
+    let .Some(h) = height else { return .None }
+    .Some(ViewportSize { width: w, height: h })
+}
+
+fn Page.record_window_open(mut p: Page, source: str, params: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(features) = params.opt_field("windowFeatures")? else { return }
+    if window_features_size(features.decode<Vec<str>>()?) is .Some(size) { p.popup_sizes.insert(source.clone(), size) }
+    else { let _ = p.popup_sizes.remove(source) }
+}
+
+// Returns the JSON size for the client when it differs from the context's viewport.
+fn Page.size_popup(mut p: Page, opener: str, session: str) -> str {
+    let .Some(size) = p.popup_sizes.remove(opener) else { return "" }
+    if p.page_size(session).is_none() { return "" }
+    p.page_sizes.insert(session.clone(), PageSize { viewport: size, screen: size })
+    ",\"viewport\":{${size_fields(size)}}"
+}
+
+// Mobile Safari has month and week inputs but no fullscreen, notification,
+// pointer lock or push API. Fixed backgrounds scroll with the document.
+priv const WEBKIT_MOBILE_SETTINGS: [(str, bool); 7] = [
+    ("FullScreenEnabled", false), ("NotificationsEnabled", false), ("PointerLockEnabled", false),
+    ("PushAPIEnabled", false), ("InputTypeMonthEnabled", true), ("InputTypeWeekEnabled", true),
+    ("FixedBackgroundsPaintRelativeToDocument", true),
+]
+
+fn Page.default_page_media(p: Page, session: str) -> Vec<WebKitCommand> {
+    let .Some(tab) = p.tabs.get_view(session) else { return [] }
+    let .Some(options) = p.context_emulation.get_view(tab.context) else { return [] }
+    options.media.clone()
 }
 
 fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
@@ -38,9 +288,11 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
     let ua = std.json.encode(options.user_agent)
     let zone = std.json.encode(options.timezone)
     if p.engine == "chromium" {
+        for setting in options.media { settings.push(setting.clone()) }
         if !options.locale.is_empty() || !options.user_agent.is_empty() {
             let language = if options.locale.is_empty() { "" } else { ",\"acceptLanguage\":${std.json.encode(options.locale)}" }
-            settings.push(WebKitCommand { method: "Emulation.setUserAgentOverride", params: "{\"userAgent\":$ua$language}" })
+            let metadata = if options.user_agent.is_empty() { "" } else { ",\"userAgentMetadata\":${user_agent_metadata(options.user_agent, options.mobile)}" }
+            settings.push(WebKitCommand { method: "Emulation.setUserAgentOverride", params: "{\"userAgent\":$ua$language$metadata}" })
         }
         if !options.locale.is_empty() {
             settings.push(WebKitCommand { method: "Emulation.setLocaleOverride", params: "{\"locale\":${std.json.encode(options.locale)}}" })
@@ -55,6 +307,12 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
         if !options.timezone.is_empty() {
             settings.push(WebKitCommand { method: "Page.setTimeZone", params: "{\"timeZone\":$zone}" })
         }
+        if p.page_size(session) is .Some(size) { settings.push(webkit_screen(size)) }
+        if options.mobile {
+            for (name, enabled) in WEBKIT_MOBILE_SETTINGS {
+                settings.push(WebKitCommand { method: "Page.overrideSetting", params: "{\"setting\":\"$name\",\"value\":$enabled}" })
+            }
+        }
     }
     settings
 }
@@ -64,6 +322,8 @@ fn Page.initialize_page_emulation(mut p: Page, context: str)
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
     try {
+        if p.engine == "chromium" && p.page_size(session) is .Some(size) { p.fit_window(size.viewport)? }
+        for setting in p.page_metrics(session) { p.apply_page_emulation(context, setting)? }
         for setting in p.page_emulation(session) {
             p.apply_page_emulation(context, setting)?
         }

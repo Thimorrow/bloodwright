@@ -6,38 +6,65 @@ Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsof
 
 | Prüfung | Lokales Ergebnis |
 | --- | --- |
-| Blood-Treiber | 60 Tests in beiden Chromium-Modi, siehe Beobachtungen zum Schnellmodus |
-| Blood-Runner | 30 Tests bestanden. Zusätzlich Fehler, Wiederholung, Filter, Sharding und Browserwiederverwendung über TypeScript geprüft |
+| Blood-Treiber | 72 Tests in jedem der beiden Chromium-Modi, siehe Beobachtungen zum Schnellmodus |
+| Blood-Runner | 43 Tests bestanden. Zusätzlich Fehler, Wiederholung, Filter, Sharding und Browserwiederverwendung über TypeScript geprüft |
 | HTTP-API | 11 native Tests bestanden |
-| Client | 267 Tests bestanden, darunter Integrationstests mit allen drei Browsern |
+| Client | 572 Tests bestanden, einer übersprungen (mobiles Firefox-Profil) |
 | Identische TS-Specs für Gästeliste und Datei-Import | Je 12 Ausführungen mit dem eigenen Runner und der Originalversion bestanden |
 | Microsoft-Specs, Chromium | Alle 23 zuvor offenen Fälle bestanden. In den ursprünglichen 18 Dateien bestanden damit 421 Fälle, einer wurde übersprungen |
-| Inventar | 82 Klassen, 797 Methodeneinträge, 325 Protokollbefehle und 549 Spec-Dateien. 481 Methodeneinträge sind als teilweise umgesetzt erfasst. Eine vollständige Prüfung aller Optionen und Sprachvarianten steht aus |
+| Inventar | 82 Klassen, 797 Methodeneinträge, 325 Protokollbefehle und 549 Spec-Dateien. 582 Methodeneinträge sind als teilweise umgesetzt erfasst. Eine vollständige Prüfung aller Optionen und Sprachvarianten steht aus |
 
-Die [Agentenschnittstelle](AGENT-PROTOCOL.md) wurde über JSON-Zeilen mit den drei Engines und über MCP mit Chromium geprüft. Die zusätzliche Packlisten-Suite besteht in allen drei Browsern mit je sechs Tests.
+Die [Agentenschnittstelle](AGENT-PROTOCOL.md) wurde über JSON-Zeilen mit den drei Engines und im lokalen MCP-Modus mit allen drei Browsern geprüft. Die zusätzliche Packlisten-Suite besteht in allen drei Browsern mit je sechs Tests.
+
+### Abdeckung nach Datei
+
+Die Testsuche hat alle 549 Originaldateien mit 9.610 Testfällen eingelesen. Für 279 Dateien mit 4.307 unterschiedlichen Fällen liegen vollständige Läufe vor. Einschließlich der Browservarianten sind es 11.353 Ergebnisse. 270 Dateien sind bisher nur erfasst. Der [Bericht pro Datei](evidence/test-files.json) trennt diese Gruppen. Vier Dateien mit Fehlern im großen Lauf blieben in der Liste der offenen Dateien. Bei zwei getrennten Nachprüfungen bestanden jeweils 467 Tests. Die Referenz ließ jeweils dieselben zehn Tests aus. Diese Nachprüfungen ersetzen keine ursprünglichen Ergebnisse.
+
+| Gruppe | Dateien | Bestanden | Übersprungen | Erwarteter Fehler | Unerwarteter Fehler |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Page und Library in drei Browsern | 190 | 10.372 | 174 | 17 | 6 |
+| Runner und Ereignisse | 58 | 564 | 0 | 0 | 0 |
+| CLI mit Chromium | 18 | 122 | 0 | 0 | 0 |
+| MCP mit Chromium | 9 | 58 | 0 | 0 | 0 |
+| Chromium, CDP, Coverage und Tracing | 4 | 40 | 0 | 0 | 0 |
+
+Nach `./pw install --reference` lässt sich der Umfang mit `./pw conformance --all-suites --workers 4 --report matrix` prüfen. Die fünf Gruppen werden [getrennt validiert](tools/suite_evidence.py). Die vorliegenden Ergebnisse stammen aus separaten Läufen der vollständigen Gruppen. Die Browsergruppe lief in einer isolierten Kopie vor den letzten Änderungen an den Firefox-Ereignissen und der CSS-Abdeckung. Sechs unerwartete Ergebnisse verhindern einen grünen Gesamtbericht. Die erste Prüfung und der erneute Lauf der betroffenen Dateien sind [getrennt dokumentiert](evidence/follow-up.json). Die Prüfläufe für den Runner verwenden einen eigenen [Adapter](tools/reference-inline.md) für temporäre Projekte. Der MCP-Testmodus kann Dateien in einem isolierten Ordner erzeugen. Das öffentliche `./pw mcp` bietet standardmäßig `browser_step`. Mit `--origin` sind 17 einzelne Werkzeuge für lokale Anwendungen verfügbar. Sie liefern ihre Ergebnisse direkt über die Standardausgabe.
+
+Alle 136 Dateien in `tests/page`, 78 von 164 in `tests/library`, 38 von 100 in `tests/playwright-test` und 27 von 102 in `tests/mcp` sind in den Gruppen enthalten. Die übrigen Verzeichnisse umfassen Android, Electron, Erweiterungen, Installation, Bildwerkzeuge und Stresstests. Die TypeScript-Anbindung benötigt weiterhin Node.
+
+### Nachprüfung des zusammengeführten Stands am 26.12.2026
+
+Der neu gebaute Blood-Runner führte sieben unveränderte Microsoft-Dateien aus dem oben genannten Commit aus. Pro Browser bestanden alle elf Locator-Tests. In den vier Dateien mit den sechs zuvor unerwarteten Ergebnissen bestanden bei Chromium und Firefox jeweils 156 Tests, jeweils drei wurden übersprungen. Bei WebKit bestanden 155 Tests, vier wurden übersprungen. Jeder Fall hatte genau einen Versuch. Die beiden Läufe sind in der Matrix oben bereits als Testfälle enthalten und werden nicht erneut gezählt. Der vollständige Lauf über 190 Dateien bleibt offen.
+
+```sh
+./pw conformance --report locators
+./pw conformance page-set-input-files page-drag page-expose-function page-click --report regression
+```
 
 ### Microsoft-Tests
 
-`./pw conformance --extended` prüft 95 vollständige Dateien aus `tests/page` und 14 aus `tests/library`. Die 2.084 Fälle pro Browser umfassen unter anderem Navigation und Verlauf, Frames, HTTP-Routen, WebSockets, Downloads, Speicherzustände, Uploads, Touch-Eingaben, ARIA-Snapshots und Assertions. Der Runner verwendet drei Worker, frische Kontexte und lokale Server mit den Testdateien der Referenzversion. Der Host stellt die benötigten Fixtures und den YAML-Vergleich für Snapshots bereit. Das Zeitlimit liegt bei 15 Sekunden pro Test. Die Dateien werden vor dem Start mit dem Referenzcommit verglichen. Die Testzahlen sagen nichts über die übrigen Playwright-Dateien aus.
+`./pw conformance --extended` prüft alle 136 Dateien aus `tests/page` und 54 aus `tests/library`. Die 3.523 Fälle pro Browser umfassen unter anderem Navigation und Verlauf, Frames, HTTP-Routen, WebSockets, Downloads, Speicherzustände, Uploads, Touch-Eingaben, ARIA-Snapshots und Assertions. Der Runner verwendet drei Worker, frische Kontexte und lokale Server mit den Testdateien der Referenzversion. Der Host stellt die benötigten Fixtures und den YAML-Vergleich für Snapshots bereit. Das Zeitlimit liegt bei 15 Sekunden pro Test. Die Dateien werden vor dem Start mit dem Referenzcommit verglichen. Die Testzahlen sagen nichts über die übrigen Playwright-Dateien aus.
 
 | Browser | Bestanden | Übersprungen | Erwarteter Fehler | Unerwarteter Fehler |
 | --- | ---: | ---: | ---: | ---: |
-| Chromium | 2.069 | 12 | 3 | 0 |
-| Firefox | 2.049 | 35 | 0 | 0 |
-| WebKit | 2.053 | 24 | 7 | 0 |
-| Gesamt | 6.171 | 71 | 10 | 0 |
+| Chromium | 3.482 | 31 | 6 | 4 |
+| Firefox | 3.435 | 85 | 2 | 1 |
+| WebKit | 3.455 | 58 | 9 | 1 |
+| Gesamt | 10.372 | 174 | 17 | 6 |
 
-Jeder Fall lief einmal. Microsoft markiert `ER-003` für WebKit als erwarteten Fehler. Die Fehlermeldung enthält die Seitenadresse statt des per `sourceURL` angegebenen Skriptnamens. Weitere erwartete Fehler betreffen Zahleneingaben in WebKit, POST-Daten und Cookie-Header. Die [Ergebnisdatei](evidence/conformance.json) listet Fallzahlen pro Datei, Ausnahmen und die 23 zuvor offenen Fälle auf.
+Die Tabelle zeigt den ersten Versuch je Fall und Browser im Lauf mit 190 Dateien. Die sechs unerwarteten Ergebnisse umfassen vier Zeitüberschreitungen und zwei Fehler beim Beenden von Testprozessen. Die Zeitüberschreitungen betrafen drei Uploads mit 200 MiB und das Entfernen eines Frames in Firefox. Die beiden Prozessfehler traten in Chromium bei Drag-and-drop und einer Seitenbindung auf. Der Runner ergänzt bei einem späteren Prozessfehler jetzt den Exitcode, das Signal oder den fehlenden Abschlussstatus. Die genaue Ursache der sechs Fehler ist noch ungeklärt. Der Firefox-Fall `CL-069` bestand in zehn weiteren Versuchen mit jeweils einem frischen Browser.
+
+Microsoft markiert `ER-003` für WebKit als erwarteten Fehler. Die Fehlermeldung enthält die Seitenadresse statt des per `sourceURL` angegebenen Skriptnamens. Weitere erwartete Fehler betreffen Zahleneingaben in WebKit, POST-Daten und Cookie-Header. Die [Ergebnisdatei](evidence/conformance.json) listet Fallzahlen pro Datei, Ausnahmen und die 23 zuvor offenen Fälle auf.
 
 Alle 23 Fälle bestanden in allen drei Browsern. Sie betreffen drei Fälle von `page.evaluate`, elf Konsolentests und neun Fälle von `pageerror`. Dazu gehören verschachtelte Aufrufe, der Abbruch beim Entfernen eines Frames, die Argumente von Konsolenausgaben und die Fehlerhistorie nach einer Navigation. Die [Client-Dokumentation](client/README.md) beschreibt die unterstützten Aufrufe und ihre Grenzen.
 
 ## Bekannte Einschränkungen und weitere Arbeit
 
-1. **Ereignisse und Lebenszyklus.** Der Treiber verarbeitet Befehle nacheinander. Während `evaluate` auf ein Promise wartet, können weitere Befehle ausgeführt werden. Popups mit Öffner und einzelne Frames anderer Herkunft sind unterstützt. Weitere Arbeit erfordern Downloads in persistenten Profilen, Worker, Browserabstürze, Wiederverbindung und die Reihenfolge der Ereignisse bei Prozesswechseln.
+1. **Ereignisse und Lebenszyklus.** Der Treiber verarbeitet Befehle nacheinander. Während `evaluate` auf ein Promise wartet, können weitere Befehle ausgeführt werden. Popups und auch verschachtelte Frames anderer Herkunft sind unterstützt. Chromium unterstützt temporäre persistente Profile und Verbindungen über CDP. Beim Wechsel des Firefox-Dokuments entfernt der Treiber die zugehörigen Worker vor der Navigationsmeldung. Weitere Arbeit erfordern Worker in Service- und Shared-Worker-Szenarien, Wiederverbindung und die Ereignisreihenfolge bei Prozesswechseln.
 2. **Locators und Eingaben.** Komplette ARIA-Namen und Rollen, Frames, Shadow DOM, mehrere Treffer, vollständige Tastaturbelegung, Zwischenablage, Dateiauswahl, Drag-and-drop, Touch, koordinierte Animationen und alle Auto-Wait-Regeln anhand der Originaltests abgleichen. Ohne explizite Position wird der sichtbare Mittelpunkt bevorzugt. Verdeckt eine Scrollleiste das Ziel, prüft der Treiber eine weitere Position. Änderungen zwischen letzter Prüfung und Mausklick bleiben möglich.
-3. **Kontexte, Netzwerk und API-Tests.** Cookie- und Storage-State-APIs, Berechtigungen, Geolocation und APIRequestContext weiter abgleichen. Der Offline-Modus ist für Seiten und Popups geprüft. Worker, Proxy, vollständige Geräteprofile, HAR und WebSocket-Routing bleiben offen. WebSocket-Nachrichten lassen sich bereits beobachten. Das Speichern virtueller Testdaten deckt noch keine WebAuthn-Anmeldung ab. Alle drei Engines unterstützen `goto` mit HTTP-Antwort, Request- und Response-Ereignisse und Routen mit `fallback`. Ein Callback kann den Browser noch nicht direkt steuern. Die unterstützten Browseroptionen sind begrenzt.
-4. **Test-Runner.** Projektkonfiguration, projektabhängige Suchmuster, vollständige Fixtures, dynamische Lastverteilung für geteilte Browser, Abhängigkeiten, Sharding, Wiederholungen auf Suite-Ebene und Reporter ergänzen. `--project` kennt die drei eingebauten Browsernamen. Parallele Worker und Browserwiederverwendung sind für einzelne Dateien und Verzeichnisse implementiert. Hooks laufen pro Test. Der lokale JSON-Bericht und die TypeScript-Bindung decken nur einen Teil des Originals ab.
-5. **Diagnose und Werkzeuge.** Tracing, Trace Viewer, Video, Screenshot-Vergleich, Inspector, Recorder, Codegen, HTML-Berichte, UI-Modus, CLI, MCP und Erweiterungen haben noch keine vollständige Entsprechung. Gleiches gilt für Android, Electron und weitere Zielplattformen.
+3. **Kontexte, Netzwerk und API-Tests.** Cookie- und Storage-State-APIs, Berechtigungen, Geolocation und APIRequestContext weiter abgleichen. Der Offline-Modus umfasst Seiten, Popups und in Chromium auch Service Worker. Proxy, vollständige Geräteemulation und HAR bleiben offen. WebSocket-Nachrichten lassen sich beobachten, ändern und weiterleiten. Das Speichern virtueller Testdaten deckt noch keine WebAuthn-Anmeldung ab. Alle drei Engines unterstützen `goto` mit HTTP-Antwort, Request- und Response-Ereignisse und Routen mit `fallback`. Ein Callback kann den Browser noch nicht direkt steuern. Die unterstützten Browseroptionen sind begrenzt.
+4. **Test-Runner.** Der öffentliche Runner unterstützt parallele Worker, Browserwiederverwendung, Filter, Wiederholungen, Sharding und Ressourcensperren. Für die Originaltests erzeugt der [Testadapter](tools/reference-inline.md) kleine Projekte und ergänzt unter anderem Konfiguration, Projektabhängigkeiten und Reporter. Die öffentliche Kommandozeile unterstützt diese Funktionen noch nicht vollständig.
+5. **Diagnose und Werkzeuge.** Chromium kann Leistungstraces mit Screenshots und eigenen Kategorien aufzeichnen. Der Trace Viewer und der UI-Modus fehlen. Video, Screenshot-Vergleich, Inspector, Recorder, Codegen, HTML-Berichte, CLI, MCP und Erweiterungen sind noch unvollständig. Gleiches gilt für Android, Electron und weitere Zielplattformen.
 6. **Kompatibilität.** Die lokale Schnittstelle zwischen JS und Blood verwendet eigene JSON-Zeilen. Die 325 Playwright-Protokollbefehle und 66 Ereignisse müssen für bestehende fremde Clients separat implementiert und geprüft werden. Keine Kompatibilität mit einem Playwright-Server voraussetzen.
 
 Die Vergleichssuite enthält ausschließlich vollständige Dateien. Weitere Einzelproben zeigten Lücken außerhalb der Tabelle, etwa bei Worker-Ereignissen, der Geräteauswahl, der Nutzung persistenter Browserprofile (`DO-043`, `DO-044`) und bei Tests, die direkt auf interne Objekte des Microsoft-Treibers zugreifen. Ein Eintrag mit `partial` belegt keine vollständige Unterstützung aller Optionen oder Sprachbindungen.
@@ -49,6 +76,14 @@ Die Linux-CI prüft den Treiber, Runner, HTTP-Client, den eingebetteten DOM-Helf
 Für jede weitere Gruppe die relevanten vollständigen Upstream-Specs in [tools/conformance.py](tools/conformance.py) aufnehmen und in allen betroffenen Browsern ausführen. Fehler nicht als bestanden markieren, nur weil die API vorhanden ist. Die Statusdatei wird bewusst getrennt vom Testinventar geführt.
 
 ## Beobachtungen
+
+Bei einem Zwischenstand mit 181 Dateien meldete WebKit bei `NA-097` einmal einen Fehler in `FetchEvent.respondWith`. In 50 gezielten Versuchen und im folgenden Lauf mit 14 Dateien ließ sich das nicht wiederholen. Die Ursache bleibt offen. Beim Wechsel eines Firefox-Frames war übergangsweise kein Ausführungskontext vorhanden. Der Client liest in dieser Situation nun ausstehende Browserereignisse, bevor er den Frame erneut prüft.
+
+Ein nativer Runner-Test für gleichzeitige Zeitüberschreitungen und Startfehler fiel unter Last einmal aus. Sechs Wiederholungen mit der unveränderten 200-ms-Frist über die CLI und ein isolierter nativer Lauf bestanden. Die genaue Ursache ist offen.
+
+Der erste Lauf mit 189 Dateien ergab 10.331 bestandene Fälle, 173 Auslassungen, 17 erwartete Fehler und neun unerwartete Fehler. Beim erneuten Prüfen aller acht betroffenen Dateien und der neuen Datei für den Eingabefokus bestanden 903 Fälle. Die Referenz ließ 18 Fälle aus. Der [Verlauf pro Fehler](evidence/follow-up.json) enthält beide Ergebnisse. Bei `FR-023` versuchte Chromium, sich während eines Frame-Wechsels ein zweites Mal mit dem Renderer zu verbinden. Bei `WO-001` meldete Firefox einen Worker des abgelösten Dokuments. Für vier Zeitüberschreitungen in Firefox und drei Fehler beim Beenden von Chromium-Testprozessen ist die Ursache offen.
+
+Ein Clienttest verlor bei schneller Navigation eine CSS-Datei aus dem Coverage-Bericht. Der Chromium-Treiber verarbeitet bei aktivierter seitenübergreifender CSS-Abdeckung jetzt die ausstehenden Antworten, bevor er die Seite verlässt. Zwölf Wiederholungen und die gesamte Coverage-Testdatei bestanden anschließend.
 
 Bei der Einbindung separater Chromium-Renderer lief `WS-014` zunächst in ein Zeitlimit. Der Treiber beobachtet pausierte Frame-Prozesse jetzt gezielt bei aktiver Emulation und verarbeitet deren Ereignisse auch ohne weiteren Seitenaufruf. Der vollständige WebSocket-Test bestand anschließend mit 42 erfolgreichen Ausführungen und drei Auslassungen.
 

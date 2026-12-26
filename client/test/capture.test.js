@@ -146,6 +146,23 @@ test('installCapture handles pdf, viewportSize caching/rollback, and emulateMedi
 });
 
 for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' context viewport is applied to each page and can be disabled', {
+    skip: !process.env[name.toUpperCase()], timeout:30000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const defaults = await browser.newPage();
+    assert.deepEqual(defaults.viewportSize(), {width:1280, height:720});
+    assert.deepEqual(await defaults.evaluate(() => [innerWidth, innerHeight]), [1280, 720]);
+    await assert.rejects(browser.newContext({viewport:{width:0, height:10}}), /positive integer/);
+    const context = await browser.newContext({viewport:{width:475, height:390}});
+    const page = await context.newPage();
+    assert.deepEqual(await page.evaluate(() => [innerWidth, innerHeight]), [475, 390]);
+    await page.setViewportSize({width:490, height:400});
+    assert.deepEqual((await context.newPage()).viewportSize(), {width:475, height:390});
+    assert.equal((await browser.newPage({viewport:null})).viewportSize(), null);
+  });
+
   test(`${name} capture integration (screenshot, locator screenshot, viewport, emulateMedia, pdf)`, {
     skip: !process.env[name.toUpperCase()], timeout: 30000,
   }, async t => {

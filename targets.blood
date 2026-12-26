@@ -26,9 +26,10 @@ fn Page.prepare_target(mut p: Page, session: str, target: str) fails { std.sys.I
         p.send_target(session, target, WebKitCommand { method: method.clone() })?
     }
     if p.context_offline(session) { p.send_target(session, target, webkit_offline_command(true))? }
+    if p.interactive { p.send_target(session, target, WebKitCommand { method: "Worker.enable" })? }
     for setting in p.webkit_page_settings(session) { p.send_target(session, target, setting)? }
     for setting in p.page_emulation(session) { p.send_target(session, target, setting)? }
-    if p.webkit_headers.get_cloned(session) is .Some(headers) {
+    if p.page_headers.get_cloned(session) is .Some(headers) {
         p.send_target(session, target, WebKitCommand { method: "Network.setExtraHTTPHeaders", params: headers })?
     }
     if p.file_choosers.contains(session) {
@@ -38,8 +39,20 @@ fn Page.prepare_target(mut p: Page, session: str, target: str) fails { std.sys.I
         for cmd in webkit_interception(true) { p.send_target(session, target, cmd)? }
     }
     if p.bound.contains(session) { p.send_target(session, target, WebKitCommand { method: "Runtime.addBinding", params: BINDING })? }
-    if p.scripts.get_cloned(session) is .Some(scripts) {
-        p.send_target(session, target, WebKitCommand { method: "Page.setBootstrapScript", params: "{\"source\":${std.json.encode(std.text.join(scripts, "\n;\n"))}}" })?
+    p.send_target(session, target, WebKitCommand { method: "Page.createUserWorld", params: "{\"name\":${std.json.encode(UTILITY_WORLD)}}" })?
+    let script = p.webkit_bootstrap(session, p.scripts.get_cloned(session) ?? [])
+    // At a WebKit process swap the provisional renderer has no main world
+    // yet. Apply the built-in desktop initialization to the current world
+    // as Playwright does, without running the user's init scripts twice.
+    if p.docs.get_view(session) is .Some(doc) && doc.target != target && !p.page_is_mobile(session) {
+        let current = doc.target.clone()
+        p.send_target(session, current, WebKitCommand {
+            method: "Runtime.evaluate",
+            params: r#"{"expression":"delete window.orientation;","emulateUserGesture":true,"returnByValue":true}"#,
+        })?
+    }
+    if !script.is_empty() {
+        p.send_target(session, target, WebKitCommand { method: "Page.setBootstrapScript", params: "{\"source\":${std.json.encode(script)}}" })?
     }
     p.send_quietly(session, "Target.resume", "{\"targetId\":${std.json.encode(target)}}")?
 }
@@ -48,6 +61,7 @@ const BINDING: str = r#"{"name":"__blood_notify__"}"#
 
 fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.bound.contains(p.session) { return }
     if p.engine == "firefox" {
         let _ = p.send_engine("Page.addBinding", r#"{"name":"__blood_notify__","script":""}"#)?
     } else {
@@ -60,52 +74,99 @@ fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
 fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str) -> bool
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     if !p.interactive || p.tabs.contains(session) { return false }
-    let .Some(opener) = info.opt_str("openerId")? else { return false }
-    let context = info.str_or("browserContextId", "")?
+    let opener = info.str_or("openerId", "")?
+    let context = p.owner_context(info.str_or("browserContextId", "")?)
     if !p.contexts.contains(context) { return false }
+    // Modifier-clicks can create independent tabs. Never adopt a newPage()
+    // target, a storage helper or a prewarmed tab as an unsolicited page.
+    if opener.is_empty() && (p.creating == context || p.spare.context == context) { return false }
     let source = ""
+    let sibling = ""
     for key in p.tabs.keys_view() {
-        if p.tabs.get_view(key) is .Some(tab) && tab.context == context && (tab.target == opener || key == opener) { source = key.clone() }
-    }
-    if source.is_empty() { return false }
-    p.tabs.insert(session.clone(), Tab { context: context.clone(), target: target.clone() })
-    p.inherit_context_routes(source, session)?
-    p.apply_popup_storage_overrides(context, session)?
-    p.tracing.on_page_open(context, session)
-    let url = info.str_or("url", "")?
-    std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"url\":${std.json.encode(url)}}\n")?
-    true
-}
-
-fn Page.needs_frame_settings(p: Page, session: str) -> bool {
-    let .Some(tab) = p.tabs.get_view(session) else { return false }
-    p.context_emulation.contains(tab.context) || p.page_has_touch(session)
-}
-
-// Subframes can be separate renderer processes. Install settings before
-// their first script, including descendants of a previously attached frame.
-fn Page.watch_frame_targets(mut p: Page, session: str) fails { std.sys.IoError } {
-    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
-}
-
-priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target: str) fails { std.sys.IoError } {
-    let owner = parent.clone()
-    if !p.tabs.contains(parent) {
-        for key in p.isolated.keys_view() {
-            if p.isolated.get_view(key) is .Some(child) && child == parent {
-                owner = key.split(" ")[0].clone()
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
+            sibling = key.clone()
+            if tab.target == opener || key == opener {
+                source = key.clone()
                 break
             }
         }
     }
+    if sibling.is_empty() { return false }
+    p.tabs.insert(session.clone(), Tab { context: context.clone(), target: target.clone() })
+    let viewport = p.size_popup(source, session)
+    if p.context_headers.get_cloned(context) is .Some(headers) {
+        if p.engine == "webkit" { p.page_headers.insert(session.clone(), headers) }
+        else { p.send_quietly(session, "Network.setExtraHTTPHeaders", headers)? }
+    }
+    if p.http_credentials.get_cloned(context) is .Some(credentials) {
+        if p.engine == "webkit" {
+            p.send_quietly(session, "Emulation.setAuthCredentials", "{\"credentials\":$credentials}")?
+        } else if p.engine == "chromium" {
+            p.send_quietly(session, "Fetch.enable", r#"{"handleAuthRequests":true}"#)?
+        }
+    }
+    p.inherit_context_routes(sibling, session)?
+    p.apply_popup_storage_overrides(context, session)?
+    p.tracing.on_page_open(context, session)
+    std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"sibling\":${std.json.encode(sibling)}$viewport}\n")?
+    true
+}
+
+// Page.enable does not replay an earlier commit. Read the initial frame
+// before resuming the target, ignoring the engine's empty placeholder.
+fn Page.popup_tree(p: Page, session: str, msg: std.json.Cursor) needs { std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    let id = msg.u64_or("id", 0)?
+    if id == 0 { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    if tab.initial_tree != id { return }
+    let .Some(result) = msg.opt_field("result")? else { return }
+    let frame = result.field("frameTree")?.field("frame")?
+    let url = frame.str_or("url", "")?
+    if url.is_empty() || url == ":" { return }
+    let address = std.json.encode("$url${frame.str_or("urlFragment", "")?}")
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"pageready\",\"page\":${std.json.encode(session)},\"data\":{\"url\":$address}}\n")?
+}
+
+fn Page.needs_frame_settings(p: Page, session: str) -> bool {
+    let .Some(tab) = p.tabs.get_view(session) else { return false }
+    p.has_renderer_emulation(tab.context) || p.page_has_touch(session)
+}
+
+// A second setAutoAttach replaces the earlier filter. Listen to both
+// frames and workers even when this page has no emulation overrides.
+fn Page.watch_page_targets(mut p: Page, session: str) fails { std.sys.IoError } {
+    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
+}
+
+// Only accept a renderer attached to a live tab. A nested renderer can
+// host several frames, identified by different keys in the same session.
+fn Page.frame_owner_session(p: Page, session: str) -> Option<str> {
+    if session.is_empty() || p.tabs.contains(session) { return .None }
+    for key in p.isolated.keys_view() {
+        if p.isolated.get_view(key) is .Some(target) && target == session {
+            let owner = key.split(" ")[0].clone()
+            if p.tabs.contains(owner) { return .Some(owner) }
+        }
+    }
+    .None
+}
+
+priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target: str) fails { std.sys.IoError } {
+    let owner = p.frame_owner_session(parent) ?? parent.clone()
     if p.tabs.contains(owner) {
         p.isolated.insert("$owner $target", session.clone())
+        p.send_quietly(session, "Page.enable", "{}")?
+        p.send_quietly(session, "Network.enable", "{}")?
+        p.send_quietly(session, "Log.enable", "{}")?
         p.send_quietly(session, "Runtime.enable", "{}")?
-        for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }
-        if p.page_has_touch(owner) {
-            p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+        if p.needs_frame_settings(owner) {
+            for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }
+            if p.page_has_touch(owner) {
+                p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+            }
         }
-        p.watch_frame_targets(session)?
+        p.watch_page_targets(session)?
     }
     p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
 }
@@ -118,51 +179,92 @@ fn Page.observe_target(mut p: Page, parent: str, params: std.json.Cursor)
     if info.str_or("type", "")? == "iframe" && !parent.is_empty() {
         return p.prepare_frame_target(parent, params.field("sessionId")?.as_str()?, info.field("targetId")?.as_str()?)?
     }
-    if !params.bool_or("waitingForDebugger", false)? { return }
+    let waiting = params.bool_or("waitingForDebugger", false)?
+    if p.attachment.enumerating && info.str_or("type", "")? == "page" {
+        return p.offer_page(params.field("sessionId")?.as_str()?, info, waiting)?
+    }
+    if !waiting { return }
     if info.str_or("type", "")? != "page" {
         return p.send_quietly(params.field("sessionId")?.as_str()?, "Runtime.runIfWaitingForDebugger", "{}")?
     }
     let session = params.field("sessionId")?.as_str()?
     let target = info.field("targetId")?.as_str()?
-    if p.add_popup(session, info, target)? {
-        for domain in ["Network.enable", "Page.enable", "Runtime.enable", "Log.enable"] {
-            p.send_quietly(session, domain, "{}")?
-        }
-        for setting in p.page_emulation(session) { p.send_quietly(session, setting.method, setting.params)? }
-        if p.needs_frame_settings(session) { p.watch_frame_targets(session)? }
-        p.prepare_chromium_offline(session)?
-        p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
-        if p.page_has_touch(session) {
-            p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
-        }
-    }
+    if p.add_popup(session, info, target)? { p.prepare_attached_page(session)? }
+    else { p.offer_page(session, info, true)? }
     p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
+}
+
+fn Page.prepare_attached_page(mut p: Page, session: str) fails { std.sys.IoError } {
+    for domain in ["Network.enable", "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable"] {
+        p.send_quietly(session, domain, "{}")?
+    }
+    p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
+    p.preload_popup(session)?
+    p.send_quietly(session, "Page.getFrameTree", "{}")?
+    if p.tabs.get_cloned(session) is .Some(tab) {
+        tab.initial_tree = p.id
+        p.tabs.insert(session.clone(), tab)
+    }
+    for setting in p.page_metrics(session) { p.send_quietly(session, setting.method, setting.params)? }
+    for setting in p.page_emulation(session) { p.send_quietly(session, setting.method, setting.params)? }
+    p.watch_page_targets(session)?
+    p.prepare_chromium_offline(session)?
+    p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    if p.page_has_touch(session) {
+        p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+    }
+    p.attach_popup_clock(session)?
 }
 
 // Main-world contexts by frame. Needed for frames that the top document cannot access.
 fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std.json.Bad } {
-    if msg.str_or("method", "")? != "Runtime.executionContextCreated" { return }
+    let method = msg.str_or("method", "")?
+    if method == "Runtime.executionContextsCleared" || method == "Runtime.executionContextDestroyed" {
+        if p.worlds.len() != 0 || p.utility_worlds.len() != 0 {
+            let removed = if method == "Runtime.executionContextsCleared" { "" }
+                else if p.engine == "firefox" { std.json.encode(msg.field("params")?.str_or("executionContextId", "")?) }
+                else { "${msg.field("params")?.u64_or("executionContextId", 0)?}" }
+            p.forget_execution_worlds(source, removed)
+        }
+        return
+    }
+    if method == "Page.frameDetached" {
+        let key = "$source ${msg.field("params")?.str_or("frameId", "")?}"
+        let _ = p.utility_worlds.remove(key)
+        let _ = p.worlds.remove(key)
+        let _ = p.helpers.remove(key)
+        return
+    }
+    if method != "Runtime.executionContextCreated" { return }
     let params = msg.field("params")?
     let frame = ""
     let world = ""
+    let utility = false
     if p.engine == "firefox" {
         let aux = params.field("auxData")?
-        if !aux.str_or("name", "")?.is_empty() { return }
+        let name = aux.str_or("name", "")?
+        utility = name == UTILITY_WORLD
+        if !name.is_empty() && !utility { return }
         frame = aux.str_or("frameId", "")?
         world = std.json.encode(params.field("executionContextId")?.as_str()?)
     } else {
         let context = params.field("context")?
         world = "${context.field("id")?.as_u64()?}"
+        utility = context.str_or("name", "")? == UTILITY_WORLD
         if p.engine == "webkit" {
-            if context.str_or("type", "normal")? != "normal" { return }
+            if context.str_or("type", "normal")? != "normal" && !utility { return }
             frame = context.str_or("frameId", "")?
         } else {
             let .Some(aux) = context.opt_field("auxData")? else { return }
-            if !aux.bool_or("isDefault", false)? { return }
+            if !aux.bool_or("isDefault", false)? && !utility { return }
             frame = aux.str_or("frameId", "")?
         }
     }
     let key = "$source $frame"
+    if utility {
+        p.utility_worlds.insert(key, world)
+        return
+    }
     p.worlds.insert(key.clone(), world)
     let _ = p.helpers.remove(key)
 }
@@ -205,52 +307,4 @@ fn Page.frame_step(mut p: Page, path: str, function: str) -> str needs { std.sys
     p.enter_frame(path)?
     let probe = p.probe()?
     p.invoke(probe, function)?
-}
-
-priv const FRAME_POINT: str = r#"function(path, point, options) {
-    const owner = (__OWNER__)(path)
-    if (options.scroll !== 'none') owner.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})
-    let {x,y} = point, el = owner
-    while (el) {
-        const rect = el.getBoundingClientRect()
-        x += rect.left + el.clientLeft
-        y += rect.top + el.clientTop
-        if (!options.force && this.dom.expectHitTarget({x,y}, el) !== 'done') return 'covered'
-        el = el.ownerDocument.defaultView.frameElement
-    }
-    return JSON.stringify({x,y})
-}"#
-
-fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let translate = FRAME_POINT.replace("__OWNER__", OWNER)
-    let opts = if options.is_empty() { "{}" } else { options.clone() }
-    let function = "function(){return this.run(${std.json.encode(selector)},'click',${std.json.encode(opts)},$timeout,${p.frozen})}"
-    let local = p.frame_step(path, function)?
-    if !local.starts_with("{") { return "Frame click: $local" }
-    let probe = p.probe()?
-    let transform = "function(){return ($translate).call(this,${std.json.encode(path)},JSON.parse(${std.json.encode(local)}),JSON.parse(${std.json.encode(opts)}))}"
-    let coordinates = p.invoke(probe, transform)?
-    let trial = std.json.Cursor.new(local).bool_or("trial", false)?
-    if !trial && coordinates != "covered" {
-        let pt = std.json.Cursor.new(coordinates)
-        p.mouse_move(pt.field("x")?.as_f64()?, pt.field("y")?.as_f64()?, 1)?
-    }
-    let checked = p.frame_step(path, "function(){return this.confirm()}")?
-    if coordinates == "covered" || checked != local || coordinates != p.invoke(probe, transform)? {
-        return "Frame click: element moved or was covered"
-    }
-    if !trial {
-        p.mouse_down("left", 1)?
-        p.mouse_up("left", 1)?
-    }
-    ""
-}
-
-// Only cross the protocol boundary for an owner with an opaque document.
-fn Page.opaque_owner(mut p: Page, selector: str) -> str needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let probe = p.probe()?
-    let source = "function(){const owner=this.strict(${std.json.encode(selector)},this.select(${std.json.encode(selector)}));if (!owner?.contentWindow || owner.contentDocument) return '';const index=Array.prototype.indexOf.call(window.frames,owner.contentWindow);return index < 0 ? '' : String(index)}"
-    p.invoke(probe, source)?
 }

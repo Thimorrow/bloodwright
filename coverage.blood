@@ -1,0 +1,442 @@
+namespace playwright
+
+// A client session is a second CDP attachment to a page, frame or browser this
+// driver launched. Its commands never wait here: a reply can depend on work the
+// same client queues later, so replies travel to the client as events.
+struct InspectorCall { session: str, token: str }
+
+struct SourceRequest { page: str, id: str, url: str, style: bool }
+
+struct ScriptCoverage {
+    reset: bool
+    anonymous: bool
+    seen: Set<str>
+    sources: Map<str, str>
+}
+
+struct StyleSheet { url: str, text: str }
+
+struct StyleCoverage { reset: bool, sheets: Map<str, StyleSheet> }
+
+pub struct InspectorStore {
+    // Session to owning page. A browser session has no page.
+    priv sessions: Map<str, str>
+    // Attached by a client session, or closed with messages still in the pipe.
+    priv ignored: Set<str>
+    priv calls: Map<u64, InspectorCall>
+    priv scripts: Map<str, ScriptCoverage>
+    priv styles: Map<str, StyleCoverage>
+    priv sources: Map<u64, SourceRequest>
+}
+
+fn InspectorStore.new() -> InspectorStore {
+    InspectorStore {
+        sessions: Map.new<str, str>(), ignored: Set.new<str>(),
+        calls: Map.new<u64, InspectorCall>(),
+        scripts: Map.new<str, ScriptCoverage>(), styles: Map.new<str, StyleCoverage>(),
+        sources: Map.new<u64, SourceRequest>()
+    }
+}
+
+priv const CLOSED: str = "Target page, context or browser has been closed"
+
+priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad, BrowserError } {
+    try { std.text.from_utf8_slice(value.raw()?)? } catch {
+        std.Malformed { .. } => fail BrowserError { message: "Invalid browser event" },
+        _ => ?
+    }
+}
+
+priv fn publish(session: str, body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"event\":\"cdp\",\"session\":${std.json.encode(session)},$body}\n")?
+}
+
+// Late replies to retired requests must not reach the generic error handling.
+priv fn Page.drop_sources(mut p: Page, page: str, style: bool) {
+    let stale: Vec<u64> = []
+    for id in p.inspector.sources.keys_view() {
+        if p.inspector.sources.get_view(id) is .Some(request) && request.page == page && request.style == style { stale.push(id) }
+    }
+    for id in stale {
+        let _ = p.inspector.sources.remove(id)
+        let _ = p.quiet.insert(id)
+    }
+}
+
+priv fn Page.forget_session(mut p: Page, session: str) {
+    let _ = p.inspector.sessions.remove(session)
+    let stale: Vec<u64> = []
+    for id in p.inspector.calls.keys_view() {
+        if p.inspector.calls.get_view(id) is .Some(call) && call.session == session { stale.push(id) }
+    }
+    for id in stale {
+        let _ = p.inspector.calls.remove(id)
+        let _ = p.quiet.insert(id)
+    }
+}
+
+fn Page.forget_inspector(mut p: Page, page: str) {
+    let owned: Vec<str> = []
+    for key in p.inspector.sessions.keys_view() {
+        if p.inspector.sessions.get_view(key) is .Some(owner) && owner == page { owned.push(key.clone()) }
+    }
+    for session in owned {
+        p.forget_session(session)
+        let _ = p.inspector.ignored.insert(session.clone())
+    }
+    let _ = p.inspector.scripts.remove(page)
+    let _ = p.inspector.styles.remove(page)
+    p.drop_sources(page, false)
+    p.drop_sources(page, true)
+}
+
+fn Page.attach_inspector(mut p: Page, context: str, page: str, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine != "chromium" { fail BrowserError { message: "CDP session is only available in Chromium" } }
+    if page.is_empty() {
+        let reply = p.call("Target.attachToBrowserTarget", "{}")?
+        let session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
+        p.inspector.sessions.insert(session.clone(), "")
+        return session
+    }
+    let target = p.validate_tab(context, page)?.target.clone()
+    if !frame.is_empty() && frame != target {
+        // Only a frame with its own renderer is a target.
+        let reply = p.call("Target.getTargets", r#"{"filter":[{"type":"iframe"}]}"#)?
+        let targets = std.json.Cursor.new(reply).field("targetInfos")?
+        let separate = false
+        while targets.next_elem()? is .Some(info) {
+            if info.str_or("targetId", "")? == frame { separate = true }
+        }
+        if !separate {
+            fail BrowserError { message: "This frame does not have a separate CDP session, it is a part of the parent frame's session" }
+        }
+        target = frame.clone()
+    }
+    let reply = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(target)},\"flatten\":true}")?
+    let session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
+    p.inspector.sessions.insert(session.clone(), page.clone())
+    session
+}
+
+fn Page.inspector_command(mut p: Page, method: str, session: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method == "cdp.poll" {
+        // Bound the time other commands wait behind a busy session.
+        let frames: u64 = 0
+        while frames < 16 && p.pump()? { frames += 1 }
+        return if frames == 0 { "" } else { "more" }
+    }
+    if !p.inspector.sessions.contains(session) { fail BrowserError { message: CLOSED } }
+    if method == "cdp.detach" {
+        let _ = p.call("Target.detachFromTarget", "{\"sessionId\":${std.json.encode(session)}}")?
+        // The browser normally announces the detach before its reply.
+        if p.inspector.sessions.contains(session) {
+            p.forget_session(session)
+            let _ = p.inspector.ignored.insert(session.clone())
+        }
+        return ""
+    }
+    if method != "cdp.send" { fail BrowserError { message: "Unsupported method $method" } }
+    let request = std.json.Cursor.new(value)
+    let name = std.json.encode(request.field("method")?.as_str()?)
+    let params = raw_json(request.field("params")?)?
+    p.id += 1
+    p.inspector.calls.insert(p.id, InspectorCall { session: session.clone(), token: request.field("token")?.as_str()? })
+    p.process.write_all("{\"id\":${p.id},\"method\":$name,\"params\":$params,\"sessionId\":${std.json.encode(session)}}\0")?
+    ""
+}
+
+// Returns true when the message belongs to a client session or source request.
+fn Page.observe_inspector(mut p: Page, source: str, method: str, msg: std.json.Cursor) -> bool needs { std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let id = msg.u64_or("id", 0)?
+    if id != 0 {
+        if p.inspector.calls.remove(id) is .Some(call) {
+            let body = if msg.opt_field("error")? is .Some(err) {
+                "\"error\":${std.json.encode(err.str_or("message", "Protocol error")?)}"
+            } else { "\"result\":${raw_json(msg.field("result")?)?}" }
+            publish(call.session, "\"id\":${std.json.encode(call.token)},$body")?
+            return true
+        }
+        if p.inspector.sources.remove(id) is .Some(request) {
+            // The document can disappear before the browser reads its source.
+            if msg.opt_field("error")?.is_none() { p.store_source(request, msg.field("result")?)? }
+            return true
+        }
+        return false
+    }
+    if method.is_empty() { return false }
+    if !source.is_empty() && (p.inspector.sessions.contains(source) || p.inspector.ignored.contains(source)) {
+        // A client can attach further targets, but only its own session is exposed.
+        if method == "Target.attachedToTarget" {
+            let _ = p.inspector.ignored.insert(msg.field("params")?.field("sessionId")?.as_str()?)
+        } else if method == "Target.detachedFromTarget" {
+            let _ = p.inspector.ignored.remove(msg.field("params")?.field("sessionId")?.as_str()?)
+        }
+        if p.inspector.sessions.contains(source) {
+            let params = if msg.opt_field("params")? is .Some(value) { raw_json(value)? } else { "{}" }
+            publish(source, "\"method\":${std.json.encode(method)},\"params\":$params")?
+        }
+        return true
+    }
+    if method == "Target.detachedFromTarget" {
+        let session = msg.field("params")?.str_or("sessionId", "")?
+        if p.inspector.ignored.remove(session) { return true }
+        if !p.inspector.sessions.contains(session) { return false }
+        p.forget_session(session)
+        publish(session, "\"closed\":true")?
+        return true
+    }
+    p.observe_coverage(source, method, msg)?
+    false
+}
+
+priv fn Page.request_source(mut p: Page, method: str, params: str, request: SourceRequest) fails { std.sys.IoError } {
+    p.id += 1
+    let session = std.json.encode(request.page)
+    p.inspector.sources.insert(p.id, request.clone())
+    p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params,\"sessionId\":$session}\0")?
+}
+
+priv fn Page.store_source(mut p: Page, request: SourceRequest, result: std.json.Cursor) fails { std.json.Bad } {
+    if request.style {
+        if p.inspector.styles.remove(request.page) is .Some(state) {
+            let text = result.field("text")?.as_str()?
+            state.sheets.insert(request.id.clone(), StyleSheet { url: request.url.clone(), text })
+            p.inspector.styles.insert(request.page.clone(), state)
+        }
+    } else if p.inspector.scripts.remove(request.page) is .Some(state) {
+        state.sources.insert(request.id.clone(), result.field("scriptSource")?.as_str()?)
+        p.inspector.scripts.insert(request.page.clone(), state)
+    }
+}
+
+priv fn Page.observe_coverage(mut p: Page, source: str, method: str, msg: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    let scripts = p.inspector.scripts.contains(source)
+    let styles = p.inspector.styles.contains(source)
+    if !scripts && !styles { return }
+    if method == "Runtime.executionContextsCleared" {
+        if p.inspector.scripts.remove(source) is .Some(state) {
+            if state.reset {
+                p.drop_sources(source, false)
+                state.seen = Set.new<str>()
+                state.sources = Map.new<str, str>()
+            }
+            p.inspector.scripts.insert(source.clone(), state)
+        }
+        if p.inspector.styles.remove(source) is .Some(state) {
+            if state.reset {
+                p.drop_sources(source, true)
+                state.sheets = Map.new<str, StyleSheet>()
+            }
+            p.inspector.styles.insert(source.clone(), state)
+        }
+    } else if scripts && method == "Debugger.paused" {
+        p.send_quietly(source, "Debugger.resume", "{}")?
+    } else if scripts && method == "Debugger.scriptParsed" {
+        let event = msg.field("params")?
+        let id = event.field("scriptId")?.as_str()?
+        let url = event.str_or("url", "")?
+        let wanted = !url.is_empty()
+        if p.inspector.scripts.remove(source) is .Some(state) {
+            let _ = state.seen.insert(id.clone())
+            wanted = wanted || state.anonymous
+            p.inspector.scripts.insert(source.clone(), state)
+        }
+        if wanted {
+            p.request_source("Debugger.getScriptSource", "{\"scriptId\":${std.json.encode(id)}}",
+                SourceRequest { page: source.clone(), id, url, style: false })?
+        }
+    } else if styles && method == "CSS.styleSheetAdded" {
+        let header = msg.field("params")?.field("header")?
+        let id = header.field("styleSheetId")?.as_str()?
+        let url = header.str_or("sourceURL", "")?
+        // Injected style sheets have no source URL.
+        if !url.is_empty() {
+            p.request_source("CSS.getStyleSheetText", "{\"styleSheetId\":${std.json.encode(id)}}",
+                SourceRequest { page: source.clone(), id, url, style: true })?
+        }
+    }
+}
+
+priv fn Page.call_all(mut p: Page, methods: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    for method in methods { let _ = p.call(method, "{}")? }
+}
+
+// Chromium can deliver the load notification before its first style update.
+// Flush layout on the document we are about to leave, then drain source
+// requests already sent on this session while their sheet ids are valid.
+fn Page.flush_style_coverage(mut p: Page, leaving: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let page = p.session.clone()
+    let .Some(styles) = p.inspector.styles.get_view(page) else { return }
+    if leaving && styles.reset { return }
+    let _ = p.call("Page.getLayoutMetrics", "{}")?
+    let through = p.id
+    let deadline = std.sys.Clock.now() + 10000000000
+    while p.session == page {
+        for id in p.inspector.sources.keys_view() {
+            if id <= through && p.inspector.sources.get_view(id) is .Some(request) &&
+                request.page == page && request.style { break }
+        } else { return }
+        let msg = p.receive(deadline)?
+        p.observe(std.json.Cursor.new(msg))?
+    }
+}
+
+// Runs on the page's own session, so a client session keeps its own domains.
+fn Page.coverage_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine != "chromium" { fail BrowserError { message: "Coverage is only available in Chromium" } }
+    let page = p.session.clone()
+    if method == "coverage.startJS" {
+        if p.inspector.scripts.contains(page) { fail BrowserError { message: "JSCoverage is already enabled" } }
+        let options = std.json.Cursor.new(value)
+        // Enabling the debugger reports the scripts of the current document.
+        p.inspector.scripts.insert(page.clone(), ScriptCoverage {
+            reset: options.bool_or("resetOnNavigation", true)?,
+            anonymous: options.bool_or("reportAnonymousScripts", false)?,
+            seen: Set.new<str>(), sources: Map.new<str, str>()
+        })
+        try {
+            let _ = p.call("Profiler.enable", "{}")?
+            let _ = p.call("Profiler.startPreciseCoverage", r#"{"callCount":true,"detailed":true}"#)?
+            let _ = p.call("Debugger.enable", "{}")?
+            let _ = p.call("Debugger.setSkipAllPauses", r#"{"skip":true}"#)?
+        } catch {
+            e => {
+                let _ = p.inspector.scripts.remove(page)
+                p.drop_sources(page, false)
+                p.send_quietly(page, "Profiler.disable", "{}")?
+                p.send_quietly(page, "Debugger.disable", "{}")?
+                fail e
+            }
+        }
+        return ""
+    }
+    if method == "coverage.startCSS" {
+        if p.inspector.styles.contains(page) { fail BrowserError { message: "CSSCoverage is already enabled" } }
+        p.inspector.styles.insert(page.clone(), StyleCoverage {
+            reset: std.json.Cursor.new(value).bool_or("resetOnNavigation", true)?, sheets: Map.new<str, StyleSheet>()
+        })
+        try { p.call_all(["DOM.enable", "CSS.enable", "CSS.startRuleUsageTracking"])? } catch {
+            e => {
+                let _ = p.inspector.styles.remove(page)
+                p.drop_sources(page, true)
+                p.send_quietly(page, "CSS.disable", "{}")?
+                p.send_quietly(page, "DOM.disable", "{}")?
+                fail e
+            }
+        }
+        return ""
+    }
+    // Source requests were sent first on this session, so they are answered
+    // before the usage data returned here.
+    if method == "coverage.stopJS" {
+        if !p.inspector.scripts.contains(page) { return "[]" }
+        let profile = p.call("Profiler.takePreciseCoverage", "{}")?
+        p.call_all(["Profiler.stopPreciseCoverage", "Profiler.disable", "Debugger.disable"])?
+        let .Some(state) = p.inspector.scripts.remove(page) else { return "[]" }
+        p.drop_sources(page, false)
+        return script_entries(profile, state)?
+    }
+    if method == "coverage.stopCSS" {
+        if !p.inspector.styles.contains(page) { return "[]" }
+        p.flush_style_coverage(false)?
+        let usage = p.call("CSS.stopRuleUsageTracking", "{}")?
+        p.call_all(["CSS.disable", "DOM.disable"])?
+        let .Some(state) = p.inspector.styles.remove(page) else { return "[]" }
+        p.drop_sources(page, true)
+        return style_entries(usage, state)?
+    }
+    fail BrowserError { message: "Unsupported method $method" }
+}
+
+fn script_entries(profile: str, state: ScriptCoverage) -> str fails { std.json.Bad, BrowserError } {
+    let entries: Vec<str> = []
+    let results = std.json.Cursor.new(profile).field("result")?
+    while results.next_elem()? is .Some(entry) {
+        let id = entry.field("scriptId")?.as_str()?
+        let url = entry.str_or("url", "")?
+        if !state.seen.contains(id) || (url.is_empty() && !state.anonymous) { continue }
+        let source = if state.sources.get_view(id) is .Some(text) { ",\"source\":${std.json.encode(text)}" } else { "" }
+        let functions = raw_json(entry.field("functions")?)?
+        entries.push("{\"scriptId\":${std.json.encode(id)},\"url\":${std.json.encode(url)},\"functions\":$functions$source}")
+    }
+    "[${std.text.join(entries, ",")}]"
+}
+
+@derive(Copy)
+struct RuleUse { start: u64, end: u64, used: bool }
+
+@derive(Copy)
+struct RulePoint { offset: u64, opens: bool, length: u64, used: bool }
+
+@derive(Copy)
+struct CoveredRange { start: u64, end: u64 }
+
+priv fn point_before(a: RulePoint, b: RulePoint) -> bool {
+    if a.offset != b.offset { return a.offset < b.offset }
+    // Close a rule before opening the next one at the same offset.
+    if a.opens != b.opens { return b.opens }
+    // Outer rules open first and close last.
+    if a.opens { a.length > b.length } else { a.length < b.length }
+}
+
+// Nested rules can disagree, for example an unused rule in a matching media
+// query. The innermost rule decides whether each part of the text is covered.
+fn disjoint_ranges(rules: Vec<RuleUse>) -> Vec<CoveredRange> {
+    let points: Vec<RulePoint> = []
+    for rule in rules {
+        let length = if rule.end > rule.start { rule.end - rule.start } else { 0 }
+        points.push(RulePoint { offset: rule.start, opens: true, length, used: rule.used })
+        points.push(RulePoint { offset: rule.end, opens: false, length, used: rule.used })
+    }
+    points.sort_by({ a, b =>
+        if point_before(a, b) { .Less } else if point_before(b, a) { .Greater } else { .Equal }
+    })
+    let open: Vec<bool> = []
+    let merged: Vec<CoveredRange> = []
+    let last: u64 = 0
+    for point in points {
+        if !open.is_empty() && last < point.offset && open[open.len() - 1] {
+            let n = merged.len()
+            if n > 0 && merged[n - 1].end == last { merged[n - 1].end = point.offset }
+            else { merged.push(CoveredRange { start: last, end: point.offset }) }
+        }
+        last = point.offset
+        if point.opens { open.push(point.used) }
+        else if !open.is_empty() { open.truncate(open.len() - 1) }
+    }
+    let ranges: Vec<CoveredRange> = []
+    for range in merged { if range.end - range.start > 1 { ranges.push(range) } }
+    ranges
+}
+
+fn style_entries(usage: str, state: StyleCoverage) -> str fails { std.json.Bad } {
+    let rules = Map.new<str, Vec<RuleUse>>()
+    let list = std.json.Cursor.new(usage).field("ruleUsage")?
+    while list.next_elem()? is .Some(rule) {
+        let id = rule.field("styleSheetId")?.as_str()?
+        let uses = rules.remove(id) ?? []
+        // The protocol types offsets as numbers, not integers.
+        uses.push(RuleUse {
+            start: rule.field("startOffset")?.as_f64()?.to_u64(),
+            end: rule.field("endOffset")?.as_f64()?.to_u64(),
+            used: rule.field("used")?.as_bool()?
+        })
+        rules.insert(id, uses)
+    }
+    let entries: Vec<str> = []
+    for id in state.sheets.keys_view() {
+        let .Some(sheet) = state.sheets.get_view(id) else { continue }
+        let ranges: Vec<str> = []
+        for range in disjoint_ranges(rules.remove(id) ?? []) {
+            ranges.push("{\"start\":${range.start},\"end\":${range.end}}")
+        }
+        entries.push("{\"url\":${std.json.encode(sheet.url)},\"ranges\":[${std.text.join(ranges, ",")}],\"text\":${std.json.encode(sheet.text)}}")
+    }
+    "[${std.text.join(entries, ",")}]"
+}

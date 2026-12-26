@@ -234,8 +234,11 @@ fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sy
     let options = std.json.Cursor.new(payload)
     let slice = options.field("slice")?.as_u64()?
     let start = std.sys.Clock.now()
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    let inner = p.descend(selector, "")?
     let id = p.probe()?
-    let function = "function(){return $TAP_POINT.call(this,${std.json.encode(selector)},JSON.parse(${std.json.encode(payload)}),${p.frozen})}"
+    let function = "function(){return $TAP_POINT.call(this,${std.json.encode(inner)},JSON.parse(${std.json.encode(payload)}),${p.frozen})}"
     let state = try { p.invoke_with_gesture(id, function, false)? } catch {
         BrowserError { message } => {
             if !selector.starts_with("handle:") && context_gone(message) {
@@ -251,9 +254,16 @@ fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sy
     defer { if armed { p.cancel_tap_interceptor(id) } }
     if (std.sys.Clock.now() - start) / 1000000 >= slice { return "tap point was not ready in time" }
     if !armed && options.bool_or("trial", false)? { return "" }
-    let point = std.json.Cursor.new(state)
+    let target = if p.hops.len() > depth { p.outer_point(state, payload)? } else { state.clone() }
+    if !target.starts_with("{") { return target }
+    let point = std.json.Cursor.new(target)
     let before = p.navigations
-    p.dispatch_element_tap(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, options)?
+    {
+        let here = p.place()
+        defer p.go_to(here)
+        if p.hops.len() > depth { let main = p.hops[depth].clone(); p.go_to(main) }
+        p.dispatch_element_tap(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, options)?
+    }
     if !armed { return "" }
     armed = false
     if p.engine == "chromium" { return p.stop_chromium_tap(id, before)? }

@@ -76,11 +76,13 @@ jobs:
         run: |
           npm ci --prefix bench --ignore-scripts --no-audit --no-fund
           node tools/browser-dom.mjs --check
+          node tools/spec-gaps-test.mjs
+          python3 tools/test_suite_evidence.py
           bench/node_modules/.bin/tsc -p examples
           node --test client/test/client.test.js
 
       - name: Test the runner and guest form in sandboxed Chromium
-        timeout-minutes: 3
+        timeout-minutes: 10
         run: |
           for browser in /opt/google/chrome/chrome "${CHROME_BIN:-}" "${CHROME_PATH:-}" google-chrome google-chrome-stable chrome chrome-for-testing chromium; do
             if path="$(command -v "$browser")" && [ -x "$path" ]; then
@@ -94,6 +96,10 @@ jobs:
           node tools/reuse-test.mjs
           node tools/runner-options-test.mjs
           node tools/runner-project-test.mjs
+          node tools/runner-last-failed-test.mjs
+          node tools/reference-inline-test.mjs
+          node tools/reference-inline-plan-test.mjs
+          node tools/reference-inline-locks-test.mjs
           node --test --test-concurrency=2 client/test/*.test.js
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts

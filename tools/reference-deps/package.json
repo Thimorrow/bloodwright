@@ -1,0 +1,16 @@
+{
+  "name": "bloodwright-reference-fixtures",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "@zip.js/zip.js": "2.7.73",
+    "colors": "1.4.0",
+    "commander": "15.0.0",
+    "get-stream": "9.0.1",
+    "ssim.js": "3.5.0",
+    "xml2js": "0.6.2",
+    "yauzl": "3.4.0",
+    "yazl": "3.3.1"
+  }
+}

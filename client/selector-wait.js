@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { TimeoutError, throwIfAborted } from './errors.js';
+import { runLocatorHandlers } from './locator-handlers.js';
 
 // selectors.blood checks the scope and strictness before retaining a match.
 const waitQuery = (selector, strict) => 'internal:wait=' + JSON.stringify({selector, strict});
@@ -24,9 +25,17 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
   const waiting = 'waiting for ' + target + (state === 'attached' ? '' : ' to be ' + state);
   const observations = [];
   const callLog = () => '\nCall log:\n  - ' + [waiting, ...observations].join('\n  - ');
+  const handlerFailure = (_log, reason) => {
+    if (signal?.aborted) return Object.assign(Error('Operation aborted', {cause:signal.reason}), {name:'AbortError'});
+    if (reason) return Error(reason + callLog());
+    failure.message += callLog();
+    return failure;
+  };
   const query = waitQuery(selector, strict);
   for (;;) {
     throwIfAborted(signal);
+    if (scope === page && page._locatorHandlers?.size)
+      await runLocatorHandlers(page, end, handlerFailure, {signal, log:observations});
     let handle;
     try {
       handle = await scope.$(query);
@@ -57,7 +66,7 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
       }
     } catch (error) {
       // A detached result can be queried again. A lost scope cannot be rebound.
-      const retry = (scope === page && contextLost.test(error.message)) ||
+      const retry = ((scope === page || scope._frame === scope) && contextLost.test(error.message)) ||
         (handle && error.message.includes('Element is not attached to the DOM'));
       if (!retry || page.isClosed()) {
         if (locator && error.message.startsWith('strict mode violation:'))

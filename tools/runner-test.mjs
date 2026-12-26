@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -31,7 +31,7 @@ try {
     test('own output / retry', async (_, info) => {
       const file = test.info().outputPath('result.txt')
       expect(file).toBe(join(info.outputDir, 'result.txt'))
-      expect(() => info.outputPath('..', 'outside')).toThrow(/inside/)
+      expect(() => info.outputPath('..', 'outside')).toThrow(/outputPath is not allowed outside of the parent directory/)
       writeFileSync(file, String(info.retry))
       appendFileSync(${JSON.stringify(log)}, JSON.stringify(info.outputDir) + '\\n')
       expect(info.retry).toBe(1)
@@ -46,6 +46,28 @@ try {
     assert.equal(await readFile(join(output, 'result.txt'), 'utf8'), String(retry))
     await rm(output, {recursive:true})
   }
+  // Reload real TypeScript from the Blood runner. A changed snapshot must
+  // select only the affected project and title, also with a shared worker.
+  const snapshotDir = path + '-snapshots'
+  const state = join(dir, 'last.json')
+  const opts = ['--last-failed-file', state, '--project=chromium', '--project=firefox', '--reuse-browser']
+  await mkdir(snapshotDir)
+  await writeFile(join(snapshotDir, 'name.txt'), 'Ada')
+  await writeFile(join(snapshotDir, 'name-firefox.txt'), 'Grace')
+  await writeFile(path, `import { test, expect } from '@playwright/test'
+    test('matches snapshot', () => expect('Ada').toMatchSnapshot('name.txt'))
+    test('unaffected', () => expect(true).toBe(true))
+  `)
+  const changed = run(1, ...opts)
+  assert.deepEqual(changed.stats, {expected:3,unexpected:1,flaky:0})
+  const failure = changed.specs.find(spec => spec.outcome === 'unexpected')
+  assert.equal(failure.browser, 'firefox')
+  assert.match(failure.attempts[0].stderr, /Text snapshots differ/)
+  await writeFile(join(snapshotDir, 'name-firefox.txt'), 'Ada')
+  const fixed = run(0, ...opts, '--last-failed')
+  assert.deepEqual(fixed.specs.map(spec => [spec.browser, spec.title]), [['firefox', 'matches snapshot']])
+  assert.deepEqual(JSON.parse(await readFile(state, 'utf8')).failedTests, [])
+
   console.log('Runner failure, filter, retry and output isolation checks passed')
 } finally {
   await rm(dir,{recursive:true, force:true})

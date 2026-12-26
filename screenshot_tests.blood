@@ -1,0 +1,37 @@
+namespace playwright
+
+test "WebKit image size limit counts device pixels" {
+    let area = ClipRect { x: 0.0, y: 0.0, width: 20000.0, height: 10.0 }
+    assert capture_side_error("webkit", area, 1.0) == ""
+    assert capture_side_error("chromium", area, 2.0) == ""
+    let error = capture_side_error("webkit", area, 2.0)
+    if std.os.macos() { assert error == "" } else { assert error.contains("larger than 32767 pixels") }
+}
+
+test "only a replaced document lets a screenshot start again" {
+    assert capture_interrupted(CAPTURE_LOST)
+    assert capture_interrupted("Runtime.evaluate: Inspected target navigated or closed")
+    assert capture_interrupted("Page.captureScreenshot: Not attached to an active page")
+    assert !capture_interrupted("Page.captureScreenshot: Unable to capture screenshot")
+    assert !capture_interrupted("strict mode violation: div resolved to 2 elements")
+}
+
+test "screenshot steps report waiting, resume and restore the page in Chromium" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.goto("data:text/html,<body style='margin:0'><p hidden>x</p>")?
+        let style = r#"{"style":"p { color: red }"}"#
+        let count = "String(document.querySelectorAll('style').length)"
+        assert p.screenshot_step("capture.screenshot", "p", style)? == "~waiting for p: element is not visible"
+        assert p.eval_string(count)? == "1"
+        // The preparation is kept, not repeated.
+        assert p.screenshot_step("capture.screenshot.wait", "p", style)?.starts_with("~")
+        assert p.eval_string(count)? == "1"
+        assert p.screenshot_step("capture.screenshot.cancel", "", "")? == ""
+        assert p.eval_string(count)? == "0"
+        assert p.screenshot_step("capture.screenshot.prepare", "", style)? == ""
+        assert p.screenshot_step("capture.screenshot.wait", "", style)?.starts_with("iVBOR")
+        assert p.eval_string(count)? == "0"
+    }
+}

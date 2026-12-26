@@ -1,18 +1,24 @@
 import { File } from 'node:buffer';
-import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { ReadStream } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { randomBytes, X509Certificate } from 'node:crypto';
+import { ReadStream, readFileSync } from 'node:fs';
+import { arch, release } from 'node:os';
 import { basename, extname } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { inspect, promisify } from 'node:util';
+import { brotliDecompress } from 'node:zlib';
+import { BrowserCookies, cookieChanges, CookieJar, loadStorageState } from './api-cookies.js';
+import { acquirePool } from './api-worker.js';
 
 const DEFAULT_API_DRIVER = fileURLToPath(new URL('../api/api', import.meta.url));
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_REDIRECTS = 20;
 
-const workers = new Map();
+// The Playwright release this client is compatible with.
+const PLAYWRIGHT_VERSION = '1.66.1';
+const CLOSED_MESSAGE = 'Target page, context or browser has been closed';
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const unbrotli = promisify(brotliDecompress);
 
 function hasHeaderCI(headers, targetName) {
   const needle = targetName.toLowerCase();
@@ -31,6 +37,8 @@ function normalizeHeaders(headers) {
     const value = String(raw);
     if (!name || /[\r\n\0]/.test(name) || /[\r\n\0]/.test(value))
       throw new TypeError(`Invalid header: ${name}`);
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(value))
+      throw new TypeError(`Invalid header: Invalid character in header content [${JSON.stringify(name)}]`);
     out.push({ name, value });
   }
   return out;
@@ -61,41 +69,7 @@ function normalizeParams(params) {
   return out;
 }
 
-function normalizeCookie(cookie) {
-  if (!cookie || typeof cookie !== 'object')
-    throw new TypeError('Each cookie must be an object');
-  if (typeof cookie.name !== 'string' || typeof cookie.value !== 'string')
-    throw new TypeError('Cookie requires string name and value');
-  if (typeof cookie.domain !== 'string' || !cookie.domain)
-    throw new TypeError('Cookie requires non-empty string domain');
-  const sameSite = cookie.sameSite === 'Strict' || cookie.sameSite === 'None' ? cookie.sameSite : 'Lax';
-  return {
-    name: cookie.name,
-    value: cookie.value,
-    domain: cookie.domain,
-    path: typeof cookie.path === 'string' && cookie.path ? cookie.path : '/',
-    expires: typeof cookie.expires === 'number' && Number.isFinite(cookie.expires) ? cookie.expires : -1,
-    httpOnly: Boolean(cookie.httpOnly),
-    secure: Boolean(cookie.secure),
-    sameSite,
-  };
-}
-
-async function normalizeStorageState(storageState) {
-  if (storageState === undefined)
-    return undefined;
-  let parsed = storageState;
-  if (typeof storageState === 'string')
-    parsed = JSON.parse(await readFile(storageState, 'utf8'));
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cookies))
-    throw new TypeError('storageState must be a file path or object with a cookies array');
-  return {
-    cookies: parsed.cookies.map(normalizeCookie),
-    origins: Array.isArray(parsed.origins) ? parsed.origins : [],
-  };
-}
-
-const MULTIPART_MIME_TYPES = {
+export const MULTIPART_MIME_TYPES = {
   '.avif': 'image/avif',
   '.cjs': 'text/javascript',
   '.css': 'text/css',
@@ -184,7 +158,8 @@ async function encodeMultipart(multipart) {
   if (!isFormData && !isBodyRecord(multipart))
     throw new TypeError('multipart must be a plain object or FormData');
   const entries = isFormData ? [...multipart] : Object.entries(multipart);
-  const boundary = '----PlaywrightBloodBoundary' + randomBytes(16).toString('hex');
+  // The same format and length as browsers use, with 96 random bits.
+  const boundary = '----WebKitFormBoundary' + randomBytes(12).toString('base64url');
   const streams = new Map();
   try {
     const parts = await Promise.all(entries.map(async ([name, value]) => {
@@ -246,6 +221,20 @@ function encodeForm(form) {
   return params.toString();
 }
 
+function isJSONRequest(headers) {
+  const type = headers.findLast(h => h.name.toLowerCase() === 'content-type')?.value ?? '';
+  return type.split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+function isJSON(text) {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function encodeRequestBody(options, headers) {
   const { data, form, multipart } = options;
   const specified = [data !== undefined, form !== undefined, multipart !== undefined].filter(Boolean).length;
@@ -284,169 +273,84 @@ async function encodeRequestBody(options, headers) {
     return { hasBody: true, bodyBase64: buf.toString('base64') };
   }
   if (typeof data === 'string') {
+    // With an explicit JSON type, keep serialized JSON and quote anything else.
+    if (isJSONRequest(headers))
+      return { hasBody: true, bodyBase64: Buffer.from(isJSON(data) ? data : JSON.stringify(data)).toString('base64') };
     if (!hasHeaderCI(headers, 'content-type'))
       headers.push({ name: 'Content-Type', value: 'text/plain' });
     return { hasBody: true, bodyBase64: Buffer.from(data, 'utf8').toString('base64') };
   }
+  if (!['object', 'number', 'boolean'].includes(typeof data))
+    throw new TypeError(`Unexpected 'data' type: ${typeof data}`);
   if (!hasHeaderCI(headers, 'content-type'))
     headers.push({ name: 'Content-Type', value: 'application/json' });
   const jsonText = JSON.stringify(data);
   if (jsonText === undefined)
-    throw new TypeError('data must be JSON-serializable, string, Buffer, or Uint8Array');
+    throw new TypeError(`Unexpected 'data' type: not JSON-serializable`);
   return { hasBody: true, bodyBase64: Buffer.from(jsonText, 'utf8').toString('base64') };
 }
 
 function validateNonNegativeInt(name, value) {
   if (value === undefined)
     return undefined;
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || !Number.isInteger(value))
+  if (typeof value === 'number' && value < 0)
+    throw new TypeError(`'${name}' must be greater than or equal to '0'`);
+  if (typeof value !== 'number' || !Number.isInteger(value))
     throw new TypeError(`${name} must be a non-negative integer`);
   return value;
 }
 
-class ApiWorker {
-  #driverPath;
-  #child;
-  #exited;
-  #pending;
-  #failure;
-  #shutdownAcknowledged = false;
-  #nextId = 1;
-  #tail = Promise.resolve();
-  #activeContexts = 0;
+function normalizeCredentials(input) {
+  if (input === undefined || input === null) return [];
+  return [input].flat().map(({ username = '', password = '', origin = '', send = '' }) => {
+    if (!['', 'always', 'unauthorized'].includes(send))
+      throw new TypeError(`httpCredentials.send must be 'always' or 'unauthorized'`);
+    return { username, password, send, origin: origin && new URL(origin).origin };
+  });
+}
 
-  constructor(driverPath) {
-    this.#driverPath = driverPath;
-    const child = this.#child = spawn(driverPath, [], {
-      stdio: ['pipe', 'pipe', 'inherit'],
-    });
-    this.#exited = new Promise(resolve => {
-      child.once('close', (code, signal) => {
-        this.#fail(new Error(`Blood API driver exited (${signal || code})`));
-        resolve(code);
-      });
-    });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    for (const stream of [child, child.stdin, lines])
-      stream.on('error', error => this.#fail(error));
-    lines.on('line', line => this.#receive(line));
-    lines.on('close', () => {
-      if (!this.#shutdownAcknowledged)
-        this.#fail(new Error('Blood API driver closed stdout unexpectedly'));
-    });
-  }
-
-  async ready() {
-    await once(this.#child, 'spawn');
-  }
-
-  run(operation) {
-    const result = this.#tail.then(operation);
-    this.#tail = result.catch(() => {});
-    return result;
-  }
-
-  addRef() {
-    this.#activeContexts++;
-  }
-
-  async releaseRef() {
-    this.#activeContexts = Math.max(0, this.#activeContexts - 1);
-    if (this.#activeContexts === 0)
-      await this.close();
-  }
-
-  async send(method, { context = '', payload = '' } = {}) {
-    if (this.#failure)
-      throw this.#failure;
-    const id = String(this.#nextId++);
-    const req = { id, method, context, payload };
-    const reply = Promise.withResolvers();
-    this.#pending = { id, method, ...reply };
-    const written = new Promise((resolve, reject) => {
-      this.#child.stdin.write(JSON.stringify(req) + '\n', err => err ? reject(err) : resolve());
-    });
-    const [result] = await Promise.all([reply.promise, written]);
-    return result;
-  }
-
-  #receive(line) {
-    const pending = this.#pending;
-    let response;
-    try {
-      response = JSON.parse(line);
-    } catch {
-      return this.#fail(new Error('Invalid JSON from Blood API driver'));
+let ownUserAgent;
+function defaultUserAgent() {
+  if (ownUserAgent) return ownUserAgent;
+  let system = 'unknown unknown';
+  try {
+    if (process.platform === 'linux') {
+      const fields = Object.fromEntries(readFileSync('/etc/os-release', 'utf8').split('\n')
+          .map(line => line.match(/^(\w+)="?(.*?)"?$/)?.slice(1)).filter(Boolean));
+      system = `${fields.ID || 'linux'} ${fields.VERSION_ID || 'unknown'}`;
+    } else if (process.platform === 'darwin') {
+      const version = execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' });
+      system = `macOS ${version.trim().split('.').slice(0, 2).join('.')}`;
+    } else if (process.platform === 'win32') {
+      system = `windows ${release().split('.').slice(0, 2).join('.')}`;
     }
-    if (!pending || response?.id !== pending.id || typeof response.ok !== 'boolean')
-      return this.#fail(new Error('Invalid or out-of-order response from Blood API driver'));
-    this.#pending = undefined;
-    if (response.ok) {
-      if (pending.method === 'shutdown')
-        this.#shutdownAcknowledged = true;
-      pending.resolve(response.value);
-    } else {
-      const err = new Error(`${pending.method}: ${response.error || 'Unknown error'}`);
-      if (typeof response.code === 'string')
-        err.code = response.code;
-      pending.reject(err);
-    }
-  }
+  } catch { /* The system name is informational. */ }
+  const node = process.versions.node.split('.').slice(0, 2).join('.');
+  return ownUserAgent = `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
+}
 
-  #fail(error) {
-    if (this.#failure)
-      return;
-    this.#failure = error;
-    if (workers.get(this.#driverPath) === this)
-      workers.delete(this.#driverPath);
-    this.#pending?.reject(error);
-    this.#pending = undefined;
-    if (this.#child.exitCode === null && this.#child.signalCode === null)
-      this.#child.kill('SIGKILL');
-  }
-
-  async close() {
-    if (workers.get(this.#driverPath) === this)
-      workers.delete(this.#driverPath);
-    if (this.#failure) {
-      await this.#exited;
-      return;
-    }
-    const timeout = new Error('Blood API driver shutdown timed out');
-    const timer = setTimeout(() => this.#fail(timeout), 5_000);
-    try {
-      await this.run(async () => {
-        if (this.#failure || this.#activeContexts > 0)
-          return;
-        await this.send('shutdown');
-        this.#child.stdin.end();
-        const code = await this.#exited;
-        if (code !== 0 && !this.#shutdownAcknowledged)
-          throw this.#failure;
-      });
-    } catch (error) {
-      this.#fail(error);
-    } finally {
-      clearTimeout(timer);
-    }
+// The driver decodes gzip and deflate. Blood has no Brotli decoder.
+async function decodeBrotli(result) {
+  const encoding = result.headers.findLast(h => h.name.toLowerCase() === 'content-encoding')?.value;
+  if (!result.bodyBase64 || encoding?.trim().toLowerCase() !== 'br') return;
+  try {
+    const body = await unbrotli(Buffer.from(result.bodyBase64, 'base64'), { maxOutputLength: MAX_BODY_BYTES });
+    result.bodyBase64 = body.toString('base64');
+  } catch (error) {
+    throw new Error(`fetch: failed to decompress 'br' encoding: ${error.message}`, { cause: error });
   }
 }
 
-async function acquireWorker(driverPath) {
-  let worker = workers.get(driverPath);
-  if (!worker) {
-    worker = new ApiWorker(driverPath);
-    workers.set(driverPath, worker);
-    try {
-      await worker.ready();
-    } catch (error) {
-      if (workers.get(driverPath) === worker)
-        workers.delete(driverPath);
-      throw error;
-    }
-  }
-  worker.addRef();
-  return worker;
+function parseSecurityDetails(tls) {
+  if (!tls?.certificates) return null;
+  const certificate = new X509Certificate(tls.certificates);
+  const { subject, issuer } = certificate.toLegacyObject();
+  const commonName = name => [name?.CN].flat()[0];
+  const seconds = date => Math.floor(Date.parse(date) / 1000);
+  return {
+    issuer: commonName(issuer), protocol: tls.protocol, subjectName: commonName(subject),
+    validFrom: seconds(certificate.validFrom), validTo: seconds(certificate.validTo),
+  };
 }
 
 export class APIResponse {
@@ -455,15 +359,20 @@ export class APIResponse {
   #statusText;
   #headersArray;
   #headers;
-  #body;
-  #disposed = false;
+  #serverAddr;
+  #responseBodies;
+  #bodyId = Symbol();
+  #timing;
+  #tls;
 
-  constructor({ url, status, statusText, headers, bodyBase64 }) {
+  constructor({ url, status, statusText, headers, bodyBase64, timing, tls, serverAddr }, responseBodies = new Map()) {
+    this.#timing = timing;
+    this.#tls = tls;
     this.#url = url;
     this.#status = status;
     this.#statusText = statusText;
     this.#headersArray = headers.map(h => ({ name: h.name, value: h.value }));
-    const map = {};
+    const map = Object.create(null);
     for (const h of this.#headersArray) {
       const name = h.name.toLowerCase();
       if (map[name] === undefined) {
@@ -474,7 +383,9 @@ export class APIResponse {
       }
     }
     this.#headers = map;
-    this.#body = bodyBase64 ? Buffer.from(bodyBase64, 'base64') : Buffer.alloc(0);
+    this.#serverAddr = serverAddr ? { ...serverAddr } : null;
+    this.#responseBodies = responseBodies;
+    responseBodies.set(this.#bodyId, Buffer.from(bodyBase64 ?? '', 'base64'));
   }
 
   url() { return this.#url; }
@@ -482,12 +393,21 @@ export class APIResponse {
   statusText() { return this.#statusText; }
   ok() { return this.#status >= 200 && this.#status <= 299; }
   headers() { return { ...this.#headers }; }
+  /** Milliseconds of the final hop, relative to startTime. */
+  timing() { return { ...this.#timing }; }
+  /** Certificate and protocol of an HTTPS response, or null for HTTP. */
+  async securityDetails() { return parseSecurityDetails(this.#tls); }
   headersArray() { return this.#headersArray.map(h => ({ name: h.name, value: h.value })); }
 
+  async serverAddr() {
+    return this.#serverAddr && { ...this.#serverAddr };
+  }
+
   async body() {
-    if (this.#disposed)
+    const body = this.#responseBodies.get(this.#bodyId);
+    if (!body)
       throw new Error('Response has been disposed');
-    return Buffer.from(this.#body);
+    return Buffer.from(body);
   }
 
   async text() {
@@ -499,12 +419,15 @@ export class APIResponse {
   }
 
   async dispose() {
-    this.#disposed = true;
-    this.#body = Buffer.alloc(0);
+    this.#responseBodies.delete(this.#bodyId);
   }
 
   async [Symbol.asyncDispose]() {
     await this.dispose();
+  }
+
+  [inspect.custom]() {
+    return this.toString();
   }
 
   toString() {
@@ -513,25 +436,32 @@ export class APIResponse {
       lines.push(`  ${h.name}: ${h.value}`);
     return lines.join('\n');
   }
+
+  [inspect.custom]() { return this.toString(); }
 }
 
 export class APIRequestContext {
-  #worker;
-  #contextId;
-  #disposed = false;
+  #pool;
+  #session;
+  #active = new Set();
+  #closed;
+  #responseBodies = new Map();
+  #disposePromise;
 
-  constructor(worker, contextId) {
-    this.#worker = worker;
-    this.#contextId = contextId;
+  // A session supplies request defaults and owns the cookies. The driver gets
+  // a copy of both for each request.
+  constructor(pool, session) {
+    this.#pool = pool;
+    this.#session = session;
   }
 
-  #assertNotDisposed() {
-    if (this.#disposed)
-      throw new Error('APIRequestContext is disposed');
+  #assertOpen() {
+    const reason = this.#closed ?? this.#session.closed?.();
+    if (reason !== undefined) throw new Error(reason);
   }
 
   async fetch(urlOrRequest, options = {}) {
-    this.#assertNotDisposed();
+    this.#assertOpen();
     if (options === null || typeof options !== 'object')
       throw new TypeError('options must be an object');
     let url;
@@ -550,6 +480,7 @@ export class APIRequestContext {
 
     const headers = normalizeHeaders(options.headers);
     const params = normalizeParams(options.params);
+    const lookup = options.__testHookLookup;
     const payload = {
       url,
       method,
@@ -560,17 +491,52 @@ export class APIRequestContext {
       failOnStatusCode: options.failOnStatusCode,
       ignoreHTTPSErrors: options.ignoreHTTPSErrors,
       maxRetries: validateNonNegativeInt('maxRetries', options.maxRetries) ?? 0,
+      lookup: lookup !== undefined,
       ...await encodeRequestBody(options, headers),
     };
 
-    const result = await this.#worker.run(() => {
-      this.#assertNotDisposed();
-      return this.#worker.send('fetch', {
-        context: this.#contextId,
-        payload: JSON.stringify(payload),
-      });
-    });
-    return new APIResponse(result);
+    const request = { abort: undefined };
+    const aborted = new Promise((_, reject) => { request.abort = reject; });
+    aborted.catch(() => {});
+    this.#active.add(request);
+    try {
+      this.#assertOpen();
+      return await Promise.race([this.#run(payload, lookup, request), aborted]);
+    } finally {
+      this.#active.delete(request);
+    }
+  }
+
+  async #run(payload, lookup, request) {
+    const defaults = await this.#session.defaults();
+    const cookies = await this.#session.jar.cookies();
+    this.#assertOpen();
+    const worker = await this.#pool.lease();
+    const reject = request.abort;
+    request.abort = error => { reject(error); worker.abort(error); };
+    try {
+      this.#assertOpen();
+      const context = await worker.send('newContext', { payload: JSON.stringify({ ...defaults, storageState: { cookies, origins: [] } }) });
+      let result, failure;
+      try {
+        result = await worker.send('fetch', { context, payload: JSON.stringify(payload), lookup });
+      } catch (error) {
+        if (worker.failed) throw error;
+        failure = error;
+      }
+      // Redirects can set cookies before a later hop fails.
+      const { cookies: after } = await worker.send('storageState', { context });
+      await worker.send('disposeContext', { context });
+      this.#assertOpen();
+      await this.#session.jar.apply(cookieChanges(cookies, after));
+      if (failure) throw failure;
+      await decodeBrotli(result);
+      this.#assertOpen();
+      return new APIResponse(result, this.#responseBodies);
+    } finally {
+      request.abort = reject;
+      await this.#pool.release(worker);
+    }
   }
 
   get(url, options = {}) { return this.fetch(url, { ...options, method: 'GET' }); }
@@ -580,52 +546,43 @@ export class APIRequestContext {
   delete(url, options = {}) { return this.fetch(url, { ...options, method: 'DELETE' }); }
   head(url, options = {}) { return this.fetch(url, { ...options, method: 'HEAD' }); }
 
-  async storageState(options = {}) {
-    this.#assertNotDisposed();
-    const state = await this.#worker.run(() => {
-      this.#assertNotDisposed();
-      return this.#worker.send('storageState', { context: this.#contextId });
-    });
-    if (options?.path)
-      await writeFile(options.path, JSON.stringify(state, null, 2), 'utf8');
-    return state;
+  async cookies(urls) {
+    this.#assertOpen();
+    return this.#session.jar.cookies(urls);
   }
 
-  /** Integration hook for future BrowserContext cookie sharing. */
-  async _addCookies(cookies) {
-    this.#assertNotDisposed();
-    if (!Array.isArray(cookies))
-      throw new TypeError('cookies must be an array');
-    const normalized = cookies.map(normalizeCookie);
-    await this.#worker.run(() => {
-      this.#assertNotDisposed();
-      return this.#worker.send('addCookies', {
-        context: this.#contextId,
-        payload: JSON.stringify({ cookies: normalized }),
-      });
-    });
+  async addCookies(cookies) {
+    this.#assertOpen();
+    await this.#session.jar.addCookies(cookies);
   }
 
-  /** Integration hook for future BrowserContext cookie sharing. */
-  async _clearCookies() {
-    this.#assertNotDisposed();
-    await this.#worker.run(() => {
-      this.#assertNotDisposed();
-      return this.#worker.send('clearCookies', { context: this.#contextId });
-    });
+  async clearCookies(options) {
+    this.#assertOpen();
+    await this.#session.jar.clearCookies(options);
   }
 
-  async dispose() {
-    if (this.#disposed)
-      return;
-    this.#disposed = true;
-    try {
-      await this.#worker.run(() => this.#worker.send('disposeContext', { context: this.#contextId }));
-    } catch {
-      // Context teardown is best-effort if the worker already exited.
-    } finally {
-      await this.#worker.releaseRef();
+  async storageState(options) {
+    this.#assertOpen();
+    return this.#session.jar.storageState(options ?? undefined);
+  }
+
+  // Older names of addCookies() and clearCookies().
+  _addCookies(cookies) { return this.addCookies(cookies); }
+  _clearCookies() { return this.clearCookies(); }
+
+  // Stop requests in flight. A browser context calls this when it closes.
+  _abort(reason) {
+    this.#responseBodies.clear();
+    this.#closed ??= reason && reason !== 'Request context disposed.' ? reason : `${CLOSED_MESSAGE} (APIRequestContext is disposed)`;
+    for (const request of this.#active) request.abort(new Error(reason));
+  }
+
+  dispose({ reason } = {}) {
+    if (!this.#disposePromise) {
+      this._abort(reason ?? 'Request context disposed.');
+      this.#disposePromise = this.#pool.releaseRef();
     }
+    return this.#disposePromise;
   }
 
   async [Symbol.asyncDispose]() {
@@ -633,81 +590,55 @@ export class APIRequestContext {
   }
 }
 
+function requestDefaults(options) {
+  const extraHTTPHeaders = normalizeHeaders(options.extraHTTPHeaders);
+  if (!hasHeaderCI(extraHTTPHeaders, 'user-agent'))
+    extraHTTPHeaders.push({ name: 'User-Agent', value: String(options.userAgent || defaultUserAgent()) });
+  return {
+    baseURL: options.baseURL ?? '',
+    extraHTTPHeaders,
+    timeout: validateNonNegativeInt('timeout', options.timeout) ?? DEFAULT_TIMEOUT_MS,
+    maxRedirects: validateNonNegativeInt('maxRedirects', options.maxRedirects) ?? DEFAULT_MAX_REDIRECTS,
+    failOnStatusCode: Boolean(options.failOnStatusCode),
+    // Node's own switch for test environments with self-signed certificates.
+    ignoreHTTPSErrors: Boolean(options.ignoreHTTPSErrors) || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0',
+    httpCredentials: normalizeCredentials(options.httpCredentials),
+  };
+}
+
 export const request = {
   async newContext(options = {}) {
     if (options === null || typeof options !== 'object')
       throw new TypeError('options must be an object');
-    const driverPath = options.driverPath || process.env.BLOOD_API_DRIVER || DEFAULT_API_DRIVER;
-    const extraHTTPHeaders = normalizeHeaders(options.extraHTTPHeaders);
-    if (options.userAgent !== undefined && !hasHeaderCI(extraHTTPHeaders, 'user-agent'))
-      extraHTTPHeaders.push({ name: 'User-Agent', value: String(options.userAgent) });
-    if (options.httpCredentials !== undefined) {
-      const { username = '', password = '' } = options.httpCredentials || {};
-      if (!hasHeaderCI(extraHTTPHeaders, 'authorization')) {
-        const token = Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
-        extraHTTPHeaders.push({ name: 'Authorization', value: `Basic ${token}` });
-      }
-    }
-    const storageState = await normalizeStorageState(options.storageState);
-    const payload = {
-      baseURL: options.baseURL ?? '',
-      extraHTTPHeaders,
-      timeout: validateNonNegativeInt('timeout', options.timeout) ?? DEFAULT_TIMEOUT_MS,
-      maxRedirects: validateNonNegativeInt('maxRedirects', options.maxRedirects) ?? DEFAULT_MAX_REDIRECTS,
-      failOnStatusCode: Boolean(options.failOnStatusCode),
-      ignoreHTTPSErrors: Boolean(options.ignoreHTTPSErrors),
-    };
-    if (storageState !== undefined)
-      payload.storageState = storageState;
-
-    const worker = await acquireWorker(driverPath);
-    try {
-      const contextId = await worker.run(() => worker.send('newContext', {
-        payload: JSON.stringify(payload),
-      }));
-      return new APIRequestContext(worker, contextId);
-    } catch (error) {
-      await worker.releaseRef();
-      throw error;
-    }
+    requestDefaults(options);
+    const jar = new CookieJar(await loadStorageState(options.storageState));
+    const pool = acquirePool(options.driverPath || process.env.BLOOD_API_DRIVER || DEFAULT_API_DRIVER);
+    return new APIRequestContext(pool, { jar, defaults: async () => requestDefaults(options) });
   },
 };
 
 // Use the browser context's cookie jar for API calls, including cookies set by
 // redirects. Apply only changes made during this request back to the browser.
 export function browserRequests(context) {
-  let disposed = false;
-  function checkOpen() {
-    if (disposed || context.isClosed()) throw Error('APIRequestContext is disposed');
-  }
-  const key = cookie => JSON.stringify([cookie.domain, cookie.path, cookie.name]);
-  const api = {
-    async fetch(input, options = {}) {
-      checkOpen();
-      const cookies = await context.cookies();
-      const headers = Object.fromEntries((context._headers || []).map(h => [h.name,h.value]));
-      const worker = await request.newContext({baseURL:context._baseURL,storageState:{cookies},extraHTTPHeaders:headers,timeout:context._timeout});
-      try {
-        const response = await worker.fetch(input, options);
-        const before = new Map(cookies.map(c => [key(c),normalizeCookie(c)]));
-        const after = await worker.storageState();
-        const changed = [];
-        for (const cookie of after.cookies) {
-          const old = before.get(key(cookie));
-          if (!old || JSON.stringify(old) !== JSON.stringify(normalizeCookie(cookie))) changed.push(cookie);
-          before.delete(key(cookie));
-        }
-        checkOpen();
-        if (changed.length) await context.addCookies(changed);
-        for (const {domain,path,name} of before.values()) await context.clearCookies({domain,path,name});
-        return response;
-      } finally { await worker.dispose(); }
+  const pool = {
+    // Do not start or keep a driver process for contexts without API requests.
+    async lease() {
+      this.shared ??= acquirePool(process.env.BLOOD_API_DRIVER || DEFAULT_API_DRIVER);
+      return this.shared.lease();
     },
-    async storageState(options) { checkOpen(); return context.storageState(options); },
-    async dispose() { disposed = true; },
-    async [Symbol.asyncDispose]() { await this.dispose(); },
+    async release(worker) { await this.shared.release(worker); },
+    async releaseRef() { await this.shared?.releaseRef(); },
   };
-  for (const method of ['GET','HEAD','POST','PUT','PATCH','DELETE'])
-    api[method.toLowerCase()] = (url,options) => api.fetch(url,{...options,method});
-  return api;
+  return new APIRequestContext(pool, {
+    jar: new BrowserCookies(context),
+    closed: () => context.isClosed() ? context._closeReason ?? `${CLOSED_MESSAGE} (APIRequestContext is disposed)` : undefined,
+    defaults: async () => requestDefaults({
+      baseURL: context._baseURL,
+      extraHTTPHeaders: Object.fromEntries((context._headers || []).map(h => [h.name, h.value])),
+      timeout: context._timeout,
+      ignoreHTTPSErrors: context._ignoreHTTPSErrors,
+      httpCredentials: context._httpCredentials,
+      userAgent: context._userAgent || await context._driver.userAgent(),
+    }),
+  });
 }

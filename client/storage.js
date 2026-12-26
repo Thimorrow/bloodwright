@@ -68,7 +68,7 @@ function cookieURL(value) {
   return url.origin + url.pathname;
 }
 
-function normalizeCookieInput(cookie) {
+export function normalizeCookieInput(cookie) {
   if (!cookie || typeof cookie !== 'object')
     throw new TypeError('Cookie must be an object');
   if (typeof cookie.name !== 'string' || typeof cookie.value !== 'string')
@@ -106,7 +106,7 @@ function normalizeCookieInput(cookie) {
   return cookie;
 }
 
-function matchesFilterValue(actual, expected) {
+export function matchesFilterValue(actual, expected) {
   if (expected === undefined)
     return true;
   if (expected instanceof RegExp) {
@@ -116,7 +116,7 @@ function matchesFilterValue(actual, expected) {
   return actual === expected;
 }
 
-function normalizeClearFilter(options) {
+export function normalizeClearFilter(options) {
   if (options === undefined || options === null)
     return {};
   if (typeof options !== 'object')

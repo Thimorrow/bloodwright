@@ -1,0 +1,54 @@
+namespace playwright
+
+// CDP permits only one active recording across all pages in a browser.
+// Always end on the same connection that started the trace. An empty
+// session denotes the browser itself, even if a tab is currently selected.
+fn Page.begin_performance_trace(mut p: Page, session: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    if p.engine != "chromium" { fail BrowserError { message: "Browser tracing requires Chromium" } }
+    if p.trace_session.is_some() {
+        fail BrowserError { message: "Cannot start recording trace while already recording trace." }
+    }
+    let options = std.json.Cursor.new(value)
+    let categories = if options.opt_field("categories")? is .Some(c) {
+        c.decode<Vec<str>>()?
+    } else {
+        let defaults: Vec<str> = ["-*", "devtools.timeline", "v8.execute", "disabled-by-default-devtools.timeline",
+         "disabled-by-default-devtools.timeline.frame", "toplevel", "blink.console", "blink.user_timing",
+         "latencyInfo", "disabled-by-default-devtools.timeline.stack", "disabled-by-default-v8.cpu_profiler",
+         "disabled-by-default-v8.cpu_profiler.hires"]
+        defaults
+    }
+    if options.bool_or("screenshots", false)? { categories.push("disabled-by-default-devtools.screenshot") }
+    let params = "{\"transferMode\":\"ReturnAsStream\",\"categories\":${std.json.encode(std.text.join(categories, ","))}}"
+    let home = p.session.clone()
+    defer { p.session = if p.tabs.contains(home) { home.clone() } else { "" } }
+    p.session = session.clone()
+    let _ = p.call("Tracing.start", params)?
+    p.trace_stream = ""
+    p.trace_session = .Some(session.clone())
+}
+
+fn Page.end_performance_trace(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
+    let .Some(session) = p.trace_session.clone() else { fail BrowserError { message: "Tracing was not started." } }
+    let home = p.session.clone()
+    defer {
+        p.trace_session = .None
+        p.trace_stream = ""
+        p.session = if p.tabs.contains(home) { home.clone() } else { "" }
+    }
+    if !session.is_empty() && !p.tabs.contains(session) { fail BrowserError { message: "Trace page was closed" } }
+    p.session = session.clone()
+    let _ = p.call("Tracing.end", "{}")?
+    // Completion may have been delivered before the command's own reply.
+    let deadline = std.sys.Clock.now() + 10000000000
+    while p.trace_stream.is_empty() {
+        if session != p.session { fail BrowserError { message: "Trace page was closed" } }
+        let frame = p.receive(deadline)?
+        p.observe(std.json.Cursor.new(frame))?
+    }
+    let stream = p.trace_stream.clone()
+    p.read_protocol_stream(stream, "Trace")?
+}

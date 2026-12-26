@@ -46,7 +46,8 @@ test('Warenkorb öffnen', async ({ page }) => {
 - `--pass-with-no-tests` erlaubt eine leere Auswahl. Beim Laden einer fehlerhaften Datei bricht der Runner weiterhin ab.
 - `-x` entspricht `--max-failures 1`.
 - `--workers N` oder `-j N` begrenzt die Zahl gleichzeitig laufender Tests auf 1 bis 16. Standard ist 1 (seriell).
-- `--reuse-browser` teilt einen Browser und ein geladenes JS-Modul pro Datei, Browsertyp und Worker. Jeder Test erhält einen neuen Kontext. Modulvariablen bleiben erhalten. Nach Fehlern und Timeouts startet der nächste Versuch in einem neuen Prozess.
+- `--reuse-browser` teilt einen Browser und ein geladenes JS-Modul pro Datei, Browsertyp und Worker. Jeder Test erhält einen neuen Kontext. Modulvariablen bleiben erhalten. Nach Fehlern und Timeouts startet der nächste Versuch in einem neuen Prozess. Der Runner verteilt zuerst ganze Dateien und Browser auf die freien Worker. Nur wenn danach noch Plätze frei sind, teilt er die längeren Gruppen auf. Der Bericht behält die Reihenfolge der gefundenen Tests.
+- `--last-failed` wiederholt nur fehlgeschlagene Tests, jeweils für denselben Pfad, Browser und Titel. Die Auswahl erfolgt nach dem Sharding. Mit `--last-failed-file pfad.json` oder `BLOOD_LAST_FAILED_FILE` bestimmst du die Statusdatei. Standard ist `test-results/.last-run.json`. Die Datei verwendet das eigene Format `blood-last-run-v1`. Ohne gültigen Stand läuft die normale Auswahl. Ein grüner Lauf hinterlässt eine leere Fehlerliste. Dann hilft bei Bedarf `--pass-with-no-tests`. `--list` lässt den Stand unverändert. Fremde Dateien werden nicht überschrieben.
 - `--timeout MS` begrenzt den gesamten Prozess jedes Versuchs inklusive Browserstart. Standard sind 30 000 ms, mit 0 entfällt das Limit. Die Erkennung hat ein separates Limit von 30 Sekunden.
 - `--retries N` erlaubt nach einem Fehler oder einer Zeitüberschreitung bis zu N weitere Versuche.
 - `--filter TEXT` wählt Tests aus, deren Pfad oder Titel den Text enthält. Groß- und Kleinschreibung zählen.
@@ -98,3 +99,5 @@ blood check && blood test && blood lint
 blood build --release
 ./runner --json --workers 2 /usr/bin/true /usr/bin/uname
 ```
+
+Wenn ein wiederverwendeter Worker nach einem erfolgreichen Test mit einem Fehler endet, gilt der Versuch als fehlgeschlagen. Die bisherige Fehlerausgabe bleibt erhalten. Der Runner ergänzt den Exitcode oder das Signal, das den Prozess beendet hat. Fehlt beim Herunterfahren ein Abschlussstatus, weist der Bericht darauf hin.

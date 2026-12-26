@@ -1,0 +1,229 @@
+# Runner conformance
+
+The inline adapter is opt-in development tooling for reviewed, trusted fixtures.
+Discovery, config files, reporters and test bodies are executable Node code.
+The clean child environment and checked output paths are not a security sandbox.
+Do not run the whole upstream directory or unreviewed sources.
+
+Build the native runner from the repository root with `(cd runner && blood build --release)`.
+The local regression test needs no upstream checkout.
+
+```sh
+node tools/reference-inline-test.mjs
+```
+
+With the pinned Playwright checkout under `.reference/playwright` and the existing
+`bench/node_modules` dependencies, these complete files exercise the adapter.
+Use one worker and one engine label. These cases do not launch browsers.
+
+```sh
+dir=.reference/playwright/tests/playwright-test
+BLOOD_UPSTREAM_REFERENCE=1 ./runner/runner --workers 1 --reuse-browser --json \
+  --last-failed-file .reference/inline.last-run.json \
+  "$dir/test-info.spec.ts" "$dir/repeat-each.spec.ts" "$dir/override-timeout.spec.ts" \
+  "$dir/test-grep.spec.ts" "$dir/match-grep.spec.ts" "$dir/decorators.spec.ts" \
+  "$dir/command-line-filter.spec.ts" "$dir/test-list.spec.ts" \
+  "$dir/list-mode.spec.ts" "$dir/test-tag.spec.ts"
+```
+
+The outer host resolves `./playwright-test-fixtures` to the adapter only for direct
+imports by a reference spec under `tests/playwright-test`. Each outer test owns a
+temporary output directory. Calls within that test share its files. The adapter
+loads local configs separately, runs native Blood discovery, applies project,
+title, file and location filters, then submits a private JSON manifest to
+the native Blood runner. Blood starts Node hosts, assigns project slots,
+enforces deadlines and records attempts, retries and final outcomes. The
+adapter presents the native results through the upstream fixture's report
+format. One discovery process loads a project's modules in order. Helpers
+keep their normal Node module cache while each test file has its own registry.
+Blood checks each catalog's identity and order before selecting callbacks.
+Each worker loads its selected modules in an isolated registry. The
+discovery and worker registries must agree on titles. A temporary event log
+preserves the ordering of actual output, including interrupted attempts.
+
+This measures the fixture adapter and Blood together. It does not add project
+configuration, regex selection, reporters or decorator transforms to the public
+Blood CLI. Arbitrary CLI commands, blob merging and live reporters remain
+unsupported. Local reporters can use `onBegin`, `onError`, `onTestBegin`,
+`onTestEnd` and `onEnd` for a single project. Per-attempt streams retain individual host
+writes as UTF-8 text or base64 binary chunks, capped at 256 KiB per stream.
+`quiet` hides their console output while keeping report data. The local
+development bundle supplies the debug module. Inherited child process
+descriptors and the full upstream JSON schema are not supported.
+Each child command has a 20-second wall-clock limit, including startup.
+
+## Assertion fixtures
+
+For reviewed assertion fixtures the child uses the local Blood driver and the
+pinned Chromium build. Run one outer worker. The browser cases only use a blank
+page. Run the four files together after `./pw build` with
+`python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 playwright-test/expect-soft playwright-test/expect-configure playwright-test/expect-poll playwright-test/expect-to-pass`.
+Project `expect.timeout` and `expect.toPass` options apply to the generated tests.
+`test.expect` and `expect` share matchers. A rejected `expect.poll` predicate
+stops immediately. `toPass` retries a failing callback. Pending polling stops
+when the test ends. A running user callback cannot itself be cancelled.
+
+## Fixture options
+
+The adapter passes JSON project `use` values to declared options. Explicit
+`test.use` and `test.extend` overrides take precedence. Setting an option to
+`undefined` restores the project value or the declaration default.
+`mergeTests` combines extension chains, retaining a shared ancestor once.
+The inline catalog rejects worker overrides inside describe groups. The
+standalone host still permits switching worker fixtures between scopes.
+With `--reuse-browser`, Blood assigns a new worker index to each new host
+process. A replacement keeps the parallel slot of its lane.
+
+## Project file selection
+
+The generated project accepts `testMatch` and `testIgnore` as glob strings,
+regular expressions, or arrays. By default it checks nested `.gitignore`
+files unless `testDir` was set. `respectGitIgnore` overrides that choice.
+Basic patterns, comments, directory rules and negations are supported.
+Ignored files are excluded before module loading. The collector skips
+symlinks, `.git`, `node_modules` and `test-results`, even with a custom match.
+The public CLI's standalone directory search is unchanged.
+
+## Shards
+
+The fixture understands `shard` in the generated config or as an N/M argument
+and accepts an optional `PWTEST_SHARD_WEIGHTS` string of positive integers.
+That value is parsed locally and is never forwarded to the worker environment.
+Sequential files and nested serial/default suites form indivisible groups.
+Static skips have zero weight unless all cases are skipped. The collector
+selects prerequisites after choosing the root projects in the shard. An
+empty shard succeeds if the pre-shard selection had tests. These rules select
+the fixture's catalog and leave the standalone CLI shard format unchanged.
+
+## Group scheduling
+
+The fixture runs the original test callbacks in native worker slots. An
+outer conformance run should use one worker. Inner synthetic projects use
+the upstream fixture default of two slots unless explicitly configured.
+The global and per-project limits are between one and sixteen. The scheduler
+runs serial groups in order and retries their previously successful prefix
+after an unexpected failure. Nested projects accept immediate, deferred or
+isolated retries, conditional retry counts, seed-based shuffling and
+fully parallel groups. Incompatible worker fixtures and failures start a
+new process. A failure limit stops queued work and interrupts in-flight work.
+A static skip needs no callback. A never-started case is reported separately.
+The short dot output covers attempt statuses, not full reporter formatting.
+
+Run the local end-to-end checks with
+`node --test --test-concurrency 1 tools/reference-inline-plan-test.mjs`.
+The original retry suite also needs the built Blood HTTP client for a
+loopback rendezvous. These configuration and grouping rules currently apply
+to the generated project adapter. Standalone CLI files retain their existing
+scheduling mode.
+
+## Dependencies and teardown
+
+Project selection accepts repeated names or wildcard patterns, non-default
+projects, dependencies, teardown projects and `--no-deps`. Dependencies run
+before their consumers. A failed prerequisite prevents dependent tests from
+starting. Teardown runs after its consumers, even after the failure limit.
+The outer fixture may supply synthetic string variables to generated tests.
+Workers start with a clean environment. Changes and deletions propagate to
+dependent projects via the temporary event file, never to the caller.
+Process launch and runner control settings are excluded. As for all inline
+tests, use only audited local fixtures and never supply real credentials.
+
+## Test modifiers
+
+Worker-only conditions run once per suite before its beforeAll hooks. Test
+fixture conditions run before beforeEach. Skips from fixtures, expected
+failures, aborts and modifier deadlines are distinct. Registration and
+runtime annotations retain their source location. In generated projects,
+a lone string in `test.skip` or `test.fixme` is a reason. The standalone
+host keeps its existing bodyless placeholder syntax during discovery.
+
+Nested focus can exclude a declared static skip completely from the report.
+The metadata assertion helper checks such a declaration against the catalog
+and still rejects absent titles, mismatched annotations and excluded runnable
+cases. Excluded declarations never contribute to results or counts. For a
+single local reporter the fixture can replay `onTestBegin` and `onTestEnd`
+from the finished attempts. This is not a live reporter interface.
+
+## Fixture validation and lifetimes
+
+The project catalog validates fixture dependencies, missing parameters,
+scope mismatches, unsupported configuration overrides and cycles before
+starting workers. A worker fixture receives worker metadata. Each all-hook
+gets its own test fixture scope, including automatic `all-hooks-included`
+fixtures. Built-in per-test pages and contexts are unavailable in all-hooks.
+The host preserves promise-valued fixtures and a fixture named `then`.
+Discovery groups tests by worker fixture identity. A reused worker checks
+subsequent fixture identities against its actual first loaded pool.
+Incompatible options fail the attempt instead of running with stale state.
+
+## Timeouts and worker cleanup
+
+The generated project times the test body, beforeEach hooks and ordinary
+test fixture setup together. AfterEach and teardown have a fresh budget.
+All-hooks and fixtures with explicit timeouts use separate budgets. Each
+worker fixture also has its own budget. A timeout preserves the status and
+duration for hooks and reports while allowing cleanup to finish. Debug mode
+disables callback timers. The outer command limit always remains in force.
+
+A grouped host sends its remaining time to Blood on the private pipe before
+each callback and whenever the test changes its timeout. Blood enforces a
+hard deadline with a 250 ms delivery allowance to cover synchronous blocks.
+Worker teardown errors fail the command separately from the reported test
+results. A worker that exits before reporting an attempt still fails that
+test. Inline line and list output includes test titles and diagnostics,
+without terminal animation.
+
+## Test resource locks
+
+`lock` accepts a string or list of strings in test and describe details and
+in `test.describe.configure`. The current test can inspect `test.info().locks`.
+The native project dispatcher acquires all locks of the complete group at
+once, across projects, including retries. The special name `-exclusive-`
+requires an otherwise idle dispatcher. Waiting slots consume no test budget.
+The dispatcher wakes the remaining slots on release or host reuse.
+
+The standalone CLI uses this same lock table with or without
+`--reuse-browser`. For a selection containing locks, the scheduling unit
+is one file per browser and locks apply to that entire unit. Independent
+files can still overlap. The public list and report formats are unchanged.
+Run `node --test tools/reference-inline-locks-test.mjs` to check both modes.
+
+## Attachments
+
+`await test.info().attach(name, options)` and the step equivalent copy local
+files into the current attempt's attachments directory. They also accept a
+string or Buffer body. A missing body differs from an empty one. The fixture
+report encodes bytes in base64 and includes a short preview of text attachments
+when a test fails. Attachment paths in generated projects must be local regular
+files. The useful file lifetime ends when the outer fixture is cleaned up.
+
+## Attempt directories
+
+Generated projects use the selected output directory or the nearest local
+package's `test-results`. Attempt paths include the relative test file,
+nested title, unique project ID, retry and repeat. Files are kept by default.
+`preserveOutput` also accepts `never` and `failures-only`. Cleanup rejects
+the fixture root, source directories and symlink destinations. Listing tests
+does not clean up output. `testInfo.snapshotPath` builds a path without
+writing snapshots and uses the display name for project suffixes.
+
+## Worker failures
+
+Unhandled errors during a callback belong to that attempt. An expected
+failure caused by a detached non-assertion error still retires the worker
+before the next test. An unhandled rejection observed after the final
+callback is a separate worker error. As in Playwright, an asynchronous
+describe callback may register tests synchronously, but may not register
+new tests after awaiting work. This applies to generated projects. The
+standalone loader keeps support for asynchronous registration.
+
+## JSON results and reporter completion
+
+The adapter records attempt start times, nested user steps, attachment bytes,
+failure locations, project metadata and wall time. JSON reporter output files
+resolve relative to the selected config. Explicit JSON reporter environment
+paths resolve relative to the generated project's working directory.
+All output stays in the disposable fixture. Reporter callbacks are replayed
+from the finished attempts. An `onEnd` status can change the command exit
+code while individual case outcomes remain intact. Reporter exceptions
+fail the command and are reported separately from the tests.

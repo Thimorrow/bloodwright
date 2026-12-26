@@ -1,5 +1,18 @@
 namespace playwright
 
+// WebKit can report an aborted provisional load on the page proxy before
+// the target sends Network.loadingFailed. Publish the matching main request
+// failure before waking navigation waiters. The client retires each id once.
+fn Page.provisional_request_failed(p: Page, source: str, event: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let .Some(doc) = p.docs.get_view(source) else { return }
+    let loader = event.str_or("loaderId", "")?
+    if loader.is_empty() || loader != doc.navigation_request { return }
+    let reason = std.json.encode(event.str_or("error", "Navigation failed")?)
+    let data = "{\"requestId\":${std.json.encode(loader)},\"errorText\":$reason}"
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"requestfailed\",\"page\":${std.json.encode(source)},\"data\":$data}\n")?
+}
+
 // Firefox sends content policy causes, Chromium and WebKit send resource types.
 fn resource_type(event: std.json.Cursor) -> str fails { std.json.Bad } {
     if event.str_or("internalCause", "")? == "TYPE_INTERNAL_EVENTSOURCE" { return "eventsource" }
@@ -36,15 +49,34 @@ priv fn header_object(headers: Vec<Header>) -> str {
     "{${std.text.join(entries, ",")}}"
 }
 
+// Keep context headers separate from opener-only overrides. A new target
+// must have them before its first navigation leaves the browser.
+fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    let headers = std.json.decode<Vec<Header>>(value)?
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.setExtraHTTPHeaders", "{\"browserContextId\":${std.json.encode(context)},\"headers\":${std.json.encode(headers)}}")?
+    } else {
+        p.context_headers.insert(context.clone(), "{\"headers\":${header_object(headers)}}")
+    }
+}
+
 fn Page.set_http_headers(mut p: Page, value: str) needs { std.sys.Stdio, std.sys.Clock }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let headers = std.json.decode<Vec<Header>>(value)?
     let encoded = if p.engine == "firefox" { std.json.encode(headers) } else { header_object(headers) }
     let params = "{\"headers\":$encoded}"
-    if p.engine == "chromium" { let _ = p.call("Network.setExtraHTTPHeaders", params)? }
-    else {
+    if p.engine == "chromium" {
+        let session = p.session.clone()
+        let _ = p.call("Network.setExtraHTTPHeaders", params)?
+        p.page_headers.insert(session.clone(), params.clone())
+        for worker in p.page_worker_sessions(session) {
+            p.send_quietly(worker, "Network.setExtraHTTPHeaders", params)?
+        }
+    } else {
         let _ = p.send_engine("Network.setExtraHTTPHeaders", params)?
-        if p.engine == "webkit" { p.webkit_headers.insert(p.session.clone(), params) }
+        if p.engine == "webkit" { p.page_headers.insert(p.session.clone(), params) }
     }
 }
 
@@ -71,7 +103,7 @@ fn Page.inherit_context_routes(mut p: Page, opener: str, session: str) fails { s
     let _ = p.routing.insert(session.clone())
     if p.engine == "chromium" {
         p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
-        p.send_quietly(session, "Fetch.enable", "{}")?
+        if !p.http_credentials.contains(parent.context) { p.send_quietly(session, "Fetch.enable", "{}")? }
     }
 }
 
@@ -81,6 +113,7 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
     let context = config.field("context")?.as_bool()?
     let enabled = config.field("page")?.as_bool()? || (context && p.engine != "firefox")
     let .Some(tab) = p.tabs.get_cloned(p.session) else { fail BrowserError { message: "Unknown route page" } }
+    let authenticate = p.http_credentials.contains(tab.context)
     if context != tab.context_routes {
         if p.engine == "firefox" {
             let id = std.json.encode(tab.context)
@@ -98,11 +131,67 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
     } else if p.engine == "webkit" {
         for cmd in webkit_interception(enabled) { let _ = p.send_engine(cmd.method, cmd.params)? }
     } else {
+        // A paused navigation can keep Chromium from acknowledging a cache
+        // change. Release the Fetch interception before restoring the cache.
+        // An authenticated context still needs Fetch for auth challenges.
+        if !enabled && !authenticate { let _ = p.call("Fetch.disable", "{}")? }
         let _ = p.call("Network.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
-        let _ = p.call(if enabled { "Fetch.enable" } else { "Fetch.disable" }, "{}")?
+        if enabled && !authenticate { let _ = p.call("Fetch.enable", "{}")? }
     }
     if enabled { let _ = p.routing.insert(p.session.clone()) }
     else { let _ = p.routing.remove(p.session) }
+}
+
+priv const ROUTE_LOOKAHEAD_BYTES: u64 = 1048576
+
+// CDP Fetch labels both fetch() and XMLHttpRequest as XHR. Network has the
+// actual type, but its event can be queued behind the pause. Look ahead only
+// in that case, leaving replies and events intact for the main dispatcher.
+priv fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad } {
+    if id.is_empty() { return "xhr" }
+    if p.route_types.get_cloned("$source $id") is .Some(kind) { return kind }
+    let deadline = std.sys.Clock.now() + 50000000
+    let pos: u64 = 0
+    let scan: u64 = 0
+    loop {
+        // Never consume the normal dispatcher's bytes. Resume at the last
+        // partial read instead of scanning a large response from the start.
+        if scan >= ROUTE_LOOKAHEAD_BYTES || std.sys.Clock.now() >= deadline { return "xhr" }
+        // A complete, already buffered frame can itself exceed the budget.
+        // Bound the scan before copying or decoding any part of that frame.
+        let limit = if p.pending.len() < ROUTE_LOOKAHEAD_BYTES { p.pending.len() } else { ROUTE_LOOKAHEAD_BYTES }
+        let end = std.bytes.find_byte(p.pending.view_of(), scan, limit, 0)
+        if end >= limit {
+            let now = std.sys.Clock.now()
+            if now >= deadline || end == ROUTE_LOOKAHEAD_BYTES { return "xhr" }
+            scan = end
+            // The matching Network packet is an optional type refinement.
+            // A quiet pipe is not a failed browser operation.
+            let n = try { p.process.read_stdout_within(mut p.pending, deadline - now)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => return "xhr",
+                _ => ?
+            }
+            if n == 0 { return "xhr" }
+            continue
+        }
+        let raw = std.text.from_utf8_slice(p.pending.view_of()[pos..end]) ?? ""
+        pos = end + 1
+        scan = pos
+        if !raw.contains("Network.requestWillBeSent") { continue }
+        let message = std.json.Cursor.new(raw)
+        if message.str_or("sessionId", "")? != source || message.str_or("method", "")? != "Network.requestWillBeSent" { continue }
+        let params = message.field("params")?
+        if params.str_or("requestId", "")? == id { return resource_type(params)? }
+    }
+}
+
+priv fn is_cors_preflight(req: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(headers) = req.opt_field("headers")? else { return false }
+    while headers.next_field()? is .Some(field) {
+        if std.text.ascii_lower_str(field.key_str()?) == "access-control-request-method" { return true }
+    }
+    false
 }
 
 // A pause may arrive in the middle of any command. The reply uses its own ID.
@@ -112,10 +201,28 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     if !p.storage_session.is_empty() && source == p.storage_session {
         return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
     }
+    if p.engine == "chromium" {
+        if p.tabs.get_view(source) is .Some(tab) && p.http_credentials.contains(tab.context) {
+            let id = event.str_or("networkId", request_id)?
+            p.auth_requests.insert("$source $id", "$source $request_id")
+        }
+        if !p.routing.contains(source) {
+            return p.send_quietly(source, "Fetch.continueRequest", "{\"requestId\":${std.json.encode(request_id)}}")?
+        }
+    }
     let req = event.opt_field("request")? ?? event
     let url = req.field("url")?.as_str()?
     let verb = req.field("method")?.as_str()?
     let resource = resource_type(event)?
+    if p.engine == "chromium" && resource == "xhr" {
+        // A preflight arrives as Other on Network and XHR on Fetch. It
+        // does not need a lookahead and must be released before the POST.
+        if verb == "OPTIONS" && is_cors_preflight(req)? {
+            resource = "preflight"
+        } else {
+            resource = p.xhr_kind(source, event.str_or("networkId", "")?)?
+        }
+    }
     let key = std.json.encode(request_id)
     let session = std.json.encode(source)
     let net = std.json.encode(event.str_or("networkId", request_id)?)
@@ -228,6 +335,13 @@ fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.s
     let params = "{\"url\":${std.json.encode(url)},\"frameId\":$frame,\"options\":{\"disableCache\":false,\"includeCredentials\":true}}"
     let raw = p.call("Network.loadNetworkResource", params)?
     let .Some(stream) = std.json.Cursor.new(raw).field("resource")?.opt_str("stream")? else { return "[]" }
+    p.read_protocol_stream(stream, "Static response")?
+}
+
+// Each IO.read chunk has its own encoding. Close the handle even if a
+// read fails or exceeds the driver's bounded JSON response size.
+fn Page.read_protocol_stream(mut p: Page, stream: str, label: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let handle = "{\"handle\":${std.json.encode(stream)}}"
     defer { let _ = p.call("IO.close", handle)? }
     let chunks: Vec<str> = []
@@ -238,9 +352,39 @@ fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.s
         let prefix = if data.bool_or("base64Encoded", false)? { "b" } else { "t" }
         let bytes = data.field("data")?.as_str()?
         size += bytes.len()
-        if size > 67108864 { fail BrowserError { message: "Static response exceeds 64 MiB" } }
+        if size > 67108864 { fail BrowserError { message: "$label exceeds 64 MiB" } }
         chunks.push("$prefix$bytes")
         if data.bool_or("eof", false)? { break }
     }
     std.json.encode(chunks)
+}
+
+test "Chromium route type lookup is optional, bounded and preserves the debug pipe" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        // The same request id can appear in another target. No packet may
+        // be consumed by the lookahead, including an incomplete UTF-8 tail.
+        let other = r#"{"method":"Network.requestWillBeSent","sessionId":"a","params":{"requestId":"7","type":"XHR"}}"#
+        let found = r#"{"method":"Network.requestWillBeSent","sessionId":"b","params":{"requestId":"7","type":"Fetch"}}"#
+        p.pending.push_str("$other\0$found\0")
+        p.pending.push_byte(0xc3)
+        assert p.xhr_kind("b", "7")? == "fetch"
+        assert p.xhr_kind("b", "missing")? == "xhr"
+        p.pending.push_byte(0xab)
+        p.pending.push_byte(0)
+        assert next_frame(mut p.pending, 0)? == .Some(other)
+        assert next_frame(mut p.pending, 0)? == .Some(found.clone())
+        assert next_frame(mut p.pending, 0)? == .Some("ë")
+
+        // Even a complete packet beyond the byte limit must be left alone.
+        while p.pending.len() < ROUTE_LOOKAHEAD_BYTES {
+            p.pending.push_str("                                                                ")
+        }
+        p.pending.push_str("$found\0")
+        assert p.xhr_kind("b", "7")? == "xhr"
+        assert next_frame(mut p.pending, 0)?.is_some()
+        let reply = p.call("Browser.getVersion", "{}")?
+        assert !std.json.Cursor.new(reply).field("product")?.as_str()?.is_empty()
+    }
 }

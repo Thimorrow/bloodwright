@@ -1,9 +1,27 @@
 // Compile-time checks only. This file is not a test and never runs.
-import { test, expect, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
+import { test, expect, mergeExpects, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
 
 export async function checks(page: Page) {
+  await page.context().clock.install({time: new Date(0)});
+  await page.clock.runFor('00:01');
+  await page.routeWebSocket('**/events', socket => {
+    const backend = socket.connectToServer();
+    socket.onMessage(message => backend.send(message));
+  });
+  const worker = await page.waitForEvent('worker');
+  const value: number = await worker.evaluate(() => 123);
+  const peer = await (await page.request.get('/items')).serverAddr();
+  expect('example').toMatchSnapshot(['directory', 'example.txt']);
+  await expect(page).toHaveScreenshot('example.png', {maxDiffPixels:5, threshold:0.1});
   const custom = expect.extend({ toBeEven: (n: number) => ({ pass: n % 2 === 0 }) });
   const sync: void = custom(2).not.toBeEven();
+  const combined = mergeExpects(custom, expect.extend({
+    toBeMultipleOf: async (n: number, divisor: number) => ({pass:n % divisor === 0}),
+  }));
+  const even: void = combined(4).toBeEven();
+  const divisible: Promise<void> = combined(4).toBeMultipleOf(2);
+  // @ts-expect-error Merging must retain each matcher's argument types.
+  combined(4).toBeMultipleOf('2');
   await expect(page.locator('p')).not.toHaveText(['a', /b/], { timeout: 1 });
   const later: Promise<void> = expect.poll(() => 1).toBe(1);
   await expect(Promise.reject(Error('x'))).rejects.toThrow('x');
@@ -23,6 +41,19 @@ export async function checks(page: Page) {
   const binding = await page.context().exposeBinding('source', ({page}) => page.url());
   await binding.dispose();
   const frame = page.mainFrame();
+  await frame.focus('input');
+  await frame.type('input', 'hello');
+  await frame.check('#accept');
+  await frame.uncheck('#accept');
+  await frame.setChecked('#accept', true);
+  const selected: string[] = await frame.selectOption('select', {label:'Berlin'});
+  await frame.dispatchEvent('button', 'click');
+  await frame.dblclick('button');
+  await frame.dragAndDrop('.item', '.basket');
+  await frame.tap('button');
+  await frame.setInputFiles('[type=file]', []);
+  // @ts-expect-error A checked state is a boolean.
+  await frame.setChecked('#accept', 'yes');
   await frame.content({includeShadow:true});
   await frame.getAttribute('a', 'href');
   await frame.isChecked('input');
@@ -73,4 +104,19 @@ export function fixtureChecks() {
     await request.post('/upload', {multipart:new FormData()});
     await request.post('/file', {multipart:{file:new File(['ok'], 'name.txt')}});
   });
+}
+
+export async function browserChecks(chromium: typeof import('../client/index.js').chromium) {
+  const browser = await chromium.launch({args:['--remote-debugging-port=9339', '--site-per-process']});
+  await browser.startTracing(undefined, {categories:['blink.user_timing'], screenshots:true});
+  const recording: Buffer = await browser.stopTracing();
+  // @ts-expect-error Trace categories are strings.
+  await browser.startTracing(undefined, {categories:[1]});
+  const client = await chromium.connectOverCDP('http://127.0.0.1:9339', {timeout:1000, noDefaults:true, headers:{a:'b'}});
+  await chromium.connectOverCDP({endpointURL:'http://127.0.0.1:9339'});
+  // @ts-expect-error An endpoint is required.
+  await chromium.connectOverCDP({timeout:1});
+  client.on('disconnected', closed => closed.version().split('.'));
+  const context = await chromium.launchPersistentContext('', {locale:'de-DE', timeout:1000});
+  return [browser.contexts(), context.pages()[0].url()];
 }

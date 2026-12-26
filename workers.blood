@@ -1,0 +1,300 @@
+namespace playwright
+
+struct WorkerTarget {
+    page: str
+    id: str
+    target: str = ""
+    frame: str = ""
+    world: str = ""
+    runtime: str = ""
+    loaded: bool = false
+}
+
+struct WorkerRun {
+    worker: str
+    reply: str = ""
+}
+
+struct WorkerReply {
+    run: u64
+    stage: str
+}
+
+struct WorkerCommand { key: str, method: str, value: str }
+
+priv const WORKER_CLOSED: str = "Target page, context or browser has been closed"
+
+priv fn Page.worker_signal(p: Page, worker: WorkerTarget, key: str, name: str, data: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let owner = std.json.encode(worker.page)
+    let id = std.json.encode(key)
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"$name\",\"page\":$owner,\"worker\":$id,\"data\":$data}\n")?
+}
+
+priv fn Page.add_worker(mut p: Page, key: str, worker: WorkerTarget, url: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if p.workers.contains(key) { return }
+    p.workers.insert(key.clone(), worker.clone())
+    p.worker_signal(worker, key, "worker", "{\"url\":${std.json.encode(url)}}")?
+}
+
+fn Page.remove_worker(mut p: Page, key: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(worker) = p.workers.remove(key) else { return }
+    let runs: Vec<u64> = []
+    for run in p.worker_runs.keys_view() {
+        if p.worker_runs.get_view(run) is .Some(entry) && entry.worker == key { runs.push(run) }
+    }
+    for run in runs { p.forget_worker_run(run) }
+    p.worker_signal(worker, key, "workerclosed", "{}")?
+}
+
+fn Page.remove_page_workers(mut p: Page, page: str, target: str = "", frame: str = "")
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let closing: Vec<str> = []
+    for key in p.workers.keys_view() {
+        if p.workers.get_view(key) is .Some(worker) && worker.page == page &&
+            (target.is_empty() || worker.target == target) &&
+            (frame.is_empty() || worker.frame == frame) { closing.push(key.clone()) }
+    }
+    for key in closing { p.remove_worker(key)? }
+}
+
+priv fn Page.forget_worker_run(mut p: Page, run: u64) {
+    let _ = p.worker_runs.remove(run)
+    let stale: Vec<u64> = []
+    for id in p.worker_replies.keys_view() {
+        if p.worker_replies.get_view(id) is .Some(reply) && reply.run == run { stale.push(id) }
+    }
+    for id in stale {
+        let _ = p.worker_replies.remove(id)
+        if p.engine == "chromium" { let _ = p.quiet.insert(id) }
+    }
+}
+
+// Use the dedicated-worker filter on page sessions independent of browser-level
+// popup discovery. A worker can in turn own another dedicated worker.
+fn Page.attach_workers(mut p: Page, session: str) fails { std.sys.IoError } {
+    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"worker"},{"exclude":true}]}"#)?
+}
+
+fn Page.detect_worker_readiness(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let version = std.json.Cursor.new(p.call("Browser.getVersion", "{}")?).str_or("product", "")?
+    let .Some(product) = (try std.text.split_once(version, "/")).ok() else { return }
+    let .Some(parts) = (try std.text.split_once(product.after, ".")).ok() else { return }
+    let .Some(major) = (try std.num.parse_u64(parts.before)).ok() else { return }
+    p.wait_for_worker_script = major >= 143
+}
+
+fn Page.page_worker_sessions(p: Page, page: str) -> Vec<str> {
+    let sessions: Vec<str> = []
+    for key in p.workers.keys_view() {
+        if p.workers.get_view(key) is .Some(worker) && worker.page == page { sessions.push(key.clone()) }
+    }
+    sessions
+}
+
+fn Page.chromium_worker_attached(mut p: Page, source: str, params: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let session = params.field("sessionId")?.as_str()?
+    let info = params.field("targetInfo")?
+    let page = if p.workers.get_view(source) is .Some(parent) { parent.page.clone() }
+        else { p.frame_owner_session(source) ?? source.clone() }
+    let paused = params.bool_or("waitingForDebugger", false)?
+    if p.tabs.contains(page) {
+        p.send_quietly(session, "Network.enable", "{}")?
+        // Apply the owning page's settings before the first worker script runs.
+        for setting in p.page_emulation(page) { p.send_quietly(session, setting.method, setting.params)? }
+        if p.page_headers.get_cloned(page) is .Some(headers) {
+            p.send_quietly(session, "Network.setExtraHTTPHeaders", headers)?
+        }
+        if p.context_offline(page) {
+            p.send_quietly(session, "Network.emulateNetworkConditionsByRule", worker_offline_params(true))?
+        }
+        let frame = info.str_or("parentFrameId", "")?
+        if frame.is_empty() && p.workers.get_view(source) is .Some(parent) { frame = parent.frame.clone() }
+        p.add_worker(session, WorkerTarget { page, frame, id: session.clone(), loaded: !paused }, info.str_or("url", "")?)?
+        p.send_quietly(session, "Runtime.enable", "{}")?
+        p.attach_workers(session)?
+    }
+    if paused { p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")? }
+}
+
+fn Page.is_worker(p: Page, key: str) -> bool { p.workers.contains(key) }
+
+fn Page.wrapped_worker(mut p: Page, page: str, target: str, msg: std.json.Cursor) -> bool
+    needs { std.sys.Stdio } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    if !p.interactive { return false }
+    let method = msg.str_or("method", "")?
+    let engine = p.engine.clone()
+    let created = if engine == "firefox" { "Page.workerCreated" } else { "Worker.workerCreated" }
+    let closed = if engine == "firefox" { "Page.workerDestroyed" } else { "Worker.workerTerminated" }
+    let message = if engine == "firefox" { "Page.dispatchMessageFromWorker" } else { "Worker.dispatchMessageFromWorker" }
+    if method != created && method != closed && method != message { return false }
+    let args = msg.field("params")?
+    let id = args.field("workerId")?.as_str()?
+    let key = "$page $target $id"
+    if method == created && p.tabs.contains(page) {
+        let worker = WorkerTarget { page: page.clone(), id: id.clone(), target: target.clone(),
+            frame: args.str_or("frameId", "")?, loaded: engine == "webkit" }
+        p.add_worker(key, worker, args.str_or("url", "")?)?
+        if engine == "webkit" {
+            p.send_worker(worker, "Runtime.enable", "{}", 0, "")?
+            p.send_worker(worker, "Console.enable", "{}", 0, "")?
+            p.send_target(page, target, WebKitCommand { method: "Worker.initialized", params: "{\"workerId\":${std.json.encode(id)}}" })?
+        }
+    } else if method == closed {
+        p.remove_worker(key)?
+    } else if method == message {
+        let inner = std.json.Cursor.new(args.field("message")?.as_str()?)
+        if !p.worker_reply(inner)? && p.workers.contains(key) { p.worker_event(key, inner)? }
+    }
+    true
+}
+
+fn Page.worker_event(mut p: Page, key: str, msg: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.Malformed, std.sys.IoError } {
+    let .Some(worker) = p.workers.get_cloned(key) else { return }
+    let method = msg.str_or("method", "")?
+    if method == "Inspector.workerScriptLoaded" {
+        worker.loaded = true
+        p.workers.insert(key.clone(), worker)
+    } else if method == "Runtime.executionContextCreated" && (p.engine == "firefox" || !p.wait_for_worker_script) {
+        if p.engine == "firefox" { worker.world = msg.field("params")?.field("executionContextId")?.as_str()? }
+        worker.loaded = true
+        p.workers.insert(key.clone(), worker)
+    } else {
+        let name = match method {
+            "Runtime.consoleAPICalled" | "Runtime.console" | "Console.messageAdded" => "console",
+            "Console.messageRepeatCountUpdated" => "consolerepeat",
+            "Runtime.exceptionThrown" => "pageerror",
+            _ => return
+        }
+        let data = std.text.from_utf8_slice(msg.field("params")?.raw()?)?
+        p.worker_signal(worker, key, name, data)?
+    }
+}
+
+// Each enclosing protocol command has its own ID and may report a routing
+// error. Only the innermost result completes an evaluation successfully.
+priv fn Page.send_worker(mut p: Page, worker: WorkerTarget, method: str, params: str, run: u64, stage: str)
+    fails { std.sys.IoError } {
+    p.id += 1
+    let expected = p.id
+    let payload = "\"id\":$expected,\"method\":\"$method\",\"params\":$params"
+    if run != 0 { p.worker_replies.insert(expected, WorkerReply { run, stage: stage.clone() }) }
+    let id = std.json.encode(worker.id)
+    if p.engine == "chromium" {
+        p.process.write_all("{$payload,\"sessionId\":$id}\0")?
+        return
+    }
+    let inner = std.json.encode("{$payload}")
+    if run != 0 { p.worker_replies.insert(p.id + 1, WorkerReply { run, stage: "wrapper" }) }
+    if p.engine == "firefox" {
+        p.send_quietly(worker.page, "Page.sendMessageToWorker",
+            "{\"workerId\":$id,\"frameId\":${std.json.encode(worker.frame)},\"message\":$inner}")?
+    } else {
+        if run != 0 { p.worker_replies.insert(p.id + 2, WorkerReply { run, stage: "wrapper" }) }
+        p.send_target(worker.page, worker.target, WebKitCommand { method: "Worker.sendMessageToWorker",
+            params: "{\"workerId\":$id,\"message\":$inner}" })?
+    }
+}
+
+fn Page.worker_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json.Bad, std.sys.IoError } {
+    let .Some(reply) = p.worker_replies.remove(msg.u64_or("id", 0)?) else { return false }
+    let .Some(run) = p.worker_runs.get_cloned(reply.run) else { return true }
+    if !run.reply.is_empty() { return true }
+    if msg.opt_field("error")? is .Some(error) {
+        let message = error.str_or("message", "Worker evaluation failed")?
+        // Juggler can reject the routing command before reporting destruction.
+        if p.engine == "firefox" && (message.contains("nsIWorkerDebugger.postMessage") ||
+            (message.contains("::worker[") && message.contains("is disposed"))) { message = WORKER_CLOSED }
+        run.reply = "{\"error\":${std.json.encode(message)}}"
+    } else if reply.stage == "wrapper" {
+        return true
+    } else {
+        let result = msg.field("result")?
+        if reply.stage == "promise" && !result.bool_or("wasThrown", false)? {
+            if result.field("result")?.opt_str("objectId")? is .Some(object_id) &&
+                p.workers.get_cloned(run.worker) is .Some(worker) {
+                let object = std.json.encode(object_id)
+                p.send_worker(worker, "Runtime.awaitPromise", "{\"returnByValue\":true,\"promiseObjectId\":$object}", reply.run, "value")?
+                p.send_worker(worker, "Runtime.releaseObject", "{\"objectId\":$object}", 0, "")?
+                return true
+            }
+        }
+        if result.opt_field("exceptionDetails")?.is_some() || result.bool_or("wasThrown", false)? {
+            run.reply = r#"{"error":"Worker evaluation failed"}"#
+        } else if reply.stage == "init" {
+            if p.workers.get_cloned(run.worker) is .Some(worker) {
+                worker.runtime = result.field("result")?.field("objectId")?.as_str()?
+                p.workers.insert(run.worker.clone(), worker)
+            }
+            run.reply = r#"{"ok":true}"#
+        } else {
+            run.reply = result.field("result")?.field("value")?.as_str()?
+        }
+    }
+    p.worker_runs.insert(reply.run, run)
+    true
+}
+
+fn Page.worker_command(mut p: Page, page: str, command: WorkerCommand) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let WorkerCommand { key, method, value } = command
+    let .Some(worker) = p.workers.get_cloned(key) else { fail BrowserError { message: WORKER_CLOSED } }
+    if worker.page != page { fail BrowserError { message: "Worker belongs to another page" } }
+    if method == "worker.poll" {
+        let id = std.json.Cursor.new(value).field("id")?.as_u64()?
+        if p.worker_runs.get_view(id) is .Some(run) && run.worker == key && run.reply.is_empty() { let _ = p.pump()? }
+        let .Some(run) = p.worker_runs.get_cloned(id) else { fail BrowserError { message: WORKER_CLOSED } }
+        if run.worker != key { fail BrowserError { message: "Evaluation belongs to another worker" } }
+        if run.reply.is_empty() { return r#"{"pending":true}"# }
+        p.forget_worker_run(id)
+        return run.reply.clone()
+    }
+    if !worker.loaded {
+        let _ = p.pump()?
+        if !p.workers.contains(key) { fail BrowserError { message: WORKER_CLOSED } }
+        return r#"{"pending":true}"#
+    }
+    let run = p.id + 1
+    let world = if p.engine == "firefox" { ",\"executionContextId\":${std.json.encode(worker.world)}" } else { "" }
+    if method == "worker.init" {
+        // Keep the registry on an inspector object in this worker's own world.
+        // No names are installed on the worker global or shared with its page.
+        let expression = std.json.encode("(${HANDLE_RUNTIME})($run, null)")
+        p.worker_runs.insert(run, WorkerRun { worker: key.clone() })
+        p.send_worker(worker, "Runtime.evaluate", "{\"expression\":$expression$world}", run, "init")?
+    } else {
+        if worker.runtime.is_empty() { fail BrowserError { message: "Worker handle registry is missing" } }
+        let params = std.json.Cursor.new(value)
+        let op = params.field("op")?.as_str()?
+        let data = std.json.encode(params.field("payload")?.as_str()?)
+        let remote = params.str_or("objectId", "")?
+        let args = if remote.is_empty() { "" } else { "{\"objectId\":${std.json.encode(remote)}}" }
+        let call = if op == "handle.adopt" && !remote.is_empty() {
+            "registry.adopt(JSON.parse($data).id, remote);return JSON.stringify({ok:true})"
+        } else if op == "handle.adopt" {
+            "const arg=JSON.parse($data);registry.adopt(arg.id,registry.decode(arg.wire));return JSON.stringify({ok:true})"
+        } else if op == "handle.evaluate" {
+            "return registry.evaluateValue($data)"
+        } else {
+            "return registry.perform(null,${std.json.encode(op)},'',JSON.parse($data),true)"
+        }
+        let object = std.json.encode(worker.runtime)
+        p.worker_runs.insert(run, WorkerRun { worker: key.clone() })
+        if p.engine == "firefox" {
+            let code = std.json.encode("function(registry, remote){$call}")
+            let extra = if args.is_empty() { "" } else { ",$args" }
+            let input = "{\"functionDeclaration\":$code,\"args\":[{\"objectId\":$object}$extra],\"returnByValue\":true$world}"
+            p.send_worker(worker, "Runtime.callFunction", input, run, "value")?
+        } else {
+            let code = std.json.encode("function(remote){const registry=this;$call}")
+            let options = if p.engine == "chromium" { ",\"returnByValue\":true,\"awaitPromise\":true" } else { "" }
+            let input = "{\"functionDeclaration\":$code,\"objectId\":$object,\"arguments\":[$args]$options}"
+            p.send_worker(worker, "Runtime.callFunctionOn", input, run, if p.engine == "webkit" { "promise" } else { "value" })?
+        }
+    }
+    "{\"pending\":true,\"id\":$run}"
+}

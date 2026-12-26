@@ -7,6 +7,10 @@ test('pointer options accept only finite coordinates and supported flags', () =>
   for (const options of [{position:null}, {position:{x:1}}, {position:{x:Infinity,y:0}},
     {trial:1}, {force:'yes'}, {scroll:false}])
     assert.throws(() => pointerOptions(options, 'check'), TypeError);
+  for (const options of [{steps:0}, {clickCount:1.5}])
+    assert.throws(() => pointerOptions(options, 'click'), RangeError);
+  for (const options of [{button:'unknown'}, {strict:1}])
+    assert.throws(() => pointerOptions(options, 'click'), TypeError);
   const position = {x:2, y:3, toJSON:() => 'ignored'};
   assert.deepEqual(pointerOptions({position, trial:true, scroll:'none'}, 'hover'),
     {position:{x:2,y:3}, trial:true, scroll:'none'});
@@ -17,6 +21,49 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const browser = await engines[name].launch();
     try {
       const page = await browser.newPage();
+
+      await t.test('page clicks select the first match while locators enforce strictness', async () => {
+        await page.setContent('<button>first</button><button>second</button>');
+        await page.evaluate(() => {
+          window.presses = [];
+          document.onmousedown = e => presses.push([e.target.textContent, e.button, e.isTrusted]);
+        });
+        await assert.rejects(page.locator('button').click(), /strict mode violation/);
+        await assert.rejects(page.click('button', {strict:true}), /strict mode violation/);
+        await page.dblclick('button', {trial:true});
+        await page.click('button', {clickCount:2, steps:3});
+        await page.locator('button').last().click({button:'right'});
+        assert.deepEqual(await page.evaluate(() => presses),
+          [['first',0,true], ['first',0,true], ['second',2,true]]);
+      });
+
+      await t.test('expired callbacks cannot dispatch a late click', async () => {
+        await page.setContent('<button onclick="window.lateClick=true">go</button>');
+        const release = Promise.withResolvers();
+        let entered = false;
+        const click = page.click('button', {timeout:400, __testHookBeforePointerAction() {
+          entered = true;
+          return release.promise;
+        }});
+        await assert.rejects(click, engines.errors.TimeoutError);
+        assert.equal(entered, true);
+        release.resolve();
+        await page.waitForTimeout(100);
+        assert.equal(await page.evaluate(() => window.lateClick), undefined);
+        await page.click('button');
+        assert.equal(await page.evaluate(() => window.lateClick), true);
+      });
+
+      await t.test('reports the blocking node and preserves abort reasons', async () => {
+        await page.setContent('<button>go</button><div id=mask style="position:fixed;inset:0"></div>');
+        await assert.rejects(page.click('button', {timeout:450}), error =>
+          error instanceof engines.errors.TimeoutError && error.message.includes('<div id="mask"></div> intercepts pointer events'));
+        const controller = new AbortController();
+        const click = page.click('button', {signal:controller.signal, timeout:0});
+        const reason = Error('cancel click');
+        controller.abort(reason);
+        await assert.rejects(click, error => error.name === 'AbortError' && error.cause === reason);
+      });
 
       await t.test('a trial and an already satisfied check send no input', async () => {
         await page.setContent(`<!doctype html><style>
@@ -117,6 +164,19 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         assert.deepEqual(calls, ['focus']);
         await page.blur('input');
         assert.deepEqual(calls, ['focus','blur']);
+      });
+
+      await t.test('checkbox actions remain verifiable when author scripts are disabled', async () => {
+        const plain = await browser.newPage({javaScriptEnabled:false});
+        try {
+          await plain.setContent('<input id="opt" type="checkbox"><script>document.getElementById("opt").checked=true</script>');
+          const checkbox = plain.locator('#opt');
+          assert.equal(await checkbox.isChecked(), false);
+          await checkbox.check({timeout:2000});
+          assert.equal(await checkbox.isChecked(), true);
+          await checkbox.uncheck({timeout:2000});
+          assert.equal(await checkbox.isChecked(), false);
+        } finally { await plain.close(); }
       });
     } finally { await browser.close(); }
   });

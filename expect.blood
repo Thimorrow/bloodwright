@@ -2,7 +2,7 @@ namespace playwright
 
 // A check and its mutation subscription run in the same tab task. This also
 // samples CSS-only changes. Blood owns the deadline across document changes.
-priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) {
+priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, frameVisible = true) {
     const {dom} = this
     const {expression, isNot} = options
     if (options.propertyWire !== undefined) options.expectedValue = this.__bh.decode(options.propertyWire)
@@ -94,7 +94,7 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
                 ? dom.ariaSnapshotForExpectFailure(document.body, {mode: 'default'}) : undefined
             return JSON.stringify({ok: false, found: false, count: 0, locator, ariaSnapshot, hasReceived: false})
         }
-        const result = await dom.expect(element, options, elements, this.frameVisible(element))
+        const result = await dom.expect(element, options, elements, frameVisible && this.frameVisible(element))
         if (result.matches !== isNot) return ''
         const raw = result.received?.value
         const hasReceived = raw !== undefined
@@ -124,6 +124,7 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen) 
         try { return JSON.stringify(obs) }
         catch { return JSON.stringify({ok: false, found: many ? true : !!element, count: elements.length, locator, preview, hasReceived: false, received: null}) }
     }
+    if (timeout === 0) return check()
     let wake
     const observer = new MutationObserver(() => wake?.())
     observer.observe(document, {subtree: true, childList: true, characterData: true, attributes: true})
@@ -420,25 +421,19 @@ priv fn format_expect_failure(opts: std.json.Cursor, selector: str, raw_obs: str
 
 fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let parts = selector.split(" >> internal:control=enter-frame >> ")
-    if parts.len() == 2 && p.scope.is_empty() {
-        let path = p.opaque_owner(parts[0])?
-        if !path.is_empty() {
-            let home = p.session.clone()
-            defer { p.session = home; p.world = ""; p.scope = "" }
-            p.enter_frame(path)?
-            return p.expect_dom(parts[1], payload)?
-        }
-    }
     let opts = std.json.Cursor.new(payload)
     let expression = opts.field("expression")?.as_str()?
     let timeout = opts.u64_or("timeout", 5000)?
     let total_timeout = opts.u64_or("totalTimeout", timeout)?
-    let has_slice = opts.opt_field("sliceMs")? is .Some(sm) && sm.kind()? == .Number && sm.as_u64()? > 0
-    let slice_ms = if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
+    // While locator handlers are installed, yield after every observation.
+    let once = opts.bool_or("retryInClient", false)?
+    let has_slice = once || (opts.opt_field("sliceMs")? is .Some(sm) && sm.kind()? == .Number && sm.as_u64()? > 0)
+    let slice_ms = if once { 0 } else if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
     let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
     let start = std.sys.Clock.now()
     let last_outcome: str = ""
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
     loop {
         let elapsed = (std.sys.Clock.now() - start) / 1000000
         let slice: u64 = slice_ms
@@ -446,8 +441,12 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
             if elapsed >= timeout { slice = 0 }
             else if timeout - elapsed < slice { slice = timeout - elapsed }
         }
-        let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(selector)},options,$slice,${p.frozen})}"
+        // Resolve the frames again for each slice. They can be replaced meanwhile.
+        if has_frame_control(selector) && slice > 100 { slice = 100 }
+        let lost = false
         let outcome = try {
+            let inner = p.descend(selector, "")?
+            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(inner)},options,$slice,${p.frozen})}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.
                 let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?
@@ -456,15 +455,22 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
             p.invoke(id, source)?
         } catch {
             BrowserError { message } => {
-                if !context_gone(message) { fail BrowserError { message } }
-                let _ = p.helpers.remove(p.session)
+                if !context_gone(message) {
+                    p.leave_frames(depth)
+                    if !opts.bool_or("structured", false)? || !message.contains("matched elements in multiple frames") { fail BrowserError { message } }
+                    let locator = std.json.encode(opts.str_or("locator", selector)?)
+                    fail BrowserError { message: "__blood_expect_failed__:{\"error\":${std.json.encode(message)},\"locator\":$locator}" }
+                }
+                p.forget_probe()
+                lost = true
                 ""
             },
             _ => ?
         }
+        p.leave_frames(depth)
         if outcome.is_empty() {
-            // Either the assertion passed, or context_gone reset the helper mid-navigation.
-            if !p.helpers.contains(p.session) {
+            // Either the assertion passed, or a navigation interrupted it.
+            if lost {
                 let now_elapsed = (std.sys.Clock.now() - start) / 1000000
                 if p.frozen || (timeout != 0 && now_elapsed >= timeout) {
                     let message = format_expect_failure(opts, selector, last_outcome, total_timeout)?

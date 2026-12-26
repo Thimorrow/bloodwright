@@ -385,9 +385,9 @@ test "shard splits jobs across shards, handles empty shard vs empty filter, and 
 
         // Discovery error stays present in every shard.
         let jobs: Vec<Job> = [
-            .Run { path: "a", title: "", browser: "" },
+            .Run { path: "a", title: "", browser: "", locks: [] },
             .DiscoveryError { path: "bad.ts", error: "boom" },
-            .Run { path: "b", title: "", browser: "" },
+            .Run { path: "b", title: "", browser: "", locks: [] },
         ]
         let (part2, before) = apply_shard(move jobs, .Some(Shard { index: 2, total: 2 }))
         assert before == 2
@@ -648,6 +648,13 @@ test "warm HostReply decoding enforces status and ok contract" {
     let td = decode_host_reply(std.json.decode<HostReply>(r#"{"title":"t","retry":0,"ok":true,"stdout":"","stderr":"","status":"skipped"}"#)?, "t", 0)
     apply_teardown(mut td, .Some(.Code(1)))
     assert !td.ok && td.status is .Failed && td.error == "Test host failed during teardown"
+    assert td.stderr == "Worker teardown: exit code 1\n"
+    let waiting = WarmAttempt {retry: 0, ok: true, stderr: "earlier output"}
+    apply_teardown(mut waiting, .None)
+    assert waiting.stderr == "earlier output\nWorker teardown: no exit status received within the 10 s shutdown window\n"
+    let signalled = WarmAttempt {retry: 0, ok: true}
+    apply_teardown(mut signalled, .Some(.Signal(15)))
+    assert signalled.stderr == "Worker teardown: signal 15\n"
 }
 
 test "junit XML escapes special characters, strips control bytes and writes nested paths" {
@@ -703,4 +710,47 @@ test "junit XML escapes special characters, strips control bytes and writes nest
         write_junit(nested, report)?
         assert std.sys.Fs.read_text(nested)? == xml
     }
+}
+
+test "reused browsers fill free workers without multiplying small files and engines" {
+    let jobs: Vec<Job> = []
+    assert plan_lanes(jobs, 4).is_empty()
+    for path in ["a.ts", "b.ts"] {
+        for browser in ["chromium", "firefox"] {
+            for n in 0..4 {
+                jobs.push(.Run { path: path.clone(), browser: browser.clone(), title: "case $n", locks: [] })
+            }
+        }
+    }
+    let grouped = plan_lanes(jobs, 4)
+    assert grouped.len() == 4
+    for i in 0..4 {
+        assert grouped[i].first == i * 4
+        assert grouped[i].count == 4
+    }
+    for workers in 1..17 {
+        let lanes = plan_lanes(jobs, workers)
+        assert lanes.len() == std.num.max(4, workers)
+        let next: u64 = 0
+        for lane in lanes {
+            assert lane.first == next
+            assert lane.count > 0
+            next += lane.count
+            assert (next - 1) / 4 == lane.first / 4
+        }
+        assert next == jobs.len()
+    }
+}
+
+test "split capacity belongs to long suites and never to discovery errors or programs" {
+    let jobs: Vec<Job> = [.DiscoveryError {path:"missing.ts",error:"missing"},
+        .Run {path:"script",browser:"",title:"", locks: [] }]
+    for i in 0..9 { jobs.push(.Run {path:"long.ts", browser:"webkit",title:"test $i", locks: [] }) }
+    let lanes = plan_lanes(jobs, 5)
+    assert lanes.len() == 5
+    assert lanes[0].count == 1
+    assert lanes[1].count == 1
+    assert lanes[2].count == 3
+    assert lanes[3].count == 3
+    assert lanes[4].count == 3
 }

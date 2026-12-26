@@ -2,7 +2,10 @@ namespace playwright
 
 // Keep the owner nodes alongside the snapshot while the inspector resolves
 // their browsing context IDs. DOM order and WindowProxy order can differ.
-priv const FRAME_TREE: str = r#"function() {
+priv const FRAME_TREE: str = r#"function(inspectOwners) {
+    // A primitive crosses the protocol by value, even in reference mode.
+    // Shadow-tree frames may be absent from window.frames even after load.
+    if (!inspectOwners && !window.length) return location.href
     const frames = [], owners = []
     function visit(doc, parent) {
         const view = doc.defaultView
@@ -47,16 +50,16 @@ fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) 
 
 // A replacement document can commit between capturing the list and resolving
 // an owner. Discard the incomplete snapshot and read the new document.
-fn Page.publish_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + 3000000000
     let world = p.world.clone()
     loop {
         let url = try {
-            p.read_document()?
+            p.read_document(inspect_owners)?
         } catch {
             BrowserError { message } => {
-                let stale = context_gone(message) || message.contains("DOM.describeNode: Node not found") || message == "Frame owner lost its browsing context"
+                let stale = context_gone(message) || message.contains("Inspected target navigated or closed") || message.contains("DOM.describeNode: Node not found") || message == "Frame owner lost its browsing context"
                 if !stale || std.sys.Clock.now() >= deadline { fail BrowserError { message } }
                 p.world = world.clone()
                 continue
@@ -67,30 +70,51 @@ fn Page.publish_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdi
     }
 }
 
-priv fn Page.read_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let main = p.main_frame_id()?
     let groups: Vec<str> = []
-    let url = p.snapshot_frames(main, p.session.clone(), mut groups)?
-    let data = "{\"url\":${std.json.encode(url)},\"main\":${std.json.encode(main)},\"groups\":[${std.text.join(groups, ",")}]}"
+    let url = ""
+    // The commit of a child is published immediately. Do not follow it with a
+    // tree that was captured earlier and still has the previous address.
+    for _ in 0..5 {
+        let commits = p.frame_commits
+        groups = []
+        url = p.snapshot_frames(main, p.session.clone(), mut groups, inspect_owners)?
+        if commits == p.frame_commits { break }
+    }
+    let data = "{\"url\":${std.json.encode(url)},\"main\":${std.json.encode(main)},\"groups\":[${std.text.join(groups, ",")}]${p.execution_contexts(p.session)}}"
     std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(data)}}\n")?
     url
 }
 
 // Reach descendants beyond a same-origin boundary through the parent's
 // own execution context. Each group uses local indices for its parent links.
-priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>) -> str
+priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>, inspect_owners: bool) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let snapshot = p.remote_object("($FRAME_TREE)()")?
+    // The usual no-frame case needs neither a remote object nor a second
+    // evaluation and release. Keep the original owner-resolution path for
+    // nested, cross-origin and closed-shadow frames.
+    let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
+    let gesture = if p.engine == "firefox" { ",\"userGesture\":false" } else { "" }
+    let reply = p.call("Runtime.evaluate", "{\"expression\":${std.json.encode("($FRAME_TREE)($inspect_owners)")}$world$gesture}")?
+    let reference = remote_result(reply)?
+    if reference.opt_str("value")? is .Some(url) {
+        groups.push("{\"main\":${std.json.encode(main)},\"ids\":[],\"frames\":[]}")
+        return url
+    }
+    let snapshot = reference.field("objectId")?.as_str()?
     defer p.release_remote(snapshot)?
-    let raw = p.invoke(snapshot, "function(){return JSON.stringify({url:this.url,frames:this.frames,count:this.owners.length})}")?
+    // Inspector reads must not activate a document. In Chromium activation
+    // can give a script redirect priority over a subsequent user navigation.
+    let raw = p.invoke_with_gesture(snapshot, "function(){return JSON.stringify({url:this.url,frames:this.frames,count:this.owners.length})}", false)?
     let info = std.json.Cursor.new(raw)
     let url = info.field("url")?.as_str()?
     let count = info.field("count")?.as_u64()?
     let ids: Vec<str> = []
     let nested: Vec<str> = []
     for i in 0..count {
-        let reply = p.invoke_reference(snapshot, "function(){return this.owners[$i]}")?
+        let reply = p.invoke_reference(snapshot, "function(){return this.owners[$i]}", false)?
         let owner = remote_result(reply)?.field("objectId")?.as_str()?
         defer p.release_remote(owner)?
         let id = p.node_frame(owner, main, true)?
@@ -112,7 +136,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
         defer { p.session = current; p.world = world; p.scope = scope }
         p.enter_handle_frame(child)?
         if p.session != home { p.isolated.insert("$home $child", p.session.clone()) }
-        let _ = p.snapshot_frames(child, home, mut groups)?
+        let _ = p.snapshot_frames(child, home, mut groups, true)?
     }
     url
 }

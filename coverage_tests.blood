@@ -1,0 +1,51 @@
+namespace playwright
+
+priv fn spans(rules: Vec<RuleUse>) -> str {
+    let out: Vec<str> = []
+    for range in disjoint_ranges(rules) { out.push("${range.start}-${range.end}") }
+    std.text.join(out, " ")
+}
+
+test "CSS coverage uses the innermost rule and merges adjacent ranges" {
+    assert spans([]) == ""
+    assert spans([RuleUse { start: 1, end: 22, used: true }]) == "1-22"
+    assert spans([RuleUse { start: 1, end: 22, used: false }]) == ""
+    // An unused rule splits the used media query around it.
+    let nested: Vec<RuleUse> = [
+        RuleUse { start: 10, end: 20, used: false },
+        RuleUse { start: 0, end: 30, used: true }
+    ]
+    assert spans(nested) == "0-10 20-30"
+    let same_start: Vec<RuleUse> = [
+        RuleUse { start: 0, end: 5, used: false },
+        RuleUse { start: 0, end: 9, used: true }
+    ]
+    assert spans(same_start) == "5-9"
+    let adjacent: Vec<RuleUse> = [
+        RuleUse { start: 5, end: 9, used: true },
+        RuleUse { start: 0, end: 5, used: true }
+    ]
+    assert spans(adjacent) == "0-9"
+    // Single characters between rules are not reported.
+    assert spans([RuleUse { start: 3, end: 4, used: true }]) == ""
+}
+
+test "CSS coverage reports known style sheets in load order, including unused ones" {
+    let state = StyleCoverage { reset: true, sheets: Map.new<str, StyleSheet>() }
+    state.sheets.insert("b", StyleSheet { url: "b.css", text: "a{} \"é\"" })
+    state.sheets.insert("a", StyleSheet { url: "a.css", text: "" })
+    let usage = r#"{"ruleUsage":[{"styleSheetId":"b","startOffset":0,"endOffset":3,"used":true},{"styleSheetId":"gone","startOffset":0,"endOffset":9,"used":true}]}"#
+    assert style_entries(usage, state)? ==
+        r#"[{"url":"b.css","ranges":[{"start":0,"end":3}],"text":"a{} \"é\""},{"url":"a.css","ranges":[],"text":""}]"#
+}
+
+test "JS coverage drops scripts of earlier documents and anonymous scripts" {
+    let profile = r#"{"result":[{"scriptId":"1","url":"a.js","functions":[{"functionName":"f","ranges":[]}]},{"scriptId":"2","url":"","functions":[]},{"scriptId":"3","url":"old.js","functions":[]}]}"#
+    let state = ScriptCoverage { reset: true, anonymous: false, seen: Set.new<str>(), sources: Map.new<str, str>() }
+    let _ = state.seen.insert("1")
+    let _ = state.seen.insert("2")
+    assert script_entries(profile, state)? == r#"[{"scriptId":"1","url":"a.js","functions":[{"functionName":"f","ranges":[]}]}]"#
+    state.anonymous = true
+    state.sources.insert("2", "x()")
+    assert script_entries(profile, state)?.contains(r#"{"scriptId":"2","url":"","functions":[],"source":"x()"}"#)
+}

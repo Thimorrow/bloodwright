@@ -25,6 +25,13 @@ priv fn is_ip_literal(host: str) -> bool {
     r.is_ok()
 }
 
+// Secure cookies may use plain HTTP when it cannot leave this machine.
+priv fn is_loopback_host(host: str) -> bool {
+    let h = normalize_host(host)
+    if h == "localhost" || h.ends_with(".localhost") || h == "::1" { return true }
+    h.starts_with("127.") && is_ip_literal(h)
+}
+
 priv fn normalize_host(host: str) -> str {
     let lowered = std.text.lower(host)
     if lowered.starts_with("[") && lowered.ends_with("]") && lowered.len() >= 2 {
@@ -193,11 +200,10 @@ priv fn parse_http_date(raw: str) -> Option<f64> {
                         } else {
                             n
                         }
-                        if y >= 1601 {
-                            year = y
-                            has_year = true
-                            continue
-                        }
+                        // Any four-digit year is valid. Dates before 1970 mean "already expired".
+                        year = y
+                        has_year = true
+                        continue
                     }
                 }
             }
@@ -280,18 +286,18 @@ priv fn set_cookie_from_header(mut ctx: ApiContext, header_val: str, url: std.ur
     let parts = header_val.split(";")
     if parts.is_empty() { return }
     let first = parts[0]
-    let eq_idx = match try first.find("=") {
-        .Ok(i) => i,
-        .Err(_) => return,
+    // A pair without "=" is a nameless cookie, like in browsers.
+    let name = ""
+    let value = trim_ascii_ws(first)
+    if (try first.find("=")) is .Ok(eq_idx) {
+        let name_v: view str = first[0..eq_idx]
+        let value_v: view str = first[eq_idx + 1..first.len()]
+        name = trim_ascii_ws(name_v.to_owned())
+        value = trim_ascii_ws(value_v.to_owned())
     }
-    let name_v: view str = first[0..eq_idx]
-    let value_v: view str = first[eq_idx + 1..first.len()]
-    let name = trim_ascii_ws(name_v.to_owned())
-    let value = trim_ascii_ws(value_v.to_owned())
-    if name.is_empty() { return }
+    if name.is_empty() && value.is_empty() { return }
 
     let req_host = normalize_host(url.host)
-    let is_https = std.text.eq_ignore_ascii_case(url.scheme, "https")
     let domain = req_host.clone()
     let host_only = true
     let path = default_cookie_path(url.path)
@@ -331,8 +337,9 @@ priv fn set_cookie_from_header(mut ctx: ApiContext, header_val: str, url: std.ur
             if !cookie_domain_matches(req_host, d, false) {
                 return
             }
+            // Single-label hosts and IP addresses have no subdomains to share with.
+            host_only = !d.contains(".") || is_ip_literal(req_host)
             domain = d
-            host_only = false
         } else if attr_name == "path" {
             if !attr_val.is_empty() && attr_val.starts_with("/") {
                 path = attr_val
@@ -363,9 +370,6 @@ priv fn set_cookie_from_header(mut ctx: ApiContext, header_val: str, url: std.ur
         }
     }
 
-    if secure && !is_https {
-        return
-    }
     if has_max_age {
         has_expiry = true
         expires = max_age_expires
@@ -385,8 +389,6 @@ priv fn set_cookie_from_header(mut ctx: ApiContext, header_val: str, url: std.ur
 priv struct MatchedCookie {
     name: str,
     value: str,
-    path_len: u64,
-    order: u64,
 }
 
 priv fn cookie_header_for_url(mut ctx: ApiContext, url: std.url.Url, now_sec: f64) -> str {
@@ -395,32 +397,25 @@ priv fn cookie_header_for_url(mut ctx: ApiContext, url: std.url.Url, now_sec: f6
     let host = normalize_host(url.host)
     let matched: Vec<MatchedCookie> = []
     for c in ctx.cookies {
-        if c.secure && !is_https { continue }
+        if c.secure && !is_https && !is_loopback_host(host) { continue }
         if !cookie_domain_matches(host, c.domain, c.host_only) { continue }
         if !cookie_path_matches(url.path, c.path) { continue }
         matched.push(MatchedCookie {
             name: c.name.clone(),
             value: c.value.clone(),
-            path_len: c.path.len(),
-            order: c.order,
         })
     }
     if matched.is_empty() { return "" }
-    // Sort by longer path first, then earlier creation order (RFC 6265 section 5.4).
-    matched.sort_by({ a, b =>
-        if a.path_len > b.path_len { return .Less }
-        if a.path_len < b.path_len { return .Greater }
-        if a.order < b.order { return .Less }
-        if a.order > b.order { return .Greater }
-        .Equal
-    })
+    // Send in creation order, like Playwright. RFC 6265 leaves the order to the client.
     let out = ""
     let i: u64 = 0
     while i < matched.len() {
         if i > 0 { out.push("; ") }
         if matched.get_view(i) is .Some(m) {
-            out.push(m.name)
-            out.push("=")
+            if !m.name.is_empty() {
+                out.push(m.name)
+                out.push("=")
+            }
             out.push(m.value)
         }
         i += 1
@@ -436,7 +431,7 @@ priv fn import_cookies(mut ctx: ApiContext, cookies: Vec<Cookie>, now_sec: f64) 
             let rest: view str = d[1..d.len()]
             d = rest.to_owned()
         }
-        if c.name.is_empty() || d.is_empty() { continue }
+        if (c.name.is_empty() && c.value.is_empty()) || d.is_empty() { continue }
         let path = if c.path.is_empty() { "/" } else { c.path.clone() }
         let has_expiry = c.expires >= 0.0
         if has_expiry && c.expires <= now_sec {
@@ -463,7 +458,9 @@ priv fn export_storage_state(mut ctx: ApiContext, now_sec: f64) -> StorageState 
     prune_expired_cookies(mut ctx, now_sec)
     let out: Vec<Cookie> = []
     for c in ctx.cookies {
-        let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+        // URLs and browsers write IPv6 hosts in brackets.
+        let domain = if c.domain.contains(":") { "[${c.domain}]" }
+            else if c.host_only { c.domain.clone() } else { ".${c.domain}" }
         out.push(Cookie {
             name: c.name.clone(),
             value: c.value.clone(),

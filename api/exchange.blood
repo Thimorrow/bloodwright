@@ -1,0 +1,224 @@
+namespace api
+
+// Helpers around one HTTP exchange: name resolution, socket error mapping,
+// content decoding, credentials and the curl report for TLS connections.
+
+priv fn elapsed_ms(started: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - started).to_f64() / 1000000.0
+}
+
+// ECONNRESET is 104 on Linux and 54 on macOS.
+priv fn is_reset(kind: std.sys.IoKind) -> bool {
+    kind == .BrokenPipe || kind == .Other { code: 104 } || kind == .Other { code: 54 }
+}
+
+// ECONNREFUSED is 111 on Linux and 61 on macOS.
+priv fn is_refused(kind: std.sys.IoKind) -> bool {
+    kind == .Other { code: 111 } || kind == .Other { code: 61 }
+}
+
+priv fn read_error(kind: std.sys.IoKind) -> ApiError {
+    if is_reset(kind) { return api_code_err("connection_reset", "read ECONNRESET") }
+    api_code_err("network_error", "Read failed: ${kind.message()}")
+}
+
+// Header bytes outside UTF-8 are Latin-1, as in Node.
+priv fn header_text(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { return text }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    for b in bytes {
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(192 | (b >> 6))
+            out.push_byte(128 | (b & 63))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Servers send raw UTF-8 in Location. A request target must be ASCII.
+priv fn ascii_location(location: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(location)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let start = i
+        if bytes[i] < 128 {
+            while i < bytes.len() && bytes[i] < 128 { i += 1 }
+            out.push(std.text.from_utf8_slice(bytes.view_of()[start..i]) ?? "")
+        } else {
+            while i < bytes.len() && bytes[i] >= 128 { i += 1 }
+            std.url.encode_component_bytes(mut out, bytes.view_of()[start..i])
+        }
+    }
+    out
+}
+
+priv fn is_deflate_encoding(headers: [NameValue]) -> bool {
+    match find_header(headers, "content-encoding") {
+        .Some(v) => std.text.lower(trim_ascii_ws(v)) == "deflate",
+        .None => false,
+    }
+}
+
+// "deflate" means a zlib stream. Some servers send raw deflate data instead.
+priv fn inflate_body(raw: [u8]) -> Vec<u8> fails { ApiError } {
+    let options = std.compress.deflate.Options { max_out: MAX_RESPONSE_BYTES }
+    if (try std.compress.deflate.inflate_zlib(raw, options)) is .Ok(body) { return body }
+    try { std.compress.deflate.inflate(raw, options)? } catch {
+        _ => fail api_code_err("bad_response", "failed to decompress 'deflate' encoding")
+    }
+}
+
+// The client can own name resolution. It answers on stdin before any other
+// command, because a driver process serves one command at a time.
+priv fn client_lookup(host: str) -> Vec<str> needs { std.sys.Stdio } fails { ApiError } {
+    let reply = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_out("{\"event\":\"lookup\",\"host\":${std.json.encode(host)}}\n")?
+        while std.bytes.find_byte(reply.view_of(), 0, reply.len(), 10) == reply.len() {
+            if std.sys.Stdio.read_in(mut reply)? == 0 {
+                fail api_code_err("dns_error", "Client closed during lookup of $host")
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail api_code_err("dns_error", "Lookup of $host failed: ${kind.message()}"),
+        ApiError { message, code } => fail ApiError { message, code },
+    }
+    let answer = try { std.json.decode<LookupJson>(reply.to_str() ?? "")? } catch {
+        std.json.Bad { .. } => fail api_code_err("dns_error", "Invalid lookup reply for $host")
+    }
+    if !answer.error.is_empty() { fail api_code_err("dns_error", answer.error) }
+    if answer.addresses.is_empty() { fail api_code_err("dns_error", "No addresses found for $host") }
+    // A localhost lookup must stay local. Prefer the system loopback
+    // addresses when a resolver also supplies unbound aliases. In particular
+    // curl can stall on the first address of each family on macOS.
+    if host == "localhost" || host.ends_with(".localhost") {
+        let local: Vec<str> = []
+        let aliases: Vec<str> = []
+        for address in answer.addresses {
+            let addr = parse_address(address, 0)?
+            let canonical = match addr {
+                .V4 { ip, .. } => ip.text(),
+                .V6 { ip, .. } => ip.text(),
+            }
+            if canonical == "::1" || canonical == "127.0.0.1" { local.push(canonical) }
+            else if canonical.starts_with("127.") { aliases.push(canonical) }
+        }
+        for address in aliases { local.push(address.clone()) }
+        if local.is_empty() { fail api_code_err("dns_error", "No loopback addresses found for $host") }
+        return local
+    }
+    answer.addresses
+}
+
+@derive(std.Json)
+priv struct LookupJson {
+    addresses: Vec<str> = [],
+    error: str = "",
+}
+
+priv fn parse_address(ip: str, port: u16) -> std.sys.SocketAddr fails { ApiError } {
+    match try std.sys.SocketAddr.parse_ip(normalize_host(ip), port) {
+        .Ok(addr) => addr,
+        .Err(_) => fail api_code_err("dns_error", "Invalid IP address: $ip"),
+    }
+}
+
+priv fn request_addresses(host: str, port: u16, lookup: bool) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Stdio, std.sys.Dns } fails { ApiError } {
+    let bare = normalize_host(host)
+    let names: Vec<str> = []
+    if lookup && !is_ip_literal(bare) {
+        names = client_lookup(bare)?
+    } else if bare.ends_with(".localhost") {
+        // RFC 6761 reserves these names for loopback. Do not ask DNS.
+        names = ["127.0.0.1", "::1"]
+    } else {
+        return resolve_addresses(host, port)?
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    for name in names { out.push(parse_address(name, port)?) }
+    out
+}
+
+// curl takes the answer as HOST:PORT:ADDRESS[,ADDRESS].
+priv fn curl_resolve_rule(host: str, port: u16) -> str needs { std.sys.Stdio } fails { ApiError } {
+    let bare = normalize_host(host)
+    let parts: Vec<str> = []
+    for ip in client_lookup(bare)? {
+        let _ = parse_address(ip, port)?
+        parts.push(if ip.contains(":") { "[${normalize_host(ip)}]" } else { ip.clone() })
+    }
+    "$bare:$port:${std.text.join(parts, ",")}"
+}
+
+priv fn basic_token(credentials: HttpCredentials) -> str {
+    let pair = "${credentials.username}:${credentials.password}"
+    "Basic ${std.enc.base64_str(std.bytes.of_str(pair).view_of(), .Standard)}"
+}
+
+priv fn credentials_for(ctx: ApiContext, url: std.url.Url) -> Option<HttpCredentials> {
+    for c in ctx.http_credentials {
+        if c.origin.is_empty() { return .Some(c.clone()) }
+        if (try std.url.parse(c.origin)) is .Ok(origin) && url_origin_key(origin) == url_origin_key(url) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn asks_for_basic(resp: HttpResponse) -> bool {
+    if resp.status != 401 { return false }
+    for h in resp.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "www-authenticate") &&
+            std.text.lower(trim_ascii_ws(h.value)).starts_with("basic") { return true }
+    }
+    false
+}
+
+priv const CURL_REPORT: str = "blood-report "
+
+// Verbose curl output also lists request headers. Expose the error line only.
+priv fn curl_error(stderr: str, code: i64) -> str {
+    for line in stderr.lines() {
+        if line.starts_with("curl: (") { return line.trim() }
+    }
+    "curl exited with status $code"
+}
+
+priv fn report_ms(report: std.json.Cursor, name: str) -> f64 {
+    let seconds = try { report.field(name)?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+    seconds * 1000.0
+}
+
+priv fn read_curl_report(stderr: str, mut resp: HttpResponse) {
+    let tls = TlsInfo {}
+    let connection = "* SSL connection using "
+    for line in stderr.lines() {
+        if line.starts_with(connection) {
+            let rest: view str = line[connection.len()..line.len()]
+            let words = rest.to_owned().split(" ")
+            tls.protocol = words[0].clone()
+        }
+        if line.starts_with(CURL_REPORT) {
+            let rest: view str = line[CURL_REPORT.len()..line.len()]
+            let report = std.json.Cursor.new(rest.to_owned())
+            let ip = report.str_or("remote_ip", "") ?? ""
+            let port = report.u64_or("remote_port", 0) ?? 0
+            if !ip.is_empty() && port > 0 && port <= 65535 {
+                resp.server_addr = .Some(RemoteAddr { ipAddress: ip, port: port.to_u16() })
+            }
+            tls.certificates = report.str_or("certs", "") ?? ""
+            resp.timing.domainLookupEnd = report_ms(report, "time_namelookup")
+            resp.timing.connectStart = resp.timing.domainLookupEnd
+            resp.timing.secureConnectionStart = report_ms(report, "time_connect")
+            resp.timing.connectEnd = report_ms(report, "time_appconnect")
+            resp.timing.requestStart = resp.timing.connectEnd
+            resp.timing.responseStart = report_ms(report, "time_starttransfer")
+            resp.timing.responseEnd = report_ms(report, "time_total")
+        }
+    }
+    resp.tls = .Some(tls)
+}

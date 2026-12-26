@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
+import { installCapture } from '../capture.js';
+import { expect } from '../expect.js';
+import { Locator } from '../locators.js';
+import { runWithTestContext } from '../test.js';
+
+const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function chunk(name, data) {
+  const bytes = Buffer.concat([Buffer.alloc(4), Buffer.from(name), data, Buffer.alloc(4)]);
+  bytes.writeUInt32BE(data.length);
+  bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+  return bytes;
+}
+
+function image({ width = 4, height = 4, changed = 0, shade = 0 } = {}) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const stride = 1 + width * 3;
+  const pixels = Buffer.alloc(height * stride, 255);
+  for (let y = 0; y < height; y++) pixels[y * stride] = 0;
+  for (let i = 0; i < changed; i++) {
+    const offset = Math.floor(i / width) * stride + 1 + (i % width) * 3;
+    pixels.fill(shade, offset, offset + 3);
+  }
+  return Buffer.concat([signature, chunk('IHDR', header),
+    chunk('IDAT', deflateSync(pixels)), chunk('IEND', Buffer.alloc(0))]);
+}
+
+async function fixture(t, actual) {
+  const root = await mkdtemp(join(process.env.BLOOD_SCREENSHOT_TEST_TMP ?? tmpdir(), 'blood-screenshot-options-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'generated.spec.js');
+  const snapshotDir = file + '-snapshots';
+  const expected = join(snapshotDir, 'view-test.png');
+  const output = join(root, 'output');
+  await Promise.all([mkdir(snapshotDir), mkdir(output)]);
+  await writeFile(expected, image());
+  const attachments = [];
+  const info = {
+    file,
+    project: { name: 'test' },
+    outputPath: () => output,
+    attach: (name, attachment) => attachments.push({ ...attachment, name }),
+  };
+  const calls = [];
+  const page = installCapture({ mainFrame() {} }, async (method, selector, payload) => {
+    calls.push([method, selector, JSON.parse(payload)]);
+    return actual.toString('base64');
+  });
+  const locator = new Locator({ page: () => page }, '#card');
+  return { page, locator, calls, attachments, expected, run: fn => runWithTestContext({ info }, fn) };
+}
+
+test('screenshot and PNG buffer options apply the same pixel limit', async t => {
+  const changed = image({changed:4});
+  const {page, run} = await fixture(t, changed);
+  await run(async () => {
+    await expect(page).toHaveScreenshot({name:'view.png', maxDiffPixels:4});
+    expect(changed).toMatchSnapshot({name:'view.png', maxDiffPixels:4});
+    assert.throws(() => expect(changed).toMatchSnapshot('view.png', {maxDiffPixels:3}), /4 pixels/);
+  });
+});
+
+test('named screenshot applies the default and explicit color thresholds', async t => {
+  const { page, run } = await fixture(t, image({ changed: 4, shade: 240 }));
+  await run(async () => {
+    await expect(page).toHaveScreenshot('view.png');
+    await expect(page).toHaveScreenshot('view.png', { threshold: 1 });
+    await assert.rejects(expect(page).toHaveScreenshot('view.png', { threshold: 0 }), /4 pixels/);
+    await expect(page).toHaveScreenshot('view.png', { threshold: 0, maxDiffPixels: 4 });
+  });
+});
+
+test('named screenshot uses the inclusive, stricter pixel limit when both limits are set', async t => {
+  const { page, run } = await fixture(t, image({ changed: 4 }));
+  await run(async () => {
+    await assert.rejects(expect(page).toHaveScreenshot('view.png'), /4 pixels/);
+    await expect(page).toHaveScreenshot('view.png', { maxDiffPixels: 4 });
+    await expect(page).toHaveScreenshot('view.png', { maxDiffPixels: 4.5 });
+    await expect(page).toHaveScreenshot('view.png', { maxDiffPixelRatio: 0.25 });
+    await expect(page).toHaveScreenshot('view.png', { maxDiffPixels: 4, maxDiffPixelRatio: 0.25 });
+    for (const options of [
+      { maxDiffPixels: 3, maxDiffPixelRatio: 1 },
+      { maxDiffPixels: 16, maxDiffPixelRatio: 0.249 },
+      { maxDiffPixels: 0, maxDiffPixelRatio: 1 },
+      { maxDiffPixels: 16, maxDiffPixelRatio: 0 },
+    ]) {
+      await assert.rejects(expect(page).toHaveScreenshot('view.png', options), /4 pixels \(ratio 0.25/);
+    }
+  });
+});
+
+test('negation uses the selected limit and records diagnostic PNGs on failure', async t => {
+  const actualImage = image({ changed: 4 });
+  const { page, run, attachments, expected } = await fixture(t, actualImage);
+  await run(async () => {
+    await expect(page).not.toHaveScreenshot('view.png', { maxDiffPixels: 3 });
+    await assert.rejects(expect(page).not.toHaveScreenshot('view.png', { maxDiffPixels: 4 }), error => {
+      assert.match(error.message, /not\.toHaveScreenshot.*failed/);
+      assert.match(error.message, /within the allowed limit/);
+      assert.equal(error.matcherResult.pass, true);
+      assert.equal(error.matcherResult.attachments.length, 3);
+      return true;
+    });
+  });
+  assert.deepEqual(attachments.map(({ name, contentType }) => [name, contentType]), [
+    ['view-test.png', 'image/png'], ['view-actual.png', 'image/png'], ['view-diff.png', 'image/png'],
+  ]);
+  assert.deepEqual(await readFile(expected), image());
+  assert.deepEqual(await readFile(attachments[1].path), actualImage);
+  assert.deepEqual((await readFile(attachments[2].path)).subarray(0, 8), signature);
+});
+
+test('forwards supported capture options to the page and locator without diff settings', async t => {
+  const { page, locator, calls, run } = await fixture(t, image());
+  const capture = {
+    animations: 'disabled', caret: 'initial', mask: [locator], maskColor: '#123456',
+    omitBackground: true, scale: 'css', style: '#card { color: red }', timeout: 0,
+  };
+  const clip = { x: 1, y: 2, width: 3, height: 4 };
+  await run(async () => {
+    await expect(page).toHaveScreenshot('view.png');
+    await expect(page).toHaveScreenshot('view.png', { ...capture, fullPage: true, maxDiffPixels: 0 });
+    await expect(page).toHaveScreenshot('view.png', { clip, threshold: 0 });
+    await expect(locator).toHaveScreenshot('view.png', { ...capture, maxDiffPixelRatio: 0 });
+  });
+  const wireCapture = { ...capture, mask: ['#card'] };
+  assert.deepEqual(calls, [
+    ['capture.screenshot', '', {}],
+    ['capture.screenshot', '', { ...wireCapture, fullPage: true }],
+    ['capture.screenshot', '', { clip }],
+    ['capture.screenshot', '#card', wireCapture],
+  ]);
+});
+
+test('rejects invalid comparison and unsupported capture options before capturing', async t => {
+  const { page, locator, calls, run } = await fixture(t, image());
+  await assert.rejects(expect(page).toHaveScreenshot(['view.png']), /PNG snapshot filename/);
+  await assert.rejects(expect(page).toHaveScreenshot('nested/view.png'), /PNG snapshot filename/);
+  assert.throws(() => expect(page).toHaveScreenshot('view.png', {}, {}), /filename and optional options/);
+  await assert.rejects(expect({}).toHaveScreenshot('view.png'), /requires a Page or Locator/);
+  for (const options of [null, 1, []]) {
+    await assert.rejects(expect(page).toHaveScreenshot('view.png', options), /Expected object/);
+  }
+  for (const [key, values] of Object.entries({
+    threshold: [-1, 1.1, NaN, Infinity, '0', null],
+    maxDiffPixelRatio: [-1, 1.1, NaN, Infinity, '0', null],
+    maxDiffPixels: [-1, NaN, Infinity, '1', null],
+    path: ['somewhere.png'],
+    type: ['jpeg'],
+    quality: [70],
+    unknown: [true],
+  })) {
+    for (const value of values) {
+      await assert.rejects(expect(page).toHaveScreenshot('view.png', { [key]: value }), new RegExp(key));
+    }
+  }
+  await run(async () => {
+    await assert.rejects(expect(locator).toHaveScreenshot('view.png', { fullPage: false }), /element screenshots/);
+    await assert.rejects(expect(locator).toHaveScreenshot('view.png', {
+      clip: { x: 0, y: 0, width: 1, height: 1 },
+    }), /element screenshots/);
+    await assert.rejects(expect(page).toHaveScreenshot('view.png', { timeout: NaN }), /finite screenshot.timeout/);
+    await assert.rejects(expect(page).toHaveScreenshot('view.png', {
+      mask: [{ _selector: '#other', page: () => ({}) }],
+    }), /Mask locator must belong to the same page/);
+  });
+  assert.deepEqual(calls, []);
+});
+
+test('diff limits do not allow different image sizes', async t => {
+  const { page, run } = await fixture(t, image({ width: 3 }));
+  await run(async () => {
+    await assert.rejects(expect(page).toHaveScreenshot('view.png', {
+      maxDiffPixels: 100, maxDiffPixelRatio: 1,
+    }), /Expected an image 4px by 4px, received 3px by 4px/);
+  });
+});

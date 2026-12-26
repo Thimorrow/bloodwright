@@ -1,0 +1,85 @@
+namespace playwright
+
+// Keep DOM replacement independent of overrides in the site's main world.
+// World IDs are scoped to a renderer and change across navigations.
+const UTILITY_WORLD: str = "__blood_utility_world__"
+
+// Removing only the matching id avoids dropping a new document when a
+// renderer reports the old context's destruction after the next commit.
+fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
+    let stale: Vec<str> = []
+    for key in p.worlds.keys_view() {
+        if key.starts_with("$source ") && (removed.is_empty() || p.worlds.get_cloned(key) == .Some(removed.clone())) {
+            stale.push(key.clone())
+        }
+    }
+    for key in stale {
+        let _ = p.worlds.remove(key)
+        let _ = p.helpers.remove(key)
+    }
+    stale = []
+    for key in p.utility_worlds.keys_view() {
+        if key.starts_with("$source ") && (removed.is_empty() || p.utility_worlds.get_cloned(key) == .Some(removed.clone())) {
+            stale.push(key.clone())
+        }
+    }
+    for key in stale { let _ = p.utility_worlds.remove(key) }
+}
+
+// Include the actual inspector id and frame of each live execution context.
+// Return all entries for this session, even if an old frame has left the DOM.
+fn Page.execution_contexts(p: Page, session: str) -> str {
+    if !p.under_test { return "" }
+    let prefix = "$session "
+    let entries: Vec<str> = []
+    for key in p.worlds.keys_view() {
+        if key.starts_with(prefix) && p.worlds.get_view(key) is .Some(id) {
+            entries.push("{\"id\":$id,\"frame\":${std.json.encode(key.split(" ")[1])},\"world\":\"main\"}")
+        }
+    }
+    for key in p.utility_worlds.keys_view() {
+        if key.starts_with(prefix) && p.utility_worlds.get_view(key) is .Some(id) {
+            entries.push("{\"id\":$id,\"frame\":${std.json.encode(key.split(" ")[1])},\"world\":\"utility\"}")
+        }
+    }
+    ",\"contexts\":[${std.text.join(entries, ",")}]"
+}
+
+fn utility_world_params() -> str {
+    "{\"source\":\"\",\"worldName\":${std.json.encode(UTILITY_WORLD)},\"runImmediately\":true}"
+}
+
+priv fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
+    let key = "${p.session} $target"
+    if p.utility_worlds.get_cloned(key) is .Some(world) { return world }
+    if !frame.is_empty() && !p.worlds.contains(key) { fail BrowserError { message: "Frame was detached" } }
+    let name = std.json.encode(UTILITY_WORLD)
+    if p.engine == "chromium" {
+        let data = p.call("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(target)},\"worldName\":$name}")?
+        let world = "${std.json.Cursor.new(data).field("executionContextId")?.as_u64()?}"
+        p.utility_worlds.insert(key, world.clone())
+        return world
+    }
+    if p.engine == "firefox" {
+        p.install_init_scripts(p.scripts.get_cloned(p.session) ?? [])?
+    } else {
+        let _ = p.send_engine("Page.createUserWorld", "{\"name\":$name}")?
+    }
+    let deadline = std.sys.Clock.now() + 3000000000
+    loop {
+        if p.utility_worlds.get_cloned(key) is .Some(world) { return world }
+        if std.sys.Clock.now() >= deadline || p.session.is_empty() {
+            fail BrowserError { message: "Frame does not yet have a utility execution context" }
+        }
+        let _ = p.pump()?
+    }
+}
+
+fn Page.utility_evaluate(mut p: Page, frame: str, expression: str, kind: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let world = p.utility_world(frame)?
+    let field = if p.engine == "firefox" { "executionContextId" } else { "contextId" }
+    p.start_task(kind, "Runtime.evaluate", "{\"$field\":$world,\"expression\":${std.json.encode(expression)},\"returnByValue\":true}")?
+}

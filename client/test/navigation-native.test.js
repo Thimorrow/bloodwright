@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { expect } from '../expect.js';
 import * as engines from '../index.js';
 
 for (const name of ['chromium', 'firefox', 'webkit']) {
@@ -30,6 +31,14 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const browser = await engines[name].launch();
     t.after(() => browser.close());
     const context = await browser.newContext({baseURL});
+    // WebKit can start the first HTTP navigation in a different process.
+    // Its original policy check is cancelled before the new request appears.
+    const initial = await context.newPage();
+    await initial.setContent('<a href="' + baseURL + '/linked">open</a>');
+    await initial.click('a');
+    assert.equal(initial.url(), baseURL + '/linked');
+    await initial.close();
+
     const page = await context.newPage();
     await page.bringToFront();
     context.setDefaultNavigationTimeout(45);
@@ -64,10 +73,14 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       const other = await context.newPage();
       await other.goto('/other');
       assert.equal(loaded, false);
+      // A predicate matches at commit, but waitForURL still waits for load.
+      await assert.rejects(expect(page).toHaveURL(url => url.pathname === '/slow', {timeout:80}),
+        e => e.matcherResult?.timeout === 80);
       await assert.rejects(page.waitForLoadState('load', {timeout:20}), engines.errors.TimeoutError);
       await assert.rejects(page.waitForURL('**/missing', {timeout:20}), engines.errors.TimeoutError);
     } finally { release.resolve(); }
     assert.equal((await navigation).status(), 200);
+    await expect(page).toHaveURL(url => url.pathname === '/slow', {timeout:1000});
     assert.equal(page.url(), baseURL + '/slow#fragment');
     await page.waitForLoadState();
     await assert.rejects(page.reload({waitUntil:'invalid'}), /waitUntil: expected/);

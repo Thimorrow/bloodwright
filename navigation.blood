@@ -2,26 +2,38 @@ namespace playwright
 
 // Return the browser's document id to the client. A same-document commit
 // has no loader. The caller can pump events while other pages keep working.
-fn Page.start_goto(mut p: Page, url: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.start_goto(mut p: Page, url: str, referer: str = "") -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Virtual time is active. Launch a new page for navigation." } }
-    let encoded = std.json.encode(url)
-    let reply = if p.engine == "chromium" {
+    let fields = p.navigation_fields(p.main_frame_id()?, url, referer)
+    if p.engine == "chromium" {
+        // CDP answers Page.navigate only after the server sends headers.
+        // Another goto, a timeout or closing a tab must be able to interrupt it.
         p.loaded.clear()
-        p.call("Page.navigate", "{\"url\":$encoded}")?
-    } else {
-        let doc = p.document()?
-        doc.loaded = false
-        doc.failure = ""
-        let fields = "\"frameId\":${std.json.encode(doc.frame)},\"url\":$encoded"
-        p.docs.insert(p.session.clone(), doc)
-        if p.engine == "firefox" { p.send_engine("Page.navigate", "{$fields}")? }
-        else { p.send_engine("Playwright.navigate", "{$fields,\"pageProxyId\":${std.json.encode(p.session)}}")? }
+        return p.start_task("navigate", "Page.navigate", "{$fields}")?
     }
+    let doc = p.document()?
+    doc.loaded = false
+    doc.failure = ""
+    p.docs.insert(p.session.clone(), doc)
+    let reply = if p.engine == "firefox" { p.send_engine("Page.navigate", "{$fields}")? }
+        else { p.send_engine("Playwright.navigate", "{$fields,\"pageProxyId\":${std.json.encode(p.session)}}")? }
+    navigation_loader(p.engine, reply)?
+}
+
+priv fn Page.navigation_fields(p: Page, frame: str, url: str, referer: str) -> str {
+    let fields = "\"url\":${std.json.encode(url)},\"frameId\":${std.json.encode(frame)}"
+    if referer.is_empty() { return fields }
+    let key = if p.engine == "firefox" { "referer" } else { "referrer" }
+    let policy = if p.engine == "chromium" { ",\"referrerPolicy\":\"unsafeUrl\"" } else { "" }
+    "$fields,\"$key\":${std.json.encode(referer)}$policy"
+}
+
+fn navigation_loader(engine: str, reply: str) -> str fails { BrowserError, std.json.Bad } {
     let result = std.json.Cursor.new(reply)
     if result.bool_or("isDownload", false)? { fail BrowserError { message: "Download is starting" } }
     if result.opt_str("errorText")? is .Some(reason) { fail BrowserError { message: "Navigation failed: $reason" } }
-    let key = if p.engine == "firefox" { "navigationId" } else { "loaderId" }
+    let key = if engine == "firefox" { "navigationId" } else { "loaderId" }
     result.opt_str(key)? ?? ""
 }
 
@@ -97,13 +109,13 @@ fn Page.start_reload(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
 
 // Send the request and let the normal event pump observe the commit. Waiting
 // here for response headers would block concurrent navigations of siblings.
-fn Page.navigate_child(mut p: Page, frame: str, url: str)
+fn Page.navigate_child(mut p: Page, frame: str, url: str, referer: str = "")
     fails { std.sys.IoError, BrowserError } {
     let key = "${p.session} $frame"
     if !p.worlds.contains(key) && !p.isolated.contains(key) {
         fail BrowserError { message: "Frame was detached" }
     }
-    let fields = "\"url\":${std.json.encode(url)},\"frameId\":${std.json.encode(frame)}"
+    let fields = p.navigation_fields(frame, url, referer)
     if p.engine == "webkit" {
         p.send_quietly("", "Playwright.navigate", "{$fields,\"pageProxyId\":${std.json.encode(p.session)}}")?
     } else {

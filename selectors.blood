@@ -2,7 +2,7 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false) => {
+const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
     __DOM__
@@ -10,6 +10,7 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
         testIdAttributeName: 'data-testid', stableRafCount: 1, customEngines
     })
+    probe.scriptsDisabled = scriptsDisabled
     probe.dom = dom
     probe.browserName = browserName
     // The private handle serializer also uses Map after evaluating page code.
@@ -47,14 +48,77 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             start = i + 1
         }
     }
+    // Follow the owners up to the page. Beyond an opaque boundary, use the
+    // state that the driver read in the embedding documents.
     probe.frameVisible = el => {
         let view = el?.ownerDocument?.defaultView
-        while (view && view !== window) {
-            const frame = view.frameElement
-            if (!frame || !dom.utils.isElementVisible(frame)) return false
-            view = frame.ownerDocument.defaultView
+        if (!view) return true
+        for (let frame; (frame = view.frameElement); view = frame.ownerDocument.defaultView) {
+            if (!dom.utils.isElementVisible(frame)) return false
         }
-        return true
+        return probe.outerVisible !== false
+    }
+    probe.parseFrames = selector => {
+        const parsed = parse(selector)
+        validateFrames(selector, parsed)
+        return parsed
+    }
+    // Measure up to this probe's viewport. A selector may have walked into
+    // same-origin descendants, whereas a frame-scoped handle starts in that
+    // frame's own world. The inspector supplies owners across world boundaries.
+    probe.boundingBox = (el, frameOrigin = false) => {
+        if (!el.getClientRects().length) return null
+        let {x, y, width, height} = el.getBoundingClientRect()
+        const inset = frame => {
+            const style = frame.ownerDocument.defaultView.getComputedStyle(frame)
+            x += frame.clientLeft + parseFloat(style.paddingLeft)
+            y += frame.clientTop + parseFloat(style.paddingTop)
+        }
+        if (frameOrigin) inset(el)
+        for (let view = el.ownerDocument.defaultView; view !== window; view = view.parent) {
+            const owner = view?.frameElement
+            if (!owner?.getClientRects().length) return null
+            const rect = owner.getBoundingClientRect()
+            x += rect.x
+            y += rect.y
+            inset(owner)
+        }
+        return {x, y, width, height}
+    }
+    // A custom selector can run page code. Do not query it speculatively
+    // when the entire frame tree is accessible in the current world.
+    const hasOpaqueFrame = doc => doc.defaultView.length > 0 &&
+        dom.querySelectorAll(parse('iframe, frame'), doc).some(owner =>
+            owner.contentWindow && (!owner.contentDocument || hasOpaqueFrame(owner.contentDocument)))
+    // Locate the first document that cannot be queried from this world.
+    // Inspect parsed tokens so quoted text cannot become a frame boundary.
+    probe.opaqueFrame = selector => {
+        if (!hasOpaqueFrame(document)) return null
+        const wait = selector.startsWith('internal:wait=') ? JSON.parse(selector.slice('internal:wait='.length)) : null
+        if (wait) selector = wait.selector
+        const parsed = parse(selector)
+        validateFrames(selector, parsed)
+        let root = document, start = 0
+        for (const [i, part] of parsed.parts.entries()) {
+            if (part.name !== 'internal:control') continue
+            if (part.body !== 'enter-frame') return null
+            const matches = dom.querySelectorAll({parts:parsed.parts.slice(start, i)}, root)
+            if (matches.length !== 1) return null // Preserve the normal strictness diagnostics.
+            const owner = matches[0]
+            if (!owner?.matches('iframe, frame') || !owner.contentWindow) return null
+            root = owner.contentDocument
+            start = i + 1
+            if (root) continue
+            const tail = {parts:parsed.parts.slice(start)}
+            if (tail.parts[0].name === 'internal:control' && tail.parts[0].body === 'frame-subtree')
+                tail.parts[0] = {name:'internal:control', body:'any-frame', source:'any-frame'}
+            if (parsed.capture !== undefined) tail.capture = parsed.capture - start
+            const local = stringifySelector(tail, true)
+            return {owner, selector:wait ? 'internal:wait=' + JSON.stringify({...wait,selector:local}) : local,
+                visible:probe.frameVisible(owner) && dom.utils.isElementVisible(owner),
+                origin:probe.boundingBox(owner, true)}
+        }
+        return null
     }
     const query = (root, parsed) => {
         const boundary = parsed.parts.findIndex(part => part.name === 'internal:control')
@@ -99,8 +163,7 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
             if (!node?.isConnected || node.ownerDocument !== document) throw Error('Stale snapshot reference')
             return [node]
         }
-        const parsed = parse(selector)
-        validateFrames(selector, parsed)
+        const parsed = probe.parseFrames(selector)
         try { return query(root, parsed) }
         catch (error) {
             throw Error(error.message + '\nCall log:\n  - waiting for ' + dom.utils.asLocator('javascript', selector))
@@ -130,5 +193,28 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
 fn Page.dom_expression(p: Page) -> str {
     let source = SELECT.replace("__DOM__", DOM_SCRIPT)
     let extra = p.custom_engines.get_cloned(p.session) ?? "[]"
-    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(extra)}),${p.under_test})"
+    let disabled = p.scripts_disabled()
+    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(extra)}),${p.under_test},$disabled)"
+}
+
+struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }
+
+// Keep the owner alive until the inspector identifies its actual child.
+// DOM sibling indices can change independently of the browser frame tree.
+fn Page.opaque_query(mut p: Page, selector: str) -> Option<FrameQuery>
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.scope.is_empty() || !selector.contains("internal:control=enter-frame") { return .None }
+    let probe = p.probe()?
+    let raw = p.invoke_reference(probe, "function(){return this.opaqueFrame(${std.json.encode(selector)})}")?
+    let .Some(match_id) = remote_result(raw)?.opt_str("objectId")? else { return .None }
+    defer p.release_remote(match_id)?
+    let node = p.invoke_reference(match_id, "function(){return this.owner}")?
+    let owner = remote_result(node)?.field("objectId")?.as_str()?
+    defer p.release_remote(owner)?
+    let frame = p.node_frame(owner, p.main_frame_id()?, true)?
+    if frame.is_empty() { return .None }
+    let result = p.invoke(match_id, "function(){return JSON.stringify({selector:this.selector,visible:this.visible,origin:this.origin})}")?
+    let data = std.json.Cursor.new(result)
+    .Some(FrameQuery { frame, selector: data.field("selector")?.as_str()?, visible: data.bool_or("visible", false)?,
+        origin: std.text.from_utf8_slice(data.field("origin")?.raw()?)? })
 }

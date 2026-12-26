@@ -1,0 +1,186 @@
+{
+  "reference": "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd",
+  "date": "2026-12-26",
+  "platform": "darwin-arm64",
+  "notes": "Independent complete-file runs, all with zero retries. Original outcomes are preserved. The first follow-up includes the eight affected files plus emulation-focus. The second covers all four affected files in the 190-file run.",
+  "runs": [
+    {
+      "report": "final189-extended",
+      "files": 189,
+      "results": 10530,
+      "passed": 10331,
+      "skipped": 173,
+      "expectedFailure": 17,
+      "failed": 5,
+      "timedOut": 4,
+      "unexpectedResults": [
+        {
+          "file": "page/frame-goto.spec.ts",
+          "browser": "chromium",
+          "title": "FR-023 should return matching responses",
+          "initial": "failed",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/workers.spec.ts",
+          "browser": "firefox",
+          "title": "WO-001 Page.workers @smoke",
+          "initial": "failed",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-click.spec.ts",
+          "browser": "firefox",
+          "title": "CL-069 should not hang when frame is detached",
+          "initial": "timedOut",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/browsercontext-pages.spec.ts",
+          "browser": "firefox",
+          "title": "BC-059 should not leak listeners during navigation of 20 pages",
+          "initial": "timedOut",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/browsercontext-pages.spec.ts",
+          "browser": "firefox",
+          "title": "BC-060 should close page while a reload is committing",
+          "initial": "timedOut",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/browsercontext-user-agent.spec.ts",
+          "browser": "firefox",
+          "title": "UA-001 should work",
+          "initial": "timedOut",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/browsercontext-fetch.spec.ts",
+          "browser": "chromium",
+          "title": "FE-179 should retry ECONNRESET mid-stream during gzip decompression",
+          "initial": "failed",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/inspector/recorder-api.spec.ts",
+          "browser": "chromium",
+          "title": "IN-045 page2.pickLocator() should cancel page1.pickLocator()",
+          "initial": "failed",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "library/browsercontext-network-event.spec.ts",
+          "browser": "chromium",
+          "title": "NE-144 should not wait for navigation after background cache revalidation",
+          "initial": "failed",
+          "followUpRun": "rc-nine",
+          "followUpStatus": "passed"
+        }
+      ],
+      "followUpRuns": [
+        {
+          "command": "./pw conformance --workers 2 --report rc-nine frame-goto workers page-click library/browsercontext-pages library/browsercontext-user-agent library/browsercontext-fetch library/inspector/recorder-api library/browsercontext-network-event library/emulation-focus",
+          "files": 9,
+          "results": 921,
+          "passed": 903,
+          "skipped": 18
+        }
+      ]
+    },
+    {
+      "report": "combo/.reference/validated190",
+      "files": 190,
+      "results": 10569,
+      "passed": 10372,
+      "skipped": 174,
+      "expectedFailure": 17,
+      "timedOut": 4,
+      "failed": 2,
+      "unexpectedResults": [
+        {
+          "file": "page/page-set-input-files.spec.ts",
+          "browser": "chromium",
+          "title": "IF-009 should upload large file",
+          "initial": "timedOut",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-set-input-files.spec.ts",
+          "browser": "chromium",
+          "title": "IF-011 should upload large file with relative path",
+          "initial": "timedOut",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-set-input-files.spec.ts",
+          "browser": "webkit",
+          "title": "IF-009 should upload large file",
+          "initial": "timedOut",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-drag.spec.ts",
+          "browser": "chromium",
+          "title": "DD-020 what happens when dragging element is destroyed",
+          "initial": "failed",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-expose-function.spec.ts",
+          "browser": "chromium",
+          "title": "EF-029 should not crash when the page closes during exposeBinding",
+          "initial": "failed",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        },
+        {
+          "file": "page/page-click.spec.ts",
+          "browser": "firefox",
+          "title": "CL-069 should not hang when frame is detached",
+          "initial": "timedOut",
+          "followUpRun": "rc-four",
+          "followUpStatus": "passed"
+        }
+      ],
+      "followUpRuns": [
+        {
+          "command": "./pw conformance --workers 3 --report rc-four page-click page-drag page-expose-function page-set-input-files",
+          "files": 4,
+          "results": 477,
+          "passed": 467,
+          "skipped": 10
+        },
+        {
+          "command": "./pw conformance --workers 3 --report rc-four-final page-click page-drag page-expose-function page-set-input-files",
+          "files": 4,
+          "results": 477,
+          "passed": 467,
+          "skipped": 10
+        }
+      ],
+      "additionalCheck": {
+        "test": "CL-069",
+        "browser": "firefox",
+        "isolated": true,
+        "freshBrowserStarts": 10,
+        "passed": 10,
+        "retries": 0
+      },
+      "followUpNote": "The same four complete files ran twice independently. All 477 titles and outcomes matched between runs. The second run included the new worker teardown diagnostic."
+    }
+  ]
+}

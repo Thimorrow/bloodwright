@@ -110,12 +110,10 @@ async function child(driver, url, repeats) {
   await run('cold', 'launch + form', async () => {
     const { chromium } = driver === 'blood' ? await import('../client/index.js') : createRequire(import.meta.url)('playwright-core');
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM, ...(driver === 'playwright' && { chromiumSandbox: true }) });
-    // Blood does not emulate a viewport. Remove that extra work from Playwright too.
-    if (driver === 'playwright') {
-      browser.options = { viewport: null };
-      const newPage = browser.newPage.bind(browser);
-      browser.newPage = () => newPage(browser.options);
-    }
+    // Use the native window size for both drivers, including isolated contexts.
+    browser.options = { viewport: null };
+    const newPage = browser.newPage.bind(browser);
+    browser.newPage = () => newPage(browser.options);
     await workflows.form(browser, url);
   });
   for (let i = 0; i < repeats; i++)

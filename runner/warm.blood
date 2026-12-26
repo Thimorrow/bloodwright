@@ -11,6 +11,12 @@ struct HostReply {
     stderr: str
     @std.Json(omit_empty)
     status: Option<str> = .None
+    @std.Json(omit_empty)
+    retry_limit: Option<u64> = .None
+    @std.Json(omit_empty)
+    blocked: Option<u64> = .None
+    @std.Json(omit_empty)
+    retire: Option<bool> = .None
 }
 
 struct WarmAttempt {
@@ -18,6 +24,11 @@ struct WarmAttempt {
     status: Status = .Failed
     ok: bool = false
     timed_out: bool = false
+    worker_error: bool = false
+    retire: bool = false
+    interrupted: bool = false
+    retry_limit: Option<u64> = .None
+    blocked: u64 = 0
     duration: u64 = 0
     stdout: str = ""
     stderr: str = ""
@@ -61,6 +72,13 @@ priv fn decode_host_reply(move reply: HostReply, expected_title: str, expected_r
                         error: "Unexpected test host response"
                     }
                 }
+            } else if tag == "timedOut" && !reply.ok {
+                // The callback timed out cooperatively. Let the host finish
+                // teardown, unlike a process blocked past its hard deadline.
+                WarmAttempt {
+                    retry: expected_retry, status: .TimedOut,
+                    stdout: move reply.stdout, stderr: move reply.stderr, error: "Test timed out"
+                }
             } else if tag == "expectedFailure" {
                 if reply.ok {
                     WarmAttempt {
@@ -99,28 +117,87 @@ priv fn decode_host_reply(move reply: HostReply, expected_title: str, expected_r
     }
 }
 
-priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, budget: u64, start: u64)
+// A grouped host emits !<remaining ms> before callbacks and on changes
+// to test.setTimeout. Reads may join multiple headers, or split one. Keep
+// a 250ms allowance for delivery, never extending the fixture command cap.
+priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) -> Option<u64> {
+    let budget = initial
+    let offset: u64 = 0
+    while offset < bytes.len() && bytes.view_of()[offset] == 33 {
+        let end = std.bytes.find_byte(bytes, offset, bytes.len(), 10)
+        if end - offset > 11 { return .None }
+        if end == bytes.len() { break }
+        let ms = try {
+            let line = std.text.from_utf8_slice(bytes.view_of()[offset + 1..end])?
+            std.num.parse_u64(line)?
+        } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        budget = if ms == 0 { 20000000000 }
+            else { std.num.min(20000000000, spent + (std.num.min(ms, 20000) + 250) * 1000000) }
+        offset = end + 1
+    }
+    if offset > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes.view_of()[offset..bytes.len()])
+        bytes = move rest
+    }
+    .Some(budget)
+}
+
+priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u64, start: u64,
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
     -> WarmAttempt needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry}\n"
+    let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry$extra}\n"
     worker.write_all(line)?
     let bytes = std.bytes.Bytes.new()
+    // A project deadline starts with the callback, after module loading.
+    let budget = if extra.is_empty() { initial } else { 20000000000 }
     loop {
         let spent = std.sys.Clock.now() - start
         if budget > 0 && spent >= budget { fail std.sys.io(.TimedOut, "test") }
-        let count = if budget == 0 { worker.read_stdout_some(mut bytes)? }
+        let count = if limit == 0 {
+            if budget == 0 { worker.read_stdout_some(mut bytes)? }
             else { worker.read_stdout_within(mut bytes, budget - spent)? }
-        if count == 0 { return WarmAttempt { retry, error: "Test host disconnected" } }
+        } else {
+            if max_failures_reached(failures, limit) {
+                return WarmAttempt {retry, interrupted: true, error: "Stopped after max-failures"}
+            }
+            let slice = if budget == 0 { 50000000 } else { std.num.min(budget - spent, 50000000) }
+            try { worker.read_stdout_within(mut bytes, slice)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                other => fail other,
+            }
+        }
+        if count == 0 {
+            let diagnostic = std.bytes.Bytes.new()
+            let _ = worker.read_stderr_within(mut diagnostic, 10000000) ?? 0
+            return WarmAttempt {retry, error: "Test host disconnected: worker process exited unexpectedly",
+                stderr: diagnostic.to_str() ?? ""}
+        }
         if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }
-        if bytes.view_of()[bytes.len() - 1] == 10 { break }
+        if !extra.is_empty() {
+            let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget) else {
+                return WarmAttempt {retry, error: "Invalid test host deadline"}
+            }
+            budget = updated
+        }
+        if !bytes.is_empty() && bytes.view_of()[bytes.len() - 1] == 10 { break }
     }
     let reply = std.json.decode<HostReply>(bytes.to_str()?)?
-    decode_host_reply(move reply, title, retry)
+    let max_retry = reply.retry_limit
+    let blocked = reply.blocked ?? 0
+    let retire = reply.retire ?? false
+    let result = decode_host_reply(move reply, title, retry)
+    result.retry_limit = max_retry
+    result.blocked = blocked
+    result.retire = retire
+    result
 }
 
-priv fn next_attempt(mut worker: std.sys.IoChild, title: str, retry: u64, timeout: u32, start: u64)
+priv fn next_attempt(mut worker: std.sys.IoChild, title: str, retry: u64, timeout: u32, start: u64,
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
     -> WarmAttempt needs { std.sys.Clock } {
     let value = try {
-        request(mut worker, title, retry, timeout.to_u64() * 1000000, start)?
+        request(mut worker, title, retry, timeout.to_u64() * 1000000, start, extra, failures, limit)?
     } catch {
         std.sys.IoError { kind, .. } => WarmAttempt {
             retry,
@@ -139,6 +216,17 @@ priv fn apply_teardown(mut result: WarmAttempt, status: Option<std.sys.Exit>) {
         result.ok = false
         result.status = .Failed
         result.error = "Test host failed during teardown"
+        // A successful callback and a clean worker exit are separate facts.
+        // Keep the original callback logs and expose the process outcome.
+        let detail = if status is .Some(exit) {
+            match exit {
+                .Code { code } => "exit code $code",
+                .Signal { number } => "signal $number",
+                .Unknown => "unknown exit status",
+            }
+        } else { "no exit status received within the 10 s shutdown window" }
+        if !result.stderr.is_empty() && !result.stderr.ends_with("\n") { result.stderr.push("\n") }
+        result.stderr.push("Worker teardown: $detail\n")
     }
 }
 
@@ -147,7 +235,7 @@ priv fn max_failures_reached(failures: std.sync.Atomic<u64>, max_failures: u64) 
 }
 
 fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u32,
-    max_failures: u64, failures: std.sync.Atomic<u64>)
+    max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
     let cases: Vec<WarmCase> = []
     for title in titles { cases.push(WarmCase { title: title.clone(), attempts: [] }) }
@@ -155,7 +243,8 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u
     while at < cases.len() {
         if max_failures_reached(failures, max_failures) { break }
         let cmd = std.sys.command("/usr/bin/env")
-        cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
+        let worker_index = next_worker.fetch_add(1, .AcqRel)
+        cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
         let start = std.sys.Clock.now()
         let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
             std.sys.IoError { kind, .. } => {
@@ -171,7 +260,7 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
-            let result = next_attempt(mut child, cases[at].title, retry, timeout, start)
+            let result = next_attempt(mut child, cases[at].title, retry, timeout, start, "", failures, 0)
             let last = at + 1 == cases.len()
             let stop_after = !result.ok || last || max_failures_reached(failures, max_failures)
             if stop_after {

@@ -2,6 +2,7 @@ namespace api
 
 priv const MAX_RESPONSE_BYTES: u64 = 67108864 // 64 MiB
 priv const MAX_HEADER_BYTES: u64 = 1048576    // 1 MiB
+priv const MAX_STATUS_PREVIEW_BYTES: u64 = 4004
 priv const NS_PER_MS: u64 = 1000000
 
 priv fn is_valid_header_name(name: str) -> bool {
@@ -148,7 +149,7 @@ priv fn resolve_request_url(base_url: str, raw_url: str, params: [NameValue]) ->
     }
     let scheme = std.text.lower(resolved.scheme)
     if scheme != "http" && scheme != "https" {
-        fail api_code_err("unsupported_scheme", "Unsupported protocol: ${resolved.scheme}:")
+        fail api_code_err("unsupported_scheme", "Unsupported protocol: Protocol \"${resolved.scheme}:\" not supported")
     }
     if resolved.host.is_empty() {
         fail api_code_err("invalid_url", "URL is missing host: $raw_url")
@@ -251,9 +252,7 @@ priv fn parse_response_head(buf: [u8]) -> Option<ParsedHead> fails { ApiError } 
             return .None
         }
         let head_bytes = slice[0..head_end]
-        let head_text = try { std.text.from_utf8_slice(head_bytes)? } catch {
-            std.Malformed { .. } => fail api_code_err("bad_response", "Invalid UTF-8 in HTTP response headers")
-        }
+        let head_text = header_text(head_bytes)
         let lines = head_text.split("\n")
         if lines.is_empty() {
             fail api_code_err("bad_response", "Empty HTTP response head")
@@ -416,11 +415,12 @@ priv fn try_decode_chunked(data: [u8]) -> Option<Vec<u8>> fails { ApiError } {
 }
 
 priv fn maybe_decompress_body(headers: [NameValue], move raw_body: Vec<u8>) -> Vec<u8> fails { ApiError } {
-    if raw_body.is_empty() || !is_gzip_encoding(headers) {
-        return raw_body
-    }
+    if raw_body.is_empty() { return raw_body }
+    if is_deflate_encoding(headers) { return inflate_body(raw_body.view_of())? }
+    // The client decodes Brotli. Blood 0.0.23 has no Brotli decoder.
+    if !is_gzip_encoding(headers) { return raw_body }
     try { std.compress.gzip.decompress(raw_body.view_of(), MAX_RESPONSE_BYTES)? } catch {
-        _ => fail api_code_err("bad_response", "Failed to decompress gzip response body")
+        _ => fail api_code_err("bad_response", "failed to decompress 'gzip' encoding")
     }
 }
 
@@ -527,7 +527,7 @@ priv fn connect_with_timeout(
                 .Ok(_) => fd,
                 .Err(std.sys.IoError { kind, .. }) => {
                     std.sys.Net.close_quiet(move fd)
-                    fail api_code_err("connect_error", "Connect failed: ${kind.message()}")
+                    fail api_code_err(if is_refused(kind) { "ECONNREFUSED" } else { "connect_error" }, "Connect failed: ${kind.message()}")
                 },
             }
         },
@@ -582,6 +582,7 @@ priv fn send_all_with_timeout(
                     continue
                 }
                 if kind.is_interrupted() { continue }
+                if is_reset(kind) { fail api_code_err("connection_reset", "write ECONNRESET: ${kind.message()}") }
                 fail api_code_err("network_error", "Send failed: ${kind.message()}")
             },
         }
@@ -621,13 +622,13 @@ priv fn recv_http_response(
                     continue
                 }
                 if kind.is_interrupted() { continue }
-                fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                fail read_error(kind)
             },
         }
     }
 
     let .Some(head) = head_opt else {
-        fail api_code_err("connection_reset", "Connection closed before receiving HTTP response headers")
+        fail api_code_err("connection_reset", "socket hang up (ECONNRESET): connection closed before the response headers")
     }
 
     if bodyless_status(method, head.status) {
@@ -652,7 +653,7 @@ priv fn recv_http_response(
                 break
             }
             if eof {
-                fail api_code_err("unexpected_eof", "Unexpected EOF in chunked response body")
+                fail api_code_err("connection_reset", "aborted (ECONNRESET): unexpected EOF in chunked response body")
             }
             let _ = remaining_timeout_ns(deadline_ns)?
             if buf.len() > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
@@ -668,7 +669,7 @@ priv fn recv_http_response(
                         continue
                     }
                     if kind.is_interrupted() { continue }
-                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                    fail read_error(kind)
                 },
             }
         }
@@ -678,12 +679,10 @@ priv fn recv_http_response(
         }
         while buf.len() - head.body_offset < expected {
             if eof {
-                fail api_code_err("unexpected_eof", "Unexpected EOF: received ${buf.len() - head.body_offset} of $expected bytes")
+                fail api_code_err("connection_reset", "aborted (ECONNRESET): received ${buf.len() - head.body_offset} of $expected bytes")
             }
             let _ = remaining_timeout_ns(deadline_ns)?
-            let need = expected - (buf.len() - head.body_offset)
-            let want = if need < 65536 { need } else { 65536 }
-            match try std.sys.Net.recv_upto(fd, mut buf, want) {
+            match try std.sys.Net.recv_upto(fd, mut buf, 65536) {
                 .Ok(n) => {
                     if n == 0 { eof = true }
                 },
@@ -693,9 +692,13 @@ priv fn recv_http_response(
                         continue
                     }
                     if kind.is_interrupted() { continue }
-                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                    fail read_error(kind)
                 },
             }
+        }
+        if buf.len() - head.body_offset > expected {
+            // Bytes after the declared body would have to be another response.
+            fail api_code_err("bad_response", "Parse Error: Expected HTTP/ after the response body")
         }
         let body_bytes = std.bytes.Bytes.with_capacity(expected)
         body_bytes.push_bytes(buf.view_of()[head.body_offset..head.body_offset + expected])
@@ -716,7 +719,7 @@ priv fn recv_http_response(
                         continue
                     }
                     if kind.is_interrupted() { continue }
-                    fail api_code_err("network_error", "Read failed: ${kind.message()}")
+                    fail read_error(kind)
                 },
             }
         }
@@ -764,13 +767,21 @@ priv fn connect_any_address(
     host: str,
     port: u16,
     deadline_ns: Option<u64>,
-) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+) -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ApiError } {
     let last_err = api_code_err("connect_error", "Failed to connect to $host:$port")
-    for addr in addrs {
-        match try connect_with_timeout(addr, deadline_ns) {
-            .Ok(fd) => return fd,
+    // A black-holed first address must not consume the entire request timeout.
+    // Keep the original deadline for the final candidate.
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        let attempt = deadline_ns
+        if i + 1 < addrs.len() {
+            let next = std.sys.Clock.now() + 250000000
+            if (deadline_ns ?? next) >= next { attempt = .Some(next) }
+        }
+        match try connect_with_timeout(addr, attempt) {
+            .Ok(fd) => return (move fd, addr),
             .Err(e) => {
-                if e.code == "timeout" { fail e }
+                let _ = remaining_timeout_ns(deadline_ns)?
                 last_err = e
             },
         }
@@ -784,10 +795,17 @@ priv fn send_http1_native(
     headers: [NameValue],
     body: [u8],
     deadline_ns: Option<u64>,
-) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { ApiError } {
+    lookup: bool,
+) -> HttpResponse needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { ApiError } {
     let port = effective_port(url)
-    let addrs = resolve_addresses(url.host, port)?
-    let fd = connect_any_address(addrs.view_of(), url.host, port, deadline_ns)?
+    let timing = Timing { startTime: now_unix_secs() * 1000.0 }
+    let started = std.sys.Clock.now()
+    let addrs = request_addresses(url.host, port, lookup)?
+    timing.domainLookupEnd = elapsed_ms(started)
+    timing.connectStart = timing.domainLookupEnd
+    let (fd, peer) = connect_any_address(addrs.view_of(), url.host, port, deadline_ns)?
+    timing.connectEnd = elapsed_ms(started)
+    timing.requestStart = timing.connectEnd
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Net.close_quiet(move fd)
@@ -807,17 +825,31 @@ priv fn send_http1_native(
     }
     let tx = build_http_request_bytes(method, url, headers, body)
     let send_res = try send_all_with_timeout(fd, mut poller, tx, deadline_ns)
-    if send_res is .Err(e) {
+    // A server may answer and hang up before it has read the whole body.
+    // Prefer that answer over the write error.
+    if send_res is .Err(e) && e.code != "connection_reset" {
         let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
         let _ = try std.sys.Poll.close(mut poller)
         std.sys.Net.close_quiet(move fd)
-        fail e
+        fail ApiError { message: e.message.clone(), code: e.code.clone() }
     }
+    // The read below reports a timeout or a poll error again.
+    let _ = try wait_socket(mut poller, fd, std.sys.Interest.of(.Readable), deadline_ns)
+    timing.responseStart = elapsed_ms(started)
     let recv_res = try recv_http_response(fd, mut poller, method, url.href(), deadline_ns)
+    timing.responseEnd = elapsed_ms(started)
     let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
     let _ = try std.sys.Poll.close(mut poller)
     std.sys.Net.close_quiet(move fd)
-    recv_res?
+    if recv_res.is_err() && send_res is .Err(e) { fail ApiError { message: e.message.clone(), code: e.code.clone() } }
+    let response = recv_res?
+    let ip = match peer {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => ip.text(),
+    }
+    response.server_addr = .Some(RemoteAddr { ipAddress: ip, port: peer.port() })
+    response.timing = timing
+    response
 }
 
 priv fn escape_curl_config_value(s: str) -> str {
@@ -848,7 +880,8 @@ priv fn send_https_via_curl(
     body: [u8],
     ignore_https_errors: bool,
     deadline_ns: Option<u64>,
-) -> HttpResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    lookup: bool,
+) -> HttpResponse needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let rem_ns = remaining_timeout_ns(deadline_ns)?
     let temp_path = ""
 
@@ -863,6 +896,14 @@ priv fn send_https_via_curl(
     std.sys.arg(mut cmd, "--max-redirs")
     std.sys.arg(mut cmd, "0")
     std.sys.arg(mut cmd, "--include")
+    // The report goes to stderr, after the verbose line that names the TLS version.
+    std.sys.arg(mut cmd, "--verbose")
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "%{stderr}\n$CURL_REPORT%{json}\n")
+    if lookup && !is_ip_literal(normalize_host(url.host)) {
+        std.sys.arg(mut cmd, "--resolve")
+        std.sys.arg(mut cmd, curl_resolve_rule(url.host, effective_port(url))?)
+    }
     if ignore_https_errors {
         std.sys.arg(mut cmd, "--insecure")
     }
@@ -908,9 +949,15 @@ priv fn send_https_via_curl(
         }
     }
 
+    let started_at = now_unix_secs() * 1000.0
     let opts = std.sys.SpawnOptions.piped()
     let child = try { std.sys.spawn_io(cmd, opts)? } catch {
         std.sys.IoError { kind, path } => fail api_code_err("https_error", "Failed to spawn curl ($path): ${kind.message()}")
+    }
+    // Let the client stop curl if it has to kill this process.
+    if (try std.sys.Stdio.write_out("{\"event\":\"child\",\"pid\":${child.pid()}}\n")) is .Err(_) {
+        child.abort()
+        fail api_code_err("https_error", "Client closed during an HTTPS request")
     }
     let write_res = try child.write_all(std.bytes.of_str(cfg).view_of())
     child.close_stdin()
@@ -941,6 +988,8 @@ priv fn send_https_via_curl(
                 break
             },
             .Ok(_) => {
+                // Verbose output must not fill its pipe while the body arrives.
+                let _ = try child.read_stderr_within(mut stderr, 0)
                 if stdout.len() > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
                     child.abort()
                     fail api_code_err("response_too_large", "Response body exceeds $MAX_RESPONSE_BYTES bytes")
@@ -972,9 +1021,12 @@ priv fn send_https_via_curl(
     match exit {
         .Code { code: 0 } => {},
         .Code { code } => {
-            let msg = stderr.to_str() ?? "curl exited with status $code"
-            if code == 28 { fail api_code_err("timeout", trim_ascii_ws(msg)) }
-            fail api_code_err("https_error", trim_ascii_ws(msg))
+            let msg = curl_error(header_text(stderr.view_of()), code.to_i64())
+            if code == 28 { fail api_code_err("timeout", msg) }
+            if code == 7 { fail api_code_err("ECONNREFUSED", msg) }
+            if code == 52 { fail api_code_err("connection_reset", "socket hang up (ECONNRESET): $msg") }
+            if code == 18 || code == 56 { fail api_code_err("connection_reset", "aborted (ECONNRESET): $msg") }
+            fail api_code_err("https_error", msg)
         },
         .Signal { number } => fail api_code_err("https_error", "curl killed by signal $number"),
         .Unknown => fail api_code_err("https_error", "curl exited unexpectedly"),
@@ -990,13 +1042,16 @@ priv fn send_https_via_curl(
         raw_body = std.bytes.Bytes.into_vec(move b)
     }
     let final_body = maybe_decompress_body(head.headers.view_of(), move raw_body)?
-    HttpResponse {
+    let resp = HttpResponse {
         url: url.href(),
         status: head.status,
         status_text: head.status_text,
         headers: head.headers,
         body: final_body,
+        timing: Timing { startTime: started_at },
     }
+    read_curl_report(header_text(stderr.view_of()), mut resp)
+    resp
 }
 
 priv fn build_effective_headers(
@@ -1020,7 +1075,7 @@ priv fn build_effective_headers(
         out.push(NameValue { name: "Accept", value: "*/*" })
     }
     if !has_header(out.view_of(), "accept-encoding") {
-        out.push(NameValue { name: "Accept-Encoding", value: "gzip,identity" })
+        out.push(NameValue { name: "Accept-Encoding", value: "gzip,deflate,br" })
     }
     if !has_header(out.view_of(), "connection") {
         out.push(NameValue { name: "Connection", value: "close" })
@@ -1055,7 +1110,7 @@ priv fn is_redirect_status(status: u16) -> bool {
 priv fn execute_fetch(
     mut ctx: ApiContext,
     req: FetchOptionsJson,
-) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { ApiError } {
+) -> HttpResponse needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { ApiError } {
     let method = std.text.upper(trim_ascii_ws(req.method))
     if !is_valid_http_method(method) {
         fail api_code_err("invalid_method", "Invalid HTTP method: ${req.method}")
@@ -1103,18 +1158,28 @@ priv fn execute_fetch(
         set_header_ci(mut user_headers, "Content-Type", req.defaultContentType)
     }
 
+    let challenged = false
     let redirects: u64 = 0
     loop {
         let now_sec = now_unix_secs()
         let headers = build_effective_headers(mut ctx, user_headers.view_of(), url, body.len(), has_body, now_sec)?
         let is_https = std.text.eq_ignore_ascii_case(url.scheme, "https")
+        let credentials = credentials_for(ctx, url)
+        let has_authorization = has_header(headers.view_of(), "authorization")
+        if credentials is .Some(c) && !has_authorization {
+            let proactive = c.send == "always"
+            if challenged || proactive {
+                headers.push(NameValue { name: "Authorization", value: basic_token(c) })
+                has_authorization = true
+            }
+        }
 
         let attempt: u64 = 0
         let resp = loop {
             let res = if is_https {
-                try send_https_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns)
+                try send_https_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns, req.lookup)
             } else {
-                try send_http1_native(method, url, headers.view_of(), body.view_of(), deadline_ns)
+                try send_http1_native(method, url, headers.view_of(), body.view_of(), deadline_ns, req.lookup)
             }
             match res {
                 .Ok(r) => break r,
@@ -1122,6 +1187,9 @@ priv fn execute_fetch(
                     if attempt < req.maxRetries && e.code == "connection_reset" {
                         attempt += 1
                         continue
+                    }
+                    if e.code == "timeout" {
+                        fail api_code_err("timeout", "Timeout ${timeout_ms}ms exceeded: ${e.message}")
                     }
                     fail e
                 },
@@ -1135,19 +1203,22 @@ priv fn execute_fetch(
             }
         }
 
+        if !has_authorization && credentials.is_some() && asks_for_basic(resp) {
+            challenged = true
+            continue
+        }
+        challenged = false
+
         if is_redirect_status(resp.status) {
             if find_header(resp.headers.view_of(), "location") is .Some(loc) {
                 if max_redirects == 0 {
-                    if fail_on_status && (resp.status < 200 || resp.status >= 400) {
-                        fail api_code_err("http_status", "${resp.status} ${resp.status_text}: ${resp.url}")
-                    }
                     return resp
                 }
                 if redirects >= max_redirects {
                     fail api_code_err("max_redirects", "Max redirect count exceeded ($max_redirects)")
                 }
                 redirects += 1
-                let next_url = try { url.resolve(loc)? } catch {
+                let next_url = try { url.resolve(ascii_location(loc))? } catch {
                     std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid redirect Location: $loc")
                 }
                 let next_scheme = std.text.lower(next_url.scheme)
@@ -1186,13 +1257,13 @@ priv fn execute_fetch(
         }
 
         if fail_on_status && (resp.status < 200 || resp.status >= 400) {
-            let preview_len = if resp.body.len() < 256 { resp.body.len() } else { 256 }
-            let preview = std.text.from_utf8_slice(resp.body.view_of()[0..preview_len]) ?? ""
-            let msg = "${resp.status} ${resp.status_text} (${resp.url})"
-            if !preview.is_empty() {
-                msg.push("\n$preview")
+            // Send a bounded prefix. The client decodes it and applies the limit in UTF-16 units.
+            let preview_len = std.num.min(resp.body.len(), MAX_STATUS_PREVIEW_BYTES)
+            fail ApiError {
+                code: "http_status",
+                message: "${resp.status} ${resp.status_text}",
+                body_preview_base64: std.enc.base64_str(resp.body.view_of()[0..preview_len], .Standard),
             }
-            fail api_code_err("http_status", msg)
         }
 
         return resp

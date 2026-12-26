@@ -362,6 +362,9 @@ pub fn Page.mouse_wheel(mut p: Page, delta_x: f64, delta_y: f64) needs { std.sys
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let dx = normalize_f64(delta_x, "deltaX")?
     let dy = normalize_f64(delta_y, "deltaY")?
+    if p.engine == "webkit" && p.page_is_mobile(p.session) {
+        fail BrowserError { message: "Mouse wheel is not supported in mobile WebKit" }
+    }
     let state = p.input_state()
     let x = state.mouse_x
     let y = state.mouse_y

@@ -22,17 +22,23 @@ try {
 
 Der Treiberpfad kommt aus `driverPath`, `BLOOD_DRIVER` oder `./form-test`. Für den Browser wählt `executablePath` das Programm. Alternativ funktionieren `CHROMIUM`, `FIREFOX` und `WEBKIT`. Firefox und WebKit benötigen die Playwright-Builds mit ihren jeweiligen Protokollen. Die drei Browser verwenden getrennte Prozesse. Eine über `browser.newPage()` erstellte Seite besitzt ihren Kontext und schließt ihn beim Schließen der Seite mit.
 
+`browser.browserType()` gibt das Objekt zurück, das den Browser gestartet hat. Dessen `executablePath()` zeigt den Standardpfad für die Engine. Eine Pfadangabe in `launch({ executablePath })` gilt für diesen Start. `browser.version()` liefert synchron die Browserversion. Chromium und Firefox melden sie über ihr Protokoll. WebKit verwendet wie die Playwright-Referenz die Version des festgelegten Safari-Profils, auch bei einem eigenen WebKit-Pfad.
+
 ## Selektoren und Frames
+
+`page.textContent` und `frame.textContent` lesen standardmäßig den ersten Treffer. Bei `strictSelectors: true` im Kontext verlangen sie genau einen Treffer. Die Option `strict` am einzelnen Aufruf geht vor. Locators bleiben strikt. Andere ältere Selektormethoden beachten die Kontextoption noch nicht durchgängig.
 
 `page.$(selector, { strict: true })` liefert bei keinem Treffer `null` und meldet mehrere Treffer als Fehler. `waitForSelector` auf einer Seite oder einem Element unterstützt `attached`, `visible`, `hidden` und `detached`. Beim Warten auf ein Element in einem Frame wird dessen Inhalt nach einem Austausch erneut durchsucht. Der Ausgangspunkt eines ElementHandles bleibt an sein Dokument gebunden.
 
-`frameLocator()` durchsucht Frames desselben Ursprungs. Treffer in mehreren Frames sind mehrdeutig, auch bei `count()`. Über `selectors.register` registrierte Funktionen und Objektliterale werden als Code im Browser ausgeführt. Nur vertrauenswürdige Quellen verwenden.
+`frameLocator()` durchsucht auch verschachtelte Frames anderer Herkunft. Der Treiber sucht das Ziel nach einem Dokumentwechsel erneut und prüft vor einem Klick die Sichtbarkeit in jedem übergeordneten Frame. Touch, Datei-Uploads, Screenshots, Drag-and-drop und ARIA-Snapshots sind bei solchen Frames noch eingeschränkt. Treffer in mehreren Frames sind mehrdeutig, auch bei `count()`. Über `selectors.register` registrierte Funktionen und Objektliterale werden als Code im Browser ausgeführt. Nur vertrauenswürdige Quellen verwenden.
 
 `frame.frameElement()`, `element.contentFrame()` und `element.ownerFrame()` verknüpfen die Frame- und Elementobjekte. Bei einer Navigation mit `frame.goto()` gehört die Antwort zum betroffenen Frame. `frame.waitForURL()`, `frame.waitForLoadState()` und `frame.waitForNavigation()` beobachten diesen Frame. Ein entferntes Frame-Objekt lässt sich nicht für ein neu eingefügtes Element wiederverwenden. Bei `content({ includeShadow: true })` werden offene Shadow Roots mit ausgegeben.
 
 ## Maus und Formulare
 
-Mit `browser.newContext({ hasTouch: true })` stehen `page.tap()`, `locator.tap()` und `elementHandle.tap()` für native Berührungen bereit. Der Treiber prüft Sichtbarkeit, Position und Verdeckung. Ein Probelauf mit `trial: true` verhindert die Aktivierung, kann aber Pointer-Ereignisse beim Betreten und Verlassen auslösen. Touch-Eingaben in Frames anderer Herkunft sind noch nicht abgedeckt.
+Ein vorhandenes `Frame`-Objekt verwendet die Identität des Frames, wenn du Felder ausfüllst, Optionen wählst oder eine Datei hochlädst. Damit bleibt das Ziel auch dann dasselbe, wenn die Seite einen weiteren Frame davor einfügt. Der [Regressionstest](test/frame-actions-native.test.js) prüft in allen drei Browsern Eingaben, Kontrollkästchen, Auswahllisten, Doppelklick, Upload, Drag-and-drop und Touch in eingebetteten Dokumenten gleicher und anderer Herkunft.
+
+Mit `browser.newContext({ hasTouch: true })` stehen `page.tap()`, `frame.tap()`, `locator.tap()` und `elementHandle.tap()` für native Berührungen bereit. Der Treiber prüft Sichtbarkeit, Position und Verdeckung. Ein Probelauf mit `trial: true` verhindert die Aktivierung, kann aber Pointer-Ereignisse beim Betreten und Verlassen auslösen.
 
 Auf Seiten und Locators unterstützen `click`, `hover`, `check`, `uncheck` und `setChecked` die Optionen `timeout`, `position`, `scroll`, `trial` und `force`. Die Position zählt ab der Innenkante des Rahmens. Mit `scroll: 'none'` bleibt die Scrollposition bei der Zielsuche unverändert. `trial: true` prüft die Aktion ohne Mauseingabe. `force: true` überspringt unter anderem die Prüfung auf verdeckende Elemente. Ein Zielpunkt im sichtbaren Bereich bleibt erforderlich.
 
@@ -63,6 +69,10 @@ const value = await page.evaluate(
 );
 ```
 
+Mit `page.on('crash', handler)` lässt sich ein abgestürzter Renderer erkennen. Der Handler erhält die Seite. Offene Wartevorgänge und nachfolgende Aktionen melden `Page crashed`. Die Seite bleibt bis zum Schließen über `context.pages()` sichtbar.
+
+`page.on('error', handler)` empfängt Fehler aus anderen Event-Handlern der Seite. Das gilt auch für abgelehnte Promises. Fehler aus Skripten im Browser meldet weiterhin `pageerror`. Bei einem Fehler im `error`-Handler selbst wird dieser nicht erneut aufgerufen.
+
 `await page.removeAllListeners('console', { behavior: 'wait' })` wartet auf bereits laufende Handler. `ignoreErrors` verwirft spätere Fehler dieser Handler. `context.on('framenavigated', handler)` beobachtet die Frames aller Seiten des Kontexts.
 
 `page.consoleMessages()` und `page.pageErrors()` zeigen standardmäßig die Einträge seit der letzten Navigation in ein neues Dokument. Mit `{ filter: 'all' }` werden auch frühere Einträge angezeigt. Der Client hält jeweils bis zu 200 Einträge pro Seite. Die Methoden `clearConsoleMessages()` und `clearPageErrors()` leeren die jeweilige Liste.
@@ -70,6 +80,18 @@ const value = await page.evaluate(
 Ein über `page.waitForEvent('popup')` erhaltenes Fenster lässt sich als eigene Seite steuern. Mit `await popup.opener()` erhältst du die öffnende Seite, solange diese noch offen ist.
 
 Über `page.on('websocket', ...)` oder `page.waitForEvent('websocket')` erhältst du ein WebSocket-Objekt mit `url()` und `isClosed()`. Die Ereignisse `framesent` und `framereceived` liefern `{ payload }` mit einem String oder einem Node-Buffer. `socketerror` liefert eine Fehlermeldung, `close` das geschlossene Objekt. `socket.waitForEvent()` unterstützt Prädikate, Zeitlimits und Abbruchsignale. Ein Dokumentwechsel beendet die Beobachtung der bisherigen Verbindungen.
+
+`page.routeWebSocket('**/events', socket => socket.onMessage(data => socket.send(data)))` richtet einen Echo-Server für neue Verbindungen ein. Mit `socket.connectToServer()` kann der Browser die Verbindung zum echten Ziel übernehmen. Regeln der Seite haben Vorrang vor `context.routeWebSocket()`. Bereits offene Verbindungen bleiben unverändert. Sehr frühe Verbindungen in Popups können der Installation zuvorkommen. Bei URL-Prädikaten und `URLPattern` laufen auch nicht passende Verbindungen durch eine Weiterleitung mit synthetischen Ereignissen.
+
+## Browserzeit
+
+`page.clock` und `context.clock` steuern dieselbe Uhr. `setFixedTime` fixiert die Uhrzeit, während Timer weiterlaufen. Mit `install`, `pauseAt`, `runFor`, `fastForward`, `setSystemTime` und `resume` lassen sich Timer im Browser steuern. Die Testfristen des Treibers laufen in Echtzeit weiter. Die Simulation gilt für Dokumente, die das Initialisierungsskript erhalten. Separate Chromium-Frameprozesse und Idle-Callbacks sind noch nicht vollständig abgedeckt. Pro Zeitschritt sind höchstens 10.000 Timer-Aufrufe möglich.
+
+## Dedizierte Web-Worker
+
+`page.workers()` liefert die derzeit bekannten dedizierten Worker. Mit `page.waitForEvent('worker')` kannst du auf einen neu gestarteten Worker warten. `worker.url()` liefert die vom Browser gemeldete Adresse. Firefox kann relative Skriptadressen melden. `worker.evaluate()` führt eine Funktion oder einen Ausdruck im Worker aus, wartet auf ein zurückgegebenes Promise und überträgt das Ergebnis als Wert. Bei Beendigung des Workers wird `close` ausgelöst. Noch laufende Auswertungen werden dann abgewiesen.
+
+Eine Konsolenausgabe wird als dieselbe Nachricht an Worker, Seite und Kontext gemeldet. `message.worker()` identifiziert den Worker und ergibt bei Seitenausgaben `null`. `worker.evaluateHandle()` und `message.args()` liefern Handles aus dem zugehörigen Worker. `context.setOffline()` schaltet in Chromium auch den Netzwerkzugriff von Service Workern um. Deren eigene Ereignisse und Shared Worker sind über die öffentliche Worker-API noch nicht vollständig zugänglich.
 
 ## Downloads
 
@@ -85,13 +107,39 @@ await download.saveAs('export/daten.csv');
 
 `page()`, `url()` und `suggestedFilename()` liefern die Metadaten. Verwende für `saveAs()` einen eigenen Zielpfad, da der Vorschlag von der Website stammen kann. `path()`, `saveAs()`, `createReadStream()`, `failure()` und `delete()` warten auf das Ende der Übertragung. `cancel()` bricht laufende Downloads ab. Bei Erfolg liefert `failure()` den Wert `null`. Eine Navigation, die zu einem Download wird, meldet den Fehler `Download is starting`.
 
-Der Treiber legt pro Kontext einen privaten Ordner an. Mit `launch({ downloadsPath })` lässt sich dessen übergeordnetes Verzeichnis festlegen. Ohne `downloadsPath` verwendet der Treiber `artifactsDir` oder das temporäre Browserprofil. Beim Schließen des Kontexts oder Browsers entfernt er den privaten Ordner. Separat gespeicherte Kopien außerhalb des Ordners bleiben bestehen. Mit `acceptDownloads: false` meldet der Kontext weiterhin Ereignisse, verweigert aber den Dateizugriff. Persistente Kontexte sind nicht unterstützt.
+Der Treiber legt pro Kontext einen privaten Ordner an. Mit `launch({ downloadsPath })` lässt sich dessen übergeordnetes Verzeichnis festlegen. Ohne `downloadsPath` verwendet der Treiber `artifactsDir` oder das temporäre Browserprofil. Beim Schließen des Kontexts oder Browsers entfernt er den privaten Ordner. Separat gespeicherte Kopien außerhalb des Ordners bleiben bestehen. Mit `acceptDownloads: false` meldet der Kontext weiterhin Ereignisse, verweigert aber den Dateizugriff. Das gilt auch für den Standardkontext eines persistenten Profils oder einer CDP-Verbindung.
+
+## Persistente Profile und CDP
+
+Beides ist nur in Chromium verfügbar und für lokale Tests mit synthetischen Daten gedacht.
+
+```js
+const context = await chromium.launchPersistentContext('/tmp/mein-testprofil', { locale: 'de-DE' });
+const [page] = context.pages();
+await context.close(); // beendet auch den Browser, das Profil bleibt erhalten
+
+const browser = await chromium.launch({ args: ['--remote-debugging-port=9339'] });
+const client = await chromium.connectOverCDP('http://127.0.0.1:9339');
+const [shared] = client.contexts();
+await client.close();  // trennt nur die Verbindung
+await browser.close();
+```
+
+Das Profil muss im temporären Verzeichnis des Systems liegen. Symbolische Links werden vorher aufgelöst. Ein leerer Pfad verwendet ein neues Profil, das beim Schließen entfernt wird. `launchPersistentContext` nimmt dieselben Kontextoptionen wie `newContext` an.
+
+`args` erlaubt nur `--remote-debugging-port=PORT` und `--site-per-process`. Ist der Port belegt, schlägt der Start fehl. `connectOverCDP` verlangt eine Loopback-Adresse mit Port, entweder über `http(s)://` oder direkt über `ws(s)://`. Weiterleitungen, Proxys, eigene Transportobjekte und die Suche nach laufenden Browsern sind nicht unterstützt. `headers`, `timeout`, `noDefaults` und `artifactsDir` sind möglich.
+
+Der erste Kontext einer Verbindung enthält alle vorhandenen Seiten, auch die aus Kontexten anderer Clients. Abgestürzte Seiten fehlen. Eine ausgelastete Seite erscheint später über das Ereignis `page`. Selbst angelegte Kontexte verschwinden beim Trennen, Seiten im Standardkontext bleiben offen. `context.close()` auf dem Standardkontext trennt die Verbindung.
 
 ## HTTP und Browserkontexte
 
 `page.goto()`, `page.reload()`, `page.goBack()` und `page.goForward()` liefern die Antwort auf die Hauptanfrage oder `null`, etwa bei einem Sprung zu einem Anker oder am Ende des Verlaufs. Die aktuelle Adresse steht in `page.url()`. `urlAsync()` fragt die URL im Browser ab.
 
-Diese Methoden sowie `page.setContent()`, `page.waitForURL()` und `page.waitForNavigation()` warten standardmäßig auf `load`. Mit `{ waitUntil: 'commit' }` lässt sich das neue Dokument bereits nach dem Navigationswechsel nutzen. Weitere Wartezustände sind `domcontentloaded` und `networkidle`. `await page.waitForLoadState('load')` wartet anschließend auf das vollständige Laden. Das Zeitlimit `timeout` wird in Millisekunden angegeben. Bei `0` entfällt das Zeitlimit des Clients. `context.setDefaultNavigationTimeout()` setzt die Vorgabe im Kontext. Eigene Fristen einer Seite haben Vorrang.
+`page.setContent()` schreibt HTML in einer isolierten Skriptumgebung. Die Seite kann ihre eigenen Methoden überschreiben, ohne den Schreibvorgang des Treibers zu verändern. Erst die Ladeereignisse nach dem Öffnen des neuen Dokuments zählen. Ein abgelaufenes Zeitlimit gibt den Treiber frei. Beim nächsten Ersetzen desselben Dokuments werden dann noch ausstehende Ladevorgänge beendet. Ein Endlosskript auf der Seite selbst kann weiterhin das Schließen des betroffenen Tabs erfordern.
+
+Bei `page.goto()` und `frame.goto()` setzt `{ referer: 'https://example.org/' }` den Referer der Dokumentanfrage. Für Bilder und Skripte gilt anschließend die Referrer Policy des Dokuments. Ein abweichender Wert in `page.setExtraHTTPHeaders()` führt zu einem Fehler. Für lokale Adressen wie `localhost:3000` ergänzt der Client ohne konfigurierte Basis-URL das Schema `http://`.
+
+Diese Methoden sowie `page.setContent()`, `page.waitForURL()` und `page.waitForNavigation()` warten standardmäßig auf `load`. Mit `{ waitUntil: 'commit' }` lässt sich das neue Dokument bereits nach dem Navigationswechsel nutzen. Weitere Wartezustände sind `domcontentloaded` und `networkidle`. `await page.waitForLoadState('load')` wartet anschließend auf das vollständige Laden. Das Zeitlimit `timeout` wird in Millisekunden angegeben. Bei `0` entfällt das Zeitlimit des Clients. `context.setDefaultNavigationTimeout()` setzt die Vorgabe im Kontext. Eigene Fristen einer Seite haben Vorrang. Mit `setDefaultNavigationTimeout(undefined)` entfernst du diese Vorgabe wieder. Eine ausstehende Serverantwort blockiert in Chromium keine weiteren Befehle.
 
 ```js
 await page.route('**/save', route => route.fulfill({ status: 201, json: { saved: true } }));
@@ -104,9 +152,17 @@ console.log(response.status(), await response.json());
 
 Mit `context.route()` gelten Regeln für bestehende und neue Seiten des Kontexts. Zuerst laufen die Regeln der Seite, dann die des Kontexts, jeweils mit der neuesten passenden Regel zuerst. `{ times: 1 }` zählt bei einer Kontextregel über alle Seiten hinweg. `unroute(pattern, handler?)` und `unrouteAll()` entfernen nur Regeln der jeweiligen Seite oder des jeweiligen Kontexts.
 
+Bei aktiver Anfragebehandlung bricht der Client Aufrufe von `/favicon.ico` ab, bevor sie den Server erreichen. Bei `click({ noWaitAfter: true })` kann der Handler eine Formularanfrage festhalten und sie nach dem Klick mit `route.continue()`, `route.fulfill()` oder `route.abort()` abschließen.
+
 `route.fetch()` ruft die Ressource über den HTTP-Client des Kontexts ab. Mit `await route.fulfill({ response, body })` lässt sich der Inhalt der Antwort ersetzen. `fallback()` gibt die Anfrage mit optionalen Änderungen an die nächste Route weiter. `continue()` sendet sie an den Server, `abort()` bricht sie ab. `waitForRequest()` und `waitForResponse()` akzeptieren auch reguläre Ausdrücke, Prädikate, ein Zeitlimit und ein Abbruchsignal.
 
-`page.request` und `context.request` verwenden dieselbe HTTP-Schnittstelle. Vor einem Aufruf liest sie die Cookies des Kontexts und überträgt anschließend Änderungen zurück. Gleichzeitig laufende Anfragen haben keine gemeinsame Transaktion.
+`page.request` und `context.request` verwenden dieselbe HTTP-Schnittstelle. Vor einem Aufruf liest sie die Cookies des Kontexts und überträgt anschließend Änderungen zurück. Gleichzeitig laufende Anfragen haben keine gemeinsame Transaktion. `httpCredentials` und `setHTTPCredentials` gelten nur für diese Schnittstelle, nicht für die Navigation von Seiten. `dispose()` und das Schließen des Kontexts brechen laufende Anfragen ab.
+
+## Screenshots und Bildvergleiche
+
+`page.screenshot()` und `locator.screenshot()` können auf Schriftarten und stabile Elemente warten, während andere Seitenbefehle weiterlaufen. Je Seite wird nur ein Bild zurzeit aufgenommen. Auf macOS benötigt WebKit für WebP den Encoder `cwebp` aus `brew install webp`. PNG und JPEG erzeugt der Browser direkt.
+
+`toHaveScreenshot()` bildet den PNG-Dateinamen aus Testtitel, laufender Nummer und Projekt. Du kannst einen eigenen Namen angeben. `toMatchSnapshot()` vergleicht bei PNG die Pixel. `threshold`, `maxDiffPixels` und `maxDiffPixelRatio` steuern die Toleranz. Andere Binärdateien vergleicht der Client byteweise. Für die gepinnten Microsoft-Tests prüft der zugehörige Adapter JPEG und WebP mit dem Bildvergleich der Referenzversion.
 
 ## Assertions
 
@@ -122,15 +178,19 @@ await expect(page).toMatchAriaSnapshot(`
 `, { timeout: 2000 });
 ```
 
-Der ARIA-Vergleich auf einer Seite beginnt bei `body`. Die Vorlagen unterstützen eingerückte Rollenlisten, Text, reguläre Ausdrücke, Zustände und die Modi `contain`, `equal` und `deep-equal`. Der Parser deckt einen Teil von YAML ab. `page.addLocatorHandler(locator, handler, { times, noWaitAfter })` registriert eine Prüfung vor DOM-Assertions. Standardmäßig wartet die Assertion anschließend auf das Ausblenden des Auslösers. `removeLocatorHandler(locator)` entfernt die Registrierung. Bei Eingabeaktionen werden die Handler bisher nicht ausgeführt.
+Der ARIA-Vergleich auf einer Seite beginnt bei `body`. Die Vorlagen unterstützen eingerückte Rollenlisten, Text, reguläre Ausdrücke, Zustände und die Modi `contain`, `equal` und `deep-equal`. Der Parser deckt einen Teil von YAML ab. `page.addLocatorHandler(locator, handler, { times, noWaitAfter })` prüft vor wiederholbaren Assertions und vor unterstützten Aktionen wie Klicks, Ausfüllen und Ankreuzen, ob ein störendes Element sichtbar ist. Standardmäßig wartet die Assertion anschließend auf das Ausblenden des Auslösers. `removeLocatorHandler(locator)` entfernt die Registrierung. Das Zeitlimit der auslösenden Aktion gilt auch für den Handler.
 
-Im Test-Runner vergleicht `toHaveScreenshot('seite.png')` eine einzelne Aufnahme mit `<Spec-Datei>-snapshots/seite-<Browser>.png`. Unterstützt sind gleich große, nicht verschachtelte 8-Bit-RGB- und RGBA-PNGs bis 32 Millionen Pixel. Bei abweichenden Pixeln liegen Aufnahme und Differenzbild im Ausgabeordner des Testversuchs. Der Matcher aktualisiert keine Referenzbilder und unterstützt bisher keine Vergleichsoptionen.
+Im Test-Runner vergleicht `toHaveScreenshot('seite.png')` eine einzelne Aufnahme mit `<Spec-Datei>-snapshots/seite-<Browser>.png`. Unterstützt sind gleich große, nicht verschachtelte 8-Bit-RGB- und RGBA-PNGs bis 32 Millionen Pixel. Bei abweichenden Pixeln liegen Aufnahme und Differenzbild im Ausgabeordner des Testversuchs. Mit `threshold` legst du die Farbtoleranz fest. `maxDiffPixels` und `maxDiffPixelRatio` begrenzen die zulässigen Abweichungen. Bei zwei Grenzen gilt die strengere. Referenzbilder werden nicht automatisch aktualisiert.
+
+`expect(text).toMatchSnapshot('name.txt')` und `expect(buffer).toMatchSnapshot(['daten', 'inhalt.bin'])` vergleichen mit Dateien in `<Spec-Datei>-snapshots/`. Die Datei mit dem Suffix des Projekts hat Vorrang vor der gemeinsamen Vorlage. Der Vergleich ignoriert bei Text einen abschließenden Zeilenumbruch und vergleicht Buffer bytegenau. Es gibt keine automatische Erstellung oder Änderung der Vorlagen.
 
 ## Verbindungen, Sprache und Zeitzone
 
 `browser.newContext({ offline: true })` startet die Seiten ohne Netzwerk. `await context.setOffline(false)` schaltet die Verbindung wieder ein. Das gilt auch für weitere Tabs und Popups im selben Kontext. Die separate HTTP-Fixture im Runner läuft außerhalb dieses Browser-Netzwerks.
 
 `locale`, `timezoneId` und `userAgent` lassen sich pro Kontext setzen. Das betrifft zum Beispiel die Formatierung von Datum und Zahlen im Dokument. Worker übernehmen nicht in jedem Browser alle Einstellungen. Ein eigener User-Agent allein bildet kein vollständiges Gerät nach.
+
+`devices` enthält die Gerätedaten aus Playwright 1.66.1. `browser.newContext({ ...devices['iPhone 14'] })` setzt User-Agent, Viewport, Bildschirmgröße, Pixeldichte, mobile Darstellung und Touch. In `test.use()` funktionieren dieselben Optionen. Ohne Angabe ist der Viewport 1280 × 720 groß, `viewport: null` behält die Größe des Browserfensters. `page.setViewportSize()` ändert Viewport und Bildschirm und bei mobilen Kontexten in Chromium und WebKit auch die Ausrichtung. Chromium leitet die Client Hints aus dem User-Agent ab. Firefox hat keine vollständige mobile Darstellung. In mobilen WebKit-Kontexten gibt es kein Mausrad.
 
 `form` akzeptiert auch textbasierte `FormData`. Für Dateien und wiederholte Einträge eignet sich `multipart`. Der Client liest Dateien und Node-Dateistreams vor dem Versand in den Speicher. [HTTP-Client](../api/README.md)
 
@@ -156,8 +216,44 @@ await page.close();
 
 Welche Berechtigungen verfügbar sind, hängt von der Engine ab. `grantPermissions` ergänzt die Freigaben pro Ursprung. `clearPermissions()` setzt sie für bestehende und künftige Seiten zurück. Mit `javaScriptEnabled: false` werden Seitenskripte deaktiviert. In Firefox funktionieren dann nur synchrone Auswertungen zuverlässig.
 
+## Leistung in Chromium aufzeichnen
+
+`browser.startTracing(page, options)` startet eine Aufzeichnung für die Chrome DevTools. Übergib `undefined` als erstes Argument für den ganzen Browser. Pro Browser ist eine Aufzeichnung gleichzeitig möglich. `stopTracing()` liefert einen Buffer und speichert bei angegebenem Pfad dieselben Daten als JSON-Datei. Der Treiber begrenzt die gelesenen Protokolldaten auf 64 MiB. Aufzeichnungen können URLs, Seiteninhalte und Screenshots enthalten.
+
+```js
+await browser.startTracing(page, { screenshots: true, path: 'artifacts/timeline.json' });
+try {
+  await page.goto('http://127.0.0.1:3000/');
+} finally {
+  await browser.stopTracing();
+}
+```
+
+Über `categories` kannst du die Ereignisse einschränken, etwa auf `['blink.user_timing']` für eigene Zeitmarken. Für ein Playwright-Trace-Archiv gibt es separat `context.tracing`.
+
+## Codeabdeckung und CDP
+
+In Chromium misst `page.coverage`, welche Skripte und CSS-Regeln eine Seite verwendet.
+
+```js
+await page.coverage.startJSCoverage();
+await page.goto('http://127.0.0.1:8080/');
+const entries = await page.coverage.stopJSCoverage();
+```
+
+`startCSSCoverage()` und `stopCSSCoverage()` arbeiten entsprechend. Eine Navigation verwirft bisherige Einträge, außer mit `resetOnNavigation: false`. Skripte ohne Adresse erscheinen nur mit `reportAnonymousScripts: true`. Skripte und Stylesheets in Frames mit eigenem Renderer sind nicht enthalten.
+
+`context.newCDPSession(page)` und `browser.newBrowserCDPSession()` öffnen eine eigene Protokollsitzung zum gestarteten Browser. `send(method, params, { timeout, signal })` wartet ohne Zeitangabe unbegrenzt. Ereignisse kommen unter ihrem Protokollnamen und gesammelt unter `event` an. Mit der Seite endet auch ihre Sitzung und meldet `close`. Ein Frame benötigt dafür einen eigenen Renderer. Firefox und WebKit lehnen diese Aufrufe ab.
+
+## Aufzeichnung und Locator-Auswahl
+
+`./pw codegen --target=python -o test.py http://127.0.0.1:8080` zeichnet Aktionen auf und schreibt Quelltext. `--target` kennt JavaScript, Python, Java, C# und JSONL. `page.pickLocator()` liefert den Locator des angeklickten Elements, `page.cancelPickLocator()` bricht ab. `page.pause()` wartet bis zum Fortsetzen im Inspector oder bis `playwright.resume()` in der Seite.
+
+Der Treiber startet Browser ohne Fenster. Codegen und Inspector lassen sich daher nur automatisiert bedienen. Aufgezeichnet werden die Hauptseite und Frames desselben Ursprungs. Das Aufzeichnungsskript läuft im Kontext der Seite, die Meldungen fälschen kann. Der Recorder nimmt nur bekannte Aktionen mit einfachen Daten an. Prüfen Sie erzeugten Code vor der Ausführung. Mit `--device "Pixel 2"` wählst du ein Geräteprofil. Einzelne Optionen wie `--lang de-DE` können die Vorgaben überschreiben. `--http-credentials` schreibt Benutzername und Passwort in den Quelltext. Verwende ausschließlich Testdaten. HAR, Proxy und Browserkanäle lehnt `codegen` ab. Einzelschritte, Quelltextansicht und Aktionsprotokoll fehlen in `page.pause()`.
+
 ## Grenzen
 
+- Hält eine CDP-Sitzung die Seite an, etwa über `Debugger.pause` oder eine `debugger`-Anweisung, blockiert ein gleichzeitiger Seitenaufruf die Verbindung. Ein `Debugger.resume` aus derselben Sitzung wird erst danach gesendet.
 - Der Treiber verarbeitet Befehle pro Browser nacheinander. Längere DOM-Prüfungen geben die Verbindung zwischen Versuchen frei. `waitForNavigation()` beobachtet die Hauptseite. Bei Hintergrundanfragen liest der Client die Ereignisse regelmäßig aus der Browserverbindung.
 - Route-Callbacks können Regeln ändern, Cookies abfragen und setzen und den HTTP-Client verwenden. Andere direkte Treiberaufrufe im Callback sind noch nicht unterstützt. Bei synchroner Navigation muss die Entscheidung innerhalb von fünf Sekunden vorliegen. Bei einer laufenden Auswertung oder Ereignisabfrage kann eine Anfrage bis zu 30 Sekunden offen bleiben. HAR, WebSocket-Routing und Streaming fehlen.
 - `evaluate` unterstützt einen Parameter mit verschachtelten Werten und JSHandles. Die Handles sind an ihr Dokument gebunden. Bei einem Dokumentwechsel können laufende Auswertungen abbrechen. Frames anderer Herkunft unterstützen ausgewählte Aktionen und ARIA-Snapshots. Verschachtelte Frames anderer Herkunft, transformierte Screenshot-Ausschnitte und Referenzen über Prozessgrenzen hinweg sind nur teilweise abgedeckt.

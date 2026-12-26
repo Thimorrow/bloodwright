@@ -1,0 +1,436 @@
+namespace playwright
+
+// The public loopback mode returns page text and URLs inline. The conformance
+// harness also supports artifacts in a private, disposable working directory.
+priv const REFERENCE_TOOLS: str = r#"
+{"name":"browser_navigate","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+{"name":"browser_snapshot","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"depth":{"type":"integer"},"boxes":{"type":"boolean"},"filename":{"type":"string"}}}},
+{"name":"browser_click","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"element":{"type":"string"},"doubleClick":{"type":"boolean"},"button":{"enum":["left","middle","right"]},"modifiers":{"type":"array","items":{"type":"string"}}},"required":["target"]}},
+{"name":"browser_resize","inputSchema":{"type":"object","properties":{"width":{"type":"integer"},"height":{"type":"integer"}},"required":["width","height"]}},
+{"name":"browser_select_option","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"element":{"type":"string"},"values":{"type":"array","items":{"type":"string"}}},"required":["target","values"]}},
+{"name":"browser_emulate_media","inputSchema":{"type":"object","properties":{"colorScheme":{"type":["string","null"]},"contrast":{"type":["string","null"]},"forcedColors":{"type":["string","null"]},"media":{"type":["string","null"]},"reducedMotion":{"type":["string","null"]}}}},
+{"name":"browser_find","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"regex":{"type":"string"},"maxResults":{"type":"integer"},"filename":{"type":"string"}}}},
+{"name":"browser_wait_for","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"textGone":{"type":"string"},"time":{"type":"integer"}}}}
+"#
+
+fn reference_tools(config: str) -> str fails { std.json.Bad } {
+    let list = REFERENCE_TOOLS.replace("\n", "")
+    let opts = std.json.Cursor.new(config)
+    if opts.bool_or("inlineOnly", false)? {
+        list = list.replace(r#","filename":{"type":"string"}"#, "")
+        list.push(r#",{"name":"browser_type","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"slowly":{"type":"boolean"},"submit":{"type":"boolean"}},"required":["target","text"]}}"#)
+        list.push(r#",{"name":"browser_press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}"#)
+        list.push(r#",{"name":"browser_hover","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}"#)
+    }
+    if opts.bool_or("testing", false)? {
+        list.push(r#",{"name":"browser_verify_element_visible","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"accessibleName":{"type":"string"}},"required":["role","accessibleName"]}}"#)
+        list.push(r#",{"name":"browser_verify_text_visible","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}"#)
+        list.push(r#",{"name":"browser_verify_list_visible","inputSchema":{"type":"object","properties":{"element":{"type":"string"},"target":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}},"required":["target","items"]}}"#)
+        list.push(r#",{"name":"browser_verify_value","inputSchema":{"type":"object","properties":{"type":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"value":{"type":"string"}},"required":["target","type","value"]}}"#)
+    }
+    if opts.bool_or("vision", false)? {
+        list.push(r#",{"name":"browser_mouse_click_xy","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"button":{"type":"string"},"clickCount":{"type":"integer"},"delay":{"type":"integer"}},"required":["x","y"]}}"#)
+    }
+    if opts.bool_or("network", false)? {
+        list.push(r#",{"name":"browser_network_state_set","inputSchema":{"type":"object","properties":{"state":{"enum":["online","offline"]}},"required":["state"]}}"#)
+    }
+    "{\"tools\":[$list]}"
+}
+
+priv fn reference_result(text: str, error: bool) -> str {
+    let flag = if error { ",\"isError\":true" } else { "" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]$flag}"
+}
+
+fn reference_call(mut p: Page, mut state: AgentState, params: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let args = if params.opt_field("arguments")? is .Some(input) {
+            std.text.from_utf8_slice(input.raw()?)?
+        } else { "{}" }
+        let config = state.reference.clone()
+        let text = p.reference_tool(mut state, std.json.Cursor.new(config), params.field("name")?.as_str()?, std.json.Cursor.new(args))?
+        reference_result(text, false)
+    } catch {
+        BrowserError { message } => reference_result("### Error\n$message", true),
+        std.json.Bad { .. } | std.Malformed { .. } => reference_result("### Error\nInvalid tool arguments or browser response", true),
+        std.sys.IoError { .. } => reference_result("### Error\nMCP I/O failed", true)
+    }
+}
+
+priv fn reference_artifact(name: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError, BrowserError } {
+    // No directory components, hidden files, overwrites or following symlinks.
+    if name.starts_with(".") || !(name.ends_with(".yml") || name.ends_with(".md")) {
+        fail BrowserError { message: "Expected a local .yml or .md filename" }
+    }
+    for ch in std.text.chars(name) {
+        if !(ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 45 || ch == 46 || ch == 95) {
+            fail BrowserError { message: "Invalid filename" }
+        }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn reference_quote(text: str) -> str {
+    let literal = std.json.encode(text)
+    "'${literal[1..literal.len()-1].clone().replace("'", "\\'")}'"
+}
+
+priv fn Page.reference_snapshot(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = args.str_or("target", "")?
+    let selector = if target.is_empty() { "body, frameset, :root:not(html) >> nth=0" } else { "aria-ref=$target" }
+    let boxes = args.bool_or("boxes", config.bool_or("boxes", false)?)?
+    let depth = if args.opt_field("depth")? is .Some(d) { ",\"depth\":${d.as_u64()?}" } else { "" }
+    let value = p.control_step(selector, "ariaSnapshot", "{\"mode\":\"ai\",\"boxes\":$boxes$depth}", false)?
+    if value.starts_with("~") {
+        if !target.is_empty() { fail BrowserError { message: "Ref $target not found in the current page snapshot. Try capturing new snapshot." } }
+        fail BrowserError { message: "Cannot snapshot $selector" }
+    }
+    std.json.Cursor.new(value).field("snapshot")?.as_str()?
+}
+
+priv fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> (str, str)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = args.field("target")?.as_str()?
+    let attribute = config.str_or("testId", "data-testid")?
+    let probe = p.probe()?
+    let info = p.invoke(probe, "function(){const target=${std.json.encode(target)};this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(attribute)};return /^(?:f\\d+)?e\\d+$/.test(target)?'aria-ref='+target:target}")?
+    let display = if info.starts_with("aria-ref=") {
+        if p.read_element(info, "count")? == "0" {
+            fail BrowserError { message: "Ref $target not found in the current page snapshot. Try capturing new snapshot." }
+        }
+        p.reference_locator(info)?
+    } else { "locator(${reference_quote(info)})" }
+    (info, display)
+}
+
+priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let (info, display) = p.reference_target(config, args)?
+    let button = args.str_or("button", "left")?
+    let double = args.bool_or("doubleClick", false)?
+    let timeout = config.u64_or("timeout", 10000)?
+    let opts = ""
+    if args.opt_field("modifiers")? is .Some(mods) {
+        if double || button != "left" { fail BrowserError { message: "Unsupported click combination" } }
+        let raw = std.text.from_utf8_slice(mods.raw()?)?
+        let status = p.modified_click(info, "{\"modifiers\":$raw,\"timeout\":$timeout}")?
+        if !status.is_empty() { fail BrowserError { message: status } }
+        let keys = std.json.decode<Vec<str>>(raw)?
+        let names: Vec<str> = []
+        for key in ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"] {
+            if keys.contains(key) { names.push(reference_quote(if resolve_smart_modifier("ControlOrMeta") == key { "ControlOrMeta" } else { key })) }
+        }
+        opts = "{\n  modifiers: [${std.text.join(names, ", ")}]\n}"
+    } else {
+        if button != "left" && button != "right" && button != "middle" { fail BrowserError { message: "Invalid button" } }
+        let _ = p.wait_for(info, "click", "", timeout)?
+        let count: u64 = if double { 2 } else { 1 }
+        for i in 1..=count {
+            p.mouse_down(button, i)?
+            p.mouse_up(button, i)?
+        }
+        if button != "left" { opts = "{\n  button: '$button'\n}" }
+    }
+    // A click can schedule navigation in a later task. Process the engine's
+    // context changes before looking up the new document, especially on Firefox.
+    let until = std.sys.Clock.now() + 500000000
+    while std.sys.Clock.now() < until { let _ = p.pump()? }
+    let operation = if double { "dblclick" } else { "click" }
+    "await page.$display.$operation($opts);"
+}
+
+priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.json.Cursor, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let code = ""
+    let inline = name == "browser_snapshot"
+    let local = config.bool_or("inlineOnly", false)?
+    if local && args.opt_field("filename")?.is_some() {
+        fail BrowserError { message: "File output is disabled. Read the inline result instead." }
+    }
+    if name == "browser_navigate" {
+        let field = args.opt_field("url")?
+        if field.is_none() || field is .Some(v) && v.kind()? != .Str {
+            let kind = if field is .Some(item) {
+                match item.kind()? { .Number => "number", .Bool => "boolean", .Object => "object", .Array => "array", _ => "null" }
+            } else { "undefined" }
+            fail BrowserError { message: "Invalid arguments for tool \"$name\": Invalid input: expected string, received $kind at url" }
+        }
+        let url = args.field("url")?.as_str()?
+        let origin = config.field("origin")?.as_str()?
+        if url.starts_with("localhost:") || url.starts_with("127.0.0.1:") { url = "http://$url" }
+        if url != origin && !url.starts_with("$origin/") && (local || !url.starts_with("data:text/html,")) && url != "about:blank" {
+            fail BrowserError { message: "Only local fixtures are supported" }
+        }
+        p.goto(url)?
+        code = "await page.goto(${reference_quote(url)});"
+    } else if name == "browser_resize" {
+        let w = args.field("width")?.as_u64()?
+        let h = args.field("height")?.as_u64()?
+        if w > 8192 || h > 8192 { fail BrowserError { message: "Viewport too large" } }
+        let _ = p.capture_command("capture.setViewportSize", "", "{\"width\":$w,\"height\":$h}")?
+        code = "await page.setViewportSize({ width: $w, height: $h });"
+    } else if name == "browser_emulate_media" {
+        code = p.reference_media(mut session, args)?
+    } else if name == "browser_select_option" {
+        code = p.reference_select(args)?
+    } else if name == "browser_click" {
+        code = p.reference_click(config, args)?
+    } else if local && name == "browser_hover" {
+        let (selector, display) = p.reference_target(config, args)?
+        let _ = p.wait_for(selector, "hover", "", 3000)?
+        code = "await page.$display.hover();"
+    } else if local && name == "browser_press_key" {
+        let key = args.field("key")?.as_str()?
+        p.keyboard_press(key, 0)?
+        code = "await page.keyboard.press(${reference_quote(key)});"
+    } else if local && name == "browser_type" {
+        let text = args.field("text")?.as_str()?
+        let slowly = args.bool_or("slowly", false)?
+        let submit = args.bool_or("submit", false)?
+        let (selector, _) = p.reference_target(config, args)?
+        if slowly {
+            let _ = p.wait_for(selector, "keyboard", "", 3000)?
+            p.keyboard_type(text, 0)?
+        } else { p.fill(selector, text)? }
+        if submit { p.press(selector, "Enter")? }
+        // The inline snapshot can include page text. Avoid also repeating the input in code.
+    } else if name.starts_with("browser_verify_") && config.bool_or("testing", false)? {
+        let assertion = p.reference_assertion(name, args)?
+        return "### Result\nDone\n### Ran Playwright code\n```js\n$assertion\n```"
+    } else if name == "browser_mouse_click_xy" && config.bool_or("vision", false)? {
+        code = p.reference_mouse(args)?
+    } else if name == "browser_network_state_set" && config.bool_or("network", false)? {
+        let state = args.field("state")?.as_str()?
+        if state != "online" && state != "offline" { fail BrowserError { message: "Invalid network state" } }
+        p.set_offline(session.context, state == "offline")?
+        return "### Result\nNetwork is now $state"
+    } else if name == "browser_wait_for" {
+        return p.reference_wait(config, args)?
+    } else if name == "browser_find" {
+        let snapshot = p.reference_snapshot(config, std.json.Cursor.new("{}"))?
+        let data = std.text.from_utf8_slice(args.raw()?)?
+        let id = p.probe()?
+        let result = p.invoke(id, "function(){return $REFERENCE_FIND(${std.json.encode(snapshot)},JSON.parse(${std.json.encode(data)}))}")?
+        if args.opt_str("filename")? is .Some(file) {
+            if local { fail BrowserError { message: "File output is disabled" } }
+            reference_artifact(file, result)?
+            return "### Result\n[Search results]($file)"
+        }
+        return "### Result\n$result"
+    } else if !inline {
+        fail BrowserError { message: "Unsupported MCP tool: $name" }
+    }
+    let page = p.eval_string("'- Page URL: '+location.href+(document.title?'\\n- Page Title: '+document.title:'')")?
+    let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```js\n$code\n```\n" }
+    out = "${out}### Page\n$page"
+    if !inline && config.str_or("snapshot", "full")? == "none" { return out }
+    let options = if inline { args } else { std.json.Cursor.new("{}") }
+    let snapshot = p.reference_snapshot(config, options)?
+    if local || inline && options.opt_field("filename")?.is_none() {
+        return "$out\n### Snapshot\n```yaml\n$snapshot\n```"
+    }
+    let file = options.str_or("filename", "page-${std.sys.Clock.now()}.yml")?
+    reference_artifact(file, snapshot)?
+    "$out\n### Snapshot\n[Snapshot]($file)"
+}
+
+// Resolve each condition on the current document so navigation won't leave a
+// long timer running inside a discarded realm.
+priv fn Page.reference_wait(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let text = args.opt_str("text")?
+    let gone = args.opt_str("textGone")?
+    let seconds = args.u64_or("time", 0)?
+    let duration = if seconds > 30 { 30 } else { seconds }
+    if text.is_none() && gone.is_none() {
+        if duration == 0 { fail BrowserError { message: "Expected time, text or textGone" } }
+        std.time.sleep(std.time.millis(duration.to_i64() * 1000))
+        let cap = if seconds > duration { " (requested $seconds, maximum is 30)" } else { "" }
+        return "### Result\nWaited for $duration seconds$cap\n### Ran Playwright code\n```js\nawait new Promise(f => setTimeout(f, $duration * 1000));\n```"
+    }
+    let timeout = if duration == 0 { config.u64_or("timeout", 10000)? } else { duration * 1000 }
+    let start = std.sys.Clock.now()
+    loop {
+        let id = p.probe()?
+        for hidden in [false, true] {
+            let item = if hidden { gone } else { text }
+            let .Some(query) = item else { continue }
+            let selector = "internal:text=${std.json.encode(query)}i >> nth=0"
+            let visible = p.invoke(id, "function(){const el=this.select(${std.json.encode(selector)})[0];return String(!!el && this.dom.elementState(el,'visible',this.frameVisible(el)).matches)}")?
+            if (visible == "true") != hidden {
+                let state = if hidden { "hidden" } else { "visible" }
+                let code = "await page.getByText(${std.json.encode(query)}).first().waitFor({ state: '$state' });"
+                return "### Result\nWaited for $query\n### Ran Playwright code\n```js\n$code\n```"
+            }
+        }
+        if (std.sys.Clock.now() - start) / 1000000 >= timeout { fail BrowserError { message: "Timeout ${timeout}ms exceeded." } }
+        std.time.sleep(std.time.millis(30))
+    }
+}
+
+// Compute the three-line context windows over rendered ARIA lines. Restore
+// ancestor paths for both matches and neighbouring, otherwise orphaned nodes.
+priv const REFERENCE_FIND: str = r#"(function(snapshot, {text,regex,maxResults=100}) {
+    if (!text && !regex) throw Error('Provide either "text" or "regex" to search for.')
+    if (text && regex) throw Error('Provide only one of "text" or "regex", not both.')
+    if (!Number.isInteger(maxResults) || maxResults < 1) throw Error('"maxResults" must be a positive integer.')
+    const literal = regex?.match(/^\/(.*)\/([a-z]*)$/)
+    const re = regex && (literal ? new RegExp(literal[1], literal[2]) : new RegExp(regex))
+    const label = re ? String(re) : JSON.stringify(text)
+    const lines = snapshot.split('\n')
+    const hits = [], parents = [], path = []
+    for (const [i,line] of lines.entries()) {
+        const level = Math.floor(line.search(/\S/) / 2)
+        parents[i] = path[level - 1]
+        path[level] = i
+        if (re) re.lastIndex = 0
+        if (re ? re.test(line) : line.toLowerCase().includes(text.toLowerCase())) hits.push(i)
+    }
+    if (!hits.length) return 'No matches found for ' + label + '.'
+    const context = new Set(), ancestors = new Set()
+    const add = (set, i) => {
+        while (i !== undefined && !set.has(i)) {
+            set.add(i)
+            i = parents[i]
+        }
+    }
+    for (const i of hits.slice(0,maxResults)) {
+        add(ancestors, i)
+        for (let j = Math.max(0,i-3); j <= Math.min(lines.length-1,i+3); ++j) add(context, j)
+    }
+    const result = []
+    let previous = -1
+    for (const i of [...context].sort((a,b) => a-b)) {
+        if (i > previous+1 && !ancestors.has(previous))
+            result.push(lines[i].match(/^\s*/)[0] + '...')
+        result.push(lines[i])
+        previous = i
+    }
+    const cap = hits.length > maxResults ? ' (showing first ' + maxResults + ')' : ''
+    return 'Found ' + hits.length + (hits.length === 1 ? ' match' : ' matches') + ' for ' + label + cap + ':\n\n' + result.join('\n')
+})"#
+
+priv fn Page.reference_mouse(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let x = args.field("x")?
+    let y = args.field("y")?
+    let button = args.str_or("button", "left")?
+    let count = args.u64_or("clickCount", 1)?
+    let delay = args.u64_or("delay", 0)?
+    if count > 3 || delay > 5000 { fail BrowserError { message: "Invalid mouse options" } }
+    p.mouse_click(x.as_f64()?, y.as_f64()?, button, count, delay, 1)?
+    let fields: Vec<str> = []
+    if button != "left" { fields.push("button: '$button'") }
+    if count != 1 { fields.push("clickCount: $count") }
+    if delay != 0 { fields.push("delay: $delay") }
+    let options = if fields.is_empty() { "" } else { ", {\n  ${std.text.join(fields, ",\n  ")}\n}" }
+    "await page.mouse.click(${std.text.from_utf8_slice(x.raw()?)?}, ${std.text.from_utf8_slice(y.raw()?)?}$options);"
+}
+
+priv fn Page.reference_locator(mut p: Page, selector: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let locator = p.control_step(selector, "ariaSnapshotRef", "{}", false)?
+    std.json.Cursor.new(locator).field("display")?.as_str()?
+}
+
+priv fn Page.reference_assertion(mut p: Page, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if name == "browser_verify_element_visible" || name == "browser_verify_text_visible" {
+        let selector = ""
+        let missing = ""
+        if name == "browser_verify_element_visible" {
+            let role = args.field("role")?.as_str()?
+            let label = args.field("accessibleName")?.as_str()?
+            for ch in std.text.chars(role) {
+                if !(ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 45) {
+                    fail BrowserError { message: "Invalid role" }
+                }
+            }
+            selector = "internal:role=$role[name=${std.json.encode(label)}i]"
+            missing = "Element with role \"$role\" and accessible name \"$label\" not found"
+        } else {
+            let text = args.field("text")?.as_str()?
+            selector = "internal:text=${std.json.encode(text)}i >> visible=true"
+            missing = "Text not found"
+        }
+        let query = "internal:control=any-frame >> $selector"
+        if p.read_element(query, "count")? == "0" { fail BrowserError { message: missing } }
+        return "await expect(page.${p.reference_locator(query)?}).toBeVisible();"
+    }
+    let target = args.field("target")?.as_str()?
+    let selector = "aria-ref=$target"
+    if name == "browser_verify_list_visible" {
+        let items = args.field("items")?
+        let yaml = "- list:"
+        while items.next_elem()? is .Some(entry) {
+            let item = entry.as_str()?
+            let query = "$selector >> internal:text=${std.json.encode(item)}i"
+            if p.read_element(query, "count")? == "0" { fail BrowserError { message: "Item \"$item\" not found" } }
+            let content = p.read_element(query, "textContent")?
+            let literal = std.json.encode(content).replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+            yaml.push("\n    - listitem: $literal")
+        }
+        return "await expect(page.locator('body')).toMatchAriaSnapshot(`\n  $yaml\n  `);"
+    }
+    if name != "browser_verify_value" { fail BrowserError { message: "Unknown assertion" } }
+    let kind = args.field("type")?.as_str()?
+    let expected = args.field("value")?.as_str()?
+    let check = kind == "checkbox" || kind == "radio"
+    let actual = p.read_element(selector, if check { "isChecked" } else { "inputValue" })?
+    if actual != expected { fail BrowserError { message: "Expected value \"$expected\", but got \"$actual\"" } }
+    let operation = if !check { "toHaveValue(${reference_quote(expected)})" }
+        else if actual == "true" { "toBeChecked()" } else { "not.toBeChecked()" }
+    "await expect(page.${p.reference_locator(selector)?}).$operation;"
+}
+
+priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let previous = std.json.Cursor.new(state.media)
+    let options: Vec<str> = []
+    let changed: Vec<str> = []
+    // opt_field treats JSON null like an absent key. An explicit null resets
+    // just that preference, whereas an absent key keeps the previous value.
+    let raw = std.text.from_utf8_slice(args.raw()?)?
+    let scan = std.json.Cursor.new(raw)
+    let keys: Vec<str> = []
+    while scan.next_field()? is .Some(field) { keys.push(field.key_str()?) }
+    for key in ["colorScheme", "contrast", "forcedColors", "media", "reducedMotion"] {
+        if keys.contains(key) {
+            if args.opt_str(key)? is .Some(setting) {
+                changed.push("$key: ${reference_quote(setting)}")
+                options.push("\"$key\":${std.json.encode(setting)}")
+            } else { changed.push("$key: null") }
+        } else if previous.opt_str(key)? is .Some(value) {
+            options.push("\"$key\":${std.json.encode(value)}")
+        }
+    }
+    if changed.is_empty() { fail BrowserError { message: "Specify at least one media feature to emulate." } }
+    let payload = "{${std.text.join(options, ",")}}"
+    let _ = p.capture_command("capture.emulateMedia", "", payload)?
+    state.media = payload
+    "await page.emulateMedia({ ${std.text.join(changed, ", ")} });"
+}
+
+priv fn Page.reference_select(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = args.field("target")?.as_str()?
+    let selector = "aria-ref=$target"
+    let locator = p.reference_locator(selector)?
+    let values = args.field("values")?
+    let labels: Vec<str> = []
+    let entries: Vec<str> = []
+    while values.next_elem()? is .Some(item) {
+        let value = item.as_str()?
+        labels.push(reference_quote(value))
+        entries.push("{\"valueOrLabel\":${std.json.encode(value)}}")
+    }
+    let result = p.control_step(selector, "selectOption", "[${std.text.join(entries, ",")}]", false)?
+    if result.starts_with("~") { fail BrowserError { message: result } }
+    "await page.$locator.selectOption([${std.text.join(labels, ", ")}]);"
+}

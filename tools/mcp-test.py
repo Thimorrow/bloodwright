@@ -2,6 +2,7 @@
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import threading
@@ -25,6 +26,68 @@ def step(key, actions):
     return rpc('tools/call', {'name':'browser_step','arguments':{'actions':actions}}, key)
 
 
+def local_tools(engine, origin):
+    def call(request_id, name, **args):
+        return rpc('tools/call', {'name': 'browser_' + name, 'arguments': args}, request_id)
+
+    messages = [
+        rpc('initialize', {'protocolVersion': '2025-11-25'}, 0), rpc('notifications/initialized'),
+        rpc('tools/list', key='list'),
+        call(1, 'navigate', url=origin + '/fixture.html'),
+        call(2, 'type', target='#name', text='Alice'),
+        call(3, 'hover', target='button'),
+        call(4, 'click', target='button'),
+        call(5, 'wait_for', text='Hallo Alice', time=3),
+        call(6, 'snapshot'),
+        call(7, 'type', target='#name', text='Bob'),
+        call(8, 'type', target='#name', text='by', slowly=True),
+        call(9, 'press_key', key='Enter'),
+        call(10, 'wait_for', text='Hallo Bobby', time=3),
+        call(11, 'find', text='Bobby'),
+        call(12, 'find', text='Hallo', filename='blocked.md'),
+        call(13, 'snapshot', filename='blocked.yml'),
+        call(14, 'navigate', url=origin + '@invalid.invalid/'),
+        call(15, 'navigate', url='file:///not-allowed'),
+        call(16, 'navigate', url='data:text/html,test'),
+        call(17, 'evaluate', function='() => 1'),
+        call(18, 'verify_text_visible', text='Hallo Bobby'),
+        call(19, 'type', target='#name', text="O'Connor", submit=True),
+        call(20, 'wait_for', text="Hallo O'Connor", time=3),
+        call(21, 'snapshot'),
+    ]
+    output = subprocess.run(['./pw', 'mcp', engine, '--origin', origin], cwd=ROOT, timeout=60, check=True,
+                            input='\n'.join(messages) + '\n', text=True, stdout=subprocess.PIPE)
+    records = [json.loads(line) for line in output.stdout.splitlines()]
+    assert [r['id'] for r in records] == [0, 'list', *range(1, 22)]
+    tools = records[1]['result']['tools']
+    names = {tool['name'] for tool in tools}
+    assert len(names) == len(tools) == 17 and 'browser_evaluate' not in names
+    assert all('filename' not in tool['inputSchema']['properties'] for tool in tools)
+    for msg in records[2:]:
+        response = msg['result']
+        text = response['content'][0]['text']
+        key = msg['id']
+        assert bool(response.get('isError')) == (12 <= key <= 17), (engine, key, text)
+        if key in (1, 6):
+            assert '```yaml' in text and 'Gästeliste' in text, text
+        if key == 6:
+            assert 'Hallo Alice' in text
+        if key == 11:
+            assert 'Bobby' in text
+        if key == 21:
+            assert "Hallo O'Connor" in text
+        if key in (12, 13):
+            assert 'File output is disabled' in text
+    print(engine, 'MCP local tools, trusted keyboard input, inline snapshots and origin checks passed')
+
+
+for origin in ['http://example.invalid:8000', 'http://127.0.0.1:0', 'http://localhost:65536',
+               'http://localhost:3000/a', 'http://localhost:3000@other.invalid:1234', 'http://localhost:12"']:
+    invalid = subprocess.run(['./pw', 'mcp', 'chromium', '--origin', origin], cwd=ROOT,
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    assert invalid.returncode == 2, (origin, invalid.stderr)
+
+
 with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Fixture, directory=ROOT / 'examples')) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -42,7 +105,11 @@ with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Fixture, directory=
             rpc('ping', key=4),
         ]
         output = subprocess.run(['./pw','mcp'], cwd=ROOT, input='\n'.join(messages)+'\n',
+                                env={**os.environ, 'BLOOD_MCP_REFERENCE':'{}', 'BLOOD_MCP_ORIGIN':'http://localhost:1'},
                                 text=True, stdout=subprocess.PIPE, timeout=60, check=True)
+        for engine in ['chromium', 'firefox', 'webkit']:
+            if engine == 'chromium' or os.environ.get(engine.upper()):
+                local_tools(engine, f'http://127.0.0.1:{server.server_port}')
     finally:
         server.shutdown()
 replies = [json.loads(line) for line in output.stdout.splitlines()]

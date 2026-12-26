@@ -1,46 +1,116 @@
 import { resolveRoute } from './routes.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, statSync } from 'node:fs';
+import { delimiter, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 
+// A conformance worker may own extra browsers launched by the spec itself.
+// Do not retain browser objects in applications using the library directly.
+export const fixtureBrowsers = process.env.BLOOD_UPSTREAM_REFERENCE === '1' ? new Set() : null;
+
+function findExecutable(command) {
+  const candidates = command.includes('/') ? [resolve(command)] :
+    (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).map(directory => resolve(directory, command));
+  return candidates.find(path => {
+    try {
+      accessSync(path, constants.X_OK);
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function browserExecutablePath(engine) {
+  const configured = process.env[engine.toUpperCase()];
+  if (configured) return findExecutable(configured) ?? configured;
+  const mac = process.platform === 'darwin';
+  const arm = process.arch === 'arm64';
+  const platform = mac ? (arm ? 'mac-arm64' : 'mac-x64') : (arm ? 'linux-arm64' : 'linux64');
+  const binary = {
+    chromium: `chromium_headless_shell-1260/chrome-headless-shell-${platform}/chrome-headless-shell`,
+    firefox: 'firefox-1589/firefox/' + (mac ? 'Nightly.app/Contents/MacOS/firefox' : 'firefox'),
+    webkit: 'webkit-2413/pw_run.sh',
+  }[engine];
+  const local = fileURLToPath(new URL('../.reference/browsers/' + binary, import.meta.url));
+  return findExecutable(local) ?? (engine === 'chromium' ? findExecutable('chromium') : undefined) ?? '';
+}
+
+function routedUserAgent(event) {
+  const headers = event.request?.headers ?? event.headers ?? {};
+  const fields = Array.isArray(headers) ? headers.map(h => [h.name, h.value]) : Object.entries(headers);
+  return fields.find(([name]) => name.toLowerCase() === 'user-agent')?.[1];
+}
+
+// Inspecting the page never waits for the network. If a request pauses during
+// one of these commands, its handler can finish after the command returns. A
+// navigation, in contrast, cannot complete without the handler's decision.
+const inspections = new Set(['events','frameTree','expect','count','url','title','content','snapshot',
+  'textContent','inputValue','innerHTML','innerText','getAttribute','boundingBox','allInnerTexts','allTextContents',
+  'isVisible','isChecked','isEnabled','isDisabled','isEditable']);
+const yieldsToRoutes = method => inspections.has(method) || method.startsWith('handle.');
+
 export class Driver {
   routes = new Map();
   pages = new Map();
+  sessions = new Map();
+  #userAgent;
   #inRoute = new AsyncLocalStorage();
   #routeStorage = new Map();
+  version = '';
+  #blockingRoutes = 0;
   #child;
+  #probeVersion;
   #exited;
   #onClose;
   #shutdownAcknowledged = false;
   #failure;
   #pending;
   #nextId = 1;
+  #contentPrefix = '__blood_content_' + randomUUID() + '_';
+  #contentSequence = 0;
   #tail = Promise.resolve();
+  #eventReads = new WeakMap();
+  #backgroundRead;
 
-  constructor({ driverPath, executablePath, engine }, onClose) {
+  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup }, onClose) {
     this.engine = engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
+    delete env.BLOOD_REFERENCE_PROXY_PORT;
+    if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)
+      env.BLOOD_REFERENCE_PROXY_PORT = String(_referenceProxyPort);
+    // Never inherit a profile, port or endpoint from the surrounding process.
+    if (setup) env.BLOOD_BROWSER_SETUP = JSON.stringify(setup);
+    else delete env.BLOOD_BROWSER_SETUP;
     const key = engine.toUpperCase();
-    if (executablePath !== undefined) {
-      env[key] = executablePath;
-    } else if (!env[key]) {
-      const mac = process.platform === 'darwin';
-      const binary = {
-        chromium: 'chromium_headless_shell-1260/' + (mac ? 'chrome-headless-shell-mac-arm64' : 'chrome-headless-shell-linux64') + '/chrome-headless-shell',
-        firefox: 'firefox-1589/firefox/' + (mac ? 'Nightly.app/Contents/MacOS/firefox' : 'firefox'),
-        webkit: 'webkit-2413/pw_run.sh',
-      }[engine];
-      const local = fileURLToPath(new URL('../.reference/browsers/' + binary, import.meta.url));
-      if (existsSync(local)) env[key] = local;
-      else if (engine !== 'chromium') throw new Error('Missing ' + engine + ' executable. Set ' + key + ' or executablePath.');
+    const executable = executablePath ?? browserExecutablePath(engine);
+    if (executable || executablePath !== undefined) {
+      env[key] = executable;
+    } else if (engine !== 'chromium') {
+      if (!driverPath && !env.BLOOD_DRIVER)
+        throw new Error('Missing ' + engine + ' executable. Set ' + key + ' or executablePath.');
+      env[key] = engine;
     }
+    // Alternative drivers can be used without installing a browser.
+    this.#probeVersion = !setup?.transport && Boolean(executable && findExecutable(executable));
     const child = this.#child = spawn(driverPath || env.BLOOD_DRIVER || './form-test', [], {
-      env, stdio: ['pipe', 'pipe', 'inherit'],
+      env, stdio: ['pipe', 'pipe', engine === 'chromium' ? 'pipe' : 'inherit'],
     });
+    // Chromium Headless Shell mirrors console.debug to stderr as well as
+    // CDP. Keep genuine site logs and browser diagnostics visible.
+    if (child.stderr) {
+      const stderr = createInterface({input:child.stderr, crlfDelay:Infinity});
+      stderr.on('line', line => {
+        if (!line.includes(':INFO:CONSOLE:') || !line.includes(this.#contentPrefix))
+          process.stderr.write(line + '\n');
+      });
+      stderr.on('error', error => this.#fail(error));
+    }
     this.#exited = new Promise(resolve => {
       child.once('close', (code, signal) => {
         this.#fail(new Error(`Blood driver exited (${signal || code})`));
@@ -57,8 +127,18 @@ export class Driver {
     });
   }
 
+  nextContentMarker() { return this.#contentPrefix + ++this.#contentSequence; }
+  isContentMarker(value) { return typeof value === 'string' && value.startsWith(this.#contentPrefix); }
+
   async ready() {
     await once(this.#child, 'spawn');
+    if (!this.#probeVersion) return;
+    try {
+      this.version = await this.send('browser.version');
+    } catch (error) {
+      await this.close().catch(() => {});
+      throw error;
+    }
   }
 
   // Queue whole operations, including creation of an owned context and file reads.
@@ -69,13 +149,52 @@ export class Driver {
     return result;
   }
 
+  // All waiters for this page observe the same ordered event stream. A
+  // second empty poll would delay the very navigation they are waiting for.
+  readEvents(page, operation) {
+    if (this.#inRoute.getStore()) return this.run(operation);
+    let read = this.#eventReads.get(page);
+    if (!read) {
+      // A caller commonly registers a wait immediately before its action.
+      // Let that action enter the queue before we block on an empty pipe.
+      read = Promise.resolve().then(() => this.run(operation)).finally(() => this.#eventReads.delete(page));
+      this.#eventReads.set(page, read);
+    }
+    return read;
+  }
+
+  // One driver has a single browser pipe. A passive poll delivers signals
+  // to every tab, so idle listeners can share it across contexts. Only the
+  // initiating page should observe an error from its own validation.
+  backgroundEvents(operation) {
+    if (this.#backgroundRead) return this.#backgroundRead;
+    const read = this.#inRoute.exit(operation).finally(() => { this.#backgroundRead = undefined; });
+    this.#backgroundRead = read.catch(() => '');
+    return read;
+  }
+
+  // A route callback may itself await page.close(). Release the paused
+  // request before queuing the close behind the current driver command.
+  closePage(page, operation) {
+    const route = this.#inRoute.getStore();
+    if (route?.page !== page) return this.run(operation);
+    route.cancel(route.result ?? {action:'abort'});
+    return this.#inRoute.exit(() => this.run(operation));
+  }
+
+
+  // Background work belongs to no route, even when a route handler starts it.
+  detached(operation) { return this.#inRoute.exit(() => this.run(operation)); }
+
   // Rule lists change immediately, including inside another handler. Queue
   // native enable/disable after the current command releases the pipe.
   updateRoutes(pages) {
     const sync = this.#inRoute.exit(() => this.run(async () => {
       for (const page of pages) await page._syncRoutes();
     }));
-    if (!this.#inRoute.getStore()) return sync;
+    // A caller outside the callback can also be the one releasing it
+    // after unroute(). A synchronous navigation owns the pipe until then.
+    if (!this.#inRoute.getStore() && !this.#blockingRoutes) return sync;
     sync.catch(error => { for (const page of pages) page._eventFailure = error; });
     return Promise.resolve();
   }
@@ -95,6 +214,15 @@ export class Driver {
     });
     route.tail = result.catch(() => {});
     return result;
+  }
+
+  // The browser's own navigator.userAgent. The driver accepts no new commands
+  // while a route is undecided, so use the header of the routed request then.
+  async userAgent() {
+    if (this.#userAgent) return this.#userAgent;
+    const route = this.#inRoute.getStore();
+    if (route && !route.done && !route.pollable) return route.userAgent();
+    return this.#userAgent = await this.#inRoute.exit(() => this.run(() => this.send('userAgent')));
   }
 
   async send(method, { context = '', page = '', selector = '', value = '' } = {}) {
@@ -128,20 +256,31 @@ export class Driver {
       try {
         if (!page && response.event === 'dialog') reply({id:response.id,accept:false});
         else page?._signal(response,reply);
+        if (response.name === 'crash' && pending.page === response.page && pending.method !== 'closePage')
+          pending.routeError = Error('Page crashed');
       } catch (err) { pending.routeError = err; }
+      return;
+    }
+    if (pending && response?.event === 'cdp') {
+      // A throwing listener must not fail an unrelated command.
+      try { this.sessions.get(response.session)?._message(response); }
+      catch (error) { queueMicrotask(() => { throw error; }); }
       return;
     }
     if (pending && response?.event === 'popup') {
       const opener = this.pages.get(response.opener);
       try {
-        const popup = opener?._context._addPage(response.page, opener);
-        if (popup) {
-          popup.mainFrame()._url = response.url || 'about:blank';
-          if (popup._bindingSetup)
-            popup._bindingSetup.then(() => opener._emit('popup', popup), error => { opener._eventFailure = error; });
-          else opener._emit('popup', popup);
-        }
+        // Register immediately for interception and downloads. Publication
+        // waits for the first main document, including a real about:blank.
+        const context = this.pages.get(response.sibling)?._context;
+        context?._addPage(response.page, opener ?? null, true, response.viewport);
       } catch (err) { pending.routeError = err; }
+      return;
+    }
+    if (pending && response?.event === 'page') {
+      // The default context may still be under construction.
+      if (!this.adoptPage) (this.earlyPages ??= []).push(response);
+      else try { this.adoptPage(response); } catch (err) { pending.routeError = err; }
       return;
     }
     if (pending && response?.event === 'document') {
@@ -183,15 +322,25 @@ export class Driver {
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
     const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
-    const pollable = page && (pending.method === 'events' || pending.method.startsWith('handle.') ||
+    // A click can deliver a navigation request before mouse-up returns.
+    // The caller may intentionally hold that route until the click resolves.
+    const pollable = page && (pending.method === 'events' || pending.method === 'page.poll' ||
+      pending.method === 'click' || yieldsToRoutes(pending.method) ||
       (page._opener && pending.page === page._opener._id));
     const resumed = Promise.withResolvers();
     // A popup can be published before its first navigation is resumed.
     // Let the opener complete, but hold operations targeting that document.
     if (page?._opener && !page._generation && event.resource === 'document')
       page._initialRoute = resumed.promise;
-    const state = {page, write, pollable, key:JSON.stringify([event.page,event.id]), tail:Promise.resolve()};
-    const decision = this.#inRoute.run(state, () => resolveRoute(this.routes.get(event.page) || [], event, page, resumed.promise));
+    const state = {page, write, pollable, userAgent:() => routedUserAgent(event), cancel: result => closed.resolve(result), key:JSON.stringify([event.page,event.id]), tail:Promise.resolve()};
+    const closed = Promise.withResolvers();
+    const cancel = () => closed.resolve({action:'abort'});
+    if (page) {
+      page._routeCancellations.add(cancel);
+      if (page._closing) cancel();
+    }
+    if (!pollable) ++this.#blockingRoutes;
+    const decision = this.#inRoute.run(state, () => resolveRoute(this.routes.get(event.page) || [], event, page, resumed.promise, state));
     let timer, deferred = false;
     try {
       // Pollable commands can return to the queue while the browser keeps a
@@ -204,6 +353,7 @@ export class Driver {
       }
       const result = await Promise.race([
         decision,
+        closed.promise,
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('Route callback timed out')), deferred ? 30000 : 5000);
           timer.unref();
@@ -221,7 +371,13 @@ export class Driver {
         page._eventFailure = error;
         await this.#resumeRoute(page, event.id, {action:'abort'}).catch(() => {});
       }
-    } finally { state.done = true; resumed.resolve(); clearTimeout(timer); }
+    } finally {
+      if (!pollable) --this.#blockingRoutes;
+      page?._routeCancellations.delete(cancel);
+      state.done = true;
+      resumed.resolve();
+      clearTimeout(timer);
+    }
   }
 
   #resumeRoute(page, id, result) {
@@ -230,6 +386,9 @@ export class Driver {
       return this.send('network.resume', {context:page._context._id, page:page._id, value:JSON.stringify({id, ...result})});
     });
   }
+
+  // Give up on a driver which cannot answer in time.
+  abort(error) { this.#fail(error); }
 
   #fail(error) {
     if (this.#failure)

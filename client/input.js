@@ -1,3 +1,5 @@
+import { TimeoutError } from './errors.js';
+
 const BUTTONS = new Set(['left', 'right', 'middle']);
 
 function assertString(value, name) {
@@ -68,7 +70,71 @@ function copyPointerOptions(payload, options, positions, flags) {
 
 export function pointerOptions(options, method) {
   assertOptionsObject(options, method);
-  return copyPointerOptions({}, options, ['position'], ['trial', 'force']);
+  const payload = copyPointerOptions({}, options, ['position'], ['trial', 'force']);
+  if (method === 'click') {
+    if (options.strict !== undefined && typeof options.strict !== 'boolean') throw TypeError('strict must be a boolean');
+    Object.assign(payload, {strict:options.strict ?? false}, assertOptionalButton(options),
+      assertOptionalPositiveInt(options, 'steps'), assertOptionalPositiveInt(options, 'clickCount'));
+  }
+  return payload;
+}
+
+const actionReasons = new Map([
+  ['inert', 'element is inert'], ['disabled', 'element is not enabled'],
+  ['hidden', 'element is not visible'], ['empty box', 'element is not visible'],
+  ['moving', 'element is not stable'], ['replaced', 'element was detached from the DOM, retrying'],
+]);
+
+// The driver yields between short attempts. Keep a bounded log of the actual
+// observations across those attempts, including the last useful hit test.
+export function actionProgress(method, selector, options, timeout, end) {
+  const {signal, trial} = options;
+  const lines = [];
+  const log = line => {
+    if (lines.at(-1)?.line === line) ++lines.at(-1).count;
+    else lines.push({line, count:1});
+    if (lines.length > 12) lines.shift();
+  };
+  const callLog = () => '\nCall log:\n  - waiting for ' + selector + lines.map(({line, count}) =>
+    '\n  - ' + (count > 1 ? count + ' × ' : '') + line).join('');
+  const expired = () => new TimeoutError('Timeout ' + timeout + 'ms exceeded.' + callLog());
+  function check() {
+    if (signal?.aborted) {
+      const reason = String(signal.reason?.message ?? signal.reason);
+      log('operation was aborted: ' + reason);
+      const error = Error('The operation was aborted: ' + reason + callLog(), {cause:signal.reason});
+      error.name = 'AbortError';
+      throw error;
+    }
+    if (timeout && performance.now() >= end) throw expired();
+  }
+  async function wait(promise) {
+    if (!timeout) return promise;
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_,reject) => {
+        timer = setTimeout(() => reject(expired()), Math.max(1, end - performance.now()));
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+  let covered = 0;
+  async function retry(message) {
+    const prefix = method + ' ' + selector + ': ';
+    const state = message.startsWith(prefix) ? message.slice(prefix.length).replace(/ after \d+ ms$/, '') : message;
+    if (state !== 'frame timeout') {
+      const reason = actionReasons.get(state) ?? state.replace(/: covered$/, '');
+      const waiting = method === 'hover' ? 'visible and stable' : 'visible, enabled and stable';
+      const detail = state === 'missing' ? 'waiting for ' + selector :
+        'waiting for element to be ' + waiting + '\n    - ' + reason;
+      log(detail + '\n    - retrying ' + method + ' action' + (trial ? ' (trial run)' : ''));
+    }
+    check();
+    if (!state.endsWith(': covered')) { covered = 0; return; }
+    const delay = [20, 100, 100, 500][Math.min(covered++, 3)];
+    log('waiting ' + delay + 'ms');
+    await new Promise(resolve => setTimeout(resolve, timeout ? Math.min(delay, end - performance.now()) : delay));
+  }
+  return {log, check, wait, retry, expired};
 }
 
 export function tapOptions(options) {

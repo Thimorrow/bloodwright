@@ -1,0 +1,69 @@
+namespace playwright
+
+// A context's credentials are only used in response to a server challenge.
+// Routing and authentication share the same Chromium Fetch domain.
+@derive(std.Json)
+struct HttpCredential {
+    username: str
+    password: str
+    origin: str = ""
+}
+
+fn Page.apply_http_auth(mut p: Page, context: str, session: str, clear: bool)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let credentials = p.http_credentials.get_cloned(context) ?? "[]"
+    if credentials == "[]" && !clear { return }
+    let active = p.session.clone()
+    p.session = session.clone()
+    defer { p.session = active }
+    if p.engine == "webkit" {
+        let _ = p.send_engine("Emulation.setAuthCredentials", "{\"credentials\":$credentials}")?
+    } else if p.engine == "chromium" {
+        let auth = credentials != "[]"
+        let enabled = auth || p.routing.contains(session)
+        let _ = p.call(if enabled { "Fetch.enable" } else { "Fetch.disable" }, "{\"handleAuthRequests\":$auth}")?
+    }
+}
+
+fn Page.set_http_credentials(mut p: Page, context: str, value: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    let entries = std.json.decode<Vec<HttpCredential>>(value)?
+    let clear = entries.is_empty()
+    if p.engine == "firefox" {
+        let credentials = if clear { "null" } else { value.clone() }
+        let _ = p.send_engine("Browser.setHTTPCredentials", "{\"browserContextId\":${std.json.encode(context)},\"credentials\":$credentials}")?
+        return
+    }
+    if clear { let _ = p.http_credentials.remove(context) }
+    else { p.http_credentials.insert(context.clone(), value.clone()) }
+    let sessions: Vec<str> = []
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context { sessions.push(key.clone()) }
+    }
+    for key in sessions { p.apply_http_auth(context, key, clear)? }
+}
+
+fn Page.challenge(mut p: Page, source: str, event: std.json.Cursor)
+    fails { std.sys.IoError, std.json.Bad } {
+    let id = event.field("requestId")?.as_str()?
+    let challenge = event.field("authChallenge")?
+    let key = "$source $id"
+    let answer = r#"{"response":"CancelAuth"}"#
+    if challenge.str_or("source", "")? == "Server" && !p.auth_attempts.contains(key) {
+        let url = event.field("request")?.field("url")?.as_str()?
+        if p.tabs.get_view(source) is .Some(tab) && p.http_credentials.get_cloned(tab.context) is .Some(value) {
+            for item in std.json.decode<Vec<HttpCredential>>(value)? {
+                // Both the client and the browser canonicalize the origin.
+                // Include the path separator to avoid matching host prefixes.
+                if !item.origin.is_empty() && !url.starts_with("${item.origin}/") { continue }
+                let _ = p.auth_attempts.insert(key.clone())
+                answer = "{\"response\":\"ProvideCredentials\",\"username\":${std.json.encode(item.username)},\"password\":${std.json.encode(item.password)}}"
+                break
+            }
+        }
+    }
+    p.send_quietly(source, "Fetch.continueWithAuth", "{\"requestId\":${std.json.encode(id)},\"authChallengeResponse\":$answer}")?
+}

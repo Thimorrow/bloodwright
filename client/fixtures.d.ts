@@ -1,3 +1,5 @@
+import type { TestInfo } from './test.js';
+
 export interface FixtureOptions {
   scope?: 'test' | 'worker';
   option?: boolean;
@@ -10,7 +12,7 @@ export interface FixtureOptions {
 export type TestFixture<R, Args> = (
   args: Args,
   use: (value: R) => Promise<void>,
-  testInfo?: unknown,
+  testInfo: TestInfo,
 ) => Promise<void> | void;
 
 export type WorkerFixture<R, Args> = (

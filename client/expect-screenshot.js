@@ -3,8 +3,15 @@ import { tmpdir } from 'node:os';
 import { join, basename } from 'node:path';
 import { crc32, inflateSync, deflateSync } from 'node:zlib';
 import pixelmatch from './third_party/pixelmatch.js';
+import { runLocatorHandlers } from './locator-handlers.js';
+import { TimeoutError } from './errors.js';
+import { anonymousSnapshotName } from './snapshot-name.js';
 
 const signature = Buffer.from([137,80,78,71,13,10,26,10]);
+const screenshotCaptureOptions = new Set([
+  'animations', 'caret', 'clip', 'fullPage', 'mask', 'maskColor',
+  'omitBackground', 'scale', 'style', 'timeout',
+]);
 
 // Browser screenshots are non-interlaced, 8-bit RGB or RGBA. Decode only
 // these formats, with a bound on both the output image and the DEFLATE data.
@@ -77,21 +84,60 @@ function encodePNG(width, height, rgba) {
   return Buffer.concat([signature, pngChunk('IHDR', header), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-export async function matchScreenshot(subject, filename, isNot) {
-  if (typeof filename !== 'string' || basename(filename) !== filename || !filename.endsWith('.png'))
-    throw TypeError('Expected a PNG snapshot filename');
-  const {test} = await import('./test.js');
-  const info = test.info();
-  const stem = basename(filename, '.png');
-  const expected = join(info.file + '-snapshots', stem + '-' + info.project.name + '.png');
-  const reference = decodePNG(await readFile(expected));
-  const image = await subject.screenshot();
+export function comparePNG(expected, image, threshold = 0.2) {
+  const reference = decodePNG(expected);
   const {width, height, rgba} = decodePNG(image);
   if (width !== reference.width || height !== reference.height)
     throw Error('Expected an image ' + reference.width + 'px by ' + reference.height + 'px, received ' + width + 'px by ' + height + 'px.');
   const difference = Buffer.alloc(rgba.length);
-  const count = pixelmatch(reference.rgba, rgba, difference, width, height, {threshold:0.2});
-  const pass = count === 0;
+  const count = pixelmatch(reference.rgba, rgba, difference, width, height, {threshold});
+  return {count, width, height, difference};
+}
+
+export function imageTolerance({threshold = 0.2, maxDiffPixelRatio, maxDiffPixels}, matcher) {
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1)
+    throw TypeError('Expected ' + matcher + '.threshold to be a number between 0 and 1');
+  if (maxDiffPixelRatio !== undefined &&
+      (!Number.isFinite(maxDiffPixelRatio) || maxDiffPixelRatio < 0 || maxDiffPixelRatio > 1))
+    throw TypeError('Expected ' + matcher + '.maxDiffPixelRatio to be a number between 0 and 1');
+  if (maxDiffPixels !== undefined && (!Number.isFinite(maxDiffPixels) || maxDiffPixels < 0))
+    throw TypeError('Expected ' + matcher + '.maxDiffPixels to be a non-negative finite number');
+  return {threshold, accepts({width, height, count}) {
+    const ratioLimit = maxDiffPixelRatio === undefined ? undefined : width * height * maxDiffPixelRatio;
+    return count <= Math.min(maxDiffPixels ?? ratioLimit ?? 0, ratioLimit ?? Infinity);
+  }};
+}
+
+export async function matchScreenshot(subject, filename, isNot, options = {}, timeout) {
+  if (filename !== undefined && (typeof filename !== 'string' || basename(filename) !== filename || !filename.endsWith('.png')))
+    throw TypeError('Expected a PNG snapshot filename');
+  if (!options || typeof options !== 'object' || Array.isArray(options))
+    throw TypeError('Expected object for toHaveScreenshot options');
+  const {threshold = 0.2, maxDiffPixelRatio, maxDiffPixels, ...captureOptions} = options;
+  for (const [key, value] of Object.entries(captureOptions)) {
+    if (value !== undefined && !screenshotCaptureOptions.has(key))
+      throw TypeError('Unsupported toHaveScreenshot option: ' + key);
+  }
+  const tolerance = imageTolerance({threshold, maxDiffPixelRatio, maxDiffPixels}, 'toHaveScreenshot');
+  if (typeof subject?.screenshot !== 'function')
+    throw TypeError('toHaveScreenshot requires a Page or Locator');
+  const {test} = await import('./test.js');
+  const info = test.info();
+  if (filename === undefined) filename = anonymousSnapshotName(info);
+  const stem = basename(filename, '.png');
+  const expected = join(info.file + '-snapshots', stem + '-' + info.project.name + '.png');
+  const reference = await readFile(expected);
+  const page = subject._page ?? subject;
+  if (page._locatorHandlers?.size) {
+    const deadline = timeout ? performance.now() + timeout : Infinity;
+    await runLocatorHandlers(page, deadline, (log, reason) => {
+      const callLog = log.length ? '\nCall log:\n  - ' + log.join('\n  - ') : '';
+      return reason ? Error(reason + callLog) : new TimeoutError('Timeout ' + timeout + 'ms exceeded' + callLog);
+    });
+  }
+  const image = await subject.screenshot(captureOptions);
+  const {count, width, height, difference} = comparePNG(reference, image, threshold);
+  const pass = tolerance.accepts({width, height, count});
   if (pass !== isNot) return;
   const output = info.outputPath ? info.outputPath() : await mkdtemp(join(tmpdir(), 'blood-screenshot-'));
   const actual = join(output, stem + '-actual.png');
@@ -102,7 +148,9 @@ export async function matchScreenshot(subject, filename, isNot) {
   for (const attachment of attachments) await info.attach(attachment.name, attachment);
   const ratio = (Math.ceil(100 * count / (width * height)) / 100).toFixed(2);
   const target = subject.mainFrame ? 'page' : 'locator';
-  const detail = pass ? 'The images are identical.' : count + ' pixels (ratio ' + ratio + ' of all image pixels) are different.';
+  const differenceDetail = count + ' pixels (ratio ' + ratio + ' of all image pixels) are different.';
+  const detail = count === 0 ? 'The images match at the selected threshold.' :
+    pass ? differenceDetail + ' The difference is within the allowed limit.' : differenceDetail;
   const message = 'expect(' + target + ').' + (isNot ? 'not.' : '') + 'toHaveScreenshot(expected) failed\n\n  ' + detail + '\n';
   const error = Error(message);
   error.matcherResult = {actual, expected, diff, attachments, message, name:'toHaveScreenshot', pass, log:['comparing against ' + expected]};

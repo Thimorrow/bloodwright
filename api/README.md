@@ -15,13 +15,13 @@ blood build --release -o api
 From the repository root, run the end-to-end Node client tests against a local loopback server:
 
 ```sh
-node --test client/test/api.test.js client/test/api-form-native.test.js
+node --test client/test/api.test.js client/test/api-form-native.test.js client/test/api-response-parity.test.js
 ```
 
 ## Transport Design
 
-- **`http://` (primary):** 100% native Blood HTTP/1.1 client over `std.sys.Net`, `std.sys.Dns`, `std.sys.Poll`, and `std.sys.Clock`. No subprocesses. Supports IPv4/IPv6 (including loopback failover), non-blocking connect/read/write deadlines, `1xx` informational skip, `Content-Length`, `Transfer-Encoding: chunked` (extensions and trailers), EOF-delimited bodies, binary payloads, and `Content-Encoding: gzip` via `std.compress.gzip`.
-- **`https://` (TLS fallback):** Blood 0.0.23's standard library does not ship a userspace TLS handshake or X.509 stack (only `ktls_*` kernel record primitives after an external handshake). For `https://` URLs only, Blood invokes `curl` directly via `std.sys.spawn_io` with constant argv flags (`-q --disable --silent --show-error --http1.1 --proto =https --max-redirs 0 --include --config -`) and passes URL, method, and headers over stdin (zero shell invocation; non-empty request bodies use a private temporary file removed via `defer`). Blood still owns URL resolution, query params, cookies, redirects, `ignoreHTTPSErrors` (`--insecure`), header validation, status parsing, gzip decompression, timeouts, and error mapping.
+- **`http://` (primary):** 100% native Blood HTTP/1.1 client over `std.sys.Net`, `std.sys.Dns`, `std.sys.Poll`, and `std.sys.Clock`. No subprocesses. Supports IPv4/IPv6 (including loopback failover), non-blocking connect/read/write deadlines, `1xx` informational skip, `Content-Length`, `Transfer-Encoding: chunked` (extensions and trailers), EOF-delimited bodies, binary payloads, and `Content-Encoding: gzip` or `deflate` via `std.compress`. The client decodes `br`, because Blood 0.0.23 has no Brotli decoder. Names below `.localhost` resolve to loopback without DNS.
+- **`https://` (TLS fallback):** Blood 0.0.23's standard library does not ship a userspace TLS handshake or X.509 stack (only `ktls_*` kernel record primitives after an external handshake). For `https://` URLs only, Blood invokes `curl` directly via `std.sys.spawn_io` with constant argv flags (`-q --silent --show-error --verbose --http1.1 --proto =https --max-redirs 0 --include --write-out FORMAT --config -`) and passes URL, method, and headers over stdin (zero shell invocation; non-empty request bodies use a private temporary file removed via `defer`). Blood still owns URL resolution, query params, cookies, redirects, `ignoreHTTPSErrors` (`--insecure`), header validation, status parsing, decompression, timeouts, and error mapping. The write-out report on stderr supplies timings and the certificate chain.
 - **No browser launch:** `api` runs as an independent JSON-lines stdio process.
 
 ## JSON-Lines Protocol
@@ -35,7 +35,7 @@ One JSON request per line on stdin, one JSON response per line on stdout (up to 
 Supported methods:
 
 - `newContext` — create an isolated context with its own `baseURL`, `extraHTTPHeaders`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, and optional `storageState`.
-- `fetch` — execute an HTTP/HTTPS request (`url`, `method`, `headers`, `params`, `bodyBase64`, `hasBody`, `defaultContentType`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, `maxRetries`). Returns `{ url, status, statusText, headers, bodyBase64 }`.
+- `fetch` — execute an HTTP/HTTPS request (`url`, `method`, `headers`, `params`, `bodyBase64`, `hasBody`, `defaultContentType`, `timeout`, `maxRedirects`, `failOnStatusCode`, `ignoreHTTPSErrors`, `maxRetries`). Returns `{ url, status, statusText, headers, bodyBase64, serverAddr, timing, tls }`. An HTTP status error may include a bounded `bodyPreviewBase64` field. Two event lines can precede the reply: `{"event":"child","pid":N}` names the curl process, and with `lookup: true`, `{"event":"lookup","host":"..."}` asks the client for `{"addresses":[...]}` or `{"error":"..."}` on the next stdin line.
 - `storageState` — export non-expired cookies as `{ cookies, origins: [] }`.
 - `addCookies` — import Playwright-format cookies into the context jar (integration hook for browser context cookie sharing).
 - `clearCookies` — clear all cookies in the context jar.
@@ -46,7 +46,15 @@ Supported methods:
 
 `./pw build` compiles this service with the browser driver and runner. The `request` fixture creates a separate API context for each test, takes its base URL, headers, TLS option, storage state and user agent from the test options, and disposes it at teardown. A test using just this fixture can run without a browser process.
 
-`page.request` and `context.request` share browser cookies. The client reads the current jar before each HTTP call and applies the changes back to the browser. Simultaneous calls are independent.
+`page.request` and `context.request` share browser cookies. The client reads the current jar before each HTTP call and applies the changes back to the browser. Contexts without a browser keep their jar in the client and use the same steps.
+
+Each request in flight has its own driver process, up to 32. Further requests wait. Disposing a context or closing its browser context kills the processes of its unfinished requests, including curl. Up to four idle processes stay ready while a context is open.
+
+## Response Metadata and Disposal
+
+`APIResponse.serverAddr()` reports the final connection's IP address and port, or `null` if unavailable. The URL, status and headers remain available after disposal. `APIResponse.dispose()` releases one body. Disposing its request context releases all associated bodies.
+
+`failOnStatusCode` rejects statuses outside 200–399 and includes up to 1000 UTF-16 code units of response text in the error. A request can override the context option.
 
 ## Request Bodies
 
@@ -58,7 +66,8 @@ Blood supplies the generated form or multipart Content-Type unless the context o
 
 - **HTTPS requires `curl` in `PATH`:** Pure Blood TLS is not available in Blood 0.0.23 stdlib. Passing a request body on `https://` writes a temporary file (0600, deleted immediately via `defer`) because `--config -` occupies stdin; header secrets stay off argv.
 - **HTTP/1.1 only:** No HTTP/2 multiplexing or persistent connection keep-alive pooling (`Connection: close` per request).
-- **Compression:** Supports `gzip` / `x-gzip` response decompression; `deflate` / `br` / `zstd` are not advertised or automatically decompressed.
+- **Compression:** Supports `gzip` / `x-gzip`, `deflate` (zlib or raw) and, in the client, `br`. `zstd` is not advertised or decompressed.
 - **Response/request size cap:** 64 MiB per message/body.
 - **Cookie jar:** Implements domain/path/secure/expires/max-age/httpOnly/sameSite storage and matching, but does not include a public suffix list (PSL) check.
-- **Proxy / client certs / `failOnStatusCode` / `maxRetries`:** `proxy` and `clientCertificates` are not implemented yet. `maxRetries` retries only `connection_reset` before response headers.
+- **Credentials:** Basic authentication only. By default the header is sent after a 401 Basic challenge. Set `send` to `always` for preemptive authentication.
+- **Proxy / client certs / `maxRetries`:** `proxy` and `clientCertificates` are not implemented yet. `maxRetries` retries only connection resets, before or during the response.

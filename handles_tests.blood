@@ -149,3 +149,28 @@ test "handle element reads, evalOnElement error text, waitForElementState, and s
         p.close_context(ctx)?
     }
 }
+
+test "Chromium uses a child world announced while its owner is being resolved" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let context = p.new_context()?
+        let tab = p.new_page(context)?
+        p.goto(handle_fixture_url("<iframe></iframe>"))?
+        let tree = p.call("Page.getFrameTree", "{}")?
+        let frame = std.json.Cursor.new(tree).field("frameTree")?.field("childFrames")?.index(0)?.field("frame")?.field("id")?.as_str()?
+        let key = "$tab $frame"
+        // Put a real executionContextCreated ahead of the owner's reply.
+        // This iframe shares the page renderer and has no separate target.
+        let _ = p.call("Runtime.disable", "{}")?
+        p.forget_execution_worlds(tab, "")
+        p.send_quietly(tab, "Runtime.enable", "{}")?
+        assert !p.worlds.contains(key)
+        p.enter_handle_frame(frame)?
+        assert p.session == tab
+        assert p.scope == key
+        assert !p.world.is_empty()
+        assert p.worlds.get_cloned(key) == .Some(p.world.clone())
+        assert !p.isolated.contains(key)
+    }
+}

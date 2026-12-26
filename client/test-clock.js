@@ -1,0 +1,152 @@
+// Timeout accounting for async test callbacks. Blood enforces the process
+// deadline independently, including synchronous loops that block Node.
+export class CallbackTimeout extends Error {}
+
+// Each inline host runs one callback at a time. Rejections that surface
+// after its last callback are worker errors, never silently lost on exit.
+let onActiveError;
+export function captureWorkerErrors(errors) {
+  const listener = reason => {
+    const error = reason instanceof Error ? reason : Error(String(reason));
+    if (onActiveError) onActiveError(error);
+    else errors.push(error);
+  };
+  process.on('uncaughtException', listener);
+  process.on('unhandledRejection', listener);
+  return () => {
+    process.off('uncaughtException', listener);
+    process.off('unhandledRejection', listener);
+  };
+}
+
+function timeoutError(kind, timeout, fixture, location) {
+  let message;
+  if (fixture?.own) {
+    message = 'Fixture "' + fixture.title + '" timeout of ' + timeout + 'ms exceeded during ' + fixture.phase + '.';
+  } else if (fixture?.phase === 'teardown' && kind === 'test') {
+    message = 'Tearing down "' + fixture.title + '" exceeded the test timeout of ' + timeout + 'ms.';
+  } else if (fixture && kind === 'test') {
+    message = 'Test timeout of ' + timeout + 'ms exceeded while setting up "' + fixture.title + '".';
+  } else if (kind === 'beforeAll' || kind === 'afterAll') {
+    message = '"' + kind + '" hook timeout of ' + timeout + 'ms exceeded.';
+  } else if (kind === 'beforeEach' || kind === 'afterEach') {
+    message = 'Test timeout of ' + timeout + 'ms exceeded while running "' + kind + '" hook.';
+  } else if (kind !== 'test') {
+    message = '"' + kind + '" modifier timeout of ' + timeout + 'ms exceeded.';
+  } else {
+    message = 'Test timeout of ' + timeout + 'ms exceeded.';
+  }
+  if (fixture?.phase === 'teardown' && kind === 'test') location = undefined;
+  const error = new CallbackTimeout(message);
+  if (location) error.stack = error.toString() + '\n    at ' + location.file + ':' + location.line + ':' + location.column;
+  return error;
+}
+
+const budget = timeout => ({timeout, elapsed:0});
+
+export class CallbackClock {
+  constructor(info, notify, debug = false) {
+    this.info = info;
+    this.notify = notify ?? (() => {});
+    this.debug = debug;
+    this.main = budget(info.timeout);
+    this.lateErrors = [];
+    Object.defineProperty(info, 'timeout', {
+      enumerable:true,
+      get: () => this.main.timeout,
+      set: value => this.setTimeout(value),
+    });
+  }
+
+  get slot() { return this.special ?? this.cleanup ?? this.main; }
+  get duration() { return Math.ceil(this.main.elapsed + (this.cleanup?.elapsed ?? 0)); }
+  exhausted(slot = this.slot) {
+    return !this.debug && slot.timeout > 0 && slot.elapsed >= slot.timeout - 1;
+  }
+
+  setTimeout(value) {
+    if (!Number.isSafeInteger(value) || value < 0) throw TypeError('Expected a non-negative timeout');
+    const slot = this.running?.slot ?? this.slot;
+    slot.timeout = value;
+    this.running?.arm();
+  }
+
+  startCleanup() {
+    const project = this.info.project.timeout ?? this.main.timeout;
+    this.cleanup ??= budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
+  }
+
+  async isolated(kind, location, callback) {
+    const saved = this.special;
+    this.special = {...budget(this.info.project.timeout ?? this.main.timeout), kind, location};
+    try { return await callback(); }
+    finally { this.special = saved; }
+  }
+
+  fixture(reg) {
+    const slot = reg.timeout !== undefined || reg.scope === 'worker'
+      ? budget(reg.timeout ?? this.info.project.timeout ?? this.main.timeout) : undefined;
+    const title = reg.title ?? reg.name;
+    return (phase, callback) => {
+      const current = slot ?? this.slot;
+      if (phase === 'teardown' && this.exhausted(current)) return;
+      return this.run(current.kind ?? 'test', callback, current.location ?? reg.location,
+        {phase, title, own:Boolean(slot)}, current);
+    };
+  }
+
+  async run(kind, callback, location, fixture, slot = this.slot) {
+    if (this.running) throw Error('Concurrent fixture or hook on one test clock');
+    const start = performance.now();
+    const info = this.info;
+    let timer, reject, timedOut = false;
+    const expiry = new Promise((_, fail) => { reject = fail; });
+    const expire = () => {
+      timedOut = true;
+      reject(timeoutError(kind, slot.timeout, fixture, location));
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      if (this.debug || !slot.timeout) return this.notify(0);
+      // Round up because Node timers truncate fractional milliseconds.
+      const left = slot.timeout - slot.elapsed - (performance.now() - start);
+      this.notify(Math.min(20000, Math.max(1, Math.ceil(left))));
+      if (left <= 0) expire();
+      else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
+    };
+    this.running = {slot, arm};
+    info._startedMono = start - slot.elapsed;
+    onActiveError = error => {
+      this.unhandledError ??= error;
+      if (info.expectedStatus === 'failed' && error.matcherResult) return;
+      this.retire = true;
+      reject(error);
+    };
+    try {
+      arm();
+      if (timedOut) return await expiry;
+      const task = Promise.resolve().then(callback);
+      task.catch(error => { if (timedOut) this.lateErrors.push(error); });
+      const value = await Promise.race([task, expiry]);
+      // A synchronous callback can block the timer queue past its deadline.
+      if (!this.debug && slot.timeout && performance.now() - start + slot.elapsed > slot.timeout + 1)
+        throw timeoutError(kind, slot.timeout, fixture, location);
+      return value;
+    } catch (error) {
+      if (error instanceof CallbackTimeout) info.status = 'timedOut';
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      slot.elapsed += performance.now() - start;
+      onActiveError = undefined;
+      this.running = undefined;
+      // Let timers already due in this turn deliver their final teardown
+      // output before the worker replies and exits. No additional budget.
+      if (timedOut && fixture?.phase === 'teardown') await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+}
+
+export function runCallback(info, kind, callback, location) {
+  return info?._clock ? info._clock.run(kind, callback, location) : callback();
+}

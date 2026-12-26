@@ -3,11 +3,36 @@ namespace playwright
 @derive(std.Json)
 priv struct InitScript { script: str }
 
+// CDP runs scripts in registration order. Keep the client's disposal token
+// stable when replacing a context clock moves these scripts after it.
+struct ChromiumScript { token: str, id: str, source: str }
+
+const ADD_INIT_SCRIPT: str = "Page.addScriptToEvaluateOnNewDocument"
+
+fn init_script_params(source: str, immediate: bool) -> str {
+    let run = if immediate { ",\"runImmediately\":true" } else { "" }
+    "{\"source\":${std.json.encode(source)}$run}"
+}
+
+fn Page.register_script(mut p: Page, source: str, immediate: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let reply = p.call(ADD_INIT_SCRIPT, init_script_params(source, immediate))?
+    std.json.Cursor.new(reply).field("identifier")?.as_str()?
+}
+
+fn Page.unregister_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.call("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${std.json.encode(identifier)}}")?
+}
+
 fn Page.add_init_script(mut p: Page, source: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
-        let reply = p.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${std.json.encode(source)}}")?
-        return std.json.Cursor.new(reply).field("identifier")?.as_str()?
+        let token = p.register_script(source, false)?
+        let scripts = p.chromium_scripts.get_cloned(p.session) ?? []
+        scripts.push(ChromiumScript { token: token.clone(), id: token.clone(), source: source.clone() })
+        p.chromium_scripts.insert(p.session.clone(), scripts)
+        return token
     }
     let scripts: Vec<str> = p.scripts.get_cloned(p.session) ?? []
     let index = scripts.len()
@@ -19,7 +44,12 @@ fn Page.add_init_script(mut p: Page, source: str) -> str needs { std.sys.Clock, 
 fn Page.remove_init_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
-        let _ = p.call("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${std.json.encode(identifier)}}")?
+        let kept: Vec<ChromiumScript> = []
+        for script in p.chromium_scripts.get_cloned(p.session) ?? [] {
+            if script.token == identifier { p.unregister_script(script.id)? }
+            else { kept.push(script.clone()) }
+        }
+        p.chromium_scripts.insert(p.session.clone(), kept)
         return
     }
     let scripts: Vec<str> = p.scripts.get_cloned(p.session) ?? []
@@ -30,17 +60,116 @@ fn Page.remove_init_script(mut p: Page, identifier: str) needs { std.sys.Clock, 
     p.install_init_scripts(cleaned)?
 }
 
-priv fn Page.install_init_scripts(mut p: Page, scripts: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.install_init_scripts(mut p: Page, scripts: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "firefox" {
+        let list: Vec<str> = ["{\"script\":\"\",\"worldName\":${std.json.encode(UTILITY_WORLD)}}"]
+        for script in scripts {
+            if !script.is_empty() { list.push(std.json.encode(InitScript { script: script.clone() })) }
+        }
+        let _ = p.send_engine("Page.setInitScripts", "{\"scripts\":[${std.text.join(list, ",")}]}")?
+    } else {
+        let body = p.webkit_bootstrap(p.session, scripts)
+        let _ = p.send_engine("Page.setBootstrapScript", "{\"source\":${std.json.encode(body)}}")?
+    }
+    p.scripts.insert(p.session.clone(), scripts.clone())
+}
+
+// A context registration has a stable client key. Page-local scripts never
+// enter this table. Firefox accepts a context list, while Chromium and
+// WebKit need a copy on each new target before its renderer is resumed.
+struct ContextScript { key: str, source: str }
+struct Preload { key: str, request: u64 = 0, identifier: str = "" }
+
+fn Page.set_context_scripts(mut p: Page, context: str, scripts: Vec<ContextScript>)
+    needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let list: Vec<InitScript> = []
         for script in scripts {
-            if !script.is_empty() { list.push(InitScript { script: script.clone() }) }
+            if script.key.starts_with("binding:") && !p.bound.contains("context $context") {
+                let _ = p.send_engine("Browser.addBinding", "{\"browserContextId\":${std.json.encode(context)},\"name\":\"__blood_notify__\",\"script\":\"\"}")?
+                let _ = p.bound.insert("context $context")
+            }
+            list.push(InitScript { script: script.source.clone() })
         }
-        let _ = p.send_engine("Page.setInitScripts", "{\"scripts\":${std.json.encode(list)}}")?
-    } else {
-        let body = std.text.join(scripts, "\n;\n")
-        let _ = p.send_engine("Page.setBootstrapScript", "{\"source\":${std.json.encode(body)}}")?
+        let _ = p.send_engine("Browser.setInitScripts", "{\"browserContextId\":${std.json.encode(context)},\"scripts\":${std.json.encode(list)}}")?
     }
-    p.scripts.insert(p.session.clone(), scripts.clone())
+    p.context_scripts.insert(context.clone(), scripts.clone())
+}
+
+fn Page.context_script(mut p: Page, context: str, key: str, source: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let scripts: Vec<ContextScript> = p.context_scripts.get_cloned(context) ?? []
+    let known = false
+    for item in scripts { if item.key == key { known = true } }
+    if !known {
+        scripts.push(ContextScript { key: key.clone(), source: source.clone() })
+        p.set_context_scripts(context, scripts)?
+    }
+    if p.engine == "firefox" { return if known { "inherited:" } else { "" } }
+    if p.tabs.get_view(p.session) is .Some(tab) {
+        for script in tab.preloads {
+            if script.key == key && !script.identifier.is_empty() { return "inherited:${script.identifier}" }
+        }
+    }
+    p.add_init_script(source)?
+}
+
+fn Page.remove_context_script(mut p: Page, context: str, key: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(scripts) = p.context_scripts.get_cloned(context) else { return }
+    let keep: Vec<ContextScript> = []
+    for item in scripts { if item.key != key { keep.push(item.clone()) } }
+    if keep.len() != scripts.len() { p.set_context_scripts(context, keep)? }
+}
+
+fn Page.preload_popup(mut p: Page, session: str) fails { std.sys.IoError } {
+    let .Some(tab) = p.tabs.get_cloned(session) else { return }
+    let .Some(scripts) = p.context_scripts.get_cloned(tab.context) else { return }
+    let sources: Vec<str> = []
+    for script in scripts {
+        if script.key.starts_with("binding:") && !p.bound.contains(session) {
+            let _ = p.bound.insert(session.clone())
+            if p.engine == "chromium" { p.send_quietly(session, "Runtime.addBinding", BINDING)? }
+        }
+        if p.engine == "chromium" {
+            let params = "{\"source\":${std.json.encode(script.source)},\"runImmediately\":true}"
+            p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", params)?
+            tab.preloads.push(Preload { key: script.key.clone(), request: p.id })
+        } else {
+            tab.preloads.push(Preload { key: script.key.clone(), identifier: "${sources.len()}" })
+            sources.push(script.source.clone())
+        }
+    }
+    if p.engine == "webkit" { p.scripts.insert(session.clone(), sources) }
+    p.tabs.insert(session.clone(), tab)
+}
+
+// Retain Chromium's per-target identifier for later disposal.
+fn Page.preload_reply(mut p: Page, session: str, msg: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(result) = msg.opt_field("result")? else { return }
+    let .Some(identifier) = result.opt_str("identifier")? else { return }
+    let .Some(tab) = p.tabs.get_cloned(session) else { return }
+    let id = msg.field("id")?.as_u64()?
+    let installed: Vec<Preload> = []
+    for item in tab.preloads {
+        if item.request == id {
+            installed.push(Preload { key: item.key.clone(), identifier: identifier.clone() })
+            // Clock updates can replace a document script's protocol id. Keep
+            // the public token stable for inherited popup scripts as well.
+            for script in p.context_scripts.get_cloned(tab.context) ?? [] {
+                if script.key == item.key {
+                    let entries = p.chromium_scripts.get_cloned(session) ?? []
+                    entries.push(ChromiumScript { token: identifier.clone(), id: identifier.clone(), source: script.source.clone() })
+                    p.chromium_scripts.insert(session.clone(), entries)
+                }
+            }
+        }
+        else { installed.push(item.clone()) }
+    }
+    tab.preloads = installed
+    p.tabs.insert(session.clone(), tab)
 }

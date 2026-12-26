@@ -12,7 +12,7 @@ priv fn rpc_result(id: str, result: str) -> str {
 }
 
 priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, std.Malformed } {
     let source = std.json.Cursor.new(line)
     source.skip_value()?
     if !source.at_end() { return rpc_error("null", -32700, "Parse error") }
@@ -42,9 +42,10 @@ priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
         return rpc_result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"playwright-blood\",\"version\":\"0.1.0\"}}")
     }
     if !state.ready { return rpc_error(id, -32002, "Not initialized") }
-    if method == "tools/list" { return rpc_result(id, TOOLS) }
+    if method == "tools/list" { return rpc_result(id, if state.reference.is_empty() { TOOLS } else { reference_tools(state.reference)? }) }
     if method != "tools/call" { return rpc_error(id, -32601, "Method not found") }
     let .Some(params) = msg.opt_field("params")? else { return rpc_error(id, -32602, "Missing parameters") }
+    if !state.reference.is_empty() { return rpc_result(id, reference_call(mut p, mut state, params)) }
     if params.str_or("name", "")? != "browser_step" { return rpc_error(id, -32602, "Unknown tool") }
     let args = if params.opt_field("arguments")? is .Some(input) {
         if input.kind()? != .Object { return rpc_error(id, -32602, "Expected an object") }
@@ -55,6 +56,6 @@ priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
     rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":${!reply.ok}}")
 }
 
-fn mcp_reply(mut p: Page, mut state: AgentState, line: str) -> str needs { std.sys.Stdio, std.sys.Clock } {
+fn mcp_reply(mut p: Page, mut state: AgentState, line: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     rpc_request(mut p, mut state, line) ?? rpc_error("null", -32700, "Parse error")
 }
