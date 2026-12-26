@@ -298,6 +298,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
     for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
+    defs.createUserDataDir = {scope:'test',external:true};
     defs.contextFactory = {scope:'test',fn:async ({browser},use) => {
       const owned = new Set();
       try {

@@ -141,6 +141,8 @@ Bei `page.goto()` und `frame.goto()` setzt `{ referer: 'https://example.org/' }`
 
 Diese Methoden sowie `page.setContent()`, `page.waitForURL()` und `page.waitForNavigation()` warten standardmäßig auf `load`. Mit `{ waitUntil: 'commit' }` lässt sich das neue Dokument bereits nach dem Navigationswechsel nutzen. Weitere Wartezustände sind `domcontentloaded` und `networkidle`. `await page.waitForLoadState('load')` wartet anschließend auf das vollständige Laden. Das Zeitlimit `timeout` wird in Millisekunden angegeben. Bei `0` entfällt das Zeitlimit des Clients. `context.setDefaultNavigationTimeout()` setzt die Vorgabe im Kontext. Eigene Fristen einer Seite haben Vorrang. Mit `setDefaultNavigationTimeout(undefined)` entfernst du diese Vorgabe wieder. Eine ausstehende Serverantwort blockiert in Chromium keine weiteren Befehle.
 
+Mit `baseURL` im Browserkontext beziehen sich relative URLs in `goto()`, `page.frame({url})`, `waitForURL()`, `waitForNavigation()`, `waitForRequest()`, `waitForResponse()` und `route()` auf diese Basis, auch nach einem Seitenwechsel. Bei `baseURL: 'https://example.org/app/'` entspricht `'./save'` dem Pfad `/app/save`. Glob-Muster mit führendem `*` bleiben unabhängig von der Basis. `expect(page).toHaveURL('./save')` vergleicht die aufgelöste Adresse als Zeichenkette.
+
 ```js
 await page.route('**/save', route => route.fulfill({ status: 201, json: { saved: true } }));
 const [response] = await Promise.all([

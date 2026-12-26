@@ -91,7 +91,7 @@ export function installEvents(target, change = () => {}, watchFailure) {
   if (target._context) {
     for (const [method,name] of [['waitForRequest','request'],['waitForResponse','response']]) {
       target[method] = (pattern,opts = {}) => {
-        const predicate = typeof pattern === 'function' ? pattern : item => matchesURL(pattern,item.url());
+        const predicate = typeof pattern === 'function' ? pattern : item => matchesURL(pattern, item.url(), target._context._baseURL);
         const text = typeof pattern === 'string' ? JSON.stringify(pattern.length > 50 ? pattern.slice(0,49) + '…' : pattern) : String(pattern);
         return wait(name,{...opts,predicate},name + (typeof pattern === 'function' ? '' : ' ' + text),target[method]);
       };

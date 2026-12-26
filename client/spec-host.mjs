@@ -188,6 +188,11 @@ class WorkerSession {
     if (upstream) {
       this.fixtureRunner.setExternal('playwright', engines);
       this.fixtureRunner.setExternal('browserType', engines[engineName]);
+      this.fixtureRunner.setExternal('createUserDataDir', async () => {
+        const dir = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-profile-'));
+        (this.outputDirs ??= []).push(dir);
+        return dir;
+      });
       this.fixtureRunner.setExternal('trace', 'off');
       for (const [key, value] of Object.entries(upstream)) {
         this.fixtureRunner.setExternal(key, value);
