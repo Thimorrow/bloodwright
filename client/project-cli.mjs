@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { projectPlan, selectProjects, workers } from './project-plan.mjs';
-import { signalGroup, startServer } from './project-server.mjs';
+import { interruptRunner, startServer } from './project-server.mjs';
 import { reporters } from './project-report.mjs';
 import { collectResults } from './project-results.mjs';
 import { fileHash } from './test-artifacts.js';
@@ -27,24 +27,6 @@ function run(argv, env = process.env) {
   if (result.error) throw result.error;
   if (result.signal) throw Error('Runner terminated by ' + result.signal);
   return result;
-}
-
-// Blood puts worker processes in separate POSIX process groups. Freeze the
-// scheduler before enumerating its direct children, so no replacement worker
-// can start during cancellation. Never take a PID from a project or report.
-function interruptRunner(child) {
-  if (!child.pid || !child.kill('SIGSTOP')) return;
-  try {
-    const table = spawnSync('/bin/ps', ['-axo','pid=,ppid=,pgid='], {encoding:'utf8',timeout:2000});
-    if (table.status !== 0) {
-      console.error('Unable to verify worker groups during shutdown');
-      return;
-    }
-    for (const row of table.stdout.trim().split('\n')) {
-      const [pid,parent,group] = row.trim().split(/\s+/).map(Number);
-      if (parent === child.pid && group === pid) signalGroup({pid}, 'SIGKILL');
-    }
-  } finally { signalGroup(child, 'SIGKILL'); }
 }
 
 // Keep the event loop free to drain server pipes and handle interruptions.

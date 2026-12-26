@@ -240,5 +240,14 @@ events and incomplete attempts fail the operation. Only use trusted local
 artifacts. The inline fixture writes a real intermediate report under
 `blob-report` for the upstream merge variant, reads the archive back and then
 runs the selected reporters. The nested test process determines the exit
-status. The adapter does not provide a public merge CLI. Hook and assertion
-steps, failure snippets, source maps and live updates have incomplete coverage.
+status. The public `./pw merge-reports` command and the inline adapter use the same
+[archive reader](../client/project-blob.mjs). See the [runner guide](../runner/README.md)
+for the supported output formats. Inline source maps are resolved from the
+supplied bytes. The adapter does not download sources. Reporter callbacks
+replay actual hooks and assertions after the run. The separate live
+`interactWithTestRunner` fixture is still unsupported.
+
+Run `node --test tools/reference-reporter-test.mjs tools/merge-reports-test.mjs`
+for the local diagnostic, global hook, suite deadline and public CLI controls.
+The deadline test verifies that interrupted and never-started callbacks stay
+separate and that the worker has exited.

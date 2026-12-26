@@ -80,6 +80,11 @@ case "${1:-help}" in
             workflow|mcp) mode=$1; shift; ensure_driver; exec node "bench/$mode.mjs" "$@" ;;
             *) echo "Use ./pw bench agent, suite, workflow or mcp" >&2; exit 2 ;;
         esac ;;
+    merge-reports)
+        shift
+        root=$PWD
+        cd "$caller"
+        exec node "$root/client/merge-reports.mjs" "$@" ;;
     test)
         shift
         build_blood
@@ -146,6 +151,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | verify | inventory | discovery [--suite NAME] | gaps [--json] | conformance" ;;
+        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | discovery [--suite NAME] | gaps [--json] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

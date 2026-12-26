@@ -127,6 +127,7 @@ export interface TestInfo {
 }
 
 export interface TestStepInfo {
+  annotations: TestAnnotation[];
   titlePath: string[];
   skip(condition?: boolean, description?: string): void;
   attach(name: string, options?: TestAttachmentOptions): Promise<void>;

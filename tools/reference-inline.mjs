@@ -16,12 +16,14 @@ import { fixtureProblems } from '../client/fixture-validation.js';
 import { testId } from '../client/project-results.mjs';
 import { captures } from '../client/project-artifacts.mjs';
 import { attemptDirectory } from '../client/test-artifacts.js';
+import { beginSetup } from './reference-setup.mjs';
+import { codeFrame, diagnostics, diagnosticText, originalLocation } from './reference-diagnostics.mjs';
 import { cases, writeBlob, mergeBlobs } from './reference-blob.mjs';
 import { junit } from './reference-junit.mjs';
 import { terminalOutput } from './reference-terminal.mjs';
 import { reportProject, reportTargets } from './reference-inline-report.mjs';
 import { projectGraph, selectProjects } from './reference-inline-groups.mjs';
-import { test as base, expect, getActiveTestContext, getDeclaredFail, getDeclaredSkip, declaredAnnotations, declaredLocks, getEffectivePool } from '../client/test.js';
+import { test as base, expect, getActiveTestContext, runWithTestContext, getDeclaredFail, getDeclaredSkip, declaredAnnotations, declaredLocks, getEffectivePool } from '../client/test.js';
 export { expect };
 export { stripAnsi };
 
@@ -196,6 +198,8 @@ export function installInlineHost(file) {
   globalThis.console = new Console({stdout:process.stdout, stderr:process.stderr, colorMode:process.env.FORCE_COLOR !== '0'});
   const prefix = pathToFileURL(realpathSync(dir) + sep).href;
   const permitted = new Set(project.files ?? Object.keys(selected ?? {}));
+  const sources = new Map();
+  const errors = diagnostics(sources, realpathSync(dir));
   let current, activePool;
   const rules = entry => normalizedRetries(entry.scopes.findLast(scope => scope.retries !== undefined)?.retries ?? project.retries);
   registerHooks({
@@ -207,8 +211,12 @@ export function installInlineHost(file) {
       return next(specifier, context);
     },
     load(url, context, next) {
+      if (url.startsWith(prefix) && /\.[cm]?[jt]s$/.test(url)) {
+        const path = local(realpathSync(dir), fileURLToPath(url));
+        sources.set(path, readFileSync(path, 'utf8'));
+      }
       if (url.startsWith(prefix) && url.endsWith('.ts')) {
-        const source = readFileSync(new URL(url), 'utf8');
+        const source = sources.get(fileURLToPath(url));
         if (/^\s*@\w/m.test(source)) {
           const ts = require(join(bench, 'typescript'));
           const { outputText } = ts.transpileModule(source, {
@@ -291,7 +299,7 @@ export function installInlineHost(file) {
           parallel: project.fullyParallel || entry.scopes.some(scope => scope.mode === 'parallel'),
           sequential: entry.scopes.find(scope => scope.mode === 'serial' || scope.mode === 'default')?.id,
           allHooks: entry.scopes.some(scope => scope.beforeAll.length || scope.afterAll.length),
-          locations: parts.map(item => item.location), tags: allTags(entry),
+          locations: parts.map(item => originalLocation(file, sources.get(realpathSync(file)), item.location)), tags: allTags(entry),
           locks: declaredLocks(entry),
           only: entry.only || entry.scopes.some(scope => scope.only), selfOnly:entry.only,
           onlyScopes:entry.scopes.filter(scope => scope.only).map(scope => scope.id),
@@ -317,10 +325,42 @@ export function installInlineHost(file) {
       info.repeatEachIndex = repeatEachIndex;
       Object.defineProperty(info, '_localFile', {value:path => local(dir, resolve(project.cwd ?? dir, path))});
       Object.defineProperty(info, '_steps', {value:[]});
+      info._reportError = errors.serialize;
+      info._boxError = errors.box;
+      if (project.globalTimeout || project.reportSteps) {
+        const key = JSON.stringify([project.index, file, entry.fullTitle, info.retry]);
+        appendFileSync(project.events, JSON.stringify({key, startTime:new Date(info._startedAt),
+          workerIndex:info.workerIndex, parallelIndex:info.parallelIndex}) + '\n');
+      }
       const {stdio} = current;
       Object.defineProperty(info, '_stepBoundary', {value:(step, phase) => {
         step[phase] = {stdout:stdio.stdout.length, stderr:stdio.stderr.length};
       }});
+      if (project.reportSteps) {
+        info._reportStep = (category, title, parent = info._phase) => {
+          const record = {category, title, startTime:new Date()};
+          const started = performance.now();
+          const children = parent ? parent.steps ??= [] : info._steps;
+          children.push(record);
+          info._stepBoundary(record, 'begin');
+          return {record, end(error) {
+            if (record.duration !== undefined) return;
+            record.duration = Math.ceil(performance.now() - started);
+            if (error) record.error = errors.serialize(error);
+            info._stepBoundary(record, 'end');
+          }};
+        };
+        const attach = info.attach.bind(info);
+        info._attachToStep = attach;
+        info.attach = async (name, options) => {
+          const ctx = getActiveTestContext();
+          const step = info._reportStep('test.attach', 'Attach "' + name + '"', ctx?.activeStep);
+          try {
+            await runWithTestContext({...ctx, activeStep:step.record}, () => attach(name, options));
+          } catch (error) { step.end(error); throw error; }
+          finally { step.end(); }
+        };
+      }
       Object.defineProperty(info.attachments, 'push', {configurable:true, writable:true, value(...items) {
         const step = getActiveTestContext()?.activeStep;
         if (step) (step.attachmentIndices ??= []).push(...items.map((_, n) => this.length + n));
@@ -343,41 +383,10 @@ export function installInlineHost(file) {
       }
       appendFileSync(project.events, JSON.stringify({key, pending}) + '\n');
     },
-    formatErrors(errors, details) {
-      // Only show source from this fixture's own file. Never follow a path
-      // extracted from a user-controlled exception or a stack trace.
-      let actual, source;
-      try {
-        actual = realpathSync(file);
-        source = readFileSync(local(realpathSync(dir), actual), 'utf8').split('\n');
-      } catch {
-        // Tests can delete their own files. Preserve the underlying error.
-        actual = file;
-        source = [];
-      }
-      function format(error) {
-        if (error instanceof AggregateError) return error.errors.map(format).join('\n');
-        const stack = String(error?.stack ?? '').split('\n').filter(line => /^\s*at /.test(line));
-        const frames = stack.filter(line => line.includes(realpathSync(dir) + sep));
-        const frame = stack.find(line => line.includes(actual + ':') || line.includes(pathToFileURL(actual).href + ':'));
-        const parts = frame?.match(/:(\d+):(\d+)\)?$/);
-        const line = Number(parts?.[1]);
-        const context = line && source[line - 1] ? '\n> ' + line + ' | ' + source[line - 1] : '';
-        const type = error?.matcherResult ? 'Error' : error?.name ?? 'Error';
-        const message = type + ': ' + (error?.message ?? String(error));
-        if (details) {
-          const location = parts ? {file, line, column:Number(parts[2])} : undefined;
-          const snippet = location && source[line - 1] ? source.slice(Math.max(0, line - 4), line).map((text, i, lines) => {
-            const n = line - lines.length + i + 1;
-            return (n === line ? '> ' : '  ') + n + ' | ' + text;
-          }).join('\n') + '\n    | ' + ' '.repeat(Math.min(location.column - 1, 200)) + '^' : '';
-          const stepPath = error?._stepPath;
-          details.push({message:(message + (snippet ? '\n' + snippet : '') + (frames.length ? '\n' + frames.join('\n') : '')).slice(0, 65536),
-            location, snippet, stepPath});
-        }
-        return message + context + (frame ? '\n' + frame : '');
-      }
-      return errors.map(format).join('\n').slice(0, 65536);
+    formatErrors(failures, details) {
+      const list = errors.flatten(failures);
+      details?.push(...list);
+      return list.map(e => diagnosticText(e)).join('\n').slice(0, 65536);
     },
     // Blood is authoritative for statuses. Preserve the metadata and final
     // worker teardown streams that its per-attempt reply cannot carry.
@@ -400,12 +409,16 @@ export function installInlineHost(file) {
           attachments.push({name:'error-context', contentType:'text/markdown', path});
         }
       }
+      if (!tail) {
+        current.ok = ok;
+        current.status = current.info.status;
+      }
       const startTime = new Date(current.info._startedAt).toISOString();
       const steps = current.info._steps?.length ? current.info._steps : undefined;
       const encoded = attachments.map(({body, ...rest}) => body === undefined ? rest :
         {...rest, body:Buffer.from(body).toString('base64')});
       appendFileSync(project.events, JSON.stringify({ key, annotations, expectedStatus, workerIndex, parallelIndex,
-        startTime, steps, details:current.details,
+        startTime, steps, details:current.details, finished:true, status:current.status, ok:current.ok,
         duration, attachments:encoded, stdio:current.stdio, tail, changes, beforeTestError:current.beforeTestError, project:project.id }) + '\n');
       if (!tail && current.output && (project.preserveOutput === 'never' || (project.preserveOutput === 'failures-only' && ok)))
         rmSync(local(dir, current.output), {recursive:true, force:true});
@@ -424,7 +437,7 @@ export function installInlineHost(file) {
 // environment as the nested runner. Preserve regex source and flags.
 if (import.meta.main && process.argv[4] === 'reporter') {
   const Reporter = (await import(pathToFileURL(process.argv[2]).href)).default;
-  const { report, result, options } = JSON.parse(readFileSync(process.argv[3], 'utf8'));
+  const { report, result, options, teardownOutput } = JSON.parse(readFileSync(process.argv[3], 'utf8'));
   const reporter = new Reporter(options);
   const supported = new Set(['onBegin','onError','onStdOut','onStdErr','onStepBegin','onStepEnd',
     'onTestBegin','onTestEnd','onEnd','onExit']);
@@ -447,6 +460,7 @@ if (import.meta.main && process.argv[4] === 'reporter') {
       for (const title of [spec.file, ...parents]) {
         parent = parent.suites.find(s => s.title === title) ??
           makeSuite(title, parent === group ? 'file' : 'describe', parent, project);
+        if (parent.type === 'file') parent.location = {file:resolve(project.testDir, spec.file), line:0, column:0};
       }
       const location = {file:resolve(project.testDir, spec.file), line:spec.line, column:spec.column};
       const id = test.id ?? testId(project, location.file, [...parents, spec.title], test.repeatEachIndex);
@@ -457,10 +471,20 @@ if (import.meta.main && process.argv[4] === 'reporter') {
   }
   await reporter.onBegin?.(report.config, rootSuite);
   for (const error of report.errors) await reporter.onError?.(error, error.workerInfo);
+  const timeline = [];
   for (const test of rootSuite.allTests()) {
-    const results = test.results;
+    for (const saved of test.results) {
+      for (const {retry, order} of saved.blockedRetries ?? [])
+        timeline.push({test, saved:{retry, order, status:'skipped', workerIndex:-1, parallelIndex:-1, duration:0,
+          stdout:[], stderr:[], errors:[], attachments:[], annotations:test.annotations}});
+      timeline.push({test, saved});
+    }
     test.results = [];
-    for (const saved of results) {
+  }
+  // The host journal records the actual order in which the scheduler
+  // started callbacks, including retries interleaved with other files.
+  timeline.sort((a,b) => (a.saved.order ?? Infinity) - (b.saved.order ?? Infinity));
+  for (const {test, saved} of timeline) {
       const current = {retry:saved.retry, workerIndex:saved.workerIndex, parallelIndex:saved.parallelIndex,
         startTime:new Date(saved.startTime), duration:-1, status:'skipped', stdout:[], stderr:[], errors:[], attachments:[], steps:[]};
       test.results.push(current);
@@ -493,8 +517,8 @@ if (import.meta.main && process.argv[4] === 'reporter') {
       Object.assign(current, {duration:saved.duration, status:saved.status, error:saved.error, errors:saved.errors,
         annotations:saved.annotations, attachments});
       await reporter.onTestEnd?.(test, current);
-    }
   }
+  if (teardownOutput) process.stdout.write(teardownOutput);
   const override = await reporter.onEnd?.({...result, startTime:new Date(result.startTime)});
   await reporter.onExit?.();
   if (override?.status !== undefined && !['passed','failed','timedout','interrupted'].includes(override.status))
@@ -601,11 +625,11 @@ function runBlood(runtime, project, args, paths) {
 }
 
 // Replay the same completed report in a clean child for each local reporter.
-function reportInline(runtime, dir, reporter, report, status) {
+function reportInline(runtime, dir, reporter, report, status, teardownOutput) {
   const path = modulePath(local(dir, reporter.path));
   if (!path) throw Error('Cannot load inline reporter: ' + reporter.path);
   const input = join(runtime, 'reporter.json');
-  writeFileSync(input, JSON.stringify({report, result:status, options:reporter.options}));
+  writeFileSync(input, JSON.stringify({report, result:status, options:reporter.options, teardownOutput}));
   const result = command(process.execPath, [import.meta.filename, path, input, 'reporter'], dir);
   if (result.status !== 0) return {...result, failure:result.stderr || 'Inline reporter failed'};
   result.override = JSON.parse(readFileSync(input, 'utf8')).status;
@@ -616,9 +640,12 @@ function discoveryError({ error, path }) {
   const location = error.split(path + ':').slice(1).map(text => /^(\d+):(\d+)/.exec(text)).find(Boolean);
   if (!location) return { message: error };
   const [, line, column] = location.map(Number);
-  const source = readFileSync(path, 'utf8').split('\n')[line - 1];
+  const text = readFileSync(path, 'utf8');
+  const source = text.split('\n')[line - 1];
   // Parser error locations use a zero-based column, unlike V8 stack frames.
-  return { message: error + '\n> ' + line + ' | ' + source, location: { file: path, line, column: column - 1 } };
+  const site = {file:path, line, column};
+  const snippet = '   at ' + relative(dirname(path), path) + ':' + line + '\n\n' + codeFrame(text, site);
+  return {message:error + '\n> ' + line + ' | ' + source, location:{...site, column:column - 1}, snippet};
 }
 
 function matchesFile(pattern, path) {
@@ -653,11 +680,12 @@ function discover(runtime, project, filter, params) {
 
 function addTest(suites, item, project, outcome, attempts) {
   let suite;
-  for (const [i, title] of [item.file, ...item.parts.slice(0, -1)].entries()) {
+  const displayFile = item.locations.at(-1)?.file ? relative(project.testDir, item.locations.at(-1).file) : item.file;
+  for (const [i, title] of [displayFile, ...item.parts.slice(0, -1)].entries()) {
     const location = i ? item.locations[i - 1] : {line:0, column:0};
     suite = suites.find(s => s.title === title && s.line === location.line && s.column === location.column);
     if (!suite) {
-      suite = { title, file: item.file, ...location, specs: [], suites: [] };
+      suite = { title, file: displayFile, ...location, specs: [], suites: [] };
       suites.push(suite);
     }
     suites = suite.suites;
@@ -665,7 +693,7 @@ function addTest(suites, item, project, outcome, attempts) {
   const title = item.parts.at(-1);
   let spec = suite.specs.find(s => s.title === title);
   if (!spec) {
-    spec = { title, file:item.file.split(sep).join('/'), ...item.locations.at(-1),
+    spec = { title, file:displayFile.split(sep).join('/'), ...item.locations.at(-1),
       tags:item.tags.filter(tag => !project.tags.includes(tag)).map(tag => tag.replace(/^@/, '')),
       parallel:item.parallel, tests:[], ok:true };
     suite.specs.push(spec);
@@ -676,9 +704,9 @@ function addTest(suites, item, project, outcome, attempts) {
     const error = status !== 'passed' && status !== 'skipped' && status !== 'interrupted' && message ? { message } : undefined;
     return {
       status: status === 'expectedFailure' ? 'failed' : status === 'unexpectedPass' ? 'passed' : status,
-      retry, duration, workerIndex: attempt.workerIndex, parallelIndex: attempt.parallelIndex,
+      retry, duration, order:attempt.order, workerIndex: attempt.workerIndex, parallelIndex: attempt.parallelIndex,
       startTime:attempt.startTime, steps:attempt.steps, errorLocation:attempt.details?.[0]?.location,
-      error, errors: attempt.details ?? (error ? [error] : []), annotations: attempt.annotations ?? item.annotations,
+      error:attempt.details?.[0] ?? error, errors: attempt.details ?? (error ? [error] : []), annotations: attempt.annotations ?? item.annotations,
       attachments: attempt.attachments ?? [],
       stdout: attempt.stdio?.stdout ?? (stdout ? [{ text: stdout }] : []),
       stderr: attempt.stdio?.stderr ?? (stderr ? [{ text: stderr }] : []),
@@ -775,7 +803,9 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const allowed = ['name', 'timeout', 'repeatEach', 'retries', 'testDir', 'outputDir', 'grep', 'grepInvert', 'tag', 'expect', 'use', 'metadata',
     'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default'];
   checkKeys(config, [...allowed, 'tsconfig', 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet', 'reportSlowTests',
-    ...(params.debug ? ['globalTimeout'] : []), ...(params.list ? ['globalSetup', 'globalTeardown'] : [])]);
+    'globalTimeout', 'globalSetup', 'globalTeardown']);
+  const globalTimeout = params.debug || params.list ? 0 : integer(config.globalTimeout ?? 0, 0, 2147483647);
+  const deadline = globalTimeout ? start + globalTimeout : Infinity;
   const filter = filters(dir, params, additionalArgs);
   const preserveOutput = config.preserveOutput ?? 'always';
   if (!['always','never','failures-only'].includes(preserveOutput)) throw Error('Invalid preserveOutput value');
@@ -798,6 +828,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     const options = { ...config, ...override };
     const project = {
       dir, cwd, name: options.name ?? '', id: options.name ?? '', events, debug:Boolean(params.debug), preserveOutput,
+      globalTimeout, reportSteps:targets.custom.length > 0,
       errorContext:reporters.includes('line'),
       quiet:params.quiet ?? config.quiet ?? false,
       workers: override.workers === undefined ? undefined : integer(override.workers, 1, 16),
@@ -825,137 +856,170 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   }
   try { projectGraph(catalog, params); }
   catch (error) { report.errors.push({message:error.message}); }
-  const unfiltered = filters(dir, {}, []);
-  for (const entry of catalog) {
-    if (!entry.visit || report.errors.length && !params.list) continue;
-    const {project} = entry;
-    project.exportEnvironment = Boolean(project.teardown || catalog.some(item => item.deps.includes(entry)));
-    const source = discover(runtime, project, entry.required ? unfiltered : filter, params);
-    const {errors} = source;
-    const specs = source.specs.filter(item => filter.file(item.file, item.path) && filter.spec(item, project));
-    if (source.excluded) focusExclusions.get(report).push(...source.excluded);
-    if (params['forbid-only'] && specs.some(s => s.only)) {
-      for (const spec of specs.filter(s => s.only)) {
-        const name = [spec.file, ...spec.parts].join(' ');
-        report.errors.push({message:"Error: item focused with '.only' is not allowed due to the '--forbid-only' CLI flag: " + JSON.stringify(name),
-          location:{file:spec.path, ...spec.locations.at(-1)}});
-      }
-    }
-    report.errors.push(...errors);
-    const repeat = (items, count) => Array.from({length:count}, () => items.map(spec => ({ ...spec })));
-    entry.runs = repeat(specs, project.repeatEach);
-    entry.prerequisites = repeat(source.specs, integer(entry.defaults, 1, 20));
-  }
-  if (!params.list && !filter.byLine && catalog.some(item => item.requested && item.runs.some(run => run.some(spec => spec.only)))) {
-    for (const item of catalog) item.runs = item.runs.map(run => run.filter(spec => spec.only));
-  }
-  let phases = [], emptyShard = false;
-  if (!report.errors.length) {
-    try { ({ phases, emptyShard } = selectProjects(catalog, params.shard ?? config.shard, weights)); }
-    catch (error) { report.errors.push({message:error.message}); }
-  }
-  const failedProjects = new Set();
-  if (!params.list && !report.errors.length) cleanOutputs(dir, phases);
+  let emptyShard = false, setup, teardownOutput = '';
   const streams = [];
-  const environments = new Map();
-  for (const phase of phases) {
-    const ready = [];
-    for (const entry of phase) {
-      const {project, runs} = entry;
-      const count = runs.reduce((n, run) => n + run.length, 0);
-      total += count;
-      if (params.list) {
-        for (const run of runs) for (const item of run) {
-          files.add(item.path);
-          listing.push('  ' + formatTitle(item, project));
+  const hooks = names => [names ?? []].flat().map(name => {
+    const file = modulePath(local(dir, resolve(configDir, name)));
+    if (!file) throw Error('Global hook not found: ' + name);
+    return local(dir, file);
+  });
+  if (!params.list && !report.errors.length && (config.globalSetup || config.globalTeardown)) {
+    setup = await beginSetup(cwd, fixtureEnv, {
+      config:report.config, setup:hooks(config.globalSetup), teardown:hooks(config.globalTeardown),
+    }, deadline);
+    report.errors.push(...setup.errors);
+    configOutput += setup.output;
+    for (const [key,value] of Object.entries(setup.changes))
+      if (fixtureVariable(key)) fixtureEnv[key] = value;
+  }
+  try {
+    await runProjects();
+  } finally {
+    if (setup) {
+      const teardown = await setup.finish();
+      report.errors.push(...teardown.errors);
+      teardownOutput = teardown.output;
+    }
+  }
+
+  async function runProjects() {
+    const unfiltered = filters(dir, {}, []);
+    for (const entry of catalog) {
+      if (!entry.visit || report.errors.length && !params.list) continue;
+      const {project} = entry;
+      project.exportEnvironment = Boolean(project.teardown || catalog.some(item => item.deps.includes(entry)));
+      const source = discover(runtime, project, entry.required ? unfiltered : filter, params);
+      const {errors} = source;
+      const specs = source.specs.filter(item => filter.file(item.file, item.path) && filter.spec(item, project));
+      if (source.excluded) focusExclusions.get(report).push(...source.excluded);
+      if (params['forbid-only'] && specs.some(s => s.only)) {
+        for (const spec of specs.filter(s => s.only)) {
+          const name = [spec.file, ...spec.parts].join(' ');
+          report.errors.push({message:"Error: item focused with '.only' is not allowed due to the '--forbid-only' CLI flag: " + JSON.stringify(name),
+            location:{file:spec.path, ...spec.locations.at(-1)}});
+        }
+      }
+      report.errors.push(...errors);
+      const repeat = (items, count) => Array.from({length:count}, () => items.map(spec => ({ ...spec })));
+      entry.runs = repeat(specs, project.repeatEach);
+      entry.prerequisites = repeat(source.specs, integer(entry.defaults, 1, 20));
+    }
+    if (!params.list && !filter.byLine && catalog.some(item => item.requested && item.runs.some(run => run.some(spec => spec.only)))) {
+      for (const item of catalog) item.runs = item.runs.map(run => run.filter(spec => spec.only));
+    }
+    let phases = [];
+    if (!report.errors.length) {
+      try { ({ phases, emptyShard } = selectProjects(catalog, params.shard ?? config.shard, weights)); }
+      catch (error) { report.errors.push({message:error.message}); }
+    }
+    const failedProjects = new Set();
+    if (!params.list && !report.errors.length) cleanOutputs(dir, phases);
+
+    const environments = new Map();
+    for (const phase of phases) {
+      const ready = [];
+      for (const entry of phase) {
+        const {project, runs} = entry;
+        const count = runs.reduce((n, run) => n + run.length, 0);
+        total += count;
+        if (params.list) {
+          for (const run of runs) for (const item of run) {
+            files.add(item.path);
+            listing.push('  ' + formatTitle(item, project));
+            addTest(report.suites, item, project, 'skipped', []);
+          }
+        } else if (!entry.owners && (project.dependencies.some(name => failedProjects.has(name)) ||
+            (limit && report.stats.unexpected >= limit))) {
+          failedProjects.add(project.name);
+          didNotRun += count;
+        } else {
+          const inherited = [...entry.deps, ...(entry.owners ?? [])].map(dep => environments.get(dep.project.id));
+          project.fixtureEnv = Object.assign({}, fixtureEnv, ...inherited);
+          environments.set(project.id, project.fixtureEnv);
+          ready.push(entry);
+        }
+      }
+      if (!ready.length) continue;
+      const run = await executePhase(runtime, ready, {
+        deadline, workers, firstWorker, seed, events, strategy:config.retryStrategy ?? 'immediate',
+        limit:limit && !ready[0].owners ? limit - report.stats.unexpected : 0,
+      });
+      for (const {id, changes} of run.environments ?? [])
+        environments.set(id, {...environments.get(id), ...changes});
+      firstWorker = run.next_worker;
+      width = Math.max(width, run.workers);
+      streams.push(...run.streams);
+      for (const {stream, text} of run.streams) {
+        if (stream === 'stdout') stdout += text;
+        else stderr += text;
+        rawOutput += text;
+      }
+      writeFileSync(events, '');
+      for (const {item, project, outcome, attempts, blockedRetries} of run.entries) {
+        if (outcome === 'didNotRun') {
+          ++didNotRun;
           addTest(report.suites, item, project, 'skipped', []);
+          continue;
         }
-      } else if (!entry.owners && (project.dependencies.some(name => failedProjects.has(name)) ||
-          (limit && report.stats.unexpected >= limit))) {
-        failedProjects.add(project.name);
-        didNotRun += count;
-      } else {
-        const inherited = [...entry.deps, ...(entry.owners ?? [])].map(dep => environments.get(dep.project.id));
-        project.fixtureEnv = Object.assign({}, fixtureEnv, ...inherited);
-        environments.set(project.id, project.fixtureEnv);
-        ready.push(entry);
-      }
-    }
-    if (!ready.length) continue;
-    const run = await executePhase(runtime, ready, {
-      workers, firstWorker, seed, events, strategy:config.retryStrategy ?? 'immediate',
-      limit:limit && !ready[0].owners ? limit - report.stats.unexpected : 0,
-    });
-    for (const {id, changes} of run.environments ?? [])
-      environments.set(id, {...environments.get(id), ...changes});
-    firstWorker = run.next_worker;
-    width = Math.max(width, run.workers);
-    streams.push(...run.streams);
-    for (const {stream, text} of run.streams) {
-      if (stream === 'stdout') stdout += text;
-      else stderr += text;
-      rawOutput += text;
-    }
-    writeFileSync(events, '');
-    for (const {item, project, outcome, attempts} of run.entries) {
-      if (outcome === 'didNotRun') {
-        ++didNotRun;
-        addTest(report.suites, item, project, 'skipped', []);
-        continue;
-      }
-      if (outcome === 'interrupted') ++interrupted;
-      else ++report.stats[outcome];
-      if (outcome === 'unexpected' || (params['fail-on-flaky-tests'] && outcome === 'flaky')) {
-        failedProjects.add(project.name);
-        exitCode = 1;
-      }
-      const testResults = addTest(report.suites, item, project, outcome, attempts);
-      results.push(...testResults);
-      if (reporters.includes('line') || reporters.includes('list')) {
-        const index = results.length - attempts.length + 1;
-        rawOutput += '[' + index + '/' + total + '] ' + formatTitle(item, project) + '\n';
-      }
-      for (const [index, attempt] of attempts.entries()) {
-        const {status} = attempt;
-        if (status === 'passed' || status === 'expectedFailure') dots += '·';
-        else if (status === 'skipped') dots += '°';
-        else if (index < attempts.length - 1) dots += '×';
-        else dots += status === 'timedOut' ? 'T' : 'F';
-        if (attempt.blocked) {
-          const depth = attempt.blocked - 1;
-          const scope = item.scopes[depth];
-          for (const other of run.entries) {
-            if (other.item !== item && other.project === project &&
-                other.item.path === item.path && other.item.scopes[depth] === scope &&
-                !other.attempts.some(a => a.retry === attempt.retry)) dots += '°';
+        if (outcome === 'interrupted') ++interrupted;
+        else ++report.stats[outcome];
+        if (outcome === 'unexpected' || (params['fail-on-flaky-tests'] && outcome === 'flaky')) {
+          failedProjects.add(project.name);
+          exitCode = 1;
+        }
+        const testResults = addTest(report.suites, item, project, outcome, attempts);
+        if (blockedRetries?.length) testResults[0].blockedRetries = blockedRetries;
+        results.push(...testResults);
+        if (reporters.includes('line') || reporters.includes('list')) {
+          const index = results.length - attempts.length + 1;
+          rawOutput += '[' + index + '/' + total + '] ' + formatTitle(item, project) + '\n';
+        }
+        for (const [index, attempt] of attempts.entries()) {
+          const {status} = attempt;
+          if (status === 'passed' || status === 'expectedFailure') dots += '·';
+          else if (status === 'skipped') dots += '°';
+          else if (index < attempts.length - 1) dots += '×';
+          else dots += status === 'timedOut' ? 'T' : 'F';
+          if (attempt.blocked) {
+            const depth = attempt.blocked - 1;
+            const scope = item.scopes[depth];
+            for (const other of run.entries) {
+              if (other.item !== item && other.project === project &&
+                  other.item.path === item.path && other.item.scopes[depth] === scope &&
+                  !other.attempts.some(a => a.retry === attempt.retry)) dots += '°';
+            }
+          }
+          if (!['passed', 'skipped', 'expectedFailure', 'interrupted'].includes(status)) {
+            const detail = status === 'unexpectedPass' ? 'Expected to fail, but passed.' :
+              attempt.error?.includes('worker process exited unexpectedly') ?
+                'Error: worker process exited unexpectedly\n' + (attempt.stderr ?? '') : attempt.stderr || attempt.error;
+            if (detail) {
+              stderr += detail + '\n';
+              rawOutput += detail + '\n';
+            }
+            rawOutput += formatAttachments(dir, attempt.attachments);
           }
         }
-        if (!['passed', 'skipped', 'expectedFailure', 'interrupted'].includes(status)) {
-          const detail = status === 'unexpectedPass' ? 'Expected to fail, but passed.' :
-            attempt.error?.includes('worker process exited unexpectedly') ?
-              'Error: worker process exited unexpectedly\n' + (attempt.stderr ?? '') : attempt.stderr || attempt.error;
-          if (detail) {
-            stderr += detail + '\n';
-            rawOutput += detail + '\n';
-          }
-          rawOutput += formatAttachments(dir, attempt.attachments);
-        }
+        if (outcome === 'unexpected') rawOutput += '\n' + (++failureIndex) + ') ' + formatTitle(item, project) + '\n';
       }
-      if (outcome === 'unexpected') rawOutput += '\n' + (++failureIndex) + ') ' + formatTitle(item, project) + '\n';
-    }
-    for (const {worker, errors} of run.workerErrors ?? []) {
-      const history = run.entries.filter(item => item.attempts.some(attempt => attempt.workerIndex === worker));
-      const recent = history.slice(-10).map(({item, project}) => formatTitle(item, project));
-      const context = '\n\nFailed worker ran ' + history.length + ' tests, last ' + recent.length +
-        ' tests were:\n' + recent.join('\n');
-      const last = history.at(-1);
-      const slot = last?.attempts.find(a => a.workerIndex === worker)?.parallelIndex;
-      for (const message of errors) report.errors.push({message:message + context,
-        workerInfo:last && {workerIndex:worker, parallelIndex:slot, project:reportProject(last.project)}});
+      for (const {worker, errors} of run.workerErrors ?? []) {
+        const history = run.entries.filter(item => item.attempts.some(attempt => attempt.workerIndex === worker));
+        const recent = history.slice(-10).map(({item, project}) => formatTitle(item, project));
+        const context = '\n\nFailed worker ran ' + history.length + ' tests, last ' + recent.length +
+          ' tests were:\n' + recent.join('\n');
+        const last = history.at(-1);
+        const slot = last?.attempts.find(a => a.workerIndex === worker)?.parallelIndex;
+        for (const message of errors) report.errors.push({message:message + context,
+          workerInfo:last && {workerIndex:worker, parallelIndex:slot, project:reportProject(last.project)}});
+      }
+      if (run.expired) {
+        report.errors.push({message:'Timed out waiting ' + globalTimeout / 1000 + 's for the test suite to run'});
+        break;
+      }
     }
   }
   report.stats.duration = performance.now() - start;
-  if ((targets.custom.length || reportEnv.merge) && !params.list && !total && !emptyShard && !params['pass-with-no-tests'] &&
+  if (!setup?.errors.length && (targets.custom.length || reportEnv.merge) && !params.list && !total && !emptyShard && !params['pass-with-no-tests'] &&
       !params['forbid-only'] && !params['test-list'] && !params['test-list-invert'])
     report.errors.push({message:'Error: No tests found'});
   const safe = path => local(dir, path);
@@ -970,7 +1034,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   for (const reporter of targets.custom) {
     const status = exitCode || report.errors.length ? 'failed' : 'passed';
     const logs = reportInline(runtime, dir, reporter, report,
-      {status, startTime, duration:report.stats.duration});
+      {status, startTime, duration:report.stats.duration}, teardownOutput);
     if (logs.override) exitCode = logs.override === 'passed' ? 0 : 1;
     if (logs.failure) report.errors.push({message:logs.failure, reporterFailure:true});
     stdout += logs.stdout;
@@ -1006,6 +1070,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     rawOutput = formats.map(format => terminalOutput(report, format, targets.terminalOptions[format] ?? {},
       {...reportEnv, width, ordered:defaultReporter && !reportEnv.merge ? streams : undefined, quiet:params.quiet ?? config.quiet, dir, formatAttachments, didNotRun, limit, slow:config.reportSlowTests})).join('');
   }
+  if (!targets.custom.length) rawOutput += teardownOutput;
   for (const target of targets.junit) {
     const content = junit(report, target, safe);
     if (!target.path) rawOutput += content;

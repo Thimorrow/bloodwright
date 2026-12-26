@@ -1,4 +1,5 @@
 import { stripVTControlCharacters as strip } from 'node:util';
+import { diagnosticText } from './reference-diagnostics.mjs';
 import { relative } from 'node:path';
 import { cases } from './reference-blob.mjs';
 import { streamText } from './reference-junit.mjs';
@@ -147,8 +148,11 @@ export function terminalOutput(report, format, options, env) {
           steps = failing[0].steps;
         }
         if (result.errors.some(e => e.stepPath)) {
-          const common = [...(result.errors[0].stepPath ?? [])];
-          for (const error of result.errors)
+          // Grouping errors carry no step of their own. Intersect the
+          // paths of the underlying independent failures.
+          const causes = result.errors.filter(error => !error.aggregate);
+          const common = [...(causes[0]?.stepPath ?? [])];
+          for (const error of causes)
             while (common.length && !common.every((t, n) => t === error.stepPath?.[n])) common.pop();
           path = common.map(t => ' › ' + t).join('');
         }
@@ -159,9 +163,7 @@ export function terminalOutput(report, format, options, env) {
       for (const error of result.errors) {
         // With a separate diagnostic stream keep the compact stack, otherwise
         // source lines can look like another copy of a write to stderr.
-        const message = error.snippet && result.stderr.length ?
-          error.message.replace('\n' + error.snippet, '') : error.message;
-        diagnostics.push(message);
+        diagnostics.push(diagnosticText(error, !!result.stderr.length));
       }
       if (result.status === 'passed') diagnostics.push('Expected to fail, but passed.');
       const attachments = result.attachments.filter(a => a.name !== 'error-context');

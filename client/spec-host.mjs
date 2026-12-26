@@ -270,7 +270,13 @@ class WorkerSession {
         }
         await this.fixtureRunner.setupTestAuto(pool, info, true);
         const {args} = await this.fixtureRunner.resolveArguments(pool, hook.deps, {hookName:kind, info});
-        await runCallback(info, kind, () => hook.fn(args, info), hook.location);
+        const step = info._reportStep?.('hook', kind + ' hook');
+        try {
+          await runCallback(info, kind, () => step ?
+            runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(args, info)) :
+            hook.fn(args, info), hook.location);
+        } catch (error) { step?.end(error); throw error; }
+        finally { step?.end(); }
       } catch (error) {
         if (error instanceof SkipSignal) return true;
         errors.push(error);
@@ -515,6 +521,8 @@ class WorkerSession {
     }
 
     const runCtx = { info, steps: [] };
+    const before = info._reportStep?.('hook', 'Before Hooks');
+    if (before) info._phase = before.record;
     try {
       await runWithTestContext(runCtx, async () => {
         // Set up worker-scoped auto fixtures and run beforeAll for newly entered scopes.
@@ -644,6 +652,8 @@ class WorkerSession {
                 return;
               }
 
+              before?.end();
+              if (before) info._phase = undefined;
               try {
                 await runCallback(info, 'test', () => entry.callback(testArgs, info));
               } catch (error) {
@@ -673,11 +683,19 @@ class WorkerSession {
         }
       });
     } finally {
+      before?.end(setupErrors[0]);
+      if (before) info._phase = undefined;
+      const after = info._reportStep?.('hook', 'After Hooks');
+      if (after) info._phase = after.record;
       // Teardown sees the real body status and gets a fresh test budget.
       if (info._clock) {
         info.duration = info._clock.duration;
         info.error ??= setupErrors[0] ?? bodyError ?? teardownErrors[0];
         if (info.error && !info.errors.length) info.errors.push(info.error);
+        if (info._reportError && info.error instanceof Error && info.error.cause !== undefined) {
+          info.errors = info.errors.map(error => info._reportError(error));
+          info.error = info.errors[0];
+        }
         if (info.status !== 'timedOut')
           info.status = info.error ? 'failed' : skipped ? 'skipped' : 'passed';
         info._clock.startCleanup();
@@ -746,6 +764,8 @@ class WorkerSession {
         while (keep < this.activeScopes.length && this.activeScopes[keep] === nextScopes[keep]) ++keep;
         await this.closeActiveScopes(keep, info, teardownErrors);
       }
+      after?.end(teardownErrors[0]);
+      if (after) info._phase = undefined;
     }
 
     info.duration = info._clock?.duration ?? Date.now() - info._startedAt;
@@ -903,7 +923,10 @@ async function serve() {
     closing = true;
     const tail = { stdout: '', stderr: '' };
     activeOutput = inline ? tail : undefined;
+    const cleanup = session.lastInfo?.status === 'failed' ?
+      session.lastInfo._reportStep?.('hook', 'Worker Cleanup') : undefined;
     const shutdownErrors = inline ? await logs.run(tail, () => session.shutdown()) : await session.shutdown();
+    cleanup?.end(shutdownErrors[0]);
     if (inline) {
       await new Promise(resolve => setImmediate(resolve));
       stopCapture();

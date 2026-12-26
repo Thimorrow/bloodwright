@@ -720,6 +720,8 @@ function createExpect(defaults = {}, custom = {}) {
       if (key === 'not') return chain(actual, message, {...opts, isNot: !isNot}, origin);
       if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key}, origin);
       return (...args) => {
+        const ctx = getActiveTestContext();
+        const step = ctx?.info?._reportStep?.('expect', 'Expect "' + key + '"', ctx.activeStep);
         try {
           let result;
           if (opts.poll) {
@@ -740,9 +742,11 @@ function createExpect(defaults = {}, custom = {}) {
               error => { if (opts.promise === 'resolves') throw error; return run(error, key, args); },
             );
           } else result = run(actual, key, args);
-          if (result?.then) return result.catch(fail);
+          if (result?.then) return result.then(value => { step?.end(); return value; },
+            error => { step?.end(error); return fail(error); });
+          step?.end();
           return result;
-        } catch (e) { return fail(e); }
+        } catch (e) { step?.end(e); return fail(e); }
       };
     }});
   }

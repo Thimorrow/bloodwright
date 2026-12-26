@@ -72,9 +72,39 @@ Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seit
 
 `--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie vereinfachte Terminalberichte über `list`, `line`, `dot`, `failures` und `null`.
 
-Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder, Blob-Merge, Perfetto und Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
+Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder, Perfetto und Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
 
 Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Proxy, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
+
+### Lokale Berichte zusammenführen
+
+Bei konfigurierten Projekten kann jeder Shard ein eigenes v2-Archiv erzeugen.
+Das Beispiel verwendet ein frisches Zielverzeichnis, damit keine Ergebnisse
+früherer Läufe in die Auswertung geraten.
+
+```sh
+reports=$(mktemp -d)
+PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=1/2
+PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=2/2
+./pw merge-reports --reporter=json "$reports" > combined.json
+```
+
+Der Paketbefehl lautet `bloodwright merge-reports`. Ohne Reporter wird eine
+Liste ausgegeben. Unterstützt sind auch `line`, `dot`, `failures`, `json`,
+`junit`, `html` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
+mit `reporter`. Die HTML-Ausgabe bleibt offline. Bei mehreren Ausgabeformaten
+sollten JSON und JUnit jeweils eine eigene `outputFile` erhalten.
+Das Zusammenführen startet keine Testfälle. Der Exitcode beschreibt den
+Merge-Vorgang. Ein vollständig gelesener Bericht darf fehlgeschlagene Tests
+enthalten. Für eine Testentscheidung die Exitcodes der Shards aufbewahren.
+
+Verwende nur vertrauenswürdige lokale ZIPs aus demselben Projektstamm mit
+disjunkten Test-IDs. Pro ZIP sind bis zu 64 MiB unkomprimierte Daten möglich.
+Fehlende, doppelte oder unvollständige Berichte führen zu einem Fehler.
+Playwright kann je Run den Ausgabeordner leeren. Bei getrennten Playwright-
+Läufen die ZIPs anschließend in einem eigenen Ordner sammeln. Der
+[Roundtrip-Test](../tools/merge-reports-test.mjs) prüft beide Leser mit
+Archiven aus beiden Runnern.
 
 ## Tests in Verzeichnissen ohne Konfiguration suchen
 

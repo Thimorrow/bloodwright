@@ -654,9 +654,11 @@ function createTestType(pool, groups = []) {
     const ctx = activeRun.getStore();
     const stepStack = ctx?.steps ?? [];
     const now = performance.now();
+    const boxedStack = options.box && ctx?.info?._boxError ? new Error().stack : undefined;
     const record = ctx?.info?._steps && {title};
     if (record) {
-      const children = ctx.activeStep ? ctx.activeStep.steps ??= [] : ctx.info._steps;
+      const parent = ctx.activeStep ?? ctx.info._phase;
+      const children = parent ? parent.steps ??= [] : ctx.info._steps;
       if (ctx.info._captures) Object.assign(record, {startTime:new Date(), location:modifierLocation()});
       children.push(record);
       ctx.info._stepBoundary?.(record, 'begin');
@@ -664,11 +666,13 @@ function createTestType(pool, groups = []) {
     const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
     const stepInfo = {
       titlePath,
+      annotations:[],
       skip(condition = true, description) {
         if (condition) throw new StepSkipSignal(description);
       },
       attach(name, attachmentOptions) {
-        if (ctx?.info) return ctx.info.attach(name, attachmentOptions);
+        if (ctx?.info) return ctx.info._attachToStep ?
+          ctx.info._attachToStep(name, attachmentOptions) : ctx.info.attach(name, attachmentOptions);
       },
     };
     let timer;
@@ -687,11 +691,13 @@ function createTestType(pool, groups = []) {
       return await work;
     } catch (error) {
       if (error instanceof StepSkipSignal) return undefined;
-      if (record) record.error = {message:String(error)};
+      if (boxedStack) ctx.info._boxError(error, boxedStack);
+      if (record) record.error = ctx.info._reportError?.(error) ?? {message:String(error)};
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (record) {
+        if (stepInfo.annotations.length) record.annotations = stepInfo.annotations;
         record.duration = Math.ceil(performance.now() - now);
         ctx.info._stepBoundary?.(record, 'end');
       }

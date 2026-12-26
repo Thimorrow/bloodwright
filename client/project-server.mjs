@@ -1,5 +1,5 @@
 // Web servers belong to the config process, not to an individual test worker.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { connect } from 'node:net';
@@ -48,6 +48,24 @@ export function signalGroup(child, signal) {
     if (error.code !== 'ESRCH') throw error;
     return false;
   }
+}
+
+// Blood puts worker processes in separate POSIX process groups. Freeze the
+// scheduler before enumerating its direct children, so no replacement worker
+// can start during cancellation. Never take a PID from a project or report.
+export function interruptRunner(child) {
+  if (!child.pid || !child.kill('SIGSTOP')) return;
+  try {
+    const table = spawnSync('/bin/ps', ['-axo','pid=,ppid=,pgid='], {encoding:'utf8',timeout:2000});
+    if (table.status !== 0) {
+      console.error('Unable to verify worker groups during shutdown');
+      return;
+    }
+    for (const row of table.stdout.trim().split('\n')) {
+      const [pid,parent,group] = row.trim().split(/\s+/).map(Number);
+      if (parent === child.pid && group === pid) signalGroup({pid}, 'SIGKILL');
+    }
+  } finally { signalGroup(child, 'SIGKILL'); }
 }
 
 async function stop(child, closed, graceful) {

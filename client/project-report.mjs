@@ -4,7 +4,7 @@ import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { htmlReport, junitReport } from './project-output.mjs';
 
-const builtins = new Set(['list','line','dot','json','null','junit','html','github','failures']);
+const builtins = new Set(['blob','list','line','dot','json','null','junit','html','github','failures']);
 const stream = text => text ? [{text}] : [];
 const location = (spec, site = spec.location) => ({file:spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
 const projectFor = (config, spec) => config.projects.find(p => p.id === spec.projectId);
@@ -21,7 +21,7 @@ function resultFor(attempt) {
 
 function testResult(spec, project) {
   const last = spec.attempts?.at(-1);
-  return {projectName:project.name, projectId:project.id, timeout:last?.timeout ?? project.timeout,
+  return {id:spec.id, repeatEachIndex:spec.repeat ?? 0, projectName:project.name, projectId:project.id, timeout:last?.timeout ?? project.timeout,
     annotations:last?.annotations ?? spec.definition?.annotations ?? [],
     expectedStatus:last?.expectedStatus ?? 'passed', status:spec.outcome ?? 'skipped',
     results:(spec.attempts ?? []).map(resultFor)};
@@ -149,6 +149,19 @@ function githubEscape(value) {
     .replaceAll(':','%3A').replaceAll(',','%2C');
 }
 
+function blobPath(dir, options = {}, shard, configuredShard) {
+  for (const key of Object.keys(options))
+    if (!['outputDir','outputFile','fileName'].includes(key)) throw Error('Unsupported blob reporter option: ' + key);
+  const env = process.env;
+  if (env.PLAYWRIGHT_BLOB_OUTPUT_FILE) return resolve(env.PLAYWRIGHT_BLOB_OUTPUT_FILE);
+  if (options.outputFile) return resolve(dir, options.outputFile);
+  const folder = env.PLAYWRIGHT_BLOB_OUTPUT_DIR ? resolve(env.PLAYWRIGHT_BLOB_OUTPUT_DIR) :
+    resolve(dir, options.outputDir ?? 'blob-report');
+  const [current, total] = shard ? shard.split('/') : [configuredShard?.current, configuredShard?.total];
+  const suffix = current ? '-' + String(current).padStart(String(total).length, '0') : '';
+  return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + suffix + '.zip'));
+}
+
 export async function reporters(setting, config, values) {
   const start = new Date();
   const dir = dirname(config.configFile);
@@ -157,7 +170,7 @@ export async function reporters(setting, config, values) {
   const custom = [];
   for (const [name, options] of entries) {
     if (builtins.has(name)) continue;
-    if (['blob','perfetto','coverage'].includes(name)) throw Error('Unsupported built-in reporter: ' + name);
+    if (['perfetto','coverage'].includes(name)) throw Error('Unsupported built-in reporter: ' + name);
     const path = resolve(dir, name);
     const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(config.configFile).resolve(name);
     const Reporter = (await import(pathToFileURL(file).href)).default;
@@ -203,6 +216,12 @@ export async function reporters(setting, config, values) {
       for (const error of report.errors ?? []) await notify(custom, 'onError', error);
       const data = jsonReport(config, report, start);
       for (const [name, options] of entries) {
+        if (name === 'blob') {
+          const { writeBlob } = await import('./project-blob.mjs');
+          const file = blobPath(dir, options, values.shard, config.shard);
+          await writeBlob(file, data, path => resolve(path));
+          continue;
+        }
         if (name === 'html') {
           htmlReport(data, resolve(dir, options?.outputFolder ?? 'playwright-report'));
           continue;

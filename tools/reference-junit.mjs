@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters as strip } from 'node:util';
+import { diagnosticText } from './reference-diagnostics.mjs';
 import { cases } from './reference-blob.mjs';
 
 export function streamText(chunks) {
@@ -27,7 +28,7 @@ function problem(result) {
   const type = matcher ? 'expect.' + matcher[1] : message.match(/^([\w.]+Error|Error):/)?.[1] ?? 'Error';
   const failure = !!matcher || type === 'AssertionError' || result.status === 'passed';
   return {tag:failure ? 'failure' : 'error', attrs:{message:message.split('\n')[0].replace(/^\w+?: /,''), type},
-    detail:result.errors.map(e => e.message).join('\n') || message};
+    detail:result.errors.map(e => diagnosticText(e)).join('\n') || message};
 }
 
 export function junit(report, target, local) {
