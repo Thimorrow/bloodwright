@@ -72,41 +72,48 @@ jobs:
           blood lint
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
-      - name: Build release binaries
-        run: ./pw build
-
-      - name: Type-check examples and run client mock tests
-        run: |
-          npm ci --prefix bench --ignore-scripts --no-audit --no-fund
-          node tools/browser-dom.mjs --check
-          node tools/spec-gaps-test.mjs
-          python3 tools/test_suite_evidence.py
-          bench/node_modules/.bin/tsc -p examples
-          node --test client/test/client.test.js
-
-      - name: Test the runner and guest form in sandboxed Chromium
-        timeout-minutes: 10
+      - name: Build release binaries and install Chromium
         run: |
           # Match ./pw install. System Chrome can differ in CDP port-file
           # behavior and cross-origin frame isolation from Headless Shell.
           export PW_BROWSER_DIR="$RUNNER_TEMP/pw-browsers"
-          PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium
+          echo "PW_BROWSER_DIR=$PW_BROWSER_DIR" >> "$GITHUB_ENV"
+          # Download while the compiler runs. wait reports a failed install.
+          (
+            npm ci --prefix bench --ignore-scripts --no-audit --no-fund
+            PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium
+          ) & install=$!
+          ./pw build
+          wait "$install"
+
+      - name: Type-check examples and check generated files
+        run: |
+          node tools/browser-dom.mjs --check
+          python3 tools/test_suite_evidence.py
+          bench/node_modules/.bin/tsc -p examples
+
+      - name: Test the client, runner and guest form in sandboxed Chromium
+        timeout-minutes: 10
+        run: |
           . ./tools/engines.sh
           [[ "${CHROMIUM:-}" == "$PW_BROWSER_DIR/"* && -x "$CHROMIUM" ]]
           "$CHROMIUM" --version
-          node tools/runner-test.mjs
-          node tools/reuse-test.mjs
-          node tools/runner-options-test.mjs
-          node tools/runner-project-test.mjs
-          node tools/runner-discovery-test.mjs
-          node tools/runner-lifecycle-test.mjs
-          node tools/runner-report-test.mjs
-          node tools/runner-artifacts-test.mjs
-          node tools/runner-last-failed-test.mjs
-          node tools/reference-inline-test.mjs
-          node tools/reference-inline-plan-test.mjs
-          node tools/reference-inline-locks-test.mjs
-          node --test --test-concurrency=2 client/test/*.test.js
+          # Each file runs in its own process and passes when it exits with 0.
+          node --test --test-concurrency=4 \
+            tools/runner-test.mjs \
+            tools/reuse-test.mjs \
+            tools/runner-options-test.mjs \
+            tools/runner-project-test.mjs \
+            tools/runner-discovery-test.mjs \
+            tools/runner-lifecycle-test.mjs \
+            tools/runner-report-test.mjs \
+            tools/runner-artifacts-test.mjs \
+            tools/runner-last-failed-test.mjs \
+            tools/reference-inline-test.mjs \
+            tools/reference-inline-plan-test.mjs \
+            tools/reference-inline-locks-test.mjs \
+            tools/spec-gaps-test.mjs \
+            client/test/*.test.js
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
           ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts
