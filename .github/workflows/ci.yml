@@ -84,13 +84,12 @@ jobs:
       - name: Test the runner and guest form in sandboxed Chromium
         timeout-minutes: 10
         run: |
-          for browser in /opt/google/chrome/chrome "${CHROME_BIN:-}" "${CHROME_PATH:-}" google-chrome google-chrome-stable chrome chrome-for-testing chromium; do
-            if path="$(command -v "$browser")" && [ -x "$path" ]; then
-              export CHROMIUM="$path"
-              break
-            fi
-          done
-          : "${CHROMIUM:?No Chrome executable found on the runner}"
+          # Match ./pw install. System Chrome can differ in CDP port-file
+          # behavior and cross-origin frame isolation from Headless Shell.
+          export PW_BROWSER_DIR="$RUNNER_TEMP/pw-browsers"
+          PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium
+          . ./tools/engines.sh
+          [[ "${CHROMIUM:-}" == "$PW_BROWSER_DIR/"* && -x "$CHROMIUM" ]]
           "$CHROMIUM" --version
           node tools/runner-test.mjs
           node tools/reuse-test.mjs

@@ -2,6 +2,8 @@
 
 Referenz ist der Commit `4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd` von [microsoft/playwright](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Geprüft wurde am 26.12.2026 lokal auf Apple Silicon mit Blood 0.0.23 und Node 25.9.0. Die Playwright-Builds waren Chromium Headless Shell 161.0.8219.4 (1260), Firefox 162.0.1 (1589) und WebKit 27.2 (2413).
 
+Für Chromium verwenden die lokale Prüfung und die Linux-CI die Headless Shell aus `./pw install`. Mit separat installiertem Google Chrome 159.0.8154.113 auf macOS scheiterten drei CDP-Tests beim Warten auf die Portdatei und ein Test für Handles in verschachtelten Frames unterschiedlicher Herkunft. Diese Einschränkungen bleiben bei einem eigenen `CHROMIUM`-Pfad relevant.
+
 ## Nachweise
 
 | Prüfung | Lokales Ergebnis |
