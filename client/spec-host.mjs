@@ -1,6 +1,6 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -77,6 +77,14 @@ const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? 
 delete process.env.BLOOD_TEST_TSCONFIG;
 registerHooks({
   resolve(specifier, context, next) {
+    if (inlineSuite && !process.permission && context.parentURL?.endsWith('/playwright-test/reporter-only-failures.spec.ts') &&
+        specifier === '../../packages/utils/third_party/extractZip')
+      return {url:new URL(specifier + '.ts', context.parentURL).href, shortCircuit:true};
+    if (inlineSuite && context.parentURL?.endsWith('/packages/utils/third_party/extractZip.ts') &&
+        ['debug','get-stream','yauzl'].includes(specifier)) {
+      const fixture = createRequire(new URL('../tools/reference-deps/package.json', import.meta.url));
+      return {url:pathToFileURL(fixture.resolve(specifier)).href, shortCircuit:true};
+    }
     if (inlineSuite && !process.permission && context.parentURL === pathToFileURL(realpathSync(specFile)).href &&
         (specifier === 'colors/safe' || specifier === 'xml2js')) {
       const fixture = createRequire(new URL('../tools/reference-deps/package.json', import.meta.url));
@@ -355,6 +363,14 @@ class WorkerSession {
         const info = this.lastInfo;
         info._captures.finish(result);
         writeAttempt(project.resultsDir, info, this.engineName, title, result, initialEnv);
+        if (project.liveFile) {
+          const label = (project.name ? '[' + project.name + '] › ' : '') +
+            relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
+          const key = JSON.stringify([project.id, info.file, label, info.retry]);
+          appendFileSync(project.liveFile, JSON.stringify({key, testId:info.testId, finished:true, tags:info.tags,
+            duration:info.duration, status:info.status, expectedStatus:info.expectedStatus,
+            details:result.errors.map(error => ({message:String(error),stack:error?.stack}))}) + '\n');
+        }
       }
       return result;
     });
@@ -853,7 +869,10 @@ async function serve() {
           : process.stderr.write(chunk, encoding, callback);
       }
       if (!inline && current && current[stream].length < 262144) {
-        current[stream] += String(chunk).slice(0, 262144 - current[stream].length);
+        const text = String(chunk).slice(0, 262144 - current[stream].length);
+        current[stream] += text;
+        if (project?.liveFile && !project.liveQuiet)
+          appendFileSync(project.liveFile, JSON.stringify({stream,text}) + '\n');
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);

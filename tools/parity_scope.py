@@ -90,14 +90,12 @@ group('playwright-test', 'adapter', 'nested traces, snapshots, artifacts or API 
     aria-snapshot-file golden playwright.artifacts playwright.fetch playwright.trace
     playwright.unhandled snapshot-path-template test-step
 ''')
-group('playwright-test', 'adapter', 'needs live CLI interaction and HTML/Perfetto report extraction',
-      'reporter-only-failures')
 group('playwright-test', 'adapter', 'custom reporter lifecycle or child output contract', '''
     reporter-perfetto reporter-preprocess fit-to-width
 ''')
 group('playwright-test', 'local-candidate', 'synthetic projects through the inline runner, requires paired reference host', '''
     access-data basic command-line-filter deps expect-configure expect-poll expect-soft expect-to-pass
-    fixture-errors fixtures gitignore hooks list-mode match-grep max-failures override-timeout
+    gitignore hooks list-mode match-grep max-failures override-timeout
     repeat-each reporter-attachment reporter-json reporter-onend retry shard shuffle stdio test-extend
     test-grep test-ignore test-info test-list test-locks test-modifiers test-output-dir test-parallel
     test-serial test-tag test-use timeout

@@ -1,10 +1,13 @@
+import { followAttempts } from './report-live.mjs';
+import { failureOutput, failureReport, flag, htmlArchive, onlyFailures, perfettoReport } from './report-filter.mjs';
+import { junit } from './report-junit.mjs';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { htmlReport, junitReport } from './project-output.mjs';
 
-const builtins = new Set(['blob','list','line','dot','json','null','junit','html','github','failures']);
+const builtins = new Set(['blob','perfetto','list','line','dot','json','null','junit','html','github','failures']);
 const stream = text => text ? [{text}] : [];
 const location = (spec, site = spec.location) => ({file:spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
 const projectFor = (config, spec) => config.projects.find(p => p.id === spec.projectId);
@@ -165,12 +168,13 @@ function blobPath(dir, options = {}, shard, configuredShard) {
 export async function reporters(setting, config, values) {
   const start = new Date();
   const dir = dirname(config.configFile);
-  const entries = Array.isArray(setting) ? setting : (setting ?? 'list').split(',').map(name => [name]);
+  const entries = Array.isArray(setting) ? [...setting] : (setting ?? 'list').split(',').map(name => [name]);
+  if (values.list && !entries.some(([name]) => name === 'list')) entries.push(['list']);
   const names = new Set(entries.map(([name]) => name));
   const custom = [];
   for (const [name, options] of entries) {
     if (builtins.has(name)) continue;
-    if (['perfetto','coverage'].includes(name)) throw Error('Unsupported built-in reporter: ' + name);
+    if (name === 'coverage') throw Error('Unsupported built-in reporter: ' + name);
     const path = resolve(dir, name);
     const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(config.configFile).resolve(name);
     const Reporter = (await import(pathToFileURL(file).href)).default;
@@ -179,7 +183,17 @@ export async function reporters(setting, config, values) {
     custom.push(instance);
   }
   let model;
+  const live = names.has('failures') && !values.json && !values.list && !values['isolate-tests'];
+  const seen = new Set();
   return {
+    live,
+    reportsErrors:names.has('failures') && !values.json && !values.list,
+    follow(file) {
+      writeFileSync(file, '', {mode:0o600});
+      const options = entries.find(([name]) => name === 'failures')?.[1];
+      return followAttempts(file, text => process.stderr.write(text),
+        flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), seen);
+    },
     needsCatalog:custom.length > 0,
     async begin(specs) {
       model = tree(config, specs);
@@ -192,7 +206,7 @@ export async function reporters(setting, config, values) {
       for (const spec of specs) {
         if (model) await emitTest(custom, model.tests.get(key(spec)), spec);
         if (values.json || (!setting && !values.list)) continue;
-        if (!values.quiet && !config.quiet && !names.has('null')) {
+        if (!values.quiet && !config.quiet && !names.has('null') && !names.has('failures')) {
           for (const attempt of spec.attempts ?? []) {
             if (attempt.stdout) process.stderr.write(attempt.stdout);
             if (attempt.stderr && !attempt.error) process.stderr.write(attempt.stderr);
@@ -202,7 +216,7 @@ export async function reporters(setting, config, values) {
         if (values.list && names.has('list')) process.stdout.write(label + '\n');
         else if (names.has('list') || names.has('line')) console.error(spec.outcome ?? '', label);
         if (names.has('dot')) process.stderr.write(({expected:'.', skipped:'-', flaky:'±', unexpected:'F'})[spec.outcome] ?? '.');
-        if (spec.outcome === 'unexpected' && !names.has('null')) {
+        if (spec.outcome === 'unexpected' && !names.has('null') && (!names.has('failures') || names.has('github'))) {
           const last = spec.attempts.at(-1);
           const message = last?.errors?.[0]?.message ?? last?.stderr ?? last?.error ?? '';
           if (names.has('github'))
@@ -222,13 +236,28 @@ export async function reporters(setting, config, values) {
           await writeBlob(file, data, path => resolve(path));
           continue;
         }
-        if (name === 'html') {
-          htmlReport(data, resolve(dir, options?.outputFolder ?? 'playwright-report'));
+        if (name === 'failures' && !values.json && !values.list) {
+          process.stderr.write(failureOutput(data, {live:seen, quiet:values.quiet || config.quiet,
+            omitTags:flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), slow:config.reportSlowTests}));
           continue;
         }
-        if (!['json','junit'].includes(name)) continue;
-        const text = name === 'json' ? JSON.stringify(data, null, 2) + '\n' : junitReport(data, options);
+        if (name === 'perfetto') {
+          const path = resolve(dir, options?.outputFile ?? 'perfetto.json');
+          mkdirSync(dirname(path), {recursive:true});
+          writeFileSync(path, JSON.stringify(perfettoReport(data)));
+          continue;
+        }
+        if (!['json','junit','html'].includes(name)) continue;
+        const filtered = onlyFailures(name, options, process.env, values.list);
+        const view = filtered ? failureReport(data) : data;
+        if (name === 'html') {
+          htmlReport(view, resolve(dir, options?.outputFolder ?? 'playwright-report'), await htmlArchive(view));
+          continue;
+        }
         const outputFile = options?.outputFile ?? process.env['PLAYWRIGHT_' + name.toUpperCase() + '_OUTPUT_FILE'];
+        const text = name === 'json' ? JSON.stringify(view, null, 2) + '\n' :
+          filtered ? junit(view,{options:options ?? {},onlyFailures:true,env:{},configDir:dir,
+            cwd:process.cwd(),path:outputFile && resolve(dir, outputFile)}, path => path) : junitReport(view, options);
         if (outputFile) {
           const path = resolve(dir, outputFile);
           mkdirSync(dirname(path), {recursive:true});

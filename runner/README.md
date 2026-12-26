@@ -72,9 +72,40 @@ Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seit
 
 `--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie vereinfachte Terminalberichte über `list`, `line`, `dot`, `failures` und `null`.
 
-Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder, Perfetto und Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
+Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder und der Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
 
 Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Proxy, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
+
+### Fehlgeschlagene und instabile Tests anzeigen
+
+Bei konfigurierten Projekten gibt `--reporter=failures` Fehler und erfolgreiche
+Wiederholungen ohne Fortschrittszeilen aus. Im normalen Worker-Modus erscheinen
+sie während der Ausführung. `--add-reporter=failures` ergänzt andere Reporter.
+Mit `--isolate-tests` wird die Ausgabe nach dem Projekt erstellt.
+
+```js
+export default {
+  reporter: [
+    ['failures'],
+    ['json', { onlyFailures: true, outputFile: 'failures.json' }],
+    ['json', { outputFile: 'complete.json' }],
+    ['junit', { onlyFailures: true, outputFile: 'failures.xml' }],
+    ['html', { onlyFailures: true, open: 'never' }],
+    ['blob'],
+    ['perfetto', { outputFile: 'trace.json' }],
+  ],
+};
+```
+
+Jeder JSON-, JUnit- und HTML-Reporter kann die Ausgabe mit `onlyFailures`
+auf unerwartete und erst nach Wiederholung bestandene Tests begrenzen.
+Sämtliche Versuche dieser Tests bleiben erhalten. Die Umgebungsvariablen
+`PLAYWRIGHT_JSON_ONLY_FAILURES`, `PLAYWRIGHT_JUNIT_ONLY_FAILURES` und
+`PLAYWRIGHT_HTML_ONLY_FAILURES` haben Vorrang. Mit `false` lässt sich ein
+Filter ausschalten. Beim Auflisten mit `--list` gilt kein Filter.
+Blob-Archive und Perfetto-Zeitspannen für Testversuche bleiben vollständig.
+Die Perfetto-Ausgabe enthält derzeit Testzeiten und Worker, keine vollständige
+Aufzeichnung aller Hooks und Browseraktionen.
 
 ### Lokale Berichte zusammenführen
 

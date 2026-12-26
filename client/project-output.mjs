@@ -75,7 +75,7 @@ function detail(test) {
     '</small></span><time>' + duration(test) + ' ms</time></summary>' + (attempts || '<section>No attempts</section>') + '</details>';
 }
 
-export function htmlReport(report, folder) {
+export function htmlReport(report, folder, archive) {
   const tests = report.suites.flatMap(s => cases(s));
   const stats = report.stats;
   const tabs = Object.entries({all:'All',...labels}).map(([state,label]) =>
@@ -125,5 +125,5 @@ for(const button of buttons) button.onclick=()=>{
   filter();
 };
 input.oninput=filter;filter();
-</script></html>`);
+</script>${archive ? '<template id="playwrightReportBase64">data:application/zip;base64,' + archive + '</template>' : ''}</html>`);
 }

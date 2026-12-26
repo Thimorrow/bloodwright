@@ -46,8 +46,10 @@ ELEMENTS = tuple(f'page/{name}.spec.ts' for name in (
 SUITES = {'dom': DOM, 'events': EVENTS, 'actions': ACTIONS, 'assertions': ASSERTIONS, 'unload': UNLOAD, 'handles': HANDLES, 'elements': ELEMENTS}
 REPORTERS = {name: 'playwright-test/reporter-' + name + '.spec.ts'
              for name in ('dot', 'junit', 'line', 'base', 'list')}
+REPORTERS['failures'] = 'playwright-test/reporter-only-failures.spec.ts'
 REPORTERS['custom'] = 'playwright-test/reporter.spec.ts'
-FILES = tuple(path for suite in SUITES.values() for path in suite) + tuple(REPORTERS.values())
+INLINE = {**REPORTERS, **{name:'playwright-test/' + name + '.spec.ts' for name in ('fixtures','fixture-errors')}}
+FILES = tuple(path for suite in SUITES.values() for path in suite) + tuple(INLINE.values())
 BENCH = Path('bench/node_modules').resolve()
 BROWSERS = Path('.reference/browsers').resolve()
 

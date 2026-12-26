@@ -11,18 +11,26 @@ export function reportProject(project) {
 }
 
 export function reportTargets(params, config, cwd, configDir, env) {
-  const terminal = [], json = [], custom = [], junit = [], blob = [], terminalOptions = {};
+  const html = [], perfetto = [], terminal = [], json = [], custom = [], junit = [], blob = [], terminalOptions = {};
   const requested = params.reporter ? params.reporter.split(',').map(name => [name]) :
     typeof config.reporter === 'string' ? [[config.reporter]] : config.reporter ?? [];
-  for (const entry of requested) {
+  const extra = [params['add-reporter'] ?? []].flat().map(name => [name]);
+  for (const entry of [...requested,...extra]) {
     if (!Array.isArray(entry) || typeof entry[0] !== 'string' || entry.length > 2)
       throw Error('Invalid inline reporter configuration');
     const [name, options = {}] = entry;
-    if (['line','list','dot'].includes(name)) {
+    if (['line','list','dot','failures'].includes(name)) {
       if (Object.keys(options).some(key => !['omitTags','printSteps','printFailuresInline'].includes(key)))
         throw Error('Unsupported terminal reporter options');
       terminalOptions[name] = options;
       terminal.push(name);
+    } else if (name === 'html') {
+      if (Object.keys(options).some(key => !['outputFolder','onlyFailures','open'].includes(key)) ||
+          (options.open && options.open !== 'never')) throw Error('Unsupported HTML reporter options');
+      html.push({path:resolve(configDir, options.outputFolder ?? 'playwright-report'),options});
+    } else if (name === 'perfetto') {
+      if (Object.keys(options).some(key => key !== 'outputFile')) throw Error('Unsupported Perfetto options');
+      perfetto.push(resolve(configDir, options.outputFile ?? 'perfetto.json'));
     } else if (name === 'blob') {
       if (Object.keys(options).some(key => !['outputFile','outputDir','fileName'].includes(key)))
         throw Error('Unsupported blob reporter options');
@@ -30,7 +38,7 @@ export function reportTargets(params, config, cwd, configDir, env) {
         resolve(configDir, options.outputDir ?? 'blob-report', options.fileName ?? 'report.zip'));
     } else if (name === 'junit') {
       if (Object.keys(options).some(key => !['outputFile','stripANSIControlSequences','includeProjectInTestName',
-        'includeRetries','fileRoot','addFileAttribute','embedAnnotationsAsProperties'].includes(key)))
+        'includeRetries','onlyFailures','fileRoot','addFileAttribute','embedAnnotationsAsProperties'].includes(key)))
         throw Error('Unsupported JUnit reporter options');
       const vars = env.junit;
       const path = vars.OUTPUT_FILE ? resolve(cwd, vars.OUTPUT_FILE) :
@@ -38,11 +46,11 @@ export function reportTargets(params, config, cwd, configDir, env) {
         options.outputFile && resolve(configDir, options.outputFile);
       junit.push({path, cwd, configDir, options, env:vars});
     } else if (name === 'json') {
-      if (Object.keys(options).some(key => key !== 'outputFile')) throw Error('Unsupported JSON reporter options');
+      if (Object.keys(options).some(key => !['outputFile','onlyFailures'].includes(key))) throw Error('Unsupported JSON reporter options');
       const path = env.file ? resolve(cwd, env.file) :
         env.name ? resolve(cwd, env.dir ?? '.', env.name) :
           options.outputFile && resolve(configDir, options.outputFile);
-      if (path) json.push(path);
+      if (path) json.push({path,options});
     } else if (name.startsWith('.') || name.startsWith('/')) {
       custom.push({path:resolve(configDir, name), options});
     } else if (/^[a-zA-Z0-9_-]+$/.test(name) && existsSync(resolve(configDir, 'node_modules', name, 'index.js'))) {
@@ -50,5 +58,5 @@ export function reportTargets(params, config, cwd, configDir, env) {
     } else throw Error('Unsupported reporter: ' + name);
   }
   if (json.length && !terminal.length) terminal.push(env.ci ? 'dot' : 'line');
-  return {terminal, json, custom, junit, blob, terminalOptions};
+  return {terminal, json, custom, junit, blob, html, perfetto, terminalOptions};
 }

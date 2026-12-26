@@ -1,4 +1,4 @@
-"""Offline comparison of audited, unchanged reporter specs. One outer project and worker."""
+"""Offline comparison of audited, unchanged reporter and fixture specs. One outer project and worker."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
-from parity_matrix import BENCH, BROWSERS, ROOT, REPORTERS as SPECS, cached_reference, check_pin, fingerprint, native
+from parity_matrix import BENCH, BROWSERS, ROOT, INLINE as SPECS, cached_reference, check_pin, fingerprint, native
 from parity_report import blood_rows, catalog_keys, compare, playwright_rows, unique
 
 
@@ -19,7 +19,7 @@ def reference(work, files, deps, output):
     modules.mkdir()
     for package in ('@playwright', 'playwright', 'playwright-core'):
         (modules / package).symlink_to(BENCH / package)
-    for package in ('xml2js', 'colors'):
+    for package in ('xml2js', 'colors', 'yauzl', 'get-stream'):
         (modules / package).symlink_to(Path('tools/reference-deps/node_modules').resolve() / package)
     for package in ('ws', 'mime', 'debug'):
         (modules / package).symlink_to(deps / package)
@@ -27,6 +27,10 @@ def reference(work, files, deps, output):
     packages.mkdir()
     (packages / 'playwright-test').symlink_to(BENCH / '@playwright/test')
     (packages / 'playwright-core').symlink_to(BENCH / 'playwright-core')
+    if SPECS['failures'] in files:
+        helper = Path('packages/utils/third_party/extractZip.ts')
+        (work / helper).parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / helper, work / helper)
     for name in (*files, 'playwright-test/playwright-test-fixtures.ts',
                  'playwright-test/stable-test-runner/index.js', 'config/commonFixtures.ts',
                  'config/serverFixtures.ts', 'config/utils.ts', 'config/testserver/index.ts',
@@ -63,7 +67,7 @@ def inputs(files, deps):
     info = fingerprint(files, 1)
     info['harness'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     info['dependencies'] = {}
-    for folder, packages in [(deps, ['mime', 'ws', 'debug']), (Path('tools/reference-deps/node_modules'), ['xml2js', 'colors'])]:
+    for folder, packages in [(deps, ['mime', 'ws', 'debug']), (Path('tools/reference-deps/node_modules'), ['xml2js', 'colors', 'yauzl', 'get-stream'])]:
         for package in packages:
             info['dependencies'][package] = json.loads((folder / package / 'package.json').read_text())['version']
     return info

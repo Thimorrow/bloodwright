@@ -68,7 +68,13 @@ python3 tools/parity_reporters.py --suite dot --deps "$REPORT_DEPS" \
   --catalog "$run/catalog.json" --reuse-reference "$run/dot" --out "$run/dot-2"
 ```
 
-Weitere Dateigruppen sind `line`, `list`, `junit`, `base` und `custom`.
+Weitere Dateigruppen sind `line`, `list`, `junit`, `base`, `custom`, `failures`,
+`fixtures` und `fixture-errors`.
 Ein Unterschied beendet den Vergleich mit einem Fehlercode. Der Bericht
-enthält auch die fehlschlagenden Fälle. Die Datei für `onlyFailures` bleibt
-wegen ihrer interaktiven CLI- und HTML-/Perfetto-Fixtures separat.
+enthält auch die fehlschlagenden Fälle. Die Gruppe `failures` enthält alle acht
+Fälle aus `reporter-only-failures.spec.ts`. Die Original-Fixture verwendet
+`extractZip.ts` aus dem gepinnten Checkout sowie die lokal vorhandenen
+Pakete `yauzl`, `get-stream` und `debug`. Der interaktive Test lässt den
+nächsten Callback erst weiterlaufen, wenn der erwartete Text vorliegt.
+Die Ausgabe- und Filterkontrollen für die öffentliche CLI laufen mit
+`node --test tools/only-failures-test.mjs`.

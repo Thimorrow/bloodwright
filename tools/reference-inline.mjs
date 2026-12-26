@@ -1,9 +1,13 @@
 // Trusted, audited local tests/playwright-test fixtures only. Like a
 // normal spec, a config or helper is executable Node code. This is not a sandbox.
+import { followAttempts } from '../client/report-live.mjs';
+import { interactive } from './reference-live.mjs';
+import { failureOutput, failureReport, flag, htmlArchive, onlyFailures, perfettoReport } from '../client/report-filter.mjs';
+import { htmlReport } from '../client/project-output.mjs';
 import { spawnSync } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { Console } from 'node:console';
-import { appendFileSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readdirSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -121,6 +125,24 @@ export const test = base.extend({
   }, {scope:'worker'}],
   runInlineTest: async ({ useIntermediateMergeReport }, use, info) => {
     await use((files, params, env, options) => runInlineTest(info, files, params, env, options, useIntermediateMergeReport));
+  },
+  interactWithTestRunner: async ({}, use, info) => {
+    const children = [];
+    try {
+      await use((files, params, env, options) => {
+        const child = interactive(live => runInlineTest(info, files, params, env, options, false, {live}));
+        children.push(child);
+        return child;
+      });
+    } finally { await Promise.all(children.map(child => child.dispose())); }
+  },
+  mergeReports: async ({}, use, info) => {
+    await use((folder, env, options = {}) => {
+      const args = options.additionalArgs ?? [];
+      if (args.length && (args.length !== 2 || !['--config','-c'].includes(args[0])))
+        throw Error('Unsupported merge arguments');
+      return runInlineTest(info, {}, {config:args[1]}, env, {cwd:options.cwd}, false, {folder});
+    });
   },
   writeFiles: async ({}, use, info) => use(async files => writeFiles(info, files)),
   deleteFile: async ({}, use, info) => use(async file => unlinkSync(local(info.outputPath(), file))),
@@ -418,7 +440,7 @@ export function installInlineHost(file) {
       const encoded = attachments.map(({body, ...rest}) => body === undefined ? rest :
         {...rest, body:Buffer.from(body).toString('base64')});
       appendFileSync(project.events, JSON.stringify({ key, annotations, expectedStatus, workerIndex, parallelIndex,
-        startTime, steps, details:current.details, finished:true, status:current.status, ok:current.ok,
+        startTime, steps, tags:current.info.tags, details:current.details, finished:true, status:current.status, ok:current.ok,
         duration, attachments:encoded, stdio:current.stdio, tail, changes, beforeTestError:current.beforeTestError, project:project.id }) + '\n');
       if (!tail && current.output && (project.preserveOutput === 'never' || (project.preserveOutput === 'failures-only' && ok)))
         rmSync(local(dir, current.output), {recursive:true, force:true});
@@ -779,7 +801,7 @@ function cleanOutputs(dir, phases) {
 
 async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv, cwd, reportEnv) {
   const start = performance.now(), startTime = new Date().toISOString();
-  checkKeys(params, ['forbid-only', 'tsconfig', 'workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
+  checkKeys(params, ['add-reporter','forbid-only', 'tsconfig', 'workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
     'pass-with-no-tests', 'fail-on-flaky-tests', 'test-list', 'test-list-invert', 'max-failures', 'shard', 'fully-parallel', 'shuffle', '-x', 'project', 'no-deps']);
   // The upstream inline fixture passes --workers=2 unless explicitly overridden.
   const workers = integer(params.workers ?? 2, 1, 16);
@@ -799,6 +821,9 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     return false;
   });
   const reporters = targets.terminal;
+  const omitTags = flag(reportEnv.FAILURES_OMIT_TAGS, targets.terminalOptions.failures?.omitTags);
+  if (reportEnv.live && !reporters.includes('failures')) throw Error('Interactive output requires the failures reporter');
+  const filtered = (format, options) => onlyFailures(format, options, reportEnv.filter, params.list);
   const defaultReporter = !config.reporter && !params.reporter && !params.list;
   const allowed = ['name', 'timeout', 'repeatEach', 'retries', 'testDir', 'outputDir', 'grep', 'grepInvert', 'tag', 'expect', 'use', 'metadata',
     'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default'];
@@ -863,7 +888,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     if (!file) throw Error('Global hook not found: ' + name);
     return local(dir, file);
   });
-  if (!params.list && !report.errors.length && (config.globalSetup || config.globalTeardown)) {
+  if (!reportEnv.folder && !params.list && !report.errors.length && (config.globalSetup || config.globalTeardown)) {
     setup = await beginSetup(cwd, fixtureEnv, {
       config:report.config, setup:hooks(config.globalSetup), teardown:hooks(config.globalTeardown),
     }, deadline);
@@ -873,7 +898,15 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       if (fixtureVariable(key)) fixtureEnv[key] = value;
   }
   try {
-    await runProjects();
+    if (reportEnv.folder) {
+      if (configError) throw configError;
+      const folder = local(dir, resolve(cwd, reportEnv.folder));
+      const inputs = readdirSync(folder).filter(name => name.endsWith('.zip')).sort().map(name => local(dir, join(folder,name)));
+      report = await mergeBlobs(inputs, folder);
+      results = [...cases(report)].flatMap(({test}) => test.results);
+      total = [...cases(report)].length;
+      width = report.config.workers;
+    } else await runProjects();
   } finally {
     if (setup) {
       const teardown = await setup.finish();
@@ -940,10 +973,12 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
         }
       }
       if (!ready.length) continue;
+      const drain = reportEnv.live && followAttempts(events, reportEnv.live.write, omitTags);
       const run = await executePhase(runtime, ready, {
+        signal:reportEnv.live?.signal,
         deadline, workers, firstWorker, seed, events, strategy:config.retryStrategy ?? 'immediate',
         limit:limit && !ready[0].owners ? limit - report.stats.unexpected : 0,
-      });
+      }).finally(drain);
       for (const {id, changes} of run.environments ?? [])
         environments.set(id, {...environments.get(id), ...changes});
       firstWorker = run.next_worker;
@@ -1018,7 +1053,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       }
     }
   }
-  report.stats.duration = performance.now() - start;
+  if (!reportEnv.folder) report.stats.duration = performance.now() - start;
   if (!setup?.errors.length && (targets.custom.length || reportEnv.merge) && !params.list && !total && !emptyShard && !params['pass-with-no-tests'] &&
       !params['forbid-only'] && !params['test-list'] && !params['test-list-invert'])
     report.errors.push({message:'Error: No tests found'});
@@ -1065,14 +1100,18 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     rawOutput += 'No tests found.\n';
     if (additionalArgs.length) rawOutput += 'Make sure that arguments are regular expressions matching test files.\n';
   }
-  if (!params.list && !targets.custom.length && (reportEnv.merge || reporters.length || targets.junit.length || (defaultReporter && !report.errors.length && total))) {
+  if (!params.list && reporters.includes('failures')) {
+    const output = failureOutput(report, {quiet:params.quiet ?? config.quiet, omitTags, slow:config.reportSlowTests, live:!!reportEnv.live});
+    rawOutput = (targets.custom.length ? rawOutput : configOutput) + output;
+  } else if (!params.list && !targets.custom.length && (reportEnv.merge || reporters.length || targets.junit.length || (defaultReporter && !report.errors.length && total))) {
     const formats = reporters.length || targets.junit.length ? reporters : ['list'];
     rawOutput = formats.map(format => terminalOutput(report, format, targets.terminalOptions[format] ?? {},
       {...reportEnv, width, ordered:defaultReporter && !reportEnv.merge ? streams : undefined, quiet:params.quiet ?? config.quiet, dir, formatAttachments, didNotRun, limit, slow:config.reportSlowTests})).join('');
   }
   if (!targets.custom.length) rawOutput += teardownOutput;
   for (const target of targets.junit) {
-    const content = junit(report, target, safe);
+    const enabled = filtered('junit',target.options);
+    const content = junit(enabled ? failureReport(report) : report, {...target,onlyFailures:enabled}, safe);
     if (!target.path) rawOutput += content;
     else {
       const file = safe(target.path);
@@ -1081,10 +1120,21 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     }
   }
   const { expected: passed, unexpected: failed, skipped, flaky } = report.stats;
-  for (const path of targets.json) {
+  for (const target of targets.html) {
+    const view = filtered('html', target.options) ? failureReport(report) : report;
+    const folder = safe(target.path);
+    safe(join(folder,'index.html'));
+    htmlReport(view, folder, await htmlArchive(view));
+  }
+  for (const file of targets.perfetto) {
+    const path = safe(file);
+    mkdirSync(dirname(path), {recursive:true});
+    writeFileSync(path, JSON.stringify(perfettoReport(report)));
+  }
+  for (const {path,options} of targets.json) {
     const output = local(dir, path);
     mkdirSync(dirname(output), {recursive:true});
-    writeFileSync(output, JSON.stringify(report, null, 2));
+    writeFileSync(output, JSON.stringify(filtered('json', options) ? failureReport(report) : report, null, 2));
   }
   const output = stripAnsi(rawOutput);
   const outputLines = output.split('\n').filter(line => line.startsWith('%%')).map(line => line.slice(2).trim());
@@ -1092,18 +1142,23 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     stdout, stderr, output, outputLines, rawOutput };
 }
 
-export async function runInlineTest(info, files, params = {}, env = {}, options = {}, merge = false) {
+export async function runInlineTest(info, files, params = {}, env = {}, options = {}, merge = false, mode = {}) {
   const {PWTEST_SHARD_WEIGHTS:weights, PW_TEST_REPORTER:reporter, PW_TEST_DEBUG_REPORTERS:debugReporters,
     PLAYWRIGHT_JSON_OUTPUT_NAME:name, PLAYWRIGHT_JSON_OUTPUT_FILE:file, PLAYWRIGHT_JSON_OUTPUT_DIR:outputDir, ...fixtureEnv} = env;
   if (debugReporters !== undefined && !['0','1'].includes(debugReporters)) throw Error('Invalid debug reporter option');
   if (process.env.FORCE_COLOR && fixtureEnv.NO_COLOR === undefined)
     fixtureEnv.FORCE_COLOR ??= process.env.FORCE_COLOR;
-  const reportEnv = {name, file, dir:outputDir, ci:!!fixtureEnv.CI, merge, debug:debugReporters === '1', junit:{},
+  const reportEnv = {...mode, filter:{}, name, file, dir:outputDir, ci:!!fixtureEnv.CI, merge, debug:debugReporters === '1', junit:{},
     color:!!fixtureEnv.FORCE_COLOR && fixtureEnv.FORCE_COLOR !== '0' && fixtureEnv.NO_COLOR === undefined};
   for (const key of Object.keys(fixtureEnv)) {
-    if (/^PLAYWRIGHT_JUNIT_(OUTPUT_(FILE|NAME|DIR)|FILE_ROOT|ADD_FILE_ATTRIBUTE|INCLUDE_RETRIES|INCLUDE_PROJECT_IN_TEST_NAME|STRIP_ANSI|SUITE_(NAME|ID))$/.test(key))
+    if (fixtureEnv[key] === undefined && (fixtureVariable(key) || /^PLAYWRIGHT_(JSON|HTML|JUNIT)_ONLY_FAILURES$/.test(key))) {
+      delete fixtureEnv[key];
+      continue;
+    }
+    if (/^PLAYWRIGHT_(JSON|HTML|JUNIT)_ONLY_FAILURES$/.test(key)) reportEnv.filter[key] = fixtureEnv[key];
+    else if (/^PLAYWRIGHT_JUNIT_(OUTPUT_(FILE|NAME|DIR)|FILE_ROOT|ADD_FILE_ATTRIBUTE|INCLUDE_RETRIES|INCLUDE_PROJECT_IN_TEST_NAME|STRIP_ANSI|SUITE_(NAME|ID))$/.test(key))
       reportEnv.junit[key.slice('PLAYWRIGHT_JUNIT_'.length)] = fixtureEnv[key];
-    else if (/^PLAYWRIGHT_(FORCE_TTY|LIST_(OMIT_TAGS|PRINT_STEPS|PRINT_FAILURES_INLINE))$/.test(key))
+    else if (/^PLAYWRIGHT_(FAILURES_OMIT_TAGS|FORCE_TTY|LIST_(OMIT_TAGS|PRINT_STEPS|PRINT_FAILURES_INLINE))$/.test(key))
       reportEnv[key.slice('PLAYWRIGHT_'.length)] = fixtureEnv[key];
     else continue;
     delete fixtureEnv[key];
@@ -1113,7 +1168,7 @@ export async function runInlineTest(info, files, params = {}, env = {}, options 
   for (const [key, value] of Object.entries(fixtureEnv))
     if (!fixtureVariable(key) || typeof value !== 'string') throw Error('Unsupported inline option: ' + key);
   checkKeys(options, ['additionalArgs', 'cwd']);
-  const dir = writeFiles(info, files, true);
+  const dir = mode.folder ? info.outputPath() : writeFiles(info, files, true);
   const runtime = mkdtempSync(join(tmpdir(), 'blood-inline-'));
   try {
     // Blood resolves the host, V8 cache and last-run state relative to cwd.

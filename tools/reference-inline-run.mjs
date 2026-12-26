@@ -51,7 +51,8 @@ function shuffleKey(seed, {project, specs}) {
 
 // Keep the event loop free for loopback fixtures, and terminate only our
 // own children if a generated project outlives the fixture command limit.
-function runNative(runtime, plan, deadline) {
+function runNative(runtime, plan, deadline, signal) {
+  signal?.throwIfAborted();
   const path = join(runtime, 'groups.json');
   writeFileSync(path, JSON.stringify(plan));
   return new Promise((resolve, reject) => {
@@ -74,6 +75,8 @@ function runNative(runtime, plan, deadline) {
         } catch (error) { if (error.code !== 'ESRCH') failure = error; }
       }
     }
+    const abort = () => stop('Interactive fixture disposed');
+    signal?.addEventListener('abort', abort, {once:true});
     const remaining = deadline - performance.now();
     const timer = setTimeout(() => stop('Inline test group deadline exceeded'), 20000);
     let expired = false;
@@ -91,6 +94,7 @@ function runNative(runtime, plan, deadline) {
     child.on('close', code => {
       clearTimeout(timer);
       clearTimeout(globalTimer);
+      signal?.removeEventListener('abort', abort);
       if (expired) return resolve(null);
       if (failure) return reject(failure);
       if (code !== 0 && code !== 1) return reject(Error(stderr || 'Native runner terminated abnormally'));
@@ -171,7 +175,7 @@ export async function executePhase(runtime, phase, settings) {
     })),
   };
   if (!groups.length) return {workers:0, next_worker:firstWorker, entries:[], streams:[]};
-  const report = await runNative(runtime, plan, settings.deadline);
+  const report = await runNative(runtime, plan, settings.deadline, settings.signal);
   if (!report) return interruptedPhase(groups, events, workers, firstWorker);
   if (report.groups.length !== groups.length) throw Error('Native runner dropped a group');
   const {byKey, streams, environments} = collectEvents(events);

@@ -274,6 +274,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       },
     },
     _combinedContextOptions: {
+      box: true,
       scope: 'test', auto: captureLocations ? 'all-hooks-included' : false,
       fn: async ({
         contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,

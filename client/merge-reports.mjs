@@ -1,3 +1,5 @@
+import { failureOutput, failureReport, flag, htmlArchive, onlyFailures } from './report-filter.mjs';
+import { junit } from './report-junit.mjs';
 // Merge trusted local v2 reports. Never load a project or run test callbacks
 // implicitly. Only an explicit --config loads user code.
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
@@ -72,8 +74,8 @@ async function main() {
   const targets = entries.map(entry => {
     if (!Array.isArray(entry) || !formats.has(entry[0])) throw Error('Unsupported merge reporter: ' + entry);
     const [format, options = {}] = entry;
-    const allowed = format === 'html' ? ['outputFolder','open'] : format === 'junit' ?
-      ['outputFile','includeProjectInTestName'] : format === 'json' ? ['outputFile'] : [];
+    const allowed = format === 'html' ? ['outputFolder','open','onlyFailures'] : format === 'junit' ?
+      ['outputFile','includeProjectInTestName','includeRetries','onlyFailures'] : format === 'json' ? ['outputFile','onlyFailures'] : format === 'failures' ? ['omitTags'] : [];
     for (const name of Object.keys(options))
       if (!allowed.includes(name)) throw Error('Unsupported ' + format + ' option: ' + name);
     if (format === 'html' && options.open && options.open !== 'never') throw Error('Only offline HTML output is supported');
@@ -93,12 +95,21 @@ async function main() {
   const report = await mergeBlobs(files);
   for (const {format, file, options} of targets) {
     if (format === 'null') continue;
-    if (format === 'html') {
-      htmlReport(report, file);
+    if (format === 'failures') {
+      process.stdout.write(failureOutput(report, {quiet:config.quiet,
+        omitTags:flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options.omitTags), slow:config.reportSlowTests}));
       continue;
     }
-    const content = format === 'json' ? JSON.stringify(report,null,2) + '\n' :
-      format === 'junit' ? junitReport(report, options) : terminal(report, format);
+    const filtered = ['json','html','junit'].includes(format) && onlyFailures(format, options, process.env);
+    const view = filtered ? failureReport(report) : report;
+    if (format === 'html') {
+      htmlReport(view, file, await htmlArchive(view));
+      continue;
+    }
+    const content = format === 'json' ? JSON.stringify(view,null,2) + '\n' :
+      format !== 'junit' ? terminal(view, format) :
+        filtered || options.includeRetries ? junit(view,{options,onlyFailures:filtered,env:{},
+          configDir:dir,cwd:process.cwd(),path:file}, path => path) : junitReport(view, options);
     if (file) {
       mkdirSync(dirname(file), {recursive:true});
       writeFileSync(file, content);

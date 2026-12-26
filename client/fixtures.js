@@ -447,6 +447,7 @@ export class FixturePool {
         deps: spec.fn ? parseFixtureDependencies(spec.fn) : [],
         scope: spec.scope || 'test',
         auto: spec.auto || false,
+        box: spec.box,
         superReg: null,
         external: Boolean(spec.external),
       };

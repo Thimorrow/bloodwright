@@ -244,8 +244,13 @@ status. The public `./pw merge-reports` command and the inline adapter use the s
 [archive reader](../client/project-blob.mjs). See the [runner guide](../runner/README.md)
 for the supported output formats. Inline source maps are resolved from the
 supplied bytes. The adapter does not download sources. Reporter callbacks
-replay actual hooks and assertions after the run. The separate live
-`interactWithTestRunner` fixture is still unsupported.
+replay actual hooks and assertions after the run. For the failures reporter the `interactWithTestRunner` fixture follows the
+ordered worker journal while the native scheduler runs. It supports
+`waitForOutput`, `output` and `exited`. Teardown aborts a pending run. The
+`mergeReports` fixture reads local archives with an optional explicit
+`--config` argument and does not run the test bodies a second time.
+JSON, JUnit and HTML filters are evaluated separately for each destination.
+The complete event archive and Perfetto test slices retain every attempt.
 
 Run `node --test tools/reference-reporter-test.mjs tools/merge-reports-test.mjs`
 for the local diagnostic, global hook, suite deadline and public CLI controls.

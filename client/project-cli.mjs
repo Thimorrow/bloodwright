@@ -56,7 +56,7 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
 async function main() {
   const options = {
     config: { type: 'string', short: 'c' }, tsconfig: { type: 'string' },
-    'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
+    'add-reporter':{type:'string',multiple:true}, 'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
     project: { type: 'string', multiple: true }, browser: { type: 'string' },
     workers: { type: 'string', short: 'j' }, 'fail-fast': { type: 'boolean', short: 'x' },
     ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','grep-invert','shard']
@@ -79,6 +79,7 @@ Playwright projects
   -g, --grep PATTERN       Match titles, tags, project and file
   --grep-invert PATTERN    Exclude matches
   --reporter NAMES         Comma-separated built-ins or a custom reporter path
+  --add-reporter NAME      Append a reporter to the configured set
   --output DIR             Base directory for test artifacts
   --trace MODE             Override use.trace
   --global-timeout MS      Limit the run including server startup
@@ -137,11 +138,16 @@ Playwright projects
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
-    const setting = values.reporter ?? (values.list ? 'list' : config.reporter);
+    let setting = values.reporter ?? config.reporter ?? (values.list ? 'list' : undefined);
+    if (values['add-reporter']) {
+      const current = Array.isArray(setting) ? setting : setting?.split(',').map(name => [name]) ?? [];
+      setting = [...current, ...values['add-reporter'].map(name => [name])];
+    }
     const output = await reporters(setting, full, values);
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
+    const liveFile = output.live ? join(runtime, 'report-events.jsonl') : undefined;
     let status = 0;
     let timedOut = false;
     const timer = globalTimeout && !values.list ? setTimeout(() => {
@@ -152,7 +158,7 @@ Playwright projects
       await using resources = new AsyncDisposableStack();
       if (!values.list) await setup(full, plan, resources, controller.signal);
       const paths = positionals.map(fileFilter);
-      const prepare = (entry, list) => invocation(entry, {list, configFile, full, paths, tsconfig, runtime, values,
+      const prepare = (entry, list) => invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       const selected = await selectProjects(plan, async entry => {
         const job = prepare(entry, true);
@@ -183,10 +189,11 @@ Playwright projects
         entry.failed = blocked;
         const job = prepare(entry, values.list || blocked);
         if (!job) continue;
-        console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));
+        if (!output.live) console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));
         const listed = (values.list || blocked) && (output.needsCatalog || !entry.dependency) && entry.listed;
+        const drain = liveFile && !listed && !blocked ? output.follow(liveFile) : undefined;
         const part = listed || await execute(job.argv, job.manifest, controller.signal,
-          values.quiet || config.quiet || (setting && !values.json && !values.list), entry.env);
+          values.quiet || config.quiet || (setting && !values.json && !values.list), entry.env).finally(drain);
         status = Math.max(status, part.status);
         entry.failed ||= part.status !== 0;
         if (blocked) {
@@ -201,7 +208,7 @@ Playwright projects
         await output.progress(specs);
       }
     } catch (error) {
-      console.error(error?.message ?? String(error));
+      if (!output.reportsErrors) console.error(error?.message ?? String(error));
       report.errors = [];
       while (error instanceof SuppressedError) {
         report.errors.push({message:String(error.error)});
@@ -212,7 +219,7 @@ Playwright projects
     } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
     if (!report.specs.length && !status && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
       report.errors = [{message:'No tests found'}];
-      console.error('No tests found');
+      if (!output.reportsErrors) console.error('No tests found');
       status = 1;
     }
     const outcome = await output.finish(report, timedOut ? 'timedout' : controller.signal.aborted ? 'interrupted' : status ? 'failed' : 'passed');
@@ -247,7 +254,7 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = dirname(configFile);
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
@@ -265,7 +272,7 @@ function invocation(entry, {list, configFile, full, paths, tsconfig, runtime, va
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, locations, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     config:{configFile, rootDir:full.rootDir, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,

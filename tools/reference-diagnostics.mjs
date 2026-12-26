@@ -84,10 +84,4 @@ export function diagnostics(sources, root) {
   }};
 }
 
-export function diagnosticText(error, compact = false) {
-  let text = error.message ?? error.value;
-  if (error.snippet && !compact) text += '\n' + error.snippet.split('\n').map(l => ' ' + l).join('\n');
-  if (error.stack?.startsWith(error.message)) text += error.stack.slice(error.message.length);
-  if (error.cause) text += '\n[cause]: ' + diagnosticText(error.cause, compact);
-  return text;
-}
+export { diagnosticText } from '../client/report-filter.mjs';
