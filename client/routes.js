@@ -149,6 +149,8 @@ async function fulfill({response,status = response?.status(),json,body,contentTy
     headers:values};
 }
 
+// Cancel a request the way a new navigation does.
+const cancelled = {chromium:'Aborted', firefox:'aborted', webkit:'Cancellation'};
 const codes = ['Aborted','AccessDenied','AddressUnreachable','BlockedByClient','BlockedByResponse','ConnectionAborted',
   'ConnectionClosed','ConnectionFailed','ConnectionRefused','ConnectionReset','InternetDisconnected','NameNotResolved','TimedOut','Failed'];
 
@@ -158,8 +160,7 @@ export async function resolveRoute(rules, event, page, resumed, state) {
   // keep this otherwise invisible request from reaching the server.
   if (event.url.endsWith('/favicon.ico')) {
     if (!rules.length) return {action:'continue'};
-    const reason = {chromium:'Aborted', firefox:'aborted', webkit:'Cancellation'};
-    return {action:'abort', reason:reason[page._driver.engine]};
+    return {action:'abort', reason:cancelled[page._driver.engine]};
   }
   const request = page._routeRequest(event);
   const engine = page._driver.engine;
@@ -203,6 +204,13 @@ export async function resolveRoute(rules, event, page, resumed, state) {
     }
     const route = {
       request: () => request,
+      // HAR replay only: see installHar().
+      async _stall() { return set({action:'stall'}); },
+      async _redirectNavigation(url) {
+        check();
+        page._redirectNavigation(request, url);
+        return set({action:'abort', reason:cancelled[engine]});
+      },
       async fetch({url, method, headers, postData, ...options} = {}) {
         const data = postData === undefined ? request.postDataBuffer() ?? undefined : postData;
         const fields = Object.fromEntries(headerList(headers ?? request.headers(),true)
@@ -210,12 +218,13 @@ export async function resolveRoute(rules, event, page, resumed, state) {
           .map(h => [h.name,h.value]));
         return page.request.fetch(url ?? request.url(), {...options, method:method ?? request.method(), headers:fields, data});
       },
-      async continue(options = {}) { check(); override(request,options,changes); return set({action:'continue',...changes}); },
+      async continue(options = {}) { check(); override(request,options,changes); request._routed = 'Continued'; return set({action:'continue',...changes}); },
       async fallback(options = {}) { check(); override(request,options,changes); return set({action:'fallback'}); },
       async abort(code = 'failed') {
         check();
         const cdp = codes.find(c => c.toLowerCase() === code);
         if (!cdp) throw Error('Unknown error code: ' + code);
+        request._routed = 'Aborted';
         const wk = {aborted:'Cancellation',blockedbyclient:'Cancellation',accessdenied:'AccessControl',timedout:'Timeout'};
         return set({action:'abort',reason:engine === 'chromium' ? cdp : engine === 'firefox' ? code : wk[code] || 'General'});
       },
@@ -223,6 +232,7 @@ export async function resolveRoute(rules, event, page, resumed, state) {
         check();
         const result = await fulfill(options,request,engine);
         const done = set(result);
+        request._routed = 'Fulfilled';
         request._fulfilled = result.body;
         return done;
       },

@@ -1,4 +1,5 @@
 // Adapt project metadata to the native scheduler. No callbacks are run here.
+import { interruptRunner } from '../client/project-server.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -50,7 +51,8 @@ function shuffleKey(seed, {project, specs}) {
 
 // Keep the event loop free for loopback fixtures, and terminate only our
 // own children if a generated project outlives the fixture command limit.
-function runNative(runtime, plan) {
+function runNative(runtime, plan, deadline, signal) {
+  signal?.throwIfAborted();
   const path = join(runtime, 'groups.json');
   writeFileSync(path, JSON.stringify(plan));
   return new Promise((resolve, reject) => {
@@ -68,12 +70,21 @@ function runNative(runtime, plan) {
       failure = Error(message);
       if (child.pid && child.exitCode === null) {
         try {
-          if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+          if (process.platform !== 'win32') interruptRunner(child);
           else child.kill();
         } catch (error) { if (error.code !== 'ESRCH') failure = error; }
       }
     }
+    const abort = () => stop('Interactive fixture disposed');
+    signal?.addEventListener('abort', abort, {once:true});
+    const remaining = deadline - performance.now();
     const timer = setTimeout(() => stop('Inline test group deadline exceeded'), 20000);
+    let expired = false;
+    const globalTimer = Number.isFinite(remaining) && setTimeout(() => {
+      if (failure || child.exitCode !== null) return;
+      expired = true;
+      stop('Global timeout');
+    }, Math.max(1, remaining));
     child.stdout.setEncoding('utf8').on('data', chunk => {
       stdout += chunk;
       if (stdout.length > 8 << 20) stop('Inline report too large');
@@ -82,6 +93,9 @@ function runNative(runtime, plan) {
     child.on('error', error => { failure = error; });
     child.on('close', code => {
       clearTimeout(timer);
+      clearTimeout(globalTimer);
+      signal?.removeEventListener('abort', abort);
+      if (expired) return resolve(null);
       if (failure) return reject(failure);
       if (code !== 0 && code !== 1) return reject(Error(stderr || 'Native runner terminated abnormally'));
       try {
@@ -103,6 +117,29 @@ function collectEvents(events) {
     else byKey.set(event.key, event);
   }
   return {byKey, streams, environments};
+}
+
+// A global timeout stops the entire owned process group before it can
+// flush a final native report. Keep only callbacks attested by its journal.
+function interruptedPhase(groups, events, workers, next_worker) {
+  const {byKey, streams, environments} = collectEvents(events);
+  const entries = [];
+  for (const {project, specs} of groups) {
+    for (const item of specs) {
+      const attempts = [];
+      for (let retry = 0; retry <= 10; ++retry) {
+        const record = byKey.get(JSON.stringify([project.index, item.path, item.title, retry]));
+        if (!record) continue;
+        attempts.push({...record, retry, status:record.finished ? record.status : 'interrupted'});
+      }
+      const last = attempts.at(-1);
+      const outcome = !last ? 'didNotRun' : last.status === 'interrupted' ? 'interrupted' :
+        last.status === 'skipped' ? 'skipped' : !last.ok ? 'unexpected' :
+          attempts.some(a => !a.ok) ? 'flaky' : 'expected';
+      entries.push({item, project, attempts, outcome});
+    }
+  }
+  return {expired:true, entries, workers, next_worker, streams, environments};
 }
 
 export async function executePhase(runtime, phase, settings) {
@@ -138,10 +175,12 @@ export async function executePhase(runtime, phase, settings) {
     })),
   };
   if (!groups.length) return {workers:0, next_worker:firstWorker, entries:[], streams:[]};
-  const report = await runNative(runtime, plan);
+  const report = await runNative(runtime, plan, settings.deadline, settings.signal);
+  if (!report) return interruptedPhase(groups, events, workers, firstWorker);
   if (report.groups.length !== groups.length) throw Error('Native runner dropped a group');
   const {byKey, streams, environments} = collectEvents(events);
   const entries = [], workerErrors = [];
+  const order = new Map([...byKey.keys()].map((key,i) => [key,i]));
   for (const [g, results] of report.groups.entries()) {
     const {project, specs} = groups[g];
     if (results.length !== specs.length) throw Error('Native runner dropped a case');
@@ -150,7 +189,8 @@ export async function executePhase(runtime, phase, settings) {
       if (result.title !== item.title) throw Error('Native runner returned a different test');
       const attempts = result.attempts.map(({attempt, group, at, worker, slot, blocked, interrupted, worker_error}) => {
         if (at !== i || group !== g) throw Error('Native attempt belongs to a different test');
-        const record = byKey.get(JSON.stringify([project.index, item.path, item.title, attempt.retry]));
+        const key = JSON.stringify([project.index, item.path, item.title, attempt.retry]);
+        const record = byKey.get(key);
         const status = interrupted ? 'interrupted' : attempt.status;
         if (['passed','expectedFailure'].includes(status) && !record)
           throw Error('Missing callback metadata for ' + item.title);
@@ -159,7 +199,7 @@ export async function executePhase(runtime, phase, settings) {
           const errors = record?.tail?.workerErrors;
           workerErrors.push({worker, errors:errors?.length ? errors : ['Error: worker process exited unexpectedly']});
         }
-        return {...attempt, status, workerIndex:record?.beforeTestError ? -1 : worker,
+        return {...attempt, status, order:order.get(key), workerIndex:record?.beforeTestError ? -1 : worker,
           parallelIndex:record?.beforeTestError ? -1 : slot, blocked,
           duration:record?.duration ?? attempt.duration, attachments:record?.attachments ?? [], stdio:record?.stdio,
           startTime:record?.startTime, steps:record?.steps, details:record?.details,
@@ -171,7 +211,22 @@ export async function executePhase(runtime, phase, settings) {
         attempts.push({retry:0, status:'skipped', duration:0, workerIndex:-1, parallelIndex:-1});
       if (!attempts.length && (result.outcome !== 'didNotRun' || (!report.failed && !report.flaky)))
         throw Error('Missing native attempts');
-      entries.push({project, item, outcome:result.outcome, attempts});
+      // A failure in a serial group prevents its remaining callbacks from
+      // running on that attempt. Keep the scheduler's attempts untouched.
+      // Report the blocked interval separately when the group restarts.
+      const blockedRetries = [];
+      if (item.serial && attempts[0]?.retry > 0) {
+        for (let retry = 0; retry < attempts[0].retry; ++retry) {
+          const failed = results.slice(0, i).find((earlier, j) => specs[j].serial === item.serial &&
+            earlier.attempts.some(r => r.attempt.retry === retry &&
+              ['failed','timedOut','unexpectedPass'].includes(r.attempt.status)));
+          if (failed) {
+            const previous = order.get(JSON.stringify([project.index, item.path, failed.title, retry]));
+            blockedRetries.push({retry, order:previous === undefined ? undefined : previous + 0.5});
+          }
+        }
+      }
+      entries.push({project, item, outcome:result.outcome, attempts, blockedRetries});
     }
   }
   if (workerErrors.length !== report.worker_errors) throw Error('Inconsistent worker teardown report');

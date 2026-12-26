@@ -12,15 +12,14 @@ struct HttpCredential {
 fn Page.apply_http_auth(mut p: Page, context: str, session: str, clear: bool)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let credentials = p.http_credentials.get_cloned(context) ?? "[]"
-    if credentials == "[]" && !clear { return }
+    let auth = p.answers_challenges(context)
+    if !auth && !clear { return }
     let active = p.session.clone()
     p.session = session.clone()
     defer { p.session = active }
     if p.engine == "webkit" {
-        let _ = p.send_engine("Emulation.setAuthCredentials", "{\"credentials\":$credentials}")?
+        let _ = p.send_engine("Emulation.setAuthCredentials", p.webkit_credentials(context))?
     } else if p.engine == "chromium" {
-        let auth = credentials != "[]"
         let enabled = auth || p.routing.contains(session)
         let _ = p.call(if enabled { "Fetch.enable" } else { "Fetch.disable" }, "{\"handleAuthRequests\":$auth}")?
     }
@@ -46,13 +45,27 @@ fn Page.set_http_credentials(mut p: Page, context: str, value: str)
     for key in sessions { p.apply_http_auth(context, key, clear)? }
 }
 
+fn Page.forget_challenges(mut p: Page, key: str) {
+    let _ = p.auth_attempts.remove(key)
+    let _ = p.auth_attempts.remove("$key proxy")
+}
+
 fn Page.challenge(mut p: Page, source: str, event: std.json.Cursor)
     fails { std.sys.IoError, std.json.Bad } {
     let id = event.field("requestId")?.as_str()?
     let challenge = event.field("authChallenge")?
-    let key = "$source $id"
+    // One request can meet both challenges. Proxy credentials only answer the
+    // proxy, and website credentials only answer the website.
+    let from_proxy = challenge.str_or("source", "")? == "Proxy"
+    let key = if from_proxy { "$source $id proxy" } else { "$source $id" }
+    let owner = p.frame_owner_session(source) ?? source.clone()
     let answer = r#"{"response":"CancelAuth"}"#
-    if challenge.str_or("source", "")? == "Server" && !p.auth_attempts.contains(key) {
+    if from_proxy && !p.auth_attempts.contains(key) {
+        if p.tabs.get_cloned(owner) is .Some(tab) && p.proxy_login(tab.context) is .Some(proxy) {
+            let _ = p.auth_attempts.insert(key.clone())
+            answer = "{\"response\":\"ProvideCredentials\",\"username\":${std.json.encode(proxy.username)},\"password\":${std.json.encode(proxy.password)}}"
+        }
+    } else if challenge.str_or("source", "")? == "Server" && !p.auth_attempts.contains(key) {
         let url = event.field("request")?.field("url")?.as_str()?
         if p.tabs.get_view(source) is .Some(tab) && p.http_credentials.get_cloned(tab.context) is .Some(value) {
             for item in std.json.decode<Vec<HttpCredential>>(value)? {

@@ -60,3 +60,32 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await handle.dispose();
   });
 }
+
+test('Chromium sends plain records with the binding notification and preserves richer values', {
+  skip:!process.env.CHROMIUM, timeout:10000,
+}, async t => {
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/*', route => route.fulfill({contentType:'text/html', body:'<p>ready</p>'}));
+  const seen = [], messages = [];
+  const receive = page._takeBindingCalls;
+  page._takeBindingCalls = event => {
+    messages.push(event.payload);
+    return receive(event);
+  };
+  await page.exposeFunction('save', data => seen.push(data));
+  await page.goto('http://127.0.0.1:24911/start');
+  await page.evaluate(async () => {
+    const shared = {amount:5n};
+    await window.save({first:shared, second:shared, missing:undefined, value:-0});
+    await window.save({id:42, items:[{name:'one'}]});
+  });
+  assert.equal(messages[0], '');
+  assert.deepEqual(JSON.parse(messages[1]).args, [seen[1]]);
+  assert.equal(seen[0].first, seen[0].second);
+  assert.equal(seen[0].first.amount, 5n);
+  assert.ok(Object.hasOwn(seen[0], 'missing'));
+  assert.ok(Object.is(seen[0].value, -0));
+  assert.deepEqual(seen[1], {id:42, items:[{name:'one'}]});
+});

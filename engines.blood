@@ -110,6 +110,7 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
     let msg = std.json.Cursor.new(raw)
     if p.task_reply(msg)? || p.worker_reply(msg)? { return "{}" }
     let key = if p.engine == "webkit" { msg.str_or("pageProxyId", "")? } else { msg.str_or("sessionId", "")? }
+    if p.video_message(key, msg)? { return "{}" }
     if msg.str_or("method", "")? == "Target.dispatchMessageFromTarget" {
         let params = msg.field("params")?
         let inner = params.field("message")?.as_str()?
@@ -208,7 +209,7 @@ fn Page.enable_engine(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
             if !p.reference_proxy.is_empty() {
                 let proxy = "{\"type\":\"http\",\"host\":\"127.0.0.1\",\"port\":${p.reference_proxy},\"bypass\":[\"localhost\",\"127.0.0.1\",\"::1\",\"[::1]\"]}"
                 let _ = p.send_engine("Browser.setBrowserProxy", proxy)?
-            }
+            } else { p.enable_firefox_proxy()? }
         } else {
             let _ = p.send_engine("Playwright.enable", "{}")?
         }
@@ -216,13 +217,18 @@ fn Page.enable_engine(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
-fn Page.other_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.enable_engine()?
     if p.engine == "firefox" {
-        return p.send_engine("Browser.createBrowserContext", r#"{"removeOnDetach":true}"#)?
+        let reply = p.send_engine("Browser.createBrowserContext", r#"{"removeOnDetach":true}"#)?
+        if !own_proxy.server.is_empty() {
+            p.set_firefox_proxy(std.json.Cursor.new(reply).field("browserContextId")?.as_str()?, own_proxy)?
+        }
+        return reply
     }
-    let settings = if p.reference_proxy.is_empty() { "{}" } else {
+    let settings = if !own_proxy.server.is_empty() { "{${p.context_proxy_fields(own_proxy)}}" }
+        else if p.reference_proxy.is_empty() { "{}" } else {
         "{\"proxyServer\":\"http://127.0.0.1:${p.reference_proxy}\",\"proxyBypassList\":\"localhost,127.0.0.1,[::1]\"}"
     }
     p.send_engine("Playwright.createContext", settings)?
@@ -295,6 +301,7 @@ fn Page.initialize_engine_page(mut p: Page, context: str) -> str needs { std.sys
     let target = p.document()?.target
     p.tabs.insert(p.session.clone(), Tab { context: context.clone(), target: target.clone() })
     if p.engine == "firefox" {
+        p.start_video(p.session.clone())?
         p.await_load()?
         if p.interactive { p.install_init_scripts([])? }
     } else {
@@ -314,6 +321,7 @@ fn Page.initialize_engine_page(mut p: Page, context: str) -> str needs { std.sys
         }
         for setting in p.webkit_page_settings(p.session) { let _ = p.send_engine(setting.method, setting.params)? }
         p.initialize_page_emulation(context)?
+        p.start_video(p.session.clone())?
         p.apply_initial_offline(context, p.session.clone())?
         p.apply_http_auth(context, p.session.clone(), false)?
         let clock = p.clock_source(p.session)

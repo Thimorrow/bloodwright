@@ -168,6 +168,21 @@ test('browserMatcher cooperates with retry slices and passes instant timeouts di
   assert.equal(calls[0].sliceMs, undefined);
 });
 
+test('long browser assertions release the driver between individual observations', async () => {
+  const calls = [];
+  const locator = {
+    toString: () => "locator('#late')",
+    async _assert(spec) {
+      calls.push(spec);
+      if (calls.length < 3) throw new Error('__blood_expect_retry__:{"ok":false,"found":false}');
+    },
+  };
+  await expect(locator).toBeVisible({timeout:5000});
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.retryInClient && call.totalTimeout === 5000));
+  assert.ok(calls[2].timeout < calls[0].timeout);
+});
+
 test('withSoftAssertions aggregates failures', async () => {
   await assert.rejects(
     () => withSoftAssertions(async () => {

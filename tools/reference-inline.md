@@ -41,9 +41,10 @@ Each worker loads its selected modules in an isolated registry. The
 discovery and worker registries must agree on titles. A temporary event log
 preserves the ordering of actual output, including interrupted attempts.
 
-This measures the fixture adapter and Blood together. The public [project loader](../runner/README.md) shares module resolution and file collection. The inline adapter adds its own selection, reporting and decorator handling. Arbitrary CLI commands, blob merging and live reporters remain
-unsupported. Local reporters can use `onBegin`, `onError`, `onTestBegin`,
-`onTestEnd` and `onEnd` for a single project. Per-attempt streams retain individual host
+This measures the fixture adapter and Blood together. The public [project loader](../runner/README.md) shares module resolution and file collection. The inline adapter adds its own selection, reporting and decorator handling. Arbitrary CLI commands and live reporters remain unsupported. The inline
+adapter can emit v2 blob archives, replay them and render dot, line, list,
+JSON and JUnit output. Local reporters can receive suite, attempt, step,
+output, error and completion callbacks from finished runs. Per-attempt streams retain individual host
 writes as UTF-8 text or base64 binary chunks, capped at 256 KiB per stream.
 `quiet` hides their console output while keeping report data. The local
 development bundle supplies the debug module. Inherited child process
@@ -105,7 +106,7 @@ isolated retries, conditional retry counts, seed-based shuffling and
 fully parallel groups. Incompatible worker fixtures and failures start a
 new process. A failure limit stops queued work and interrupts in-flight work.
 A static skip needs no callback. A never-started case is reported separately.
-The short dot output covers attempt statuses, not full reporter formatting.
+The dot reporter wraps at 80 attempts and distinguishes retries and flaky outcomes.
 
 Run the local end-to-end checks with
 `node --test --test-concurrency 1 tools/reference-inline-plan-test.mjs`.
@@ -138,8 +139,7 @@ host keeps its existing bodyless placeholder syntax during discovery.
 Nested focus can exclude a declared static skip completely from the report.
 The metadata assertion helper checks such a declaration against the catalog
 and still rejects absent titles, mismatched annotations and excluded runnable
-cases. Excluded declarations never contribute to results or counts. For a
-single local reporter the fixture can replay `onTestBegin` and `onTestEnd`
+cases. Excluded declarations never contribute to results or counts. Local reporters can replay `onTestBegin` and `onTestEnd`
 from the finished attempts. This is not a live reporter interface.
 
 ## Fixture validation and lifetimes
@@ -225,3 +225,34 @@ All output stays in the disposable fixture. Reporter callbacks are replayed
 from the finished attempts. An `onEnd` status can change the command exit
 code while individual case outcomes remain intact. Reporter exceptions
 fail the command and are reported separately from the tests.
+
+## Local blob reports
+
+Use `node --test tools/reference-blob-test.mjs` with the pinned local CLI and
+the reference dependencies present. This checks both directions. Two separate
+native runs are combined with the Bloodwright reader and with the official
+merge command. The reverse test consumes a Playwright-generated archive.
+The checks use synthetic files and deliberately failed inner tests.
+
+The reader accepts v2 archives from the same project root with disjoint test
+IDs and at most 64 MiB uncompressed per input. Duplicate IDs, unsupported
+events and incomplete attempts fail the operation. Only use trusted local
+artifacts. The inline fixture writes a real intermediate report under
+`blob-report` for the upstream merge variant, reads the archive back and then
+runs the selected reporters. The nested test process determines the exit
+status. The public `./pw merge-reports` command and the inline adapter use the same
+[archive reader](../client/project-blob.mjs). See the [runner guide](../runner/README.md)
+for the supported output formats. Inline source maps are resolved from the
+supplied bytes. The adapter does not download sources. Reporter callbacks
+replay actual hooks and assertions after the run. For the failures reporter the `interactWithTestRunner` fixture follows the
+ordered worker journal while the native scheduler runs. It supports
+`waitForOutput`, `output` and `exited`. Teardown aborts a pending run. The
+`mergeReports` fixture reads local archives with an optional explicit
+`--config` argument and does not run the test bodies a second time.
+JSON, JUnit and HTML filters are evaluated separately for each destination.
+The complete event archive and Perfetto test slices retain every attempt.
+
+Run `node --test tools/reference-reporter-test.mjs tools/merge-reports-test.mjs`
+for the local diagnostic, global hook, suite deadline and public CLI controls.
+The deadline test verifies that interrupted and never-started callbacks stay
+separate and that the worker has exited.

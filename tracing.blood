@@ -830,7 +830,11 @@ fn TraceStore.record_log(
 
 fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let reply = p.call("Page.captureScreenshot", r#"{"format":"png"}"#)?
+    // A click can start a navigation too. Chromium can drop the capture
+    // response during the commit. A diagnostic frame must not stall input.
+    let reply = if p.engine == "chromium" {
+        p.capture_call(r#"{"format":"png"}"#, true)?
+    } else { p.call("Page.captureScreenshot", r#"{"format":"png"}"#)? }
     let data = std.json.Cursor.new(reply).field("data")?.as_str()?
     std.enc.base64_decode_vec(data, .Standard)?
 }

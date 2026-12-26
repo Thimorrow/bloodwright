@@ -35,6 +35,7 @@ export const selectors = {
   },
 };
 export const customEngines = () => [...config().engines.values()];
+export const testIdAttribute = () => config().testId;
 const quoted = v => typeof v === 'string' ? "'" + v.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replaceAll('\n', '\\n') + "'" : String(v);
 const preview = (method, v, opts) => method + '(' + quoted(v) +
   (opts && Object.keys(opts).length ? ', { ' + Object.entries(opts).map(([k, v]) => k + ': ' + quoted(v)).join(', ') + ' }' : '') + ')';
@@ -158,7 +159,9 @@ export class Locator extends Queries {
     if (!Number.isSafeInteger(index)) throw new TypeError('Expected integer index');
     return this._query('nth=' + index, 'nth(' + index + ')');
   }
-  textContent() { return this._page.textContent(this._selector, {strict:true}); }
+  getAttribute(name, options) { return this._page.getAttribute(this._selector, name, {...options, strict:true}); }
+  textContent(options) { return this._page.textContent(this._selector, {...options, strict:true}); }
+  inputValue(options) { return this._page.inputValue(this._selector, {...options, strict:true}); }
   first() { return this._query('nth=0', 'first()'); }
   last() { return this._query('nth=-1', 'last()'); }
   async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
@@ -246,8 +249,8 @@ export class Locator extends Queries {
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
-  'getAttribute','hover','check','uncheck','press','type','fill',
-  'inputValue','count','isVisible','expectText','selectOption','selectText','dispatchEvent',
+  'hover','check','uncheck','press','type','fill',
+  'count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
   Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };

@@ -45,7 +45,7 @@ priv fn run_locked_lanes(jobs: Vec<Job>, options: Options) -> Vec<Vec<Spec>>
             let .Some(part) = next_piece(queue, limit, signals, slot, failures) else { break }
             let batch: Vec<Spec> = []
             if options.reuse_browser {
-                batch = run_lane(jobs, lanes[part.group], options, failures, next_worker, slot)
+                batch = run_lane(jobs, lane_indices(lanes[part.group]), options, failures, next_worker, slot)
             } else {
                 for i in part.first..part.end {
                     if max_failures_reached(failures, limit) { break }

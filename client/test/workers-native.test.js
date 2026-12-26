@@ -105,8 +105,11 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     const page = await context.newPage();
     await page.goto(root);
     const worker = await createWorker(page, root);
+    const started = performance.now();
     const obj = await worker.evaluateHandle(() => ({value: 41}));
     assert.equal(await obj.evaluate((item, n) => item.value + n, 1), 42);
+    // Idle Firefox workers delay promise reactions by about five seconds.
+    assert.ok(performance.now() - started < 4000);
     assert.deepEqual(await obj.jsonValue(), {value:41});
     assert.equal(await worker.evaluate(item => item.value, obj), 41);
     await assert.rejects(page.evaluate(item => item.value, obj), /context they were created/);

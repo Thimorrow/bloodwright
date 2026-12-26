@@ -1,0 +1,151 @@
+// Web servers belong to the config process, not to an individual test worker.
+import { spawn, spawnSync } from 'node:child_process';
+import { get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
+import { connect } from 'node:net';
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { stripVTControlCharacters } from 'node:util';
+
+function listening(host, port, signal) {
+  return new Promise(done => {
+    const socket = connect({host, port, signal});
+    socket.once('connect', () => { socket.destroy(); done(true); });
+    socket.once('error', () => done(false));
+    socket.setTimeout(500, () => socket.destroy(Error('Probe timed out')));
+  });
+}
+
+function probe(url, ignoreHTTPSErrors, signal) {
+  return new Promise(done => {
+    const get = url.protocol === 'https:' ? httpsGet : httpGet;
+    const request = get(url, { signal, agent:false, rejectUnauthorized:!ignoreHTTPSErrors }, response => {
+      response.destroy();
+      done(response.statusCode);
+    });
+    request.once('error', () => done(0));
+    request.setTimeout(1000, () => request.destroy());
+  });
+}
+
+async function available(server, signal) {
+  if (server.port !== undefined)
+    return (await Promise.all(['127.0.0.1','::1'].map(host => listening(host, server.port, signal)))).some(Boolean);
+  if (!server.url) return false;
+  const url = new URL(server.url);
+  let code = await probe(url, server.ignoreHTTPSErrors, signal);
+  if (code === 404 && url.pathname === '/')
+    code = await probe(new URL('/index.html', url), server.ignoreHTTPSErrors, signal);
+  return code >= 200 && code < 404;
+}
+
+// The command usually starts a shell and a package manager. Killing only the
+// shell would leave the actual listener alive for the next invocation.
+export function signalGroup(child, signal) {
+  if (!child.pid) return false;
+  try { process.kill(-child.pid, signal); return true; }
+  catch (error) {
+    if (error.code === 'ESRCH' || error.code === 'EPERM' && exited(child.pid)) return false;
+    throw error;
+  }
+}
+
+// macOS reports EPERM, not ESRCH, for a group whose members all await reaping (Z)
+// or are still exiting (E).
+// A live process owned by another user must still surface as an error.
+function exited(group) {
+  const { status, stdout } = spawnSync('/bin/ps', ['-axo','pgid=,stat='], {encoding:'utf8',timeout:2000});
+  return status === 0 && stdout.trim().split('\n').map(row => row.trim().split(/\s+/))
+    .every(([id, state]) => Number(id) !== group || /^Z|E/.test(state));
+}
+
+// Blood puts worker processes in separate POSIX process groups. Freeze the
+// scheduler before enumerating its direct children, so no replacement worker
+// can start during cancellation. Never take a PID from a project or report.
+export function interruptRunner(child) {
+  if (!child.pid || !child.kill('SIGSTOP')) return;
+  try {
+    const table = spawnSync('/bin/ps', ['-axo','pid=,ppid=,pgid='], {encoding:'utf8',timeout:2000});
+    if (table.status !== 0) {
+      console.error('Unable to verify worker groups during shutdown');
+      return;
+    }
+    for (const row of table.stdout.trim().split('\n')) {
+      const [pid,parent,group] = row.trim().split(/\s+/).map(Number);
+      if (parent === child.pid && group === pid) signalGroup({pid}, 'SIGKILL');
+    }
+  } finally { signalGroup(child, 'SIGKILL'); }
+}
+
+async function stop(child, closed, graceful) {
+  if (graceful && signalGroup(child, graceful.signal)) {
+    const deadline = performance.now() + (graceful.timeout || 5000);
+    while (signalGroup(child, 0) && performance.now() < deadline) await delay(25);
+  }
+  signalGroup(child, 'SIGKILL');
+  await closed;
+}
+
+export async function startServer(server, dir, resources, signal) {
+  const { port, url, command, wait, gracefulShutdown, name = 'WebServer' } = server;
+  if (port !== undefined && url !== undefined) throw Error('webServer requires either port or url');
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535))
+    throw Error('Invalid webServer port');
+  if (url !== undefined && !['http:', 'https:'].includes(new URL(url).protocol)) throw Error('Invalid webServer URL');
+  if (gracefulShutdown && !['SIGINT','SIGTERM'].includes(gracefulShutdown.signal))
+    throw Error('Invalid webServer gracefulShutdown signal');
+  if (!command?.trim()) throw Error('webServer.command cannot be empty');
+  for (const stream of ['stdout', 'stderr'])
+    if (wait?.[stream] !== undefined && !(wait[stream] instanceof RegExp)) throw Error('Expected webServer.wait RegExp');
+  const timeout = server.timeout || 60000;
+  const deadline = performance.now() + timeout;
+  const controller = new AbortController();
+  const startup = AbortSignal.any([signal, controller.signal]);
+  const timer = setTimeout(() => controller.abort(Error('Timed out waiting ' + timeout + 'ms for webServer ' + name)), timeout);
+  try {
+    const reused = await available(server, startup);
+    startup.throwIfAborted();
+    if (reused) {
+      if (server.reuseExistingServer) return;
+      throw Error('webServer ' + (url ?? port) + ' is already used');
+    }
+    const child = spawn(command, {
+      cwd: resolve(dir, server.cwd ?? '.'), shell:true, detached:true, stdio:['ignore','pipe','pipe'],
+      env:{ BROWSER:'none', FORCE_COLOR:'1', DEBUG_COLORS:'1', ...process.env, ...server.env },
+    });
+    const closed = new Promise(done => child.once('close', done));
+    resources.defer(() => stop(child, closed, gracefulShutdown));
+    child.once('error', error => controller.abort(error));
+    child.once('exit', code => controller.abort(Error('webServer exited early with code ' + code)));
+    let ready = false;
+    for (const stream of ['stdout','stderr']) {
+      const pattern = wait?.[stream];
+      const pipe = (server[stream] ?? (stream === 'stderr' ? 'pipe' : 'ignore')) === 'pipe';
+      let buffer = '';
+      child[stream].setEncoding('utf8').on('data', data => {
+        if (pipe) process.stderr.write('[' + name + '] ' + data);
+        if (!pattern || startup.aborted || ready) return;
+        buffer = (buffer + stripVTControlCharacters(data)).slice(-65536);
+        pattern.lastIndex = 0;
+        const match = pattern.exec(buffer);
+        if (!match) return;
+        for (const [key, value] of Object.entries(match.groups ?? {}))
+          if (value !== undefined) process.env[key.toUpperCase()] = value;
+        ready = true;
+      });
+    }
+    await new Promise((ok, fail) => child.once('spawn', ok).once('error', fail));
+    if (!port && !url && !wait?.stdout && !wait?.stderr) return;
+    while (!ready) {
+      startup.throwIfAborted();
+      if (await available(server, startup)) break;
+      if (!ready) await delay(Math.min(100, Math.max(1, deadline - performance.now())), null, {signal:startup});
+    }
+    startup.throwIfAborted();
+  } catch (error) {
+    throw startup.reason ?? error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}

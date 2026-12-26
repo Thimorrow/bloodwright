@@ -24,6 +24,66 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     try {
       const page = await browser.newPage();
 
+      await t.test('clicks preserve the position of fully visible controls', async () => {
+        await page.setContent('<div style="overflow:auto;height:160px"><div style="height:600px;padding-top:115px"><button>choose</button></div></div>');
+        const button = page.locator('button');
+        const before = await button.boundingBox();
+        await button.click();
+        assert.deepEqual(await button.boundingBox(), before);
+      });
+
+      await t.test('getAttribute waits for the target but not for a missing attribute', async () => {
+        await page.setContent('<select></select>');
+        const selected = page.locator('option').filter({hasText:'Tasks'}).first();
+        const [value] = await Promise.all([
+          selected.getAttribute('value', {timeout:2000}),
+          page.evaluate(() => { document.querySelector('select').add(new Option('Tasks','tasks')); }),
+        ]);
+        assert.equal(value, 'tasks');
+        assert.equal(await selected.getAttribute('absent'), null);
+        await page.evaluate(() => { document.querySelector('select').add(new Option('More','other')); });
+        assert.equal(await page.getAttribute('option','value'), 'tasks');
+        await assert.rejects(page.locator('option').getAttribute('value'), /strict mode violation/);
+        await assert.rejects(page.locator('missing').getAttribute('value', {timeout:50}), engines.errors.TimeoutError);
+      });
+
+      await t.test('inputValue waits for an attached control and fill bypasses framework tracking', async () => {
+        await page.setContent('<main></main>');
+        const date = page.locator('input');
+        await assert.rejects(date.inputValue({timeout:50}), error =>
+          error instanceof engines.errors.TimeoutError && error.message.includes('Timeout 50ms'));
+        const value = date.inputValue({timeout:2000});
+        await page.evaluate(() => {
+          const field = document.createElement('input');
+          field.type = 'date';
+          field.value = '2026-01-01';
+          let tracked = field.value;
+          const {get,set} = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          Object.defineProperty(field, 'value', {get, set(value) { tracked = value; set.call(this, value); }});
+          field.oninput = () => { if (field.value !== tracked) document.title = field.value; };
+          document.body.append(field);
+        });
+        assert.equal(await value, '2026-01-01');
+        await date.fill('2026-02-02');
+        assert.equal(await page.title(), '2026-02-02');
+        await assert.rejects(page.inputValue('main'), /not an <input>/);
+        await page.setContent('<iframe></iframe>');
+        const child = page.frames()[1];
+        const [fromFrame] = await Promise.all([
+          child.inputValue('input', {timeout:2000}),
+          child.evaluate(() => { document.body.innerHTML = '<input value="child">'; }),
+        ]);
+        assert.equal(fromFrame, 'child');
+        await page.setContent('<input value="first"><input value="second">');
+        assert.equal(await page.inputValue('input'), 'first');
+        await assert.rejects(page.locator('input').inputValue(), /strict mode violation/);
+        const [text] = await Promise.all([
+          page.locator('p').textContent({timeout:2000}),
+          page.evaluate(() => { document.body.innerHTML = '<p>new document</p>'; }),
+        ]);
+        assert.equal(text, 'new document');
+      });
+
       await t.test('page clicks select the first match while locators enforce strictness', async () => {
         await page.setContent('<button>first</button><button>second</button>');
         await page.evaluate(() => {

@@ -240,42 +240,79 @@ export function markSlow(info) {
 
 export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {
   const defs = {
-    browser: { scope: 'worker', external: true },
+    browser: captureLocations ? {
+      scope:'worker',
+      fn:async ({launchOptions, _launchBrowser}, use) => {
+        const browser = await _launchBrowser(launchOptions);
+        // The worker outlives individual test.use scopes. Resolve the
+        // defaults of the current test at each manual context creation.
+        browser._contextDefaults = () => getActiveTestContext()?.info?._contextDefaults;
+        try { await use(browser); }
+        finally { await browser.close(); }
+      },
+    } : { scope:'worker', external:true },
+    ...(captureLocations ? {
+      launchOptions:{scope:'worker', isOption:true, value:{}},
+      _launchBrowser:{scope:'worker', external:true},
+    } : {}),
     browserName: { scope: 'worker', external: true },
     contextOptions: { configurable: true, fn: ({}, use) => use({}) },
     actionTimeout: { isOption: true, value: undefined },
     navigationTimeout: { isOption: true, value: undefined },
-    ...(process.env.BLOOD_INLINE_PROJECT ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
+    trace: { isOption:true, value:'off' },
+    screenshot: { isOption:true, value:'off' },
+    video: { isOption:true, value:'off' },
+    testIdAttribute: { isOption:true, value:'data-testid' },
+    ...(captureLocations ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
+    ...(process.env.BLOOD_INLINE_PROJECT || captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
-      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent }, use) => {
+      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent }, use) => {
         // This fixture owns a separate cookie jar and never launches a browser.
-        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent});
+        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent});
         try { await use(request); }
         finally { await request.dispose(); }
       },
     },
-    context: {
-      scope: 'test',
+    _combinedContextOptions: {
+      box: true,
+      scope: 'test', auto: captureLocations ? 'all-hooks-included' : false,
       fn: async ({
-        browser, contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+        contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
         bypassCSP, javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
-        colorScheme, reducedMotion, contrast, forcedColors,
-      }, use) => {
-        const context = await browser.newContext({
+        colorScheme, reducedMotion, contrast, forcedColors, proxy, trace, screenshot,
+      }, use, info) => {
+        const options = {
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
           bypassCSP, javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
           viewport, screen, deviceScaleFactor, isMobile,
-          colorScheme, reducedMotion, contrast, forcedColors,
-        });
+          colorScheme, reducedMotion, contrast, forcedColors, proxy,
+        };
+        if (captureLocations) info._contextDefaults = {
+          options, actionTimeout, navigationTimeout,
+          capture: context => info._captures?.start(context, trace, screenshot),
+        };
+        try { await use(options); }
+        finally { if (captureLocations) delete info._contextDefaults; }
+      },
+    },
+    context: {
+      scope: 'test',
+      fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot, video}, use, info) => {
+        const recording = info?._captures?.video(video);
+        const context = await browser.newContext(_combinedContextOptions, recording?.options);
         try {
+          recording?.follow(context);
           await configureReferenceClock(context);
           if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
           if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
-          await use(context);
+          const stop = await info?._captures?.start(context, trace, screenshot);
+          try { await use(context); }
+          finally { await stop?.(); }
         } finally {
           await context.close();
+          await recording?.save();
         }
       },
     },
@@ -291,13 +328,13 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
   // when its value is false. Resolve through the pool to honor nested scopes.
   for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
     'bypassCSP','javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
-    'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors']) {
+    'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors','proxy']) {
     defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option])};
   }
   if (reference) {
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
-    for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
+    for (const key of ['httpsServer','proxyServer','socksPort','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
     defs.createUserDataDir = {scope:'test',external:true};
     defs.launchPersistent = {scope:'test',fn:async ({createUserDataDir, browserType},use) => {
       let context;
@@ -319,6 +356,16 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           return context;
         });
       } finally { for (const context of owned) await context.close(); }
+    }};
+    defs.launchPersistent = {scope:'test',fn:async ({createUserDataDir, browserType},use) => {
+      let context;
+      try {
+        await use(async options => {
+          if (context) throw Error('can only launch one persistent context');
+          context = await browserType.launchPersistentContext(await createUserDataDir(), {...options});
+          return {context, page:context.pages()[0]};
+        });
+      } finally { await context?.close(); }
     }};
     defs.asset = {scope:'worker',external:true};
     defs.browserVersion = {scope:'worker',external:true};
@@ -396,7 +443,7 @@ async function configureReferenceClock(context) {
   if (mode === 'frozen') await context.clock.pauseAt(1000);
 }
 
-// Capture registration sites only during inline reference discovery.
+// Also capture locations in configured projects for file filters and reporters.
 function modifierLocation() {
   const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
   if (!site) return;
@@ -409,6 +456,7 @@ function registrationSite() {
   return site && { line: site.lineNumber, column: site.columnNumber };
 }
 
+const captureLocations = Boolean(process.env.BLOOD_TEST_PROJECT);
 const extensions = new WeakMap();
 
 function createTestType(pool, groups = []) {
@@ -445,7 +493,7 @@ function createTestType(pool, groups = []) {
       locks: parsed.locks,
       annotations: parsed.annotations,
     };
-    if (process.env.BLOOD_INLINE_PROJECT) entry.location = registrationSite();
+    if (process.env.BLOOD_INLINE_PROJECT || captureLocations) entry.location = registrationSite();
     registry.set(fullTitle, entry);
   }
 
@@ -513,7 +561,7 @@ function createTestType(pool, groups = []) {
       if (flags.mode === 'parallel' && scopes().some(scope => scope.mode === 'serial'))
         throw Error('describe.parallel cannot be nested inside describe.serial');
       const scope = createScope(title, parent, { ...flags, tags, annotations, locks });
-      if (process.env.BLOOD_INLINE_PROJECT) scope.location = registrationSite();
+      if (process.env.BLOOD_INLINE_PROJECT || captureLocations) scope.location = registrationSite();
       const result = suiteScope.run([...scopes(), scope], define);
       scope.definitionFinished = true;
       if (result?.then)
@@ -631,19 +679,25 @@ function createTestType(pool, groups = []) {
     const ctx = activeRun.getStore();
     const stepStack = ctx?.steps ?? [];
     const now = performance.now();
+    const boxedStack = options.box && ctx?.info?._boxError ? new Error().stack : undefined;
     const record = ctx?.info?._steps && {title};
     if (record) {
-      const children = ctx.activeStep ? ctx.activeStep.steps ??= [] : ctx.info._steps;
+      const parent = ctx.activeStep ?? ctx.info._phase;
+      const children = parent ? parent.steps ??= [] : ctx.info._steps;
+      if (ctx.info._captures) Object.assign(record, {startTime:new Date(), location:modifierLocation()});
       children.push(record);
+      ctx.info._stepBoundary?.(record, 'begin');
     }
     const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
     const stepInfo = {
       titlePath,
+      annotations:[],
       skip(condition = true, description) {
         if (condition) throw new StepSkipSignal(description);
       },
       attach(name, attachmentOptions) {
-        if (ctx?.info) return ctx.info.attach(name, attachmentOptions);
+        if (ctx?.info) return ctx.info._attachToStep ?
+          ctx.info._attachToStep(name, attachmentOptions) : ctx.info.attach(name, attachmentOptions);
       },
     };
     let timer;
@@ -662,11 +716,16 @@ function createTestType(pool, groups = []) {
       return await work;
     } catch (error) {
       if (error instanceof StepSkipSignal) return undefined;
-      if (record) record.error = {message:String(error)};
+      if (boxedStack) ctx.info._boxError(error, boxedStack);
+      if (record) record.error = ctx.info._reportError?.(error) ?? {message:String(error)};
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      if (record) record.duration = Math.ceil(performance.now() - now);
+      if (record) {
+        if (stepInfo.annotations.length) record.annotations = stepInfo.annotations;
+        record.duration = Math.ceil(performance.now() - now);
+        ctx.info._stepBoundary?.(record, 'end');
+      }
     }
   };
   step.skip = async (title, body) => {
@@ -829,11 +888,13 @@ export function buildTestInfo(entry, { title, retry, file, browserName }) {
 // Playwright config fragments merge use defaults and projects by name.
 export function defineConfig(config, ...fragments) {
   return fragments.reduce((base, extra) => {
-    const merged = { ...base, ...extra, use: { ...base.use, ...extra.use } };
+    const merged = { ...base, ...extra, use: { ...base.use, ...extra.use }, expect:{...base.expect, ...extra.expect} };
+    if (base.webServer || extra.webServer)
+      merged.webServer = [base.webServer ?? [], extra.webServer ?? []].flat();
     if (base.projects && extra.projects) {
       merged.projects = base.projects.map(project => {
         const override = extra.projects.find(item => item.name === project.name);
-        return override ? defineConfig(project, override) : project;
+        return override ? {...project, ...override, use:{...project.use, ...override.use}} : project;
       });
       merged.projects.push(...extra.projects.filter(item => !base.projects.some(project => project.name === item.name)));
     }

@@ -150,6 +150,23 @@ export function formatLocator(language, selector) {
   }).join('.');
 }
 
+// A terminal description labels the whole locator. Descriptions on
+// intermediate steps do not change which elements the selector matches.
+export function locatorDescription(language, selector) {
+  const parts = splitSelector(selector);
+  const marker = 'internal:describe=';
+  try {
+    if (parts.at(-1).startsWith(marker)) {
+      const description = JSON.parse(parts.at(-1).slice(marker.length));
+      if (typeof description === 'string' && description) return description;
+    }
+    const query = parts.filter(part => !part.startsWith(marker)).join(' >> ');
+    return formatLocator(language, query);
+  } catch {
+    return selector;
+  }
+}
+
 // The structured form used by the JSONL output.
 export function describeLocator(selector) {
   let next;

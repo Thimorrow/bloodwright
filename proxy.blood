@@ -1,0 +1,127 @@
+namespace playwright
+
+// The client validates and normalizes these values. An empty server means
+// that no proxy was requested.
+struct ProxySettings {
+    server: str = ""
+    host: str = ""
+    port: u64 = 0
+    bypass: str = ""
+    username: str = ""
+    password: str = ""
+}
+
+fn read_proxy(options: std.json.Cursor) -> ProxySettings fails { std.json.Bad } {
+    let .Some(value) = options.opt_field("proxy")? else { return ProxySettings {} }
+    ProxySettings {
+        server: value.field("server")?.as_str()?,
+        host: value.field("host")?.as_str()?,
+        port: value.u64_or("port", 0)?,
+        bypass: value.str_or("bypass", "")?,
+        username: value.str_or("username", "")?,
+        password: value.str_or("password", "")?,
+    }
+}
+
+// Chromium connects to loopback hosts directly unless a rule says otherwise.
+// Playwright adds that rule if the caller's own list has no loopback host.
+priv fn proxies_loopback(bypass: str, forced: bool) -> bool {
+    if !forced { return false }
+    let loopback: Vec<str> = ["localhost", "127.0.0.1", "::1", "[::]", "[::1]", "<loopback>", "<-loopback>"]
+    for host in bypass.split(",") { if loopback.contains(host.trim()) { return false } }
+    true
+}
+
+fn proxy_arguments(engine: str, proxy: ProxySettings, forced_loopback: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    // Firefox takes its proxy over the protocol, see enable_firefox_proxy.
+    if proxy.server.is_empty() || engine == "firefox" { return args }
+    let hosts: Vec<str> = []
+    if !proxy.bypass.is_empty() { for host in proxy.bypass.split(",") { hosts.push(host.trim()) } }
+    if engine == "webkit" {
+        args.push("--proxy=${proxy.server}")
+        if std.os.macos() {
+            if !hosts.is_empty() { args.push("--proxy-bypass-list=${proxy.bypass}") }
+        } else {
+            for host in hosts { args.push("--ignore-host=$host") }
+        }
+        return args
+    }
+    // Playwright passes these quotes to Chromium as well.
+    if proxy.server.starts_with("socks5://") {
+        args.push("--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE ${proxy.host}\"")
+    }
+    args.push("--proxy-server=${proxy.server}")
+    let rules: Vec<str> = []
+    for host in hosts { rules.push(if host.starts_with(".") { "*$host" } else { host.clone() }) }
+    if proxies_loopback(proxy.bypass, forced_loopback) { rules.push("<-loopback>") }
+    if !rules.is_empty() { args.push("--proxy-bypass-list=${std.text.join(rules, ";")}") }
+    args
+}
+
+// The fields of a new Chromium or WebKit context.
+fn Page.context_proxy_fields(p: Page, proxy: ProxySettings) -> str {
+    let bypass = proxy.bypass.clone()
+    if p.engine == "chromium" && proxies_loopback(bypass, p.proxies_loopback) {
+        bypass = if bypass.is_empty() { "<-loopback>" } else { "<-loopback>,$bypass" }
+    }
+    let list = if bypass.is_empty() { "" } else { ",\"proxyBypassList\":${std.json.encode(bypass)}" }
+    "\"proxyServer\":${std.json.encode(proxy.server)}$list"
+}
+
+// The parameters of Browser.setBrowserProxy and Browser.setContextProxy.
+priv fn firefox_proxy(proxy: ProxySettings, target: str) -> str fails { BrowserError } {
+    if proxy.port == 0 { fail BrowserError { message: "Firefox requires a port in the proxy server ${proxy.server}" } }
+    let kind = if proxy.server.starts_with("socks5:") { "socks" }
+        else if proxy.server.starts_with("socks4:") { "socks4" }
+        else if proxy.server.starts_with("https:") { "https" }
+        else { "http" }
+    let hosts: Vec<str> = []
+    if !proxy.bypass.is_empty() { for host in proxy.bypass.split(",") { hosts.push(host.trim()) } }
+    let login = if proxy.username.is_empty() { "" }
+        else { ",\"username\":${std.json.encode(proxy.username)},\"password\":${std.json.encode(proxy.password)}" }
+    "{$target\"type\":\"$kind\",\"bypass\":${std.json.encode(hosts)},\"host\":${std.json.encode(proxy.host)},\"port\":${proxy.port}$login}"
+}
+
+fn Page.enable_firefox_proxy(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.proxy.server.is_empty() { return }
+    let _ = p.send_engine("Browser.setBrowserProxy", firefox_proxy(p.proxy, "")?)?
+}
+
+fn Page.set_firefox_proxy(mut p: Page, context: str, proxy: ProxySettings) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.send_engine("Browser.setContextProxy", firefox_proxy(proxy, "\"browserContextId\":${std.json.encode(context)},")?)?
+}
+
+// A context's own proxy replaces the browser's, including its credentials.
+fn Page.proxy_login(p: Page, context: str) -> Option<ProxySettings> {
+    let proxy = p.context_proxies.get_cloned(context) ?? p.proxy.clone()
+    if proxy.username.is_empty() { .None } else { .Some(proxy) }
+}
+
+fn Page.answers_challenges(p: Page, context: str) -> bool {
+    p.http_credentials.contains(context) || p.proxy_login(context).is_some()
+}
+
+fn Page.webkit_credentials(p: Page, context: str) -> str {
+    let login = if p.proxy_login(context) is .Some(proxy) {
+        ",\"proxyCredentials\":{\"username\":${std.json.encode(proxy.username)},\"password\":${std.json.encode(proxy.password)}}"
+    } else { "" }
+    "{\"credentials\":${p.http_credentials.get_cloned(context) ?? "[]"}$login}"
+}
+
+test "proxy switches match Playwright for each engine" {
+    let proxy = ProxySettings { server: "http://localhost:3128", host: "localhost", port: 3128 }
+    assert proxy_arguments("chromium", proxy, true) == ["--proxy-server=http://localhost:3128", "--proxy-bypass-list=<-loopback>"]
+    assert proxy_arguments("chromium", proxy, false) == ["--proxy-server=http://localhost:3128"]
+    proxy.bypass = "a.test,.b.test"
+    assert proxy_arguments("chromium", proxy, true)[1] == "--proxy-bypass-list=a.test;*.b.test;<-loopback>"
+    assert proxy_arguments("webkit", proxy, true)[0] == "--proxy=http://localhost:3128"
+    assert proxy_arguments("webkit", proxy, true)[1] == if std.os.macos() { "--proxy-bypass-list=a.test,.b.test" } else { "--ignore-host=a.test" }
+    assert proxy_arguments("firefox", proxy, true).is_empty()
+    assert proxy_arguments("chromium", ProxySettings {}, true).is_empty()
+    // One loopback host in the list turns off the forced rule for all of them.
+    proxy.bypass = "a.test,127.0.0.1"
+    assert proxy_arguments("chromium", proxy, true)[1] == "--proxy-bypass-list=a.test;127.0.0.1"
+}

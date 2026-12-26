@@ -9,8 +9,24 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, versionURL } from './cdp-endpoint.js';
+import { driverProxy, launchProxy } from './proxy.js';
 
+const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
+  '--no-proxy-server', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
+  '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
+
+function localResolverRules(arg) {
+  const prefix = '--host-resolver-rules=';
+  if (!arg.startsWith(prefix)) return false;
+  return arg.slice(prefix.length).split(', ').every(rule => {
+    const parts = rule.split(' ');
+    if (parts.length !== 3 || parts[0] !== 'MAP' || parts[2] !== '127.0.0.1') return false;
+    const host = parts[1];
+    return host.length <= 253 && /\.(test|example)$/.test(host) &&
+      host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  });
+}
 
 // The driver repeats this check. It never passes on a switch which could
 // weaken the sandbox, change web security or expose the port to a network.
@@ -22,10 +38,18 @@ export function checkLaunchArgs(engine, args) {
   if (engine !== 'chromium') throw Error('Launch args are only supported in Chromium');
   for (const arg of args) {
     if (arg.startsWith('--user-data-dir')) throw Error('Pass the userDataDir parameter to launchPersistentContext() instead of ' + arg);
-    if (arg !== '--site-per-process' && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
-      throw Error('Unsupported browser argument ' + arg + '. Use --remote-debugging-port=PORT or --site-per-process');
+    if (!allowedSwitches.has(arg) && !localResolverRules(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
+      throw Error('Unsupported browser argument ' + arg);
   }
   return [...args];
+}
+
+export function showScrollbars(engine, ignored) {
+  if (ignored === undefined || ignored === false) return false;
+  if (!Array.isArray(ignored) || ignored.some(arg => arg !== '--hide-scrollbars') ||
+      (engine !== 'chromium' && ignored.length))
+    throw Error('ignoreDefaultArgs only supports --hide-scrollbars in Chromium');
+  return ignored.length > 0;
 }
 
 // Never share a port with a browser which is already running. Checking by
@@ -131,9 +155,11 @@ export async function launchPersistent(Browser, type, userDataDir, options = {})
   const engine = type.name();
   const timeout = checkTimeout(options.timeout);
   const args = checkLaunchArgs(engine, options.args) ?? [];
+  const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+  const proxy = launchProxy(options.proxy);
   await requireFreePort(args);
   const profile = checkProfile(userDataDir);
-  const browser = new Browser(type, {...options, engine, setup:{args, profile, persistent:true}});
+  const browser = new Browser(type, {...options, proxy, engine, setup:{args, profile, persistent:true, showScrollbars:visible, proxy:driverProxy(proxy)}});
   return within(browser, timeout, 'launchPersistentContext', async () => {
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeCreateBrowser?.();
     await browser._driver.ready();
@@ -192,6 +218,7 @@ export async function connect(Browser, type, endpoint, options = {}) {
     endpoint = options.endpointURL ?? options.wsEndpoint;
   }
   if (typeof endpoint !== 'string') throw TypeError('connectOverCDP requires an endpoint URL');
+  if (options.proxy !== undefined) throw Error('connectOverCDP does not support a proxy. Pass it to launch() or newContext()');
   const timeout = checkTimeout(options.timeout);
   const maxPageAttachTime = checkTimeout(options.maxPageAttachTime ?? 5000);
   const headers = {'User-Agent':'Playwright-Blood/0.1'};

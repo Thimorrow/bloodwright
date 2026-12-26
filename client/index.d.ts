@@ -2,7 +2,7 @@ import type { Download } from './downloads.js';
 export type { Download } from './downloads.js';
 import type { Buffer } from 'node:buffer';
 import type { ElementHandle, JSHandle, PageHandles, SelectorWaitOptions } from './handles.js';
-import type { APIRequestContext, APIResponse, HTTPCredentials } from './api.js';
+import type { APIRequestContext, APIResponse, HTTPCredentials, ProxySettings } from './api.js';
 import type { FileChooser, InputFiles, SetInputFilesOptions } from './uploads.js';
 import type { CaptureMethods, EmulateMediaOptions, ViewportSize } from './capture.js';
 import type { CDPSession, Coverage } from './coverage.js';
@@ -13,7 +13,7 @@ import type { Mouse, MouseButton, Keyboard, Touchscreen, DragOptions, DragAndDro
 export type { JSHandle, ElementHandle } from './handles.js';
 export type { Cookie, Geolocation, StorageState, StorageStateInput, VirtualCredential, WebStorage } from './storage.js';
 export type { FileChooser, FilePayload } from './uploads.js';
-export type { APIRequestContext, APIResponse } from './api.js';
+export type { APIRequestContext, APIResponse, ProxySettings } from './api.js';
 export { request } from './api.js';
 export { errors } from './errors.js';
 
@@ -56,12 +56,21 @@ export interface AriaSnapshotNode {
   [property: string]: unknown;
 }
 export interface LaunchOptions {
+  /** Milliseconds to wait after each browser action. Defaults to 0. */
+  slowMo?: number;
+  /** Used by every context without a proxy of its own. */
+  proxy?: ProxySettings;
   downloadsPath?: string;
   artifactsDir?: string;
   driverPath?: string;
   executablePath?: string;
-  /** Chromium only: `--remote-debugging-port=PORT` and `--site-per-process`. */
+  /** Chromium only: `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` or
+   * `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`.
+   * Also accepts mock keychain, basic password store, no-proxy-server, third-party cookie phaseout
+   * and explicit .test or .example host resolver mappings to 127.0.0.1. */
   args?: readonly string[];
+  /** Only Chromium's headless scrollbar default can be omitted. */
+  ignoreDefaultArgs?: false | readonly '--hide-scrollbars'[];
 }
 export interface PersistentContextOptions extends BrowserContextOptions, LaunchOptions {
   /** Maximum startup time in milliseconds. Defaults to 30000. Use 0 to disable it. */
@@ -94,9 +103,29 @@ export const chromium: BrowserType;
 export const firefox: BrowserType;
 export const webkit: BrowserType;
 
+export interface RecordVideoOptions {
+  /** Directory for one WebM file per page. Defaults to `artifactsDir` or a directory removed with the browser. */
+  dir?: string;
+  /** Defaults to the viewport scaled down to fit into 800 by 800, or 800 by 600 with a null viewport. */
+  size?: ViewportSize;
+  /** Frames per second. Defaults to 25. */
+  fps?: number;
+}
+/** The file is complete once the page or its context has closed. */
+export interface Video {
+  /** Available at once, before the recording ends. */
+  path(): Promise<string>;
+  /** Waits for the end of the recording. Rejects after the browser has closed. */
+  saveAs(path: string): Promise<void>;
+  /** Waits for the end of the recording and pending copies. */
+  delete(): Promise<void>;
+}
+
 export type BrowserHTTPCredentials = HTTPCredentials;
 export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'> {
   httpCredentials?: BrowserHTTPCredentials | BrowserHTTPCredentials[];
+  /** Replaces the browser's proxy. Also applies to `context.request`. */
+  proxy?: ProxySettings;
   strictSelectors?: boolean;
   serviceWorkers?: 'allow' | 'block';
   acceptDownloads?: boolean;
@@ -121,6 +150,32 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   screen?: ViewportSize;
   deviceScaleFactor?: number;
   isMobile?: boolean;
+  /** Requires the ffmpeg build installed by `./pw install`. */
+  recordVideo?: RecordVideoOptions;
+  /** Written by context.close(). An unknown value is -1 or missing in the file. */
+  recordHar?: RecordHarOptions;
+}
+export interface RecordHarOptions {
+  /** A path ending in .zip creates an archive. Existing links are not followed. */
+  path: string;
+  /** Defaults to attach for archives and to embed otherwise. */
+  content?: 'embed' | 'attach' | 'omit';
+  /** Use content: 'omit' instead. */
+  omitContent?: boolean;
+  /** minimal leaves out sizes, timings, cookies, addresses and pages. Defaults to full. */
+  mode?: 'full' | 'minimal';
+  urlFilter?: string | RegExp;
+}
+export interface RouteFromHAROptions {
+  url?: string | RegExp;
+  /** Requests without a recording are aborted by default. fallback passes them on. */
+  notFound?: 'abort' | 'fallback';
+  /** Record into the file instead of replaying it. */
+  update?: boolean;
+  /** Defaults to attach. */
+  updateContent?: 'embed' | 'attach';
+  /** Defaults to minimal. */
+  updateMode?: 'full' | 'minimal';
 }
 
 export interface DeviceDescriptor {
@@ -469,6 +524,8 @@ export type RouteHandler = (route: Route, request: Request) => void | Promise<vo
 type RoutePattern = string | RegExp | import('node:url').URLPattern | ((url: URL) => boolean);
 interface RouteMethods {
   route(pattern: RoutePattern, handler: RouteHandler, options?: {times?: number}): Promise<void>;
+  /** Answers requests from a .har file or a .zip archive. */
+  routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
   routeWebSocket(pattern: RoutePattern, handler: (route: WebSocketRoute) => unknown): Promise<void>;
   unroute(pattern: RoutePattern, handler?: RouteHandler): Promise<void>;
   unrouteAll(options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;
@@ -492,6 +549,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   waitForRequest(pattern: string | RegExp | EventPredicate<Request>, options?: WaitOptions): Promise<Request>;
   waitForResponse(pattern: string | RegExp | EventPredicate<Response>, options?: WaitOptions): Promise<Response>;
   requests(): Promise<Request[]>;
+  /** Null unless the context was created with `recordVideo`. */
+  video(): Video | null;
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number | undefined): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;
@@ -506,7 +565,7 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   isEditable(selector: string): Promise<boolean>;
   allTextContents(selector: string): Promise<string[]>;
   allInnerTexts(selector: string): Promise<string[]>;
-  getAttribute(selector: string, name: string): Promise<string | null>;
+  getAttribute(selector: string, name: string, options?: {strict?: boolean; timeout?: number}): Promise<string | null>;
   boundingBox(selector: string): Promise<{ x: number; y: number; width: number; height: number } | null>;
   hover(selector: string, options?: PointerOptions): Promise<void>;
   focus(selector: string, options?: {timeout?: number}): Promise<void>;
@@ -543,7 +602,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   opener(): Promise<Page | null>;
   context(): BrowserContext;
   isClosed(): boolean;
-  close(options?: {reason?: string}): Promise<void>;
+  /** With runBeforeUnload, request a close without waiting for the dialog decision. */
+  close(options?: {reason?: string; runBeforeUnload?: boolean}): Promise<void>;
   addLocatorHandler(locator: Locator, handler: (locator: Locator) => Promise<unknown> | unknown,
     options?: {times?: number; noWaitAfter?: boolean}): Promise<void>;
   removeLocatorHandler(locator: Locator): Promise<void>;
@@ -577,8 +637,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   selectOption(selector: string, values: SelectValues, options?: ControlOptions): Promise<string[]>;
   dispatchEvent(selector: string, type: string, init?: object, options?: {timeout?: number}): Promise<void>;
   type(selector: string, text: string, options?: {delay?: number}): Promise<void>;
-  textContent(selector: string, options?: {strict?: boolean}): Promise<string>;
-  inputValue(selector: string): Promise<string>;
+  textContent(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
+  inputValue(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
   count(selector: string): Promise<number>;
   isVisible(selector: string): Promise<boolean>;
   expectText(selector: string, value: string): Promise<void>;
@@ -620,7 +680,7 @@ export interface Locator extends Queries {
   isEditable(): Promise<boolean>;
   allTextContents(): Promise<string[]>;
   allInnerTexts(): Promise<string[]>;
-  getAttribute(name: string): Promise<string | null>;
+  getAttribute(name: string, options?: {timeout?: number}): Promise<string | null>;
   boundingBox(options?: {timeout?: number}): Promise<{ x: number; y: number; width: number; height: number } | null>;
   hover(options?: PointerOptions): Promise<void>;
   focus(options?: {timeout?: number}): Promise<void>;
@@ -643,8 +703,8 @@ export interface Locator extends Queries {
   waitForFunction<R, A = undefined>(fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: WaitOptions & {polling?: number | 'raf'}): Promise<JSHandle<R>>;
   elementHandle(options?: {timeout?: number}): Promise<ElementHandle>;
   elementHandles(): Promise<ElementHandle[]>;
-  textContent(): Promise<string>;
-  inputValue(): Promise<string>;
+  textContent(options?: {timeout?: number}): Promise<string>;
+  inputValue(options?: {timeout?: number}): Promise<string>;
   count(): Promise<number>;
   isVisible(): Promise<boolean>;
   expectText(value: string): Promise<void>;

@@ -29,6 +29,18 @@ export const isWorkerTeardown = () => workerPhase.getStore()?.closing === true;
 
 const VALID_OPTION_KEYS = new Set(['scope', 'option', 'auto', 'box', 'title', 'timeout']);
 let nextRegistrationId = 1;
+// Worker compatibility follows the identity of the implementation and
+// its overridden fixture. Equal strings can share an instance, but two
+// closures from the same factory can capture different environments.
+const workerIds = new Map();
+function workerRegistrationId(reg) {
+  const key = JSON.stringify([reg.name, reg.superReg?.id]);
+  let ids = workerIds.get(key);
+  if (!ids) workerIds.set(key, ids = new Map());
+  const implementation = reg.fn ?? reg.value;
+  if (!ids.has(implementation)) ids.set(implementation, reg.id);
+  return ids.get(implementation);
+}
 
 function isPlainObject(value) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -435,6 +447,7 @@ export class FixturePool {
         deps: spec.fn ? parseFixtureDependencies(spec.fn) : [],
         scope: spec.scope || 'test',
         auto: spec.auto || false,
+        box: spec.box,
         superReg: null,
         external: Boolean(spec.external),
       };
@@ -487,6 +500,7 @@ export class FixturePool {
         const value = declared && configured ? [options[name], raw[1]] : raw;
         const inheritedWorker = process.env.BLOOD_INLINE_PROJECT && previous?.scope === 'worker' && typeof value === 'function';
         reg = normalizeFixture(name, inheritedWorker ? [value, {scope:'worker'}] : value, previous);
+        if (reg.scope === 'worker') reg.id = workerRegistrationId(reg);
         reg.location = declarationSites.get(fixtures);
         reg.configurable = Boolean(declared || previous?.configurable);
         reg.configured = Boolean(configured);
@@ -524,10 +538,10 @@ export class FixturePool {
     for (const name of this._order) {
       const reg = this._registrations.get(name);
       if (reg && reg.scope === 'worker' && !reg.external) {
-        parts.push(`${name}#${reg.id}`);
+        parts.push(reg.id);
       }
     }
-    return parts.join('|');
+    return parts.sort((a,b) => a - b).join('|');
   }
 }
 

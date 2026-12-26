@@ -6,7 +6,7 @@ import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, seri
 import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
-import { Queries, Locator, selectors, customEngines } from './locators.js';
+import { Queries, Locator, selectors, customEngines, testIdAttribute } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
 export { devices } from './third_party/device-descriptors.js';
@@ -16,13 +16,17 @@ import { attachBrowser, attachPage, closeSessions, installCoverage } from './cov
 import { dropPayload, installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
+import { installHar } from './har.js';
+import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
-import { checkLaunchArgs, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
+import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
+import { Videos } from './video.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 
 function httpCredentials(input) {
@@ -48,9 +52,12 @@ function browserType(engine) {
     executablePath: () => browserExecutablePath(engine),
     async launch(options = {}) {
       const args = checkLaunchArgs(engine, options.args);
+      const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+      const proxy = launchProxy(options.proxy);
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      const browser = new Browser(type, { ...options, engine, setup: args && {args} });
+      const browser = new Browser(type, { ...options, proxy, engine,
+        setup: args || visible || proxy ? {args, showScrollbars:visible, proxy:driverProxy(proxy)} : undefined });
       await browser._driver.ready();
       if (args) await watchBrowser(browser, args);
       return browser;
@@ -82,7 +89,7 @@ function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
   };
 }
 
-function contextSettings(options, downloadsPath) {
+function contextSettings(options, downloadsPath, recordVideo) {
   if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
     throw TypeError('serviceWorkers must be "allow" or "block"');
   if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
@@ -102,15 +109,20 @@ function contextSettings(options, downloadsPath) {
   if (emulation.locale) Intl.getCanonicalLocales(emulation.locale);
   if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
     throw new TypeError('userAgent contains invalid header characters');
+  const har = checkRecordHar(options.recordHar);
   const metrics = contextMetrics(options);
+  const proxy = normalizeProxySettings(options.proxy);
   const media = contextMediaOptions(options);
   if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
-  const settings = { ...emulation, ...metrics, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, bypassCSP:options.bypassCSP };
+  const video = options.recordVideo ? recordVideo(options.recordVideo, metrics.viewport) : undefined;
+  const settings = { ...emulation, ...metrics, video, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy), bypassCSP:options.bypassCSP };
   return {settings, credentials, headers, apply(context) {
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.
     context._strictSelectors = options.strictSelectors ?? false;
-    context._watchTargets = !!context._driver.version && context._driver.engine !== 'firefox';
+    // Recording also needs the frames while the test is idle.
+    context._watchTargets = !!video || (!!context._driver.version && context._driver.engine !== 'firefox');
+    context._video = video?.key;
     context._viewport = metrics.viewport ?? null;
     context._media = media;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
@@ -119,6 +131,9 @@ function contextSettings(options, downloadsPath) {
     context._baseURL = baseURL;
     context._userAgent = emulation.userAgent;
     context._httpCredentials = options.httpCredentials;
+    context._proxy = proxy ?? context._browser._proxy;
+    context._proxyLogin = proxyLogin(context._driver.engine, context._proxy);
+    if (har) recordHar(context, har);
     return context;
   }};
 }
@@ -132,10 +147,13 @@ class Browser {
     this.#type = type;
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
+    this._proxy = options.proxy;
+    this._recordVideo = (video, viewport) => (this._driver.videos ??= new Videos(this._driver)).configure(video, viewport, options.artifactsDir);
     installEvents(this);
     this._driver = new Driver(options, () => {
       fixtureBrowsers?.delete(this);
       this.#closed = true;
+      this._driver.videos?.disconnect();
       for (const context of this._contexts)
         context._didClose();
       closeSessions(this._driver);
@@ -157,7 +175,7 @@ class Browser {
   // The browser already owns this context and possibly some of its pages.
   _attachContext(options = {}, connection) {
     return this._driver.run(async () => {
-      const {settings, credentials, headers, apply} = contextSettings(connection ? {viewport:null, ...options} : options, this._downloadsPath);
+      const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo);
       const value = JSON.stringify({...settings, ...connection});
       const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
       this._version = version;
@@ -183,14 +201,19 @@ class Browser {
   }
 
   async #createContext(owned, options = {}) {
-    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath);
+    const defaults = this._contextDefaults?.();
+    if (defaults) options = {...defaults.options, ...options};
+    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
     try {
+      if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
+      if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
-      if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
+      const initial = [...(headers ?? []), ...context._proxyLogin];
+      if (initial.length) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(initial)});
       await initializeStorage(context, options, (method, value) => this._driver.send(method, { context: id, value }));
       if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
       this._contexts.add(context);
@@ -206,13 +229,23 @@ class Browser {
       return context;
     } catch (error) {
       this._contexts.delete(context);
+      if (context._video) this._driver.videos.release(context._video);
       await this._driver.send('closeContext', { context: id }).catch(() => {});
       throw error;
     }
   }
 
-  newContext(options) {
-    return this._driver.run(() => this.#createContext(false, options));
+  // Only the context fixture of the test runner passes recordVideo separately.
+  async newContext(options, recordVideo) {
+    const defaults = this._contextDefaults?.();
+    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options));
+    // The test fixture manages its own capture. Extra contexts created by
+    // tests need a separate trace, including ones they close themselves.
+    if (defaults && defaults.options !== options) {
+      try { context._stopTestCapture = await defaults.capture(context); }
+      catch (error) { await context.close().catch(() => {}); throw error; }
+    }
+    return context;
   }
 
 
@@ -268,7 +301,8 @@ class Browser {
   close() {
     this._closing = true;
     for (const context of this._contexts) for (const page of context._pages) page._beginClose();
-    return this._driver.close();
+    const videos = this._driver.videos?.close();
+    return videos ? this._driver.close().finally(() => videos) : this._driver.close();
   }
 }
 
@@ -288,6 +322,7 @@ class BrowserContext {
     this.clock = new Clock(this);
     installContextBindings(this);
     installRoutes(this);
+    installHar(this);
     installWebSocketRoutes(this);
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
       if (this.isClosed()) throw Error('Context is closed');
@@ -311,7 +346,7 @@ class BrowserContext {
     const next = headerList(headers);
     return this._driver.run(async () => {
       if (this.isClosed()) throw Error('Context is closed');
-      await this._driver.send('setContextHeaders', {context:this._id, value:JSON.stringify(next)});
+      await this._driver.send('setContextHeaders', {context:this._id, value:JSON.stringify([...next, ...this._proxyLogin])});
       if (this._driver.engine === 'chromium') this._watchTargets = true;
       for (const page of this._pages) {
         if (this._watchTargets) page._listen();
@@ -360,12 +395,13 @@ class BrowserContext {
   async _preparePage(page) {
     if (this._routes.length) await page._syncRoutes();
     if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
-    if (this._headers && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
+    if ((this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
   }
 
   _addPage(id, opener = null, pending = false, viewport = this._viewport) {
     const page = new Page(this, id, opener, viewport);
     this._pages.add(page);
+    if (this._hars) observeHarPage(page);
     // Keep draining the new target until its first document arrives even
     // when the caller only inspects context.pages() and has no listeners.
     if (pending || this._watchTargets) page._listen();
@@ -398,13 +434,29 @@ class BrowserContext {
         });
       } else announce();
     };
+    if (this._video) page._video = this._driver.videos.of(id);
     if (!pending) page._publish();
     return page;
   }
 
   close(options) {
+    if (this._captureClosing) return this._captureClosing;
+    if (this._stopTestCapture) {
+      const stop = this._stopTestCapture;
+      this._stopTestCapture = undefined;
+      this._captureClosing = stop().finally(() => this._closeAfterCapture(options));
+      return this._captureClosing;
+    }
+    return this._closeAfterCapture(options);
+  }
+  _closeAfterCapture(options) {
     if (!this.isClosed()) this._closeReason ??= options?.reason;
     this.request._abort(this._closeReason ?? 'Request context disposed.');
+    const saved = saveHars(this);
+    if (!saved) return this.#stop();
+    return saved.then(error => this.#stop().then(() => { if (error) throw error; }));
+  }
+  #stop() {
     if (this._recorder) return this._recorder.stop().then(() => this.#close());
     return this.#close();
   }
@@ -412,6 +464,8 @@ class BrowserContext {
     for (const page of this._pages) page._beginClose();
     // The default context lives as long as its browser or the connection.
     if (this._default) return this.isClosed() ? Promise.resolve() : this._browser.close();
+    // Finish the files first, without holding up commands of other contexts.
+    if (this._video) return this._driver.videos.finish(this._video).then(() => this._driver.run(() => this._close()));
     return this._driver.run(() => this._close());
   }
 
@@ -429,6 +483,7 @@ class BrowserContext {
   _didClose() {
     if (this.isClosed()) return;
     this._browser._contexts.delete(this);
+    if (this._video) this._driver.videos.release(this._video);
     // Release response bodies even if user code removed all close listeners.
     this.request.dispose().catch(() => {});
     for (const page of this._pages) {
@@ -438,6 +493,25 @@ class BrowserContext {
       this._driver.pages.delete(page._id);
     }
     this._emit('close',this);
+  }
+}
+
+// Frames, locators and handles forward their actions to Page. dblclick
+// and setChecked already delegate to click and check/uncheck respectively.
+const pacedActions = [
+  'blur', 'check', 'click', 'dispatchEvent', 'fill', 'focus', 'goto', 'hover', 'press',
+  'selectOption', 'setInputFiles', 'tap', 'type', 'uncheck', '_drop', 'selectText',
+  'scrollIntoViewIfNeeded', 'goBack', 'goForward', 'reload',
+];
+function installActionDelay(page) {
+  const driver = page._driver;
+  if (!driver.slowMo && !fixtureBrowsers) return;
+  for (const name of pacedActions) {
+    const action = page[name];
+    Object.defineProperty(page, name, {configurable:true, writable:true, value:async function(...args) {
+      try { return await action.apply(this, args); }
+      finally { await driver._doSlowMo(this); }
+    }});
   }
 }
 
@@ -456,6 +530,13 @@ class Page extends Queries {
     this._driver.pages.set(id, this);
     const request = this.#request.bind(this);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      // Expose the local formatter through the upstream inspector protocol.
+      const localUtils = {_channel:{asLocatorDescription:async ({selector, sdkLanguage}) => {
+        const {locatorDescription} = await import('./recorder/locators.js');
+        return {description:locatorDescription(sdkLanguage, selector)};
+      }}};
+      this._connection = this._driver;
+      this._connection.localUtils = () => localUtils;
       // The pinned crash fixture uses this private inspector entry point on
       // Firefox and WebKit. It accepts no arbitrary protocol method or args.
       const _contextIdToContext = new Map();
@@ -472,16 +553,20 @@ class Page extends Queries {
     installUploads(this, request);
     installBindings(this);
     installRoutes(this);
+    installHar(this);
     installNetwork(this, request);
     installPageEvents(this, request);
     installWebSocketRoutes(this);
+    installActionDelay(this);
   }
 
   context() { return this._context; }
   async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
+  video() { return this._video ?? null; }
 
   #engines = '[]';
+  #testId = 'data-testid';
   async #send(method, selector, value) {
     if (this.isClosed())
       throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
@@ -492,8 +577,10 @@ class Page extends Queries {
       throw error;
     }
     const custom = JSON.stringify(customEngines());
-    if (custom !== this.#engines) {
-      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
+    const testId = testIdAttribute();
+    if (custom !== this.#engines || testId !== this.#testId) {
+      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, selector:testId, value:custom});
+      this.#testId = testId;
       this.#engines = custom;
     }
     if (method === 'frameTree') {
@@ -538,7 +625,9 @@ class Page extends Queries {
           wait(() => !!this._generation || !!request.failure() || !!request._download));
     }
     if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
-    return this._driver.run(() => this.#send(method, selector, value));
+    const response = this._driver.run(() => this.#send(method, selector, value));
+    if (method === 'handle.evaluate') return this.#finishTask(await response, () => {});
+    return response;
   }
 
   // Never hold Driver.run while waiting for the browser to answer. In
@@ -664,10 +753,45 @@ class Page extends Queries {
   goBack(options) { return this.#navigate('goBack', '', options); }
   goForward(options) { return this.#navigate('goForward', '', options); }
 
+  // HAR replay restarts a redirected navigation at its final URL, so that the
+  // document and the session history use it. The first request is cancelled.
+  _redirectNavigation(request, url) {
+    const redirect = this._redirect = request._redirect = {request, done:false};
+    const generation = this._generation, aborted = this._navigationAborted;
+    redirect.promise = this._driver.outsideRoute(async () => {
+      // WebKit reports only the navigation if it had started another process.
+      while (!request.failure() && this._navigationAborted === aborted) await this.#request('events');
+      // Another navigation has replaced the document in the meantime.
+      if (this._generation !== generation) return null;
+      const {referer} = request.headers();
+      if (request._main) return this.#navigate('goto', url, {waitUntil:'commit', timeout:0, referer});
+      const end = performance.now() + 5000;
+      while (this._networkFrames.has(request._frameId)) {
+        try { return await this._navigateChild(request._frameId, url, referer); }
+        catch (error) {
+          // The cancelled frame can be between two execution contexts.
+          if (!/Frame was detached/.test(error.message) || performance.now() > end) throw error;
+          await this.#request('events');
+        }
+      }
+    }).catch(error => { redirect.error = error; }).finally(() => { redirect.done = true; });
+  }
+  #followRedirect(run) {
+    const before = this._redirect;
+    return (wait, check) => run(wait, check).catch(async error => {
+      const redirect = this._redirect;
+      if (!redirect || redirect === before || !redirect.request._main) throw error;
+      const response = await redirect.promise;
+      if (redirect.error) throw redirect.error;
+      await wait(() => true);
+      return response;
+    });
+  }
+
   // Snapshot at command dispatch, before any interleaved protocol events.
   // Never occupy the serialized driver queue while waiting for load.
   async #navigate(method, value, options) {
-    return this.#withNavigationTimeout(this[method], options, async (wait, check) => {
+    return this.#withNavigationTimeout(this[method], options, this.#followRedirect(async (wait, check) => {
       let generation, navigations, previous, aborted, previousDownload, committedRequest;
       const started = await this._driver.run(() => {
         check();
@@ -732,12 +856,12 @@ class Page extends Queries {
         committedRequest = this._documentRequest;
       }
       return committedRequest?.existingResponse() ?? null;
-    });
+    }));
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];
     const merged = new Map();
-    for (const field of [...(contextHeaders || []), ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
+    for (const field of [...(contextHeaders || []), ...this._context._proxyLogin, ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
     await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
   }
   async setExtraHTTPHeaders(headers) {
@@ -931,7 +1055,10 @@ class Page extends Queries {
     await this.#withNavigationTimeout(this.click, {waitUntil:'commit',timeout:remaining}, wait =>
       wait(() => {
         if (pending && pending !== this._pendingNavigation) return true;
-        const doc = pending?.request || request;
+        // The first response can redirect before the policy check or
+        // network failure. Only the last hop receives that terminal event.
+        let doc = pending?.request || request;
+        while (doc && doc.redirectedTo()) doc = doc.redirectedTo();
         return doc && (this._generation !== doc._generation || doc._download || doc.failure() ||
           [204,205].includes(doc.existingResponse()?.status()));
       }));
@@ -955,7 +1082,8 @@ class Page extends Queries {
       const command = retryInClient ? method + '.once' : method;
       try { result = await this.#request(command, selector, payload); }
       catch (err) {
-        const detail = err.message.slice(command.length + 2).split('\n    at ')[0];
+        const message = err.message.startsWith(command + ': ') ? err.message.slice(command.length + 2) : err.message;
+        const detail = message.split('\n    at ')[0];
         err.message = method + ': ' + (/^\w*Error:/.test(detail) ? detail : 'Error: ' + detail) + '\nCall log:\n  - waiting for ' + this.locator(selector);
         throw err;
       }
@@ -1021,7 +1149,7 @@ class Page extends Queries {
   async dispatchEvent(selector, type, init = {}, options) {
     if (selector.includes('internal:control=')) {
       const element = await this.waitForSelector(selector, {...options, strict:true, state:'attached'});
-      try { return await element.dispatchEvent(type, init); }
+      try { return await this._dispatchToElement(element, type, init); }
       finally { await element.dispose(); }
     }
     const encoded = serializeArgument(init, this);
@@ -1047,8 +1175,18 @@ class Page extends Queries {
     if (typeof ref !== 'string' || !/^(?:f\d+)?e\d+$/.test(ref)) throw TypeError('Invalid ARIA snapshot reference');
     return this.locator('aria-ref=' + ref);
   }
+  async _resolveSelector(selector, sdkLanguage) {
+    const result = JSON.parse(await this.#control('control.ariaSnapshotRef', selector, '{}'));
+    let locatorCode;
+    if (sdkLanguage === 'javascript') locatorCode = result.display;
+    else if (sdkLanguage) {
+      const {formatLocator} = await import('./recorder/locators.js');
+      locatorCode = formatLocator(sdkLanguage, result.selector);
+    }
+    return {resolvedSelector:result.selector, locatorCode};
+  }
   async _normalizeAriaSnapshotRef(ref) {
-    const {selector, display} = JSON.parse(await this.#control('control.ariaSnapshotRef', ref, '{}'));
+    const {resolvedSelector:selector, locatorCode:display} = await this._resolveSelector(ref, 'javascript');
     return this._query(selector, display);
   }
   _selectorVisible(handle) { return handle._visible(true); }
@@ -1092,7 +1230,24 @@ class Page extends Queries {
     return urlMatches(pattern, this.url(), this._context._baseURL);
   }
   async waitForURL(pattern, options) {
-    await this.#withNavigationTimeout(this.waitForURL, options, wait => wait(() => this.#urlMatches(pattern)));
+    // A single driver response may deliver several History API commits.
+    // Match each URL while this wait is active, even if a router replaces
+    // it before the next poll. Leave predicate errors on the caller's stack.
+    const urls = [];
+    const observe = frame => {
+      if (frame === this.mainFrame()) urls.push(frame.url());
+    };
+    this.on('framenavigated', observe);
+    try {
+      await this.#withNavigationTimeout(this.waitForURL, options, wait => {
+        let matched = this.#urlMatches(pattern);
+        return wait(() => {
+          if (!matched) matched = urls.some(url => urlMatches(pattern, url, this._context._baseURL));
+          urls.length = 0;
+          return matched;
+        });
+      });
+    } finally { this.off('framenavigated', observe); }
   }
   async waitForLoadState(state = 'load', options) {
     await this.#withNavigationTimeout(this.waitForLoadState, {...options, waitUntil:state}, async wait => {
@@ -1115,7 +1270,7 @@ class Page extends Queries {
   async waitForNavigation(options = {}) {
     const before = this._navigations;
     const previous = this._documentRequest;
-    const aborted = this._navigationAborted;
+    let aborted = this._navigationAborted, redirect = this._redirect;
     const visited = [];
     let last = before;
     try {
@@ -1124,6 +1279,12 @@ class Page extends Queries {
           last = this._navigations;
           if (visited.length === 20) visited.shift();
           visited.push(this.url());
+        }
+        if (redirect !== this._redirect) {
+          if (!this._redirect.done) return false;
+          redirect = this._redirect;
+          if (redirect.error) throw redirect.error;
+          aborted = this._navigationAborted;
         }
         const request = this._documentRequest;
         const failure = this._navigationAborted;
@@ -1136,10 +1297,28 @@ class Page extends Queries {
     }
     return previous === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
   }
-  textContent(selector, {strict = this._context._strictSelectors} = {}) {
-    return this.#request('textContent', strict ? selector : this.locator(selector).first()._selector);
+  textContent(selector, options) { return this._readControl(null, 'textContent', selector, options); }
+  inputValue(selector, options) { return this._readControl(null, 'inputValue', selector, options); }
+  async _readControlOnce(frame, method, selector, arg = '') {
+    const value = frame ? await this._frameRead(frame, method, selector, arg) : await this.#request(method, selector, arg);
+    return method === 'getAttribute' ? JSON.parse(value) : value;
   }
-  inputValue(selector) { return this.#request('inputValue', selector); }
+  async _readControl(frame, method, selector, options = {}, arg) {
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const end = timeout ? performance.now() + timeout : Infinity;
+    const target = (options.strict ?? this._context._strictSelectors) ? selector : this.locator(selector).first()._selector;
+    for (;;) {
+      try {
+        return await this._readControlOnce(frame, method, target, arg);
+      } catch (error) {
+        const missing = /^(?:handle\.inFrame|textContent|inputValue|getAttribute): (?:Error: )?waiting for /.test(error.message);
+        if (this._closing || frame?.isDetached() || (!missing && !documentReplaced(error))) throw error;
+        if (performance.now() >= end)
+          throw new TimeoutError(method + ': Timeout ' + timeout + 'ms exceeded waiting for ' + this.locator(selector));
+        await this.waitForTimeout(Math.min(15, end - performance.now()));
+      }
+    }
+  }
   async _expect(selector, state, value) { await this.#request('assert.' + state, selector, value); }
   async expectText(selector, value) { await this.#request('expectText', selector, value); }
 
@@ -1165,7 +1344,7 @@ class Page extends Queries {
   async isEditable(selector) { return JSON.parse(await this.#request('isEditable', selector)); }
   async allTextContents(selector) { return JSON.parse(await this.#request('allTextContents', selector)); }
   async allInnerTexts(selector) { return JSON.parse(await this.#request('allInnerTexts', selector)); }
-  async getAttribute(selector, name) { return JSON.parse(await this.#request('getAttribute', selector, name)); }
+  getAttribute(selector, name, options) { return this._readControl(null, 'getAttribute', selector, options, name); }
   async boundingBox(selector) { return JSON.parse(await this.#request('boundingBox', selector)); }
   async #elementAction(method, selector, options = {}) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
@@ -1309,9 +1488,31 @@ class Page extends Queries {
   async isHidden(selector) { return !await this.isVisible(selector); }
   setChecked(selector, value, options) { return value ? this.check(selector, options) : this.uncheck(selector, options); }
 
-  close({reason} = {}) {
+  close({reason, runBeforeUnload = false} = {}) {
+    if (runBeforeUnload && (!this._context._owned || this._popup)) {
+      return this._driver.closePage(this, async () => {
+        if (this.isClosed() || this._closing) return;
+        await this.#send('runBeforeUnload');
+        this._unloading = true;
+        this._listen();
+      });
+    }
     this._closeReason ??= reason;
+    if (!this._context._hars?.size || this._closing || this.isClosed()) return this.#finishVideo();
+    if (!this._context._owned || this._popup) return settleHarPage(this).then(() => this.#finishVideo());
+    return saveHars(this._context).then(async error => {
+      await this.#finishVideo();
+      if (error) throw error;
+    });
+  }
+  #finishVideo() {
     this._beginClose();
+    if (!this._video) return this.#close();
+    const videos = this._driver.videos;
+    const owner = this._context._owned && !this._popup;
+    return (owner ? videos.finish(this._context._video) : videos.finishPage(this._id)).then(() => this.#close());
+  }
+  #close() {
     return this._driver.closePage(this, async () => {
       if (this.isClosed())
         return;
@@ -1424,6 +1625,8 @@ class Frame extends Queries {
     // The pinned implementation fixtures can inspect weak references in
     // either execution world. Keep this internal API off the public Frame.
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      this._channel = {resolveSelector:({selector, sdkLanguage}) =>
+        page._resolveSelector(this._targetSelector(selector), sdkLanguage)};
       this.context = async world => {
         if (world !== 'main' && world !== 'utility') throw Error('Unknown execution world');
         return { evaluate: (fn, arg) => this.evaluateExpression(undefined, String(fn),
@@ -1488,6 +1691,10 @@ class Frame extends Queries {
   }
   async goto(url, options = {}) {
     if (!this._parent) return this._page.goto(url, options);
+    try { return await this.#gotoChild(url, options); }
+    finally { await this._page._driver._doSlowMo(this); }
+  }
+  async #gotoChild(url, options) {
     if (this.isDetached()) throw Error('Frame was detached');
     const before = this._documentRequest;
     const commit = this._commits;
@@ -1496,7 +1703,7 @@ class Frame extends Queries {
     await this._page._navigateChild(this._id, target, options.referer);
     await this.#waitForDocument(options, () => {
       const request = this._documentRequest;
-      if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
+      if (request && request !== before && !request._redirect && request.failure()) throw Error(request.failure().errorText);
       return this._commits !== commit;
     });
     return before === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
@@ -1509,7 +1716,7 @@ class Frame extends Queries {
     try {
       await this.#waitForDocument(options, url => {
         const request = this._documentRequest;
-        if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
+        if (request && request !== before && !request._redirect && request.failure()) throw Error(request.failure().errorText);
         return this._commits !== commit && (pattern === undefined || urlMatches(pattern, url, this._page._context._baseURL));
       });
     } catch (error) {
@@ -1654,11 +1861,12 @@ class Frame extends Queries {
 // and a cross-origin document cannot be read from the top page.
 for (const method of ['innerHTML', 'innerText', 'textContent', 'inputValue', 'getAttribute',
   'isVisible', 'isEnabled', 'isDisabled', 'isChecked', 'isEditable']) {
-  Frame.prototype[method] = async function(selector, arg) {
-    if (!this._parent) return this._page[method](selector, arg);
-    if (method === 'textContent' && !(arg?.strict ?? this._page._context._strictSelectors))
-      selector = this._page.locator(selector).first()._selector;
-    const value = await this._page._frameRead(this, method, selector, method === 'getAttribute' ? arg : '');
-    return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
+  Frame.prototype[method] = async function(selector, arg, options) {
+    if (!this._parent) return this._page[method](selector, arg, options);
+    if (method === 'getAttribute') return this._page._readControl(this, method, selector, options, arg);
+    if (method === 'inputValue' || method === 'textContent')
+      return this._page._readControl(this, method, selector, arg);
+    const value = await this._page._frameRead(this, method, selector);
+    return method.startsWith('is') ? JSON.parse(value) : value;
   };
 }

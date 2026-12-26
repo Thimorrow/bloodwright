@@ -58,6 +58,8 @@ export class Driver {
   routes = new Map();
   pages = new Map();
   sessions = new Map();
+  // Set by the first context with recordVideo.
+  videos;
   #userAgent;
   #inRoute = new AsyncLocalStorage();
   #routeStorage = new Map();
@@ -78,7 +80,16 @@ export class Driver {
   #backgroundRead;
   #inspections = [];
 
-  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup }, onClose) {
+  // Delay once at the action boundary, outside the serialized transport.
+  // Retried probes, event reads and route callbacks must keep making progress.
+  async _doSlowMo() {
+    if (this.slowMo) await new Promise(resolve => setTimeout(resolve, this.slowMo));
+  }
+
+  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup, slowMo = 0 }, onClose) {
+    if (!Number.isFinite(slowMo) || slowMo < 0 || slowMo > 2147483647)
+      throw new TypeError('slowMo must be a non-negative number of milliseconds up to 2147483647');
+    this.slowMo = slowMo;
     this.engine = engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
@@ -144,7 +155,11 @@ export class Driver {
 
   // Queue whole operations, including creation of an owned context and file reads.
   run(operation) {
-    if (this.#inRoute.getStore()) return Promise.reject(new Error('Nested driver operations inside a route are unsupported'));
+    const route = this.#inRoute.getStore();
+    // A deferred route no longer owns the pipe. Queue the operation behind
+    // the current command without propagating the callback into its events.
+    if (route?.pollable || route?.done) return this.detached(operation);
+    if (route) return Promise.reject(new Error('Nested driver operations inside a synchronous route are unsupported'));
     const result = this.#tail.then(operation);
     this.#tail = result.catch(() => {});
     return result;
@@ -204,6 +219,8 @@ export class Driver {
 
   // Background work belongs to no route, even when a route handler starts it.
   detached(operation) { return this.#inRoute.exit(() => this.run(operation)); }
+
+  outsideRoute(operation) { return this.#inRoute.exit(operation); }
 
   // Rule lists change immediately, including inside another handler. Queue
   // native enable/disable after the current command releases the pipe.
@@ -280,6 +297,10 @@ export class Driver {
       } catch (err) { pending.routeError = err; }
       return;
     }
+    if (pending && (response?.event === 'video' || response?.event === 'frame')) {
+      try { this.videos?.receive(response); } catch (err) { pending.routeError = err; }
+      return;
+    }
     if (pending && response?.event === 'cdp') {
       // A throwing listener must not fail an unrelated command.
       try { this.sessions.get(response.session)?._message(response); }
@@ -348,9 +369,14 @@ export class Driver {
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
     const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    // A stalled request stays paused in the browser without a decision.
+    const decide = result => write(result.action === 'stall' ? {action:'defer'} : result);
     // A click can deliver a navigation request before mouse-up returns.
     // The caller may intentionally hold that route until the click resolves.
-    const pollable = page && (pending.method === 'events' || pending.method === 'page.poll' ||
+    // Chromium navigation is itself a pending task. Other requests can
+    // arrive during any command (for example fill or a trace capture), so
+    // their asynchronous decisions must also yield the pipe.
+    const pollable = page && (this.engine === 'chromium' || pending.method === 'events' || pending.method === 'page.poll' ||
       pending.method === 'click' || yieldsToRoutes(pending.method) ||
       (page._opener && pending.page === page._opener._id));
     const resumed = Promise.withResolvers();
@@ -373,21 +399,21 @@ export class Driver {
       // request paused. A synchronous navigation still needs a direct reply.
       if (pollable) {
         const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
-        if (ready) return write(ready);
+        if (ready) return decide(ready);
         deferred = true;
         write({action:'defer'});
       }
-      const result = await Promise.race([
-        decision,
-        closed.promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Route callback timed out')), deferred ? 30000 : 5000);
-          timer.unref();
-        }),
-      ]);
+      // A test may intentionally leave a stream unanswered until page
+      // teardown. Only a route still blocking the pipe needs a watchdog.
+      const outcomes = [decision, closed.promise];
+      if (!deferred) outcomes.push(new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Route callback timed out')), 5000);
+        timer.unref();
+      }));
+      const result = await Promise.race(outcomes);
       await state.tail;
-      if (!deferred) return write(result);
-      await this.#resumeRoute(page, event.id, result);
+      if (!deferred) return decide(result);
+      if (result.action !== 'stall' && !page._closing && !page.isClosed()) await this.#resumeRoute(page, event.id, result);
     } catch (error) {
       if (!deferred) {
         pending.routeError = error;

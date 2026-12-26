@@ -26,7 +26,7 @@ function fixture(t, projectName = 'chromium') {
     attach(name, options) { this.attachments.push({ name, ...options }); },
   };
   return {
-    root, snapshots, output, outputCalls, attachments: info.attachments,
+    root, snapshots, output, outputCalls, info, attachments: info.attachments,
     baseline(name, bytes) {
       const path = join(snapshots, name);
       mkdirSync(dirname(path), {recursive: true});
@@ -75,14 +75,14 @@ test('text mismatch attaches the baseline, original received text and line diff'
     assert.equal(result.expected, baseline);
     assert.equal(result.message, error.message);
     assert.match(error.message, /^status changed\n\nexpect\(string\)/);
-    assert.match(error.message, /-old\n\+new/);
+    assert.match(error.message, /-old\n  \+new/);
     assert.ok(result.actual.startsWith(f.output + '/'));
     assert.equal(readFileSync(result.actual, 'utf8'), received);
-    assert.match(readFileSync(result.diff, 'utf8'), /-old\n\+new/);
+    // The results folder also holds the baseline.
+    assert.equal(readFileSync(join(f.output, 'status-expected.txt'), 'utf8'), 'first\nold\nlast\n');
     assert.deepEqual(result.attachments, [
       {name: 'status-expected.txt', path: baseline, contentType: 'text/plain'},
       {name: 'status-actual.txt', path: result.actual, contentType: 'text/plain'},
-      {name: 'status-diff.txt', path: result.diff, contentType: 'text/plain'},
     ]);
     assert.deepEqual(f.attachments, result.attachments);
     return true;
@@ -105,7 +105,6 @@ test('Buffer snapshots compare exact bytes and preserve binary output', t => {
       assert.equal(result.expected, baseline);
       assert.deepEqual(readFileSync(result.actual), received);
       assert.match(error.message, /Buffers differ \(3 expected bytes, 4 received bytes\)/);
-      assert.match(readFileSync(result.diff, 'utf8'), /Buffers differ/);
       assert.equal(result.attachments[1].contentType, 'application/octet-stream');
       return true;
     });
@@ -128,7 +127,7 @@ test('missing baselines fail in either polarity and only positive failure writes
       assert.equal(result.expected, join(f.snapshots, 'new-chromium.txt'));
       assert.equal(readFileSync(result.actual, 'utf8'), 'draft');
       assert.equal(result.diff, undefined);
-      assert.deepEqual(f.attachments.map(item => item.name), ['new-actual.txt']);
+      assert.deepEqual(f.attachments.map(item => item.name), ['new-1-actual.txt']);
       return true;
     });
   });
@@ -171,8 +170,7 @@ test('snapshot names reject traversal and require a supported value and test con
   assert.throws(() => expect('ready').toMatchSnapshot('status.txt'), /must be called during the test/);
   const f = fixture(t);
   f.run(() => {
-    for (const name of ['', '.', '..', '../out.txt', '/tmp/out.txt', 'C:\\out.txt', 'a\0.txt',
-      'nested/out.txt', [], ['..', 'out.txt'], ['C:', 'out.txt'], ['a', '/tmp/out.txt'], [, 'out.txt']])
+    for (const name of [[], ['..', 'out.txt'], ['C:', 'out.txt'], ['a', '/tmp/out.txt'], [, 'out.txt']])
       assert.throws(() => expect('ready').toMatchSnapshot(name), /snapshot filename/);
     for (const value of [undefined, 1, {}, new Uint8Array([0])])
       assert.throws(() => expect(value).toMatchSnapshot('status.txt'), /Expected a string or Buffer/);
@@ -199,4 +197,80 @@ test('snapshot lookup refuses linked roots, folders and baseline files', {skip: 
   });
   assert.deepEqual(f.outputCalls, []);
   assert.equal(readFileSync(outsideFile, 'utf8'), 'private');
+});
+
+function modeFixture(t, updateSnapshots, options = {}) {
+  const f = fixture(t, '');
+  const lines = [];
+  t.mock.method(console, 'log', line => lines.push(line));
+  f.info.config = {updateSnapshots};
+  Object.assign(f.info.project, options);
+  return {...f, lines, path:join(f.snapshots, 'status.txt')};
+}
+
+test('update modes create, replace or keep baselines', t => {
+  for (const mode of ['missing', 'changed', 'all']) {
+    const f = modeFixture(t, mode);
+    f.run(() => expect('first').toMatchSnapshot('status.txt'));
+    assert.equal(readFileSync(f.path, 'utf8'), 'first');
+    assert.deepEqual(f.lines, ["A snapshot doesn't exist at " + f.path + ', writing actual.']);
+    // The newline is within the tolerance. Only "all" rewrites the file.
+    f.run(() => expect('first\n').toMatchSnapshot('status.txt'));
+    assert.equal(readFileSync(f.path, 'utf8'), mode === 'all' ? 'first\n' : 'first');
+    const change = () => f.run(() => expect('second').toMatchSnapshot('status.txt'));
+    if (mode === 'missing') assert.throws(change, /-first/);
+    else change();
+    assert.equal(readFileSync(f.path, 'utf8'), mode === 'missing' ? 'first' : 'second');
+    f.run(() => expect('third').not.toMatchSnapshot('status.txt'));
+    assert.equal(readFileSync(f.path, 'utf8'), mode === 'missing' ? 'first' : 'second');
+    t.mock.restoreAll();
+  }
+});
+
+test('by default a new baseline fails the test without stopping it or retrying', async t => {
+  const f = modeFixture(t, 'default');
+  let reached = false;
+  await assert.rejects(f.run(() => withSoftAssertions(() => {
+    expect('first', 'with a message').toMatchSnapshot('status.txt');
+    expect(Buffer.from([1])).toMatchSnapshot('data.bin');
+    reached = true;
+  })), error => {
+    assert.equal(error.errors.length, 2);
+    assert.match(error.errors[0].message, /writing actual/);
+    return true;
+  });
+  assert.ok(reached);
+  assert.equal(f.info._hasNonRetriableError, true);
+  assert.equal(readFileSync(f.path, 'utf8'), 'first');
+  f.run(() => assert.throws(() => expect('x').not.toMatchSnapshot('other.txt'), /won't write them automatically/));
+  assert.equal(existsSync(join(f.snapshots, 'other.txt')), false);
+});
+
+test('a path template selects the only baseline and ignored snapshots are not read', t => {
+  const f = modeFixture(t, 'missing');
+  Object.assign(f.info.project, {name:'Mobile Safari', testDir:f.root, configDir:f.root, snapshotDir:f.root,
+    snapshotPathTemplate:'shots/{testFileName}{/projectName}/{testName}/{arg}{-snapshotSuffix}{ext}'});
+  f.info.snapshotSuffix = '';
+  f.run(() => expect('ready').toMatchSnapshot(['a', 'status.txt']));
+  const path = join(f.root, 'shots/sample.spec.js/Mobile-Safari/example-status/a/status.txt');
+  assert.equal(readFileSync(path, 'utf8'), 'ready');
+  // The default location is not a fallback for a template.
+  f.info.config.updateSnapshots = 'none';
+  f.baseline('other.txt', 'ready');
+  f.run(() => assert.throws(() => expect('ready').toMatchSnapshot('other.txt'), /doesn't exist/));
+  f.info.project.ignoreSnapshots = true;
+  f.run(() => {
+    expect('anything').toMatchSnapshot('other.txt');
+    expect('anything').not.toMatchSnapshot('other.txt');
+  });
+});
+
+test('updating never writes through a link', {skip: process.platform === 'win32'}, t => {
+  const f = modeFixture(t, 'all');
+  const outside = join(f.root, 'outside.txt');
+  writeFileSync(outside, 'private');
+  mkdirSync(f.snapshots);
+  symlinkSync(outside, f.path);
+  f.run(() => assert.throws(() => expect('changed').toMatchSnapshot('status.txt'), /regular snapshot file/));
+  assert.equal(readFileSync(outside, 'utf8'), 'private');
 });

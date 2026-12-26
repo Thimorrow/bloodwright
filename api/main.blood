@@ -61,6 +61,7 @@ priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { 
         cookies: [],
         next_cookie_order: 1,
         http_credentials: opts.httpCredentials,
+        proxy: opts.proxy,
     }
     if opts.storageState is .Some(state) {
         import_cookies(mut ctx, state.cookies, now_sec)

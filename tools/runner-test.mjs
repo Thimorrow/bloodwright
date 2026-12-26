@@ -18,7 +18,7 @@ try {
   }
   const bad = run(1, '--filter', 'always')
   assert.equal(bad.stats.unexpected, 1)
-  assert.match(bad.specs[0].attempts[0].stderr, /AssertionError/)
+  assert.match(bad.specs[0].attempts[0].stderr, /expect\(received\)\.toBe\(expected\)[\s\S]*> \d+ \|/)
   for (const strict of [false,true]) {
     const report = run(strict ? 1 : 0, '--filter', 'retry', '--retries', '1', ...(strict ? ['--fail-on-flaky-tests'] : []))
     assert.equal(report.stats.flaky, 1)

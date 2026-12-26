@@ -197,3 +197,24 @@ test "dispatch isolates contexts and rejects disposed context" {
         assert after.is_err()
     }
 }
+
+test "proxy routes follow Playwright's bypass rule and keep credentials out of the target request" {
+    assert bypasses_proxy("a.test", "a.test")
+    assert bypasses_proxy("b.a.test", "x.test, a.test")
+    assert bypasses_proxy("b.a.test", ".a.test")
+    assert !bypasses_proxy("ba.test", "a.test")
+    assert !bypasses_proxy("a.test", "")
+    assert !bypasses_proxy("a.test", " , ")
+
+    let url = std.url.parse("http://a.test/")?
+    assert !proxy_route(.None, url)?.proxied
+    let http = proxy_route(.Some(ProxySettings { server: "http://localhost", username: "u", password: "p" }), url)?
+    assert http.tunnel
+    assert http.config.contains("proxy = \"http://localhost:80\"")
+    assert http.config.contains("proxy-header = \"Proxy-Authorization: Basic dTpw\"")
+    let socks = proxy_route(.Some(ProxySettings { server: "socks5://localhost:1081" }), url)?
+    assert socks.proxied && !socks.tunnel
+    assert socks.config.contains("proxy = \"socks5h://localhost:1081\"")
+    let direct = proxy_route(.Some(ProxySettings { server: "http://localhost:1", bypass: "a.test" }), url)?
+    assert !direct.proxied && direct.config == "noproxy = \"*\"\n"
+}

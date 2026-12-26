@@ -60,6 +60,7 @@ fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
     let result = std.text.from_utf8_slice(response.field("result")?.raw()?)?
     if done.kind == "navigate" { return "navigation:${navigation_loader(p.engine, result)?}" }
     let remote = remote_result(result)?
+    if done.kind == "handle" { return remote.field("value")?.as_str()? }
     if done.kind == "content" { return "content" }
     if remote.opt_field("value")? is .Some(value) { return std.text.from_utf8_slice(value.raw()?)? }
     ""

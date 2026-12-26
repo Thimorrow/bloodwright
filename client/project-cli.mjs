@@ -1,47 +1,123 @@
 // Adapt trusted Playwright configs to the native scheduler, one invocation per project.
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks, createRequire } from 'node:module';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
+import { interruptRunner, startServer } from './project-server.mjs';
+import { reporters } from './project-report.mjs';
+import { collectResults } from './project-results.mjs';
+import { fileHash } from './test-artifacts.js';
 import { projectFiles } from './project-files.mjs';
 
-const [cwd, ...args] = process.argv.slice(2);
-const runner = resolve('runner/runner');
+const [caller, ...argv] = process.argv.slice(2);
+// The mode after -u is optional, which parseArgs cannot express.
+const args = [];
+for (let i = 0; i < argv.length; ++i) {
+  const update = argv[i] === '-u' || argv[i] === '--update-snapshots';
+  if (update) args.push('--update-snapshots=' + (updateModes.includes(argv[i + 1]) ? argv[++i] : 'changed'));
+  else args.push(argv[i]);
+}
+const cwd = realpathSync(caller);
+const root = resolve(import.meta.dirname, '..');
+const runner = process.env.BLOOD_RUNNER || resolve(root, 'runner/runner');
 const exists = path => statSync(path, { throwIfNoEntry: false });
 const configAt = dir => ['ts','js','mts','mjs','cts','cjs'].map(ext => join(dir, 'playwright.config.' + ext))
   .find(path => exists(path)?.isFile());
 
-function run(argv, env = process.env, capture = false) {
-  const result = spawnSync(runner, argv, {
-    env, stdio: ['inherit', capture ? 'pipe' : 'inherit', 'inherit'], encoding: 'utf8', maxBuffer: 64 << 20,
-  });
+const snapshotOptions = {'update-snapshots':{type:'string'}, 'ignore-snapshots':{type:'boolean'}};
+
+function updateMode(value) {
+  if (!updateModes.includes(value)) throw Error('Invalid snapshot update mode: ' + value + '. Expected ' + updateModes.join(', '));
+  return value;
+}
+
+// Without a config the runner hands its environment to the test hosts.
+function run(argv, env = process.env) {
+  const {tokens, values} = parseArgs({args:argv, options:snapshotOptions, allowPositionals:true, strict:false, tokens:true});
+  const used = new Set(tokens.filter(token => Object.hasOwn(snapshotOptions, token.name ?? '')).map(token => token.index));
+  argv = argv.filter((_, i) => !used.has(i));
+  env = {...env};
+  // The pinned upstream checkout must stay unchanged.
+  if (env.BLOOD_UPSTREAM_REFERENCE !== '1')
+    env.BLOOD_UPDATE_SNAPSHOTS = updateMode(values['update-snapshots'] ?? env.BLOOD_UPDATE_SNAPSHOTS ?? 'default');
+  if (values['ignore-snapshots']) env.BLOOD_IGNORE_SNAPSHOTS = '1';
+  const result = spawnSync(runner, argv, { env, stdio:'inherit' });
   if (result.error) throw result.error;
   if (result.signal) throw Error('Runner terminated by ' + result.signal);
   return result;
 }
 
+// Keep the event loop free to drain server pipes and handle interruptions.
+async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
+  signal.throwIfAborted();
+  const env = {...process.env, BLOOD_TEST_PROJECT:manifest};
+  for (const [key, value] of Object.entries(inherited)) {
+    if (value === null) delete env[key];
+    else env[key] = value;
+  }
+  const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
+    cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'ignore' : 'inherit'],
+    env,
+  });
+  const interrupt = () => interruptRunner(child);
+  signal.addEventListener('abort', interrupt, {once:true});
+  try {
+    let output = '';
+    child.stdout.setEncoding('utf8').on('data', data => { output += data; });
+    const status = await new Promise((ok, fail) => child.once('error', fail).once('close', ok));
+    signal.throwIfAborted();
+    if (status === null || !output) throw Error('Runner did not produce a report');
+    return { status, ...JSON.parse(output) };
+  } finally { signal.removeEventListener('abort', interrupt); }
+}
+
 async function main() {
   const options = {
     config: { type: 'string', short: 'c' }, tsconfig: { type: 'string' },
-    project: { type: 'string', multiple: true }, browser: { type: 'string' },
+    'add-reporter':{type:'string',multiple:true}, 'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
+    project: { type: 'string', multiple: true }, browser: { type: 'string' }, ...snapshotOptions,
     workers: { type: 'string', short: 'j' }, 'fail-fast': { type: 'boolean', short: 'x' },
-    ...Object.fromEntries(['filter','timeout','retries','repeat-each','max-failures','grep-invert','shard']
+    ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','grep-invert','shard']
       .map(key => [key, {type:'string'}])),
-    ...Object.fromEntries(['list','json','reuse-browser','forbid-only','pass-with-no-tests','fail-on-flaky-tests']
+    ...Object.fromEntries(['last-failed','fully-parallel','isolate-tests','quiet','list','json','reuse-browser','forbid-only','pass-with-no-tests','fail-on-flaky-tests']
       .map(key => [key, {type:'boolean'}])),
   };
   // Only positional directories can trigger config execution. A filter
   // or another flag value can coincidentally name a project on disk.
   const parsed = parseArgs({args, options, allowPositionals:true, strict:false});
   const directory = parsed.positionals.find(arg => exists(resolve(cwd, arg))?.isDirectory() && configAt(resolve(cwd, arg)));
-  if (args.includes('--help') || (!parsed.values.config && !parsed.values.tsconfig && !directory && !configAt(cwd)))
+  if (args.includes('--help')) {
+    const {status} = run(args);
+    console.log(`
+Playwright projects
+  -c, --config PATH        Config file or project directory
+  --tsconfig PATH          Resolve TypeScript imports with this config
+  --project NAME           Configured project name or wildcard
+  --no-deps                Omit automatic dependencies and teardown projects
+  -g, --grep PATTERN       Match titles, tags, project and file
+  --grep-invert PATTERN    Exclude matches
+  --reporter NAMES         Comma-separated built-ins or a custom reporter path
+  --add-reporter NAME      Append a reporter to the configured set
+  --output DIR             Base directory for test artifacts
+  --trace MODE             Override use.trace
+  -u, --update-snapshots [MODE]
+                           Write baselines: changed (default), all, missing or none
+  --ignore-snapshots       Skip snapshot comparisons
+  --global-timeout MS      Limit the run including server startup
+  --fully-parallel         Allow multiple workers within a file
+  --isolate-tests          Start a separate process for each attempt`);
+    return status;
+  }
+  if (!parsed.values.config && !parsed.values.tsconfig && !directory && !configAt(cwd))
     return run(args).status;
   const { values, positionals } = parseArgs({args, options, allowPositionals:true});
-  const selected = resolve(cwd, values.config ?? directory ?? '.');
+  const requested = resolve(cwd, values.config ?? directory ?? '.');
+  const selected = exists(requested) ? realpathSync(requested) : requested;
   const configFile = exists(selected)?.isDirectory() ? configAt(selected) : selected;
   if (!configFile && values.config === undefined && values.tsconfig) {
     const forwarded = args.slice();
@@ -58,79 +134,251 @@ async function main() {
     resolve(name, context, next) {
       if (name === '@playwright/test' || name === 'playwright/test')
         return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
+      if (name === 'playwright' || name === 'playwright-core')
+        return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
       return resolveProject(name, context, next);
     },
   });
-  let config;
-  const root = process.cwd();
   const log = console.log;
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(Error('Test run interrupted'));
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
   try {
-    if (values.json) console.log = console.error;
+    console.log = console.error;
     process.chdir(cwd);
-    config = /\.c[jt]s$/.test(configFile) ? createRequire(import.meta.url)(configFile)
-      : (await import(pathToFileURL(configFile).href)).default;
+    process.env.BLOOD_DRIVER ||= join(root, 'form-test');
+    const config = await load(configFile);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
+    if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
+    const {plan, projects} = projectPlan(config, dir, values);
+    for (const entry of plan) {
+      for (const dep of [...entry.deps, ...entry.owners]) dep.exportEnv = true;
+    }
+    const globalTimeout = Number(values['global-timeout'] ?? config.globalTimeout ?? 0);
+    const maxFailures = values['fail-fast'] ? 1 : Number(values['max-failures'] ?? config.maxFailures ?? 0);
+    for (const limit of [globalTimeout, maxFailures])
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > 2147483647) throw Error('Invalid timeout or failure limit');
+    const full = {
+      ...config, updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
+      projects, globalTimeout, maxFailures, configFile, rootDir:resolve(dir, config.testDir ?? '.'),
+      workers:workers(values.workers ?? config.workers),
+      filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
+    };
+    let setting = values.reporter ?? config.reporter ?? (values.list ? 'list' : undefined);
+    if (values['add-reporter']) {
+      const current = Array.isArray(setting) ? setting : setting?.split(',').map(name => [name]) ?? [];
+      setting = [...current, ...values['add-reporter'].map(name => [name])];
+    }
+    const output = await reporters(setting, full, values);
+    const report = { specs:[] };
+    if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
+    const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
+    const liveFile = output.live ? join(runtime, 'report-events.jsonl') : undefined;
+    let status = 0;
+    let timedOut = false;
+    const timer = globalTimeout && !values.list ? setTimeout(() => {
+      timedOut = true;
+      controller.abort(Error('Global timeout of ' + globalTimeout + 'ms exceeded'));
+    }, globalTimeout) : undefined;
+    try {
+      await using resources = new AsyncDisposableStack();
+      if (!values.list) await setup(full, plan, resources, controller.signal);
+      const paths = positionals.map(fileFilter);
+      const prepare = (entry, list) => invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values,
+        remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
+      const selected = await selectProjects(plan, async entry => {
+        const job = prepare(entry, true);
+        if (!job) return false;
+        // File selection alone needs no additional spec import.
+        if (!values['last-failed'] && !paths.some(p => p.line) && !values.grep && !values['grep-invert'] && !values.filter && !values.shard && !full.shard &&
+            !entry.options.grep && !entry.options.grepInvert) return true;
+        entry.listed = await execute(job.argv, job.manifest, controller.signal, true);
+        return entry.listed.status !== 0 || entry.listed.specs.length > 0;
+      });
+      if (output.needsCatalog) {
+        const catalog = [];
+        for (const entry of selected) {
+          const job = prepare(entry, true);
+          if (!job) continue;
+          if (!entry.listed || entry.dependency) entry.listed = await execute(job.argv, job.manifest, controller.signal, true);
+          const specs = entry.listed.specs.map(spec => ({...spec, project:entry.project.name, projectId:entry.project.id}));
+          collectResults(entry.resultsDir, specs, entry);
+          catalog.push(...specs);
+        }
+        await output.begin(catalog);
+      }
+      for (const entry of selected) {
+        const {project, deps} = entry;
+        entry.env = Object.assign(Object.create(null), ...[...deps, ...entry.owners].map(dep => dep.env));
+        const limited = !values.list && maxFailures > 0 && report.stats.unexpected >= maxFailures && !entry.owners.length;
+        const blocked = limited || deps.some(dep => dep.failed);
+        entry.failed = blocked;
+        const job = prepare(entry, values.list || blocked);
+        if (!job) continue;
+        if (!output.live) console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));
+        const listed = (values.list || blocked) && (output.needsCatalog || !entry.dependency) && entry.listed;
+        const drain = liveFile && !listed && !blocked ? output.follow(liveFile) : undefined;
+        const part = listed || await execute(job.argv, job.manifest, controller.signal,
+          values.quiet || config.quiet || (setting && !values.json && !values.list), entry.env).finally(drain);
+        status = Math.max(status, part.status);
+        entry.failed ||= part.status !== 0;
+        if (blocked) {
+          for (const spec of part.specs) Object.assign(spec, {outcome:'skipped', attempts:[]});
+          part.stats = {skipped:part.specs.length};
+        }
+        const specs = part.specs.map(spec => ({...spec, project:project.name, projectId:project.id}));
+        collectResults(entry.resultsDir, specs, entry);
+        report.specs.push(...specs);
+        if (!values.list) for (const [key, count] of Object.entries(part.stats))
+          report.stats[key] = (report.stats[key] ?? 0) + count;
+        await output.progress(specs);
+      }
+    } catch (error) {
+      if (!output.reportsErrors) console.error(error?.message ?? String(error));
+      report.errors = [];
+      while (error instanceof SuppressedError) {
+        report.errors.push({message:String(error.error)});
+        error = error.suppressed;
+      }
+      report.errors.push({message:error?.message ?? String(error)});
+      status = Math.max(status, 1);
+    } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
+    if (!report.specs.length && !status && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
+      report.errors = [{message:'No tests found'}];
+      if (!output.reportsErrors) console.error('No tests found');
+      status = 1;
+    }
+    const outcome = await output.finish(report, timedOut ? 'timedout' : controller.signal.aborted ? 'interrupted' : status ? 'failed' : 'passed');
+    if (outcome) status = outcome === 'passed' ? 0 : 1;
+    if (values.json) await new Promise(done => process.stdout.write(JSON.stringify(report) + '\n', done));
+    if (controller.signal.aborted) {
+      // A cancelled setup can still own timers. Dispose the resources above
+      // and flush the report before retiring this dedicated CLI process.
+      process.exit(timedOut ? 1 : 130);
+    }
+    return status;
   } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
     console.log = log;
     process.chdir(root);
     hooks.deregister();
   }
-  if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
-  const projects = config.projects ?? [{}];
-  for (const name of values.project ?? [])
-    if (!projects.some(p => (p.name ?? config.name) === name)) throw Error('Unknown project ' + name);
-  const paths = positionals.map(path => resolve(cwd, path));
-  const report = { specs: [] };
-  if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
-  const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
-  let status = 0, count = 0;
-  try {
-    for (const override of projects) {
-      const options = { ...config, ...override };
-      const name = options.name ?? '';
-      if (values.project && !values.project.includes(name)) continue;
-      if (options.dependencies?.length || options.teardown || config.globalSetup || config.globalTeardown || config.webServer)
-        throw Error('Project dependencies, setup, teardown and webServer are unsupported');
-      if (options.grep || options.grepInvert)
-        throw Error('Config grep and grepInvert are unsupported');
-      const use = { ...config.use, ...override.use };
-      const browser = values.browser ?? use.browserName ?? use.defaultBrowserType ?? 'chromium';
-      const testDir = resolve(dir, options.testDir ?? '.');
-      const files = projectFiles({ ...options, testDir, respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined },
-        (_, file) => !paths.length || paths.some(path => file === path || file.startsWith(path + sep)));
-      if (!files.length) continue;
-      const manifest = join(runtime, 'project.json');
-      writeFileSync(manifest, JSON.stringify({
-        cwd, configFile, configSource: tsconfig ? undefined : configFile,
-        rootDir: resolve(dir, config.testDir ?? '.'), name, testDir, use, metadata: options.metadata ?? {},
-        tsconfig: tsconfig ?? (config.tsconfig && resolve(dir, config.tsconfig)),
-      }, (_, value) => {
-        if (typeof value === 'function' || value instanceof RegExp) throw Error('Project fixture values must be JSON data');
-        return value;
-      }));
-      const flags = { workers: options.workers, retries: options.retries, timeout: options.timeout,
-        'repeat-each': options.repeatEach, 'forbid-only': config.forbidOnly, ...values, browser };
-      const argv = [];
-      for (const [key, value] of Object.entries(flags)) {
-        if (['config','project','tsconfig'].includes(key) || value === undefined || value === false) continue;
-        argv.push('--' + key + (value === true ? '' : '=' + value));
-      }
-      console.error('Project ' + (name || '(default)'));
-      const result = run([...argv, ...files], {...process.env, BLOOD_DRIVER: process.env.BLOOD_DRIVER || resolve('form-test'), BLOOD_TEST_PROJECT: manifest}, values.json);
-      status = Math.max(status, result.status);
-      count++;
-      if (values.json && result.stdout) {
-        const part = JSON.parse(result.stdout);
-        report.specs.push(...part.specs.map(spec => ({ ...spec, project: name })));
-        for (const key of Object.keys(report.stats ?? {})) report.stats[key] += part.stats[key];
-      }
-    }
-  } finally { rmSync(runtime, { recursive:true, force:true }); }
-  if (values.json) console.log(JSON.stringify(report));
-  if (!count && !values['pass-with-no-tests']) {
-    console.error('No tests found');
-    return 1;
+}
+
+// Exact paths (including spaces and regular-expression characters) take
+// priority. Otherwise Playwright treats positional arguments as regexps.
+function fileFilter(arg) {
+  const match = /^(.*?):(\d+)(?::(\d+))?$/.exec(arg);
+  const target = match ? match[1] : arg;
+  const path = resolve(cwd, target);
+  const canonical = exists(path) && realpathSync(path);
+  const pattern = canonical ? undefined : new RegExp(target, 'i');
+  return {
+    accepts:file => canonical ? file === canonical || file.startsWith(canonical + sep) : pattern.test(file),
+    line:Number(match?.[2] ?? 0), column:Number(match?.[3] ?? 0),
+  };
+}
+
+function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+  const dir = dirname(configFile);
+  const {project, options, dependency} = entry;
+  const locations = Object.create(null);
+  const files = projectFiles({...options, testDir:project.testDir,
+    respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined},
+    (_, file) => {
+      if (dependency || !paths.length) return true;
+      const matches = paths.filter(p => p.accepts(file));
+      if (!matches.length) return false;
+      if (matches.every(p => p.line)) locations[file] = matches.map(({line,column}) => ({line,column}));
+      return true;
+    });
+  if (!files.length) return;
+  entry.resultsDir ??= mkdtempSync(join(runtime, 'project-'));
+  const manifest = join(entry.resultsDir, 'project.json');
+  const {webServer, ...details} = project;
+  writeFileSync(manifest, JSON.stringify({
+    ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    config:{configFile, rootDir:full.rootDir, workers:full.workers, globalTimeout:full.globalTimeout,
+      maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
+    configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
+    use:{baseURL:process.env.PLAYWRIGHT_TEST_BASE_URL, ...project.use},
+    tsconfig:tsconfig ?? (full.tsconfig && resolve(dir, full.tsconfig)),
+    filters:filters(options, dependency ? {} : values),
+  }, (_, value) => {
+    if (typeof value === 'function' || value instanceof RegExp) throw Error('Project fixture values must be JSON data');
+    return value;
+  }));
+  // Two projects can run the exact same test in the same browser with
+  // different settings. Keep the native last-run records separate.
+  const state = values['last-failed-file'] ?? process.env.BLOOD_LAST_FAILED_FILE;
+  const lastRun = state ? resolve(cwd, state) : join(project.outputDir, '.blood-last-run.json');
+  const suffix = full.projects.length > 1 ? '.' + fileHash(configFile + '\0' + project.id).slice(0,16) : '';
+  const flags = {
+    'last-failed':!dependency && values['last-failed'],
+    'last-failed-file':lastRun + suffix,
+    browser:values.browser ?? project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
+    workers:project.workers, retries:project.retries, timeout:project.timeout,
+    'repeat-each':dependency ? project.repeatEach : values['repeat-each'] ?? project.repeatEach,
+    'forbid-only':values['forbid-only'] ?? full.forbidOnly,
+    'max-failures':remaining,
+    'fail-on-flaky-tests':values['fail-on-flaky-tests'] ?? full.failOnFlakyTests,
+    'reuse-browser':!values['isolate-tests'],
+    'file-workers':!values['isolate-tests'] && !values['fully-parallel'] && !options.fullyParallel,
+    filter:dependency ? undefined : values.filter, shard:dependency ? undefined : values.shard ?? (full.shard && full.shard.current + '/' + full.shard.total),
+    list,
+  };
+  const argv = [];
+  for (const [key, value] of Object.entries(flags)) {
+    if (value !== undefined && value !== false) argv.push('--' + key + (value === true ? '' : '=' + value));
   }
-  return status;
+  return {argv:[...argv, ...files], manifest};
+}
+
+function filters(options, values) {
+  const patterns = value => value == null ? [] : [value].flat().map(pattern => {
+    if (!(pattern instanceof RegExp)) throw Error('Expected RegExp for grep or grepInvert');
+    return [pattern.source, pattern.flags];
+  });
+  return {
+    include:patterns(options.grep), exclude:patterns(options.grepInvert),
+    cli:patterns(values.grep === undefined ? null : new RegExp(values.grep, 'i')),
+    invert:patterns(values['grep-invert'] === undefined ? null : new RegExp(values['grep-invert'], 'i')),
+  };
+}
+
+async function load(path) {
+  return /\.c[jt]s$/.test(path) ? createRequire(import.meta.url)(path) : (await import(pathToFileURL(path).href)).default;
+}
+
+async function abortable(callback, signal) {
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const abort = () => stopped.reject(signal.reason);
+  signal.addEventListener('abort', abort, {once:true});
+  try { return await Promise.race([callback(), stopped.promise]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+async function setup(config, plan, resources, signal) {
+  const dir = dirname(config.configFile);
+  async function hook(name) {
+    const local = resolve(dir, name);
+    const fn = await load(exists(local)?.isFile() ? local : createRequire(config.configFile).resolve(name));
+    if (typeof fn !== 'function') throw Error('Expected a default function in ' + name);
+    return fn(config);
+  }
+  if (config.webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + config.webServer.port;
+  for (const server of [config.webServer ?? []].flat()) await startServer(server, dir, resources, signal);
+  for (const name of [config.globalTeardown ?? []].flat().reverse()) resources.defer(() => hook(name));
+  for (const name of [config.globalSetup ?? []].flat()) {
+    signal.throwIfAborted();
+    const cleanup = await abortable(() => hook(name), signal);
+    if (typeof cleanup === 'function') resources.defer(cleanup);
+  }
+  for (const {project} of plan)
+    for (const server of project.webServer) await startServer(server, dir, resources, signal);
 }
 
 try { process.exitCode = await main(); }

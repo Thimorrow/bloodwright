@@ -7,6 +7,8 @@ priv struct Options {
     workers: u32,
     @cli.Command(help: "Reuse a JS process and browser per file and worker with fresh contexts")
     reuse_browser: bool,
+    @cli.Command(help: "Keep one reused worker per file, repetition and browser")
+    file_workers: bool,
     @cli.Command(default: "30000", help: "Milliseconds per attempt (0 disables the timeout)")
     timeout: u32,
     @cli.Command(default: "0", help: "Additional attempts after failure or timeout")
@@ -48,7 +50,7 @@ priv struct Options {
 }
 
 priv enum Job {
-    Run { path: str, title: str, browser: str, locks: Vec<str> },
+    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", repeat: u64 = 0 },
     DiscoveryError { path: str, error: str },
 }
 
@@ -77,6 +79,8 @@ priv enum Outcome { Expected, Unexpected, Flaky, Skipped }
 
 @derive(std.Json)
 priv struct Spec {
+    @std.Json(omit_empty)
+    repeat: Option<u64> = .None,
     path: str,
     title: str = "",
     browser: str = "",
@@ -109,6 +113,8 @@ priv struct Report {
 
 @derive(std.Json)
 priv struct ListItem {
+    @std.Json(omit_empty)
+    repeat: Option<u64> = .None,
     path: str,
     title: str = "",
     browser: str = "",
@@ -307,7 +313,9 @@ priv fn attempt(spec: Spec, retry: u64, timeout: u32) -> Attempt needs { std.sys
     let cmd = if !is_js {
         std.sys.command(if path.contains("/") { path.clone() } else { "./$path" })
     } else {
-        host(path, retry, spec.title, spec.browser)
+        let js = host(path, retry, spec.title, spec.browser)
+        if spec.repeat is .Some(index) { js.args.push("$index") }
+        move js
     }
     std.sys.timeout(mut cmd, timeout.to_u64() * 1_000_000)
     let result = Attempt { retry }
@@ -377,7 +385,8 @@ priv fn record(mut stats: Stats, spec: Spec) needs { std.sys.Stdio } {
 
 priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, std.sys.Clock } {
     let spec = match job {
-        .Run { path, title, browser, .. } => Spec {
+        .Run { path, title, browser, repeat, .. } => Spec {
+            repeat: if repeat == 0 { .None } else { .Some(repeat) },
             path: path.clone(), title: title.clone(), browser: browser.clone(), outcome: .Unexpected, attempts: []
         },
         .DiscoveryError { path, error } => {
@@ -388,7 +397,10 @@ priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, st
     for retry in 0..(options.retries.to_u64() + 1) {
         let result = attempt(spec, retry, options.timeout)
         let status = result.status
+        // A JS host reports 81 if a retry would hide the failure, such as a new snapshot.
+        let final = !spec.browser.is_empty() && result.exit_code == .Some(81)
         spec.attempts.push(move result)
+        if final { break }
         match status {
             .Passed | .ExpectedFailure => {
                 spec.outcome = if retry == 0 { .Expected } else { .Flaky }
@@ -438,8 +450,8 @@ priv struct CatalogItem {
 }
 
 priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, submit: (move Job) -> ()) {
-    for _ in 0..repeat_each.to_u64() {
-        submit(.Run { path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
+    for repeat in 0..repeat_each.to_u64() {
+        submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
     }
 }
 
@@ -488,6 +500,9 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             submit(.DiscoveryError { path: path.clone(), error: "Discovery failed: ${output.stderr}" })
             continue
         }
+        // The host returns JSON null only when project grep removed every title.
+        // An empty or malformed catalog remains a discovery error.
+        if output.stdout == "null" { continue }
         let titles: Vec<CatalogItem> = try {
             let names = std.json.decode<Vec<str>>(output.stdout)?
             let items: Vec<CatalogItem> = []
@@ -503,9 +518,19 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             continue
         }
         for engine in engines {
-            for title in titles {
-                if selected(options, path, title.title) {
-                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, submit)
+            if options.file_workers {
+                for repeat in 0..options.repeat_each.to_u64() {
+                    for title in titles {
+                        if selected(options, path, title.title) {
+                            submit(.Run { repeat, path: path.clone(), title: title.title.clone(), browser: engine.clone(), locks: title.locks.clone() })
+                        }
+                    }
+                }
+            } else {
+                for title in titles {
+                    if selected(options, path, title.title) {
+                        submit_repeated(options.repeat_each, path, title.title, engine, title.locks, submit)
+                    }
                 }
             }
         }
@@ -522,10 +547,10 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
     let i: u64 = 0
     while i < jobs.len() {
         let end = i + 1
-        if jobs[i] is .Run { path, browser, .. } && !browser.is_empty() {
+        if jobs[i] is .Run { path, browser, repeat, worker, .. } && !browser.is_empty() {
             while end < jobs.len() {
-                let .Run { path: other, browser: engine, .. } = jobs[end] else { break }
-                if path != other || browser != engine { break }
+                let .Run { path: other, browser: engine, repeat: other_repeat, worker: other_worker, .. } = jobs[end] else { break }
+                if path != other || worker != other_worker || browser != engine || repeat != other_repeat { break }
                 end += 1
             }
         }
@@ -558,17 +583,53 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
     lanes
 }
 
+priv fn lane_indices(lane: Lane) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in lane.first..(lane.first + lane.count) { indices.push(i) }
+    indices
+}
+
+// Group only after selection and sharding. Preserve the first-seen order
+// of fixture pools and keep each file together within a pool. With several
+// slots, fill idle ones first and then reuse the least loaded compatible one.
+priv fn worker_groups(jobs: Vec<Job>, lanes: Vec<Lane>, width: u64) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let pools = Map.new<str, Vec<u64>>()
+    for lane in lanes {
+        let .Run { browser, repeat, worker, .. } = jobs[lane.first] else {
+            groups.push(lane_indices(lane))
+            pools.clear()
+            continue
+        }
+        let key = "$browser/$repeat/$worker"
+        let slots = pools.remove(key) ?? []
+        let index = groups.len()
+        if slots.len() < width {
+            slots.push(index)
+            groups.push([])
+        } else {
+            index = slots[0]
+            for slot in slots {
+                if groups[slot].len() < groups[index].len() { index = slot }
+            }
+        }
+        for i in lane.first..(lane.first + lane.count) { groups[index].push(i) }
+        pools.insert(move key, move slots)
+    }
+    groups
+}
+
 priv fn failure_limit(options: Options) -> u64 {
     if options.fail_fast { 1 } else { options.max_failures.to_u64() }
 }
 
-priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.sync.Atomic<u64>,
+priv fn run_lane(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: std.sync.Atomic<u64>,
     next_worker: std.sync.Atomic<u64>, slot: u64) -> Vec<Spec>
     needs { std.sys.Process, std.sys.Clock } {
     let max_failures = failure_limit(options)
     if max_failures_reached(failures, max_failures) { return [] }
-    let initial = jobs[lane.first]
-    let .Run { path, browser, .. } = initial else {
+    let initial = jobs[indices[0]]
+    let .Run { browser, repeat, .. } = initial else {
         let spec = run_spec(initial, options)
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
         return [spec]
@@ -578,12 +639,14 @@ priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.syn
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
         return [spec]
     }
-    let titles: Vec<str> = []
-    for i in lane.first..(lane.first + lane.count) {
-        if jobs[i] is .Run { title, .. } { titles.push(title.clone()) }
+    let cases: Vec<WarmCase> = []
+    for i in indices {
+        if jobs[i] is .Run { title, path, .. } {
+            cases.push(WarmCase { path: path.clone(), title: title.clone(), attempts: [] })
+        }
     }
     let specs: Vec<Spec> = []
-    for item in move warm_cases(path, browser, titles, options.timeout, options.retries, max_failures, failures, next_worker, slot) {
+    for item in move warm_cases(move cases, browser, repeat, options.timeout, options.retries, max_failures, failures, next_worker, slot) {
         let attempts: Vec<Attempt> = []
         let outcome = Outcome.Unexpected
         for a in move item.attempts {
@@ -601,7 +664,8 @@ priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.syn
                 stdout: move a.stdout, stderr: move a.stderr
             })
         }
-        specs.push(Spec { path: path.clone(), browser: browser.clone(), title: move item.title, outcome, attempts })
+        specs.push(Spec { path: move item.path, browser: browser.clone(), title: move item.title, outcome, attempts,
+            repeat: if repeat == 0 { .None } else { .Some(repeat) } })
     }
     specs
 }
@@ -613,7 +677,7 @@ priv fn collect_jobs(options: Options, shard: Option<Shard>) -> (Vec<Job>, u64)
     apply_shard(move raw, shard)
 }
 
-priv fn run_with_jobs(move jobs: Vec<Job>, options: Options) -> Report
+priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = false) -> Report
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let stats = Stats {}
     let specs: Vec<Spec> = []
@@ -632,21 +696,40 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options) -> Report
         stopped = max_failures > 0 && specs.len() < jobs.len() && stats.unexpected >= max_failures
     } else if options.reuse_browser {
         let failures = std.sync.Atomic.new<u64>(0)
-        let lanes = plan_lanes(jobs, options.workers.to_u64())
+        let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
+        let groups: Vec<Vec<u64>> = []
+        if configured && options.file_workers {
+            groups = worker_groups(jobs, lanes, options.workers.to_u64())
+        } else {
+            for lane in lanes { groups.push(lane_indices(lane)) }
+        }
         let next_worker = std.sync.Atomic.new<u64>(0)
         let slots: Vec<u64> = []
         for i in 0..options.workers.to_u64() { slots.push(options.workers.to_u64() - i - 1) }
         let available = std.sync.Mutex.new(move slots)
-        let batches = std.tasks.for_n_bounded<Vec<Spec>>(lanes.len(), options.workers.to_u64()) { i =>
+        let batches = std.tasks.for_n_bounded<Vec<Spec>>(groups.len(), options.workers.to_u64()) { i =>
             // A slot stays with its lane when a failed host is replaced.
             let slot = available.with { mut pool => pool.pop() ?? 0 }
-            let batch = run_lane(jobs, lanes[i], options, failures, next_worker, slot)
+            let batch = run_lane(jobs, groups[i], options, failures, next_worker, slot)
             available.with { mut pool => pool.push(slot) }
             move batch
         }
         let _ = std.sync.Mutex.into_inner(move available)
+        // Fixture groups can span nonadjacent files. Report the original
+        // indices, including when a failure limit stopped a group early.
+        let ordered: Vec<Option<Spec>> = []
+        for _ in jobs { ordered.push(.None) }
+        let group: u64 = 0
         for batch in move batches {
+            let at: u64 = 0
             for spec in move batch {
+                ordered[groups[group][at]] = .Some(move spec)
+                at += 1
+            }
+            group += 1
+        }
+        for result in move ordered {
+            if result is .Some(spec) {
                 record(mut stats, spec)
                 specs.push(move spec)
             }
@@ -725,7 +808,7 @@ priv fn list_jobs(move jobs: Vec<Job>, options: Options, shard: Option<Shard>, t
     let runnable: u64 = 0
     for job in move jobs {
         match job {
-            .Run { path, title, browser, .. } => {
+            .Run { path, title, browser, repeat, .. } => {
                 if !files.contains(path) { files.push(path.clone()) }
                 runnable += 1
                 if !options.json {
@@ -736,7 +819,8 @@ priv fn list_jobs(move jobs: Vec<Job>, options: Options, shard: Option<Shard>, t
                     }
                     std.sys.Stdio.write_out("$line\n")?
                 }
-                items.push(ListItem { path: move path, title: move title, browser: move browser })
+                items.push(ListItem { path: move path, title: move title, browser: move browser,
+                    repeat: if repeat == 0 { .None } else { .Some(repeat) } })
             }
             .DiscoveryError { path, error } => {
                 has_error = true
@@ -773,7 +857,7 @@ priv fn summary_text(stats: Stats) -> str {
     text
 }
 
-priv fn execute(options: Options, default_last_run: Option<str> = .None) -> u8
+priv fn execute(options: Options, default_last_run: Option<str> = .None, configured: bool = false) -> u8
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
     if options.workers == 0 || options.workers > 16 {
         std.sys.Stdio.eprintln("--workers must be between 1 and 16")
@@ -815,13 +899,13 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None) -> u8
         let n = r.specs.len()
         (r, n)
     } else {
-        let (jobs, total) = collect_jobs(options, shard)
+        let (jobs, total) = if configured && options.file_workers { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {
             return list_jobs(move selected, options, shard, total)?
         }
-        (run_with_jobs(move selected, options), total)
+        (run_with_jobs(move selected, options, configured), total)
     }
     let stats = report.stats
     std.sys.Stdio.eprintln(summary_text(stats))
@@ -853,7 +937,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys
             return provide { std.tasks.PoolTasks } { execute_group_plan(path)? }
         }
         let state = std.sys.Env.var("BLOOD_LAST_FAILED_FILE") ?? DEFAULT_LAST_RUN
-        provide { std.tasks.PoolTasks } { execute(options, .Some(state))? }
+        provide { std.tasks.PoolTasks } { execute(options, .Some(state), std.sys.Env.var("BLOOD_TEST_PROJECT").is_some())? }
     } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Cannot write report: ${kind.message()}")

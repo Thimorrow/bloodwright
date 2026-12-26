@@ -11,6 +11,7 @@ The executable built from [main.blood](main.blood) owns one browser. The browser
 | Standard I/O | [driver.blood](driver.blood) | Serialized commands and replies |
 | Agent tools | [agent.blood](agent.blood), [mcp.blood](mcp.blood), [mcp_reference.blood](mcp_reference.blood) | Batch commands and optional local MCP tools with inline results |
 | Chromium tracing | [performance_trace.blood](performance_trace.blood) | Start and drain a CDP performance trace independently of context archives |
+| Video | [video.blood](video.blood) and [client/video.js](client/video.js) | Pass acknowledged screencast frames to the client, which runs one ffmpeg process per recorded page |
 | Protocols | [browser.blood](browser.blood) and [engines.blood](engines.blood) | CDP, Firefox Juggler and WebKit Inspector |
 | Default contexts | [attach.blood](attach.blood) and [client/attachment.js](client/attachment.js) | Persistent profiles, debugging ports and existing pages of a connected browser |
 | CDP socket | [client/cdp-transport.mjs](client/cdp-transport.mjs) | Copy frames between the driver's pipe and one loopback WebSocket |

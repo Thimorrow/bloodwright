@@ -242,3 +242,31 @@ test('Chromium distinguishes concurrent fetch and XMLHttpRequest in route callba
   assert.equal(observed.length, 40);
   for (const [expected, actual] of observed) assert.equal(actual, expected);
 });
+
+test('Chromium click finishes when a redirected form submission is blocked by CSP', {
+  skip:!process.env.CHROMIUM, timeout:10000,
+}, async t => {
+  const server = createServer((req, res) => {
+    req.resume();
+    if (req.method === 'POST') return res.writeHead(303, {location:'/intermediate'}).end();
+    if (req.url === '/intermediate')
+      return res.writeHead(302, {location:'http://localhost:' + server.address().port + '/other'}).end();
+    res.writeHead(200, {'content-type':'text/html', 'content-security-policy':"form-action 'self'"})
+      .end('<form method="post"><button>send</button></form>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const url = 'http://127.0.0.1:' + server.address().port + '/';
+  await page.goto(url);
+  const [failed] = await Promise.all([
+    page.waitForEvent('requestfailed', {timeout:3000}),
+    page.getByRole('button').click({timeout:3000}),
+  ]);
+  assert.equal(failed.url(), url + 'intermediate');
+  assert.equal(failed.redirectedFrom().method(), 'POST');
+  assert.equal(page.url(), url);
+});

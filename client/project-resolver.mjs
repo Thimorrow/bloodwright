@@ -31,7 +31,8 @@ function candidate(path) {
 }
 
 // Absolute imports avoid re-entering the alias hook with a forced tsconfig.
-const dependency = name => require(fileURLToPath(new URL('../bench/node_modules/' + name, import.meta.url)));
+const dependencies = new Map(['typescript/lib/typescript.js', 'json5'].map(name => [name, require.resolve(name)]));
+const dependency = name => require(dependencies.get(name));
 
 export function loadProjectModule(url, context, next) {
   if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:tsx|jsx|mts|ts)$/.test(url))
@@ -64,8 +65,10 @@ function readOptions(path, references = true) {
   const parsed = ts.getParsedCommandLineOfConfigFile(path, {}, {
     ...ts.sys, readDirectory: () => [], onUnRecoverableConfigFileDiagnostic: fail,
   });
+  // 5025 is 5023 with a spelling suggestion. A newer compiler's options
+  // (for example checkers) do not affect baseUrl and paths resolution.
   for (const error of parsed.errors)
-    if (error.code !== 18003 && error.code !== 18002 && error.code !== 5023 && error.code !== 6046) fail(error);
+    if (error.code !== 18003 && error.code !== 18002 && error.code !== 5023 && error.code !== 5025 && error.code !== 6046) fail(error);
   return [parsed.options, ...(references ? parsed.projectReferences ?? [] : [])
     .filter(ref => file(ref.path)).map(ref => readOptions(ref.path, false)[0])];
 }

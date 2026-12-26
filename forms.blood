@@ -65,6 +65,19 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
         if (action !== 'fill') throw Error('Unsupported form action ' + action)
         if (!force && el.readOnly) return '~element is not editable'
         if (!force && el.getAttribute('aria-readonly') === 'true') return '~element is not editable'
+        // The probe can run in the application's world. Use the native
+        // setter for direct fills so a framework's own value tracker sees
+        // the change when the input event arrives, as in an isolated world.
+        if (el.localName === 'input' && Object.hasOwn(el, 'value') &&
+            ['color','date','time','datetime-local','month','range','week'].includes(el.type)) {
+            const view = el.ownerDocument.defaultView
+            const setter = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, 'value').set
+            el.focus()
+            setter.call(el, arg.trim())
+            el.dispatchEvent(new view.Event('input', {bubbles:true, composed:true}))
+            el.dispatchEvent(new view.Event('change', {bubbles:true}))
+            return ''
+        }
         const state = dom.fill(el,arg)
         if (state === 'done') return ''
         if (state === 'needsinput') return 'insert'

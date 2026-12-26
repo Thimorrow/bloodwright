@@ -34,6 +34,9 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(params.field("dialogId")?.as_str()?)}" } else { "" }
     let session_key = if p.engine == "webkit" { "pageProxyId" } else { "sessionId" }
     p.id += 1
+    if p.engine == "firefox" && kind == "beforeunload" && !accept {
+        p.dismissals.insert(source.clone(), p.id)
+    }
     // Another client can answer the same dialog first.
     if p.attachment.shared { let _ = p.quiet.insert(p.id) }
     let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
@@ -71,6 +74,16 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     let method = msg.str_or("method", "")?
     if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
         return p.download_event(method, msg.field("params")?)?
+    }
+    // Firefox sends dialogClosed from inside removeTab. Page.handleDialog
+    // only returns after the nested event loop has unwound. A new close
+    // before then can discard the tab without dispatching beforeunload.
+    if p.engine == "firefox" && p.dismissals.get_cloned(source) is .Some(id) {
+        if method == "Page.dialogClosed" { return }
+        if msg.u64_or("id", 0)? == id {
+            let _ = p.dismissals.remove(source)
+            return std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"dialogclosed\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
+        }
     }
     if method.is_empty() || source.is_empty() { return }
     if p.interactive && (method == "Inspector.targetCrashed" || method == "Page.crashed") {
@@ -136,6 +149,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     }
     if name.is_empty() { return }
     if name == "childnavigation" { p.frame_commits += 1 }
+    if name == "samedocument" && source == p.session { p.same_document_commits += 1 }
     let metadata = if name == "load" { p.execution_contexts(source) } else { "" }
     if method.starts_with("Network.") {
         // Chromium can send requestWillBeSent on the parent and the response

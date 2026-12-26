@@ -5,10 +5,12 @@ namespace playwright
 // private browser, whose only connection is the debugging pipe.
 struct BrowserSetup {
     args: Vec<str>
+    show_scrollbars: bool = false
     profile: str = ""
     persistent: bool = false
     node: str = ""
     transport: str = ""
+    proxy: ProxySettings = ProxySettings {}
 }
 
 struct AttachedPage { session: str, target: str, url: str, opener: str = "", waiting: bool = false, probe: u64 = 0 }
@@ -36,14 +38,40 @@ struct Attachment {
 
 fn Attachment.new() -> Attachment { Attachment { offered: [], late: [] } }
 
+priv const CLASSIC_SCROLLBARS: str = "--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars"
 priv const PORT_FLAG: str = "--remote-debugging-port="
+
+priv const RESOLVER_FLAG: str = "--host-resolver-rules="
+
+// Only explicit, reserved DNS names may point to the loopback test server.
+priv fn local_resolver_rules(arg: str) -> bool {
+    if !arg.starts_with(RESOLVER_FLAG) { return false }
+    let rules = arg[RESOLVER_FLAG.len()..arg.len()].clone()
+    if rules.is_empty() || rules.ends_with(", ") { return false }
+    for rule in rules.split(", ") {
+        let parts = rule.split(" ")
+        if parts.len() != 3 || parts[0] != "MAP" || parts[2] != "127.0.0.1" { return false }
+        let host = parts[1]
+        if host.len() > 253 || !(host.ends_with(".test") || host.ends_with(".example")) { return false }
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+            for i in 0..label.len() {
+                let b = label.byte(i)
+                if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 45 { return false }
+            }
+        }
+    }
+    true
+}
 
 // Only switches which leave the sandbox and web security alone. Everything
 // else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
-    if arg == "--site-per-process" { return true }
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS { return true }
+    if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
+        || arg == "--test-third-party-cookie-phaseout" || local_resolver_rules(arg) { return true }
     if !arg.starts_with(PORT_FLAG) { return false }
-    let digits = arg.replace(PORT_FLAG, "")
+    let digits = arg[PORT_FLAG.len()..arg.len()].clone()
     if digits.is_empty() || digits.len() > 5 { return false }
     let port: u64 = 0
     for i in 0..digits.len() {
@@ -69,10 +97,12 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
         }
         BrowserSetup {
             args,
+            show_scrollbars: options.bool_or("showScrollbars", false)?,
             profile: options.str_or("profile", "")?,
             persistent: options.bool_or("persistent", false)?,
             node: options.str_or("node", "")?,
             transport: options.str_or("transport", "")?,
+            proxy: read_proxy(options)?,
         }
     } catch {
         std.json.Bad { .. } => fail std.sys.io(.Invalid, "Invalid browser setup"),
@@ -87,7 +117,7 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let attachment = Attachment.new()
     if engine != "chromium" {
-        if setup.connects() || !setup.args.is_empty() {
+        if setup.connects() || setup.show_scrollbars || !setup.args.is_empty() {
             fail std.sys.io(.Invalid, "Browser arguments and CDP endpoints require Chromium")
         }
         if !setup.persistent { return attachment }
@@ -116,10 +146,19 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     let args: Vec<str> = []
     for arg in cmd.args {
         if setup.persistent && arg == "--no-startup-window" { continue }
-        if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
+        if setup.show_scrollbars && arg == "--hide-scrollbars" { continue }
+        // Chromium only honors the last switch of each kind. Preserve
+        // the defaults when enabling or disabling additional features.
+        if arg.starts_with("--enable-features=") && setup.args.contains("--enable-features=WebMCP") {
+            args.push("$arg,WebMCP")
+        } else if arg.starts_with("--disable-features=") && setup.args.contains(CLASSIC_SCROLLBARS) {
+            args.push("$arg,OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars")
+        } else if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
         else { args.push(arg.clone()) }
     }
     for arg in setup.args {
+        if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS
+            || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
             attachment.shared = true
@@ -222,6 +261,7 @@ fn Page.create_target(mut p: Page, params: str) -> str needs { std.sys.Clock, st
 priv fn Page.adopt_page(mut p: Page, page: AttachedPage) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let context = p.attachment.context.clone()
     p.tabs.insert(page.session.clone(), Tab { context: context.clone(), target: page.target.clone() })
+    p.start_video(page.session)?
     p.prepare_attached_page(page.session)?
     p.apply_popup_storage_overrides(context, page.session)?
     p.tracing.on_page_open(context, page.session)
@@ -404,14 +444,22 @@ fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std
     fail BrowserError { message: "Unknown browser command $method" }
 }
 
-test "browser arguments accept only a debugging port and site isolation" {
-    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process"] {
+test "browser arguments only accept explicit loopback mappings for reserved test names" {
+    assert check_browser_argument("--host-resolver-rules=MAP local.app.test 127.0.0.1, MAP docs.example 127.0.0.1")
+    for rule in ["MAP * 127.0.0.1", "MAP local.test 192.0.2.1", "MAP app.com 127.0.0.1", "MAP .test 127.0.0.1",
+        "MAP bad..test 127.0.0.1", "MAP name.test 127.0.0.1, EXCLUDE other.test", "MAP name.test 127.0.0.1 --no-sandbox"] {
+        assert !check_browser_argument("--host-resolver-rules=$rule")
+    }
+}
+
+test "browser arguments accept known Chromium options" {
+    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--enable-features=WebMCP", CLASSIC_SCROLLBARS] {
         assert check_browser_argument(arg)
     }
     for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox", "--disable-web-security",
         "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=65536", "--remote-debugging-port=1e3",
         "--remote-debugging-port=9339 --no-sandbox", "--remote-debugging-address=0.0.0.0", "--user-data-dir=/tmp/other",
-        "--remote-allow-origins=*", "--site-per-process=1"] {
+        "--remote-allow-origins=*", "--site-per-process=1", "--enable-features=WebMCP,Other", "--disable-features=Other"] {
         assert !check_browser_argument(arg)
     }
 }
