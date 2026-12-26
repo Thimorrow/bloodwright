@@ -245,7 +245,11 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     contextOptions: { configurable: true, fn: ({}, use) => use({}) },
     actionTimeout: { isOption: true, value: undefined },
     navigationTimeout: { isOption: true, value: undefined },
-    ...(process.env.BLOOD_INLINE_PROJECT ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
+    trace: { isOption:true, value:'off' },
+    screenshot: { isOption:true, value:'off' },
+    testIdAttribute: { isOption:true, value:'data-testid' },
+    ...(captureLocations ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
+    ...(process.env.BLOOD_INLINE_PROJECT || captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
       fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent }, use) => {
@@ -261,8 +265,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         browser, contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
         javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
-        colorScheme, reducedMotion, contrast, forcedColors,
-      }, use) => {
+        colorScheme, reducedMotion, contrast, forcedColors, trace, screenshot,
+      }, use, info) => {
         const context = await browser.newContext({
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
           javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
@@ -273,7 +277,9 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           await configureReferenceClock(context);
           if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
           if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
-          await use(context);
+          const stop = await info?._captures?.start(context, trace, screenshot);
+          try { await use(context); }
+          finally { await stop?.(); }
         } finally {
           await context.close();
         }
@@ -386,7 +392,7 @@ async function configureReferenceClock(context) {
   if (mode === 'frozen') await context.clock.pauseAt(1000);
 }
 
-// Capture registration sites only during inline reference discovery.
+// Also capture locations in configured projects for file filters and reporters.
 function modifierLocation() {
   const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
   if (!site) return;
@@ -399,6 +405,7 @@ function registrationSite() {
   return site && { line: site.lineNumber, column: site.columnNumber };
 }
 
+const captureLocations = Boolean(process.env.BLOOD_TEST_PROJECT);
 const extensions = new WeakMap();
 
 function createTestType(pool, groups = []) {
@@ -435,7 +442,7 @@ function createTestType(pool, groups = []) {
       locks: parsed.locks,
       annotations: parsed.annotations,
     };
-    if (process.env.BLOOD_INLINE_PROJECT) entry.location = registrationSite();
+    if (process.env.BLOOD_INLINE_PROJECT || captureLocations) entry.location = registrationSite();
     registry.set(fullTitle, entry);
   }
 
@@ -503,7 +510,7 @@ function createTestType(pool, groups = []) {
       if (flags.mode === 'parallel' && scopes().some(scope => scope.mode === 'serial'))
         throw Error('describe.parallel cannot be nested inside describe.serial');
       const scope = createScope(title, parent, { ...flags, tags, annotations, locks });
-      if (process.env.BLOOD_INLINE_PROJECT) scope.location = registrationSite();
+      if (process.env.BLOOD_INLINE_PROJECT || captureLocations) scope.location = registrationSite();
       const result = suiteScope.run([...scopes(), scope], define);
       scope.definitionFinished = true;
       if (result?.then)
@@ -624,6 +631,7 @@ function createTestType(pool, groups = []) {
     const record = ctx?.info?._steps && {title};
     if (record) {
       const children = ctx.activeStep ? ctx.activeStep.steps ??= [] : ctx.info._steps;
+      if (ctx.info._captures) Object.assign(record, {startTime:new Date(), location:modifierLocation()});
       children.push(record);
     }
     const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
@@ -819,11 +827,13 @@ export function buildTestInfo(entry, { title, retry, file, browserName }) {
 // Playwright config fragments merge use defaults and projects by name.
 export function defineConfig(config, ...fragments) {
   return fragments.reduce((base, extra) => {
-    const merged = { ...base, ...extra, use: { ...base.use, ...extra.use } };
+    const merged = { ...base, ...extra, use: { ...base.use, ...extra.use }, expect:{...base.expect, ...extra.expect} };
+    if (base.webServer || extra.webServer)
+      merged.webServer = [base.webServer ?? [], extra.webServer ?? []].flat();
     if (base.projects && extra.projects) {
       merged.projects = base.projects.map(project => {
         const override = extra.projects.find(item => item.name === project.name);
-        return override ? defineConfig(project, override) : project;
+        return override ? {...project, ...override, use:{...project.use, ...override.use}} : project;
       });
       merged.projects.push(...extra.projects.filter(item => !base.projects.some(project => project.name === item.name)));
     }

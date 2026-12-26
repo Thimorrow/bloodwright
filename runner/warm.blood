@@ -144,13 +144,13 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) 
 }
 
 priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u64, start: u64,
-    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64, grouped: bool = true)
     -> WarmAttempt needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry$extra}\n"
     worker.write_all(line)?
     let bytes = std.bytes.Bytes.new()
     // A project deadline starts with the callback, after module loading.
-    let budget = if extra.is_empty() { initial } else { 20000000000 }
+    let budget = if grouped { 20000000000 } else { initial }
     loop {
         let spent = std.sys.Clock.now() - start
         if budget > 0 && spent >= budget { fail std.sys.io(.TimedOut, "test") }
@@ -176,13 +176,13 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
         if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }
         // A warm host can prefix its JSON reply with one '!' for test.slow().
         // Keep the original start time even if both arrive in the same read.
-        if extra.is_empty() && bytes.view_of()[0] == 33 {
+        if !grouped && bytes.view_of()[0] == 33 {
             budget = initial * 3
             let rest = std.bytes.Bytes.new()
             rest.push_bytes(bytes.view_of()[1..bytes.len()])
             bytes = move rest
         }
-        if !extra.is_empty() {
+        if grouped {
             let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget) else {
                 return WarmAttempt {retry, error: "Invalid test host deadline"}
             }
@@ -202,10 +202,10 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
 }
 
 priv fn next_attempt(mut worker: std.sys.IoChild, title: str, retry: u64, timeout: u32, start: u64,
-    extra: str, failures: std.sync.Atomic<u64>, limit: u64)
+    extra: str, failures: std.sync.Atomic<u64>, limit: u64, grouped: bool = true)
     -> WarmAttempt needs { std.sys.Clock } {
     let value = try {
-        request(mut worker, title, retry, timeout.to_u64() * 1000000, start, extra, failures, limit)?
+        request(mut worker, title, retry, timeout.to_u64() * 1000000, start, extra, failures, limit, grouped)?
     } catch {
         std.sys.IoError { kind, .. } => WarmAttempt {
             retry,
@@ -242,7 +242,7 @@ priv fn max_failures_reached(failures: std.sync.Atomic<u64>, max_failures: u64) 
     max_failures > 0 && failures.load(.Acquire) >= max_failures
 }
 
-fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u32,
+fn warm_cases(path: str, engine: str, titles: Vec<str>, repeat: u64, timeout: u32, retries: u32,
     max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
     let cases: Vec<WarmCase> = []
@@ -268,7 +268,9 @@ fn warm_cases(path: str, engine: str, titles: Vec<str>, timeout: u32, retries: u
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
-            let result = next_attempt(mut child, cases[at].title, retry, timeout, start, "", failures, 0)
+            let next = if at + 1 < cases.len() { cases[at + 1].title.clone() } else { "" }
+            let extra = ",\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
+            let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
             let last = at + 1 == cases.len()
             let stop_after = !result.ok || last || max_failures_reached(failures, max_failures)
             if stop_after {

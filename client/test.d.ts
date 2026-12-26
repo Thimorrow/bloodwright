@@ -1,5 +1,7 @@
 import type { Buffer } from 'node:buffer';
 import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, DeviceDescriptor, Page } from './index.js';
+import type { ScreenshotOptions } from './capture.js';
+import type { TracingStartOptions } from './tracing.js';
 import type { Fixtures } from './fixtures.js';
 import type { Expect } from './expect.js';
 
@@ -60,6 +62,20 @@ export interface PlaywrightWorkerArgs {
   server?: UpstreamServerInfo;
 }
 
+export type TraceMode = 'off' | 'on' | 'retain-on-failure' | 'retain-on-first-failure' |
+  'retain-on-failure-and-retries' | 'on-first-retry' | 'on-all-retries';
+export type ScreenshotMode = 'off' | 'on' | 'only-on-failure' | 'on-first-failure';
+export interface ProjectOptions {
+  testIdAttribute?: string;
+  trace?: TraceMode | ({mode: TraceMode} & Pick<TracingStartOptions, 'screenshots' | 'snapshots'>);
+  screenshot?: ScreenshotMode | ({mode: ScreenshotMode} & Omit<ScreenshotOptions, 'path' | 'type' | 'quality' | 'mask'>);
+  launchOptions?: import('./index.js').LaunchOptions;
+  headless?: true;
+  actionTimeout?: number;
+  navigationTimeout?: number;
+  contextOptions?: BrowserContextOptions;
+  browserName?: 'chromium' | 'firefox' | 'webkit';
+}
 export interface PlaywrightTestArgs extends BrowserContextOptions {
   contextOptions: BrowserContextOptions;
   actionTimeout?: number;
@@ -74,13 +90,16 @@ export type TestStatus = 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interru
 export interface TestInfo {
   title: string;
   titlePath: string[];
+  testId?: string;
+  line?: number;
+  column?: number;
   file: string;
   fn: Function;
   retry: number;
   repeatEachIndex: number;
   workerIndex: number;
   parallelIndex: number;
-  project: { name: string; use: Record<string, unknown>; testDir?: string; metadata?: Record<string, unknown> };
+  project: { name: string; use: Record<string, unknown>; testDir?: string; outputDir?: string; metadata?: Record<string, unknown> };
   config: Record<string, unknown>;
   timeout: number;
   expectedStatus: TestStatus;
@@ -215,22 +234,82 @@ type MergeTests<T extends readonly TestType<any, any>[], A = {}, W = {}> =
 export function mergeTests<T extends TestType<any, any>[]>(...tests: T): MergeTests<T>;
 export default test;
 
+export interface TestConfigWebServer {
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  name?: string;
+  url?: string;
+  port?: number;
+  timeout?: number;
+  ignoreHTTPSErrors?: boolean;
+  reuseExistingServer?: boolean;
+  wait?: {stdout?: RegExp; stderr?: RegExp};
+  stdout?: 'ignore' | 'pipe';
+  stderr?: 'ignore' | 'pipe';
+  gracefulShutdown?: {signal: 'SIGTERM' | 'SIGINT'; timeout?: number};
+}
+export interface FullProject {
+  name: string;
+  use: BrowserContextOptions & Record<string, unknown>;
+  testDir: string;
+  outputDir: string;
+  metadata: Record<string, unknown>;
+  timeout: number;
+  retries: number;
+  repeatEach: number;
+  dependencies: string[];
+  teardown?: string;
+  webServer: TestConfigWebServer[];
+}
+export interface FullConfig {
+  configFile: string;
+  rootDir: string;
+  workers: number;
+  globalTimeout: number;
+  maxFailures: number;
+  projects: FullProject[];
+  filteredProjects: FullProject[];
+}
 export interface PlaywrightTestProject<Options = {}> {
   name?: string;
   testDir?: string;
   testMatch?: string | RegExp | (string | RegExp)[];
   testIgnore?: string | RegExp | (string | RegExp)[];
   respectGitIgnore?: boolean;
-  use?: Partial<Options> & BrowserContextOptions & { browserName?: 'chromium' | 'firefox' | 'webkit' };
+  use?: Partial<Options> & BrowserContextOptions & ProjectOptions;
+  expect?: {
+    timeout?: number;
+    toPass?: {timeout?: number; intervals?: number[]};
+    toHaveScreenshot?: Pick<ScreenshotOptions,'animations' | 'caret' | 'scale' | 'omitBackground' | 'timeout'> &
+      {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number};
+  };
+  fullyParallel?: boolean;
+  snapshotDir?: string;
   timeout?: number;
   retries?: number;
   repeatEach?: number;
-  workers?: number;
+  workers?: number | `${number}%`;
+  webServer?: TestConfigWebServer | TestConfigWebServer[];
+  outputDir?: string;
+  grep?: RegExp | RegExp[];
+  grepInvert?: RegExp | RegExp[];
+  dependencies?: string[];
+  teardown?: string;
+  default?: boolean;
   metadata?: Record<string, unknown>;
 }
 export interface PlaywrightTestConfig<Options = {}> extends PlaywrightTestProject<Options> {
   projects?: PlaywrightTestProject<Options>[];
   tsconfig?: string;
   forbidOnly?: boolean;
+  failOnFlakyTests?: boolean;
+  maxFailures?: number;
+  globalSetup?: string | string[];
+  globalTeardown?: string | string[];
+  globalTimeout?: number;
+  quiet?: boolean;
+  shard?: {current: number; total: number};
+  reporter?: string | ([string] | [string, unknown])[];
 }
 export function defineConfig<Options = {}>(config: PlaywrightTestConfig<Options>, ...fragments: PlaywrightTestConfig<Options>[]): PlaywrightTestConfig<Options>;

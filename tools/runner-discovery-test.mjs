@@ -23,7 +23,7 @@ function run(args, status = 0, cwd = dir) {
 try {
   write('package.json', '{"type":"module"}');
   write('tsconfig.json', `{ // aliases relative to the project
-    "compilerOptions": { "paths": { "@lib/*": ["missing/*", "lib/*"], "@fixtures": ["support"] }, },
+    "compilerOptions": { "checkers": 1, "paths": { "@lib/*": ["missing/*", "lib/*"], "@fixtures": ["support"] }, },
   }`);
   write('playwright.config.mts', `
     import { defineConfig } from '@playwright/test';

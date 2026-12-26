@@ -1,0 +1,231 @@
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { htmlReport, junitReport } from './project-output.mjs';
+
+const builtins = new Set(['list','line','dot','json','null','junit','html','github','failures']);
+const stream = text => text ? [{text}] : [];
+const location = (spec, site = spec.location) => ({file:spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
+const projectFor = (config, spec) => config.projects.find(p => p.id === spec.projectId);
+const key = spec => JSON.stringify([spec.projectId, spec.browser, spec.path, spec.title, spec.repeat ?? 0]);
+
+function resultFor(attempt) {
+  const {retry, duration, workerIndex, parallelIndex, startTime, annotations = [], attachments = [], steps} = attempt;
+  const status = ({expectedFailure:'failed', unexpectedPass:'passed'})[attempt.status] ?? attempt.status;
+  const errors = attempt.errors?.length ? attempt.errors : attempt.error ? [{message:attempt.stderr || attempt.error}] : [];
+  return {workerIndex, parallelIndex, retry, duration, startTime, status, annotations, attachments,
+    error:errors[0], errors, stdout:stream(attempt.stdout), stderr:stream(attempt.stderr),
+    steps:steps?.length ? steps : undefined};
+}
+
+function testResult(spec, project) {
+  const last = spec.attempts?.at(-1);
+  return {projectName:project.name, projectId:project.id, timeout:last?.timeout ?? project.timeout,
+    annotations:last?.annotations ?? spec.definition?.annotations ?? [],
+    expectedStatus:last?.expectedStatus ?? 'passed', status:spec.outcome ?? 'skipped',
+    results:(spec.attempts ?? []).map(resultFor)};
+}
+
+// Merge runs of the same declaration across repeats and browser projects.
+export function jsonReport(config, report, start) {
+  const suites = [];
+  for (const spec of report.specs) {
+    const file = relative(config.rootDir, spec.path);
+    let suite = suites.find(item => item.file === file);
+    if (!suite) {
+      suite = {file, title:file, line:0, column:0, specs:[]};
+      suites.push(suite);
+    }
+    for (const group of spec.definition?.groups ?? []) {
+      const children = suite.suites ??= [];
+      suite = children.find(item => item.title === group.title && item.line === group.location?.line);
+      if (!suite) {
+        suite = {...location(spec, group.location), file, title:group.title, specs:[]};
+        children.push(suite);
+      }
+    }
+    const title = spec.definition?.title ?? spec.title;
+    let item = suite.specs.find(item => item.title === title && item.line === spec.location?.line);
+    if (!item) {
+      item = {...location(spec), file, title, id:spec.id, ok:true, tags:(spec.tags ?? []).map(t => t.replace(/^@/,'')), tests:[]};
+      suite.specs.push(item);
+    }
+    if (spec.outcome === 'unexpected' || spec.error) item.ok = false;
+    item.tests.push(testResult(spec, projectFor(config, spec)));
+  }
+  // Never serialize the entire config. It can contain credentials and webServer.env.
+  return {
+    config:{configFile:config.configFile, rootDir:config.rootDir, workers:config.workers,
+      maxFailures:config.maxFailures, globalTimeout:config.globalTimeout,
+      projects:config.projects.map(({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}) =>
+        ({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}))},
+    suites, errors:report.errors ?? [],
+    stats:{startTime:start.toISOString(), duration:Date.now()-start.getTime(), expected:0, skipped:0,
+      unexpected:0, flaky:0, ...report.stats},
+  };
+}
+
+function suite(type, title, parent, site, project) {
+  const entries = [];
+  const node = {
+    type, title, parent, location:site, suites:[], tests:[], entries:() => entries.slice(),
+    project:() => project, titlePath:() => [...(parent?.titlePath() ?? []), title],
+    allTests:() => entries.flatMap(e => e.type === 'test' ? [e] : e.allTests()),
+    add(item) { entries.push(item); (item.type === 'test' ? node.tests : node.suites).push(item); },
+  };
+  parent?.add(node);
+  return node;
+}
+
+function tree(config, specs) {
+  const root = suite('root','');
+  const tests = new Map();
+  for (const spec of specs) {
+    const project = projectFor(config, spec);
+    let parent = root.suites.find(s => s.project() === project) ?? suite('project',project.name,root,undefined,project);
+    const file = relative(project.testDir, spec.path);
+    parent = parent.suites.find(s => s.location.file === spec.path) ??
+      suite('file',file,parent,{file:spec.path,line:0,column:0},project);
+    for (const group of spec.definition?.groups ?? [])
+      parent = parent.suites.find(s => s.title === group.title && s.location.line === group.location?.line) ??
+        suite('describe',group.title,parent,location(spec, group.location),project);
+    const test = {
+      type:'test', title:spec.definition?.title ?? spec.title, parent, location:location(spec), id:spec.id,
+      tags:spec.tags ?? [], results:[], annotations:spec.definition?.annotations ?? [], repeatEachIndex:spec.repeat ?? 0,
+      retries:project.retries, timeout:project.timeout, expectedStatus:'passed',
+      titlePath:() => [...parent.titlePath(), test.title], outcome:() => test._outcome ?? 'skipped',
+      ok:() => test.outcome() !== 'unexpected',
+    };
+    parent.add(test);
+    tests.set(key(spec), test);
+  }
+  return {root,tests};
+}
+
+async function notify(reporters, method, ...args) {
+  for (const reporter of reporters) await reporter[method]?.(...args);
+}
+
+async function emitSteps(reporters, test, result, steps, parent) {
+  for (const source of steps ?? []) {
+    const step = {...source, parent, category:'test.step', steps:[], attachments:[], annotations:[],
+      startTime:new Date(source.startTime), titlePath:() => [...(parent?.titlePath() ?? []), source.title]};
+    (parent ?? result).steps.push(step);
+    await notify(reporters,'onStepBegin',test,result,step);
+    await emitSteps(reporters,test,result,source.steps,step);
+    await notify(reporters,'onStepEnd',test,result,step);
+  }
+}
+
+async function emitTest(reporters, test, spec) {
+  if (!test) throw Error('Test changed since reporter discovery: ' + spec.title);
+  for (const attempt of spec.attempts ?? []) {
+    const data = resultFor(attempt);
+    test.expectedStatus = attempt.expectedStatus ?? 'passed';
+    test.annotations = data.annotations;
+    test.timeout = attempt.timeout ?? test.timeout;
+    const result = {retry:data.retry, workerIndex:data.workerIndex, parallelIndex:data.parallelIndex,
+      startTime:data.startTime ? new Date(data.startTime) : undefined, duration:-1, status:'skipped',
+      stdout:[], stderr:[], errors:[], attachments:[], steps:[], annotations:[]};
+    test.results.push(result);
+    await notify(reporters,'onTestBegin',test,result);
+    for (const [stream, method] of [['stdout','onStdOut'], ['stderr','onStdErr']]) {
+      for (const {text} of data[stream]) {
+        result[stream].push(text);
+        await notify(reporters,method,text,test,result);
+      }
+    }
+    await emitSteps(reporters,test,result,data.steps);
+    Object.assign(result, {duration:data.duration, status:data.status, error:data.error, errors:data.errors,
+      annotations:data.annotations, attachments:data.attachments.map(a => ({...a,body:a.body === undefined ? undefined : Buffer.from(a.body,'base64')}))});
+    test._outcome = spec.outcome;
+    await notify(reporters,'onTestEnd',test,result);
+  }
+}
+
+function githubEscape(value) {
+  return String(value).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')
+    .replaceAll(':','%3A').replaceAll(',','%2C');
+}
+
+export async function reporters(setting, config, values) {
+  const start = new Date();
+  const dir = dirname(config.configFile);
+  const entries = Array.isArray(setting) ? setting : (setting ?? 'list').split(',').map(name => [name]);
+  const names = new Set(entries.map(([name]) => name));
+  const custom = [];
+  for (const [name, options] of entries) {
+    if (builtins.has(name)) continue;
+    if (['blob','perfetto','coverage'].includes(name)) throw Error('Unsupported built-in reporter: ' + name);
+    const path = resolve(dir, name);
+    const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(config.configFile).resolve(name);
+    const Reporter = (await import(pathToFileURL(file).href)).default;
+    const instance = new Reporter(options ?? {});
+    if (instance.version?.() === 'v2') await instance.onConfigure?.(config);
+    custom.push(instance);
+  }
+  let model;
+  return {
+    needsCatalog:custom.length > 0,
+    async begin(specs) {
+      model = tree(config, specs);
+      for (const reporter of custom) {
+        if (reporter.version?.() === 'v2') await reporter.onBegin?.(model.root);
+        else await reporter.onBegin?.(config, model.root);
+      }
+    },
+    async progress(specs) {
+      for (const spec of specs) {
+        if (model) await emitTest(custom, model.tests.get(key(spec)), spec);
+        if (values.json || (!setting && !values.list)) continue;
+        if (!values.quiet && !config.quiet && !names.has('null')) {
+          for (const attempt of spec.attempts ?? []) {
+            if (attempt.stdout) process.stderr.write(attempt.stdout);
+            if (attempt.stderr && !attempt.error) process.stderr.write(attempt.stderr);
+          }
+        }
+        const label = '[' + (spec.project || spec.browser) + '] ' + spec.path + ' › ' + spec.title;
+        if (values.list && names.has('list')) process.stdout.write(label + '\n');
+        else if (names.has('list') || names.has('line')) console.error(spec.outcome ?? '', label);
+        if (names.has('dot')) process.stderr.write(({expected:'.', skipped:'-', flaky:'±', unexpected:'F'})[spec.outcome] ?? '.');
+        if (spec.outcome === 'unexpected' && !names.has('null')) {
+          const last = spec.attempts.at(-1);
+          const message = last?.errors?.[0]?.message ?? last?.stderr ?? last?.error ?? '';
+          if (names.has('github'))
+            console.error('::error file=' + githubEscape(spec.path) + ',line=' + (spec.location?.line ?? 1) + '::' + githubEscape(message));
+          else console.error(label, message);
+        }
+      }
+    },
+    async finish(report, status) {
+      if (names.has('dot') && !values.json) console.error();
+      for (const error of report.errors ?? []) await notify(custom, 'onError', error);
+      const data = jsonReport(config, report, start);
+      for (const [name, options] of entries) {
+        if (name === 'html') {
+          htmlReport(data, resolve(dir, options?.outputFolder ?? 'playwright-report'));
+          continue;
+        }
+        if (!['json','junit'].includes(name)) continue;
+        const text = name === 'json' ? JSON.stringify(data, null, 2) + '\n' : junitReport(data, options);
+        const outputFile = options?.outputFile ?? process.env['PLAYWRIGHT_' + name.toUpperCase() + '_OUTPUT_FILE'];
+        if (outputFile) {
+          const path = resolve(dir, outputFile);
+          mkdirSync(dirname(path), {recursive:true});
+          writeFileSync(path, text);
+        } else if (!values.json) process.stdout.write(text);
+      }
+      let override;
+      for (const reporter of custom) {
+        const result = await reporter.onEnd?.({status:override ?? status, startTime:start, duration:data.stats.duration});
+        if (result?.status) {
+          if (!['passed','failed','timedout','interrupted'].includes(result.status)) throw Error('Invalid reporter status');
+          override = result.status;
+        }
+      }
+      await notify(custom, 'onExit');
+      return override;
+    },
+  };
+}

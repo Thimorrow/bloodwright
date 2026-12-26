@@ -678,8 +678,10 @@ function createExpect(defaults = {}, custom = {}) {
           args = [name, options];
         }
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
-        const timeout = args[1]?.timeout ?? opts.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
-        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, args[1], timeout));
+        const project = getActiveTestContext()?.info?.project;
+        const defaults = project?.expect?.toHaveScreenshot;
+        const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout));
       }
       if (key === 'toPass') {
         if (typeof value !== 'function') throw TypeError('Expected a function');

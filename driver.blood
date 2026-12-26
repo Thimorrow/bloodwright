@@ -178,6 +178,9 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     if c.method.starts_with("coverage.") { return p.coverage_command(c.method, c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
     if c.method.starts_with("network.") || c.method == "handle.poll" || c.method.starts_with("capture.screenshot.") || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
+    // Navigation returns a token before the commit. Taking a synchronous
+    // screenshot here can block the very route callback needed for that commit.
+    let navigating = c.method == "goto" || c.method == "reload" || c.method == "goBack" || c.method == "goForward"
     let call_id = p.tracing.begin_action(TraceAction {
         context: c.context.clone(),
         page_id: c.page.clone(),
@@ -191,7 +194,7 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     } catch {
         BrowserError { message } => {
             p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: message.clone() })
-            capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() })
+            if !navigating { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }) }
             fail BrowserError { message }
         },
         e => {
@@ -201,7 +204,7 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     }
     if result.starts_with("~") { p.tracing.record_log(c.context, call_id, result) }
     p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "" })
-    capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() })
+    if !navigating { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }) }
     result
 }
 

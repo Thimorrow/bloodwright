@@ -1,0 +1,203 @@
+// Public config path only. No upstream adapter or private scheduler options.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const dir = mkdtempSync(join(tmpdir(), 'blood lifecycle #'));
+const read = file => readFileSync(join(dir, file), 'utf8');
+function write(file, source) {
+  mkdirSync(dirname(join(dir, file)), {recursive:true});
+  writeFileSync(join(dir, file), source);
+}
+function launch(args, env = {}) {
+  const child = spawn(process.execPath, ['client/project-cli.mjs', dir, '--json', ...args], {
+    timeout:20000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir, 'last.json'), ...env},
+  });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', data => stdout += data);
+  child.stderr.on('data', data => stderr += data);
+  const result = once(child, 'close').then(([code]) => ({code, stdout, stderr}));
+  return {child, result};
+}
+async function run(args, code = 0, env) {
+  write('events', '');
+  const result = await launch(args, env).result;
+  assert.equal(result.code, code, result.stderr + result.stdout);
+  return code === 2 ? result.stderr : JSON.parse(result.stdout);
+}
+async function listen(port = 0) {
+  const server = createServer((_, res) => res.end('external'));
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  return server;
+}
+async function free(port = 0) {
+  const server = await listen(port);
+  const selected = server.address().port;
+  await new Promise(done => server.close(done));
+  return selected;
+}
+
+try {
+  const port = await free();
+  const url = 'http://127.0.0.1:' + port;
+  write('package.json', '{"type":"module"}');
+  write('server/start.cjs', `
+    const {appendFileSync} = require('node:fs');
+    const server = require('node:http').createServer((req, res) => {
+      res.statusCode = req.url === '/ready' ? 200 : 404;
+      res.end(process.env.REPLY);
+    });
+    server.listen(Number(process.env.PORT), '127.0.0.1', () => {
+      appendFileSync('../events', 'server ');
+      console.log('listening on ' + server.address().port);
+    });
+    process.on('SIGTERM', () => { appendFileSync('../events', 'stopped '); server.close(); });
+  `);
+  const server = {command:'node start.cjs', cwd:'server', url:url+'/ready',
+    env:{PORT:String(port), REPLY:'live'}, gracefulShutdown:{signal:'SIGTERM',timeout:1000}};
+  write('setup.ts', `
+    import type { FullConfig } from '@playwright/test';
+    import {appendFileSync} from 'node:fs';
+    export default async function(config: FullConfig) {
+      if (config.projects.length !== 4 || config.projects[0].use.baseURL !== '${url}') throw Error('config');
+      if (await (await fetch('${url}/ready')).text() !== 'live') throw Error('server not ready');
+      process.env.SETUP_DONE = 'yes';
+      console.log('hook output');
+      appendFileSync('events', 'setup ');
+      return () => appendFileSync('events', 'cleanup ');
+    }
+  `);
+  write('second.cjs', `
+    module.exports = () => {
+      if (process.env.BREAK_SETUP) throw Error('intentional setup failure');
+      return () => require('node:fs').appendFileSync('events', 'second ');
+    };
+  `);
+  write('teardown.cjs', `
+    module.exports = async () => {
+      await fetch('${url}/ready');
+      require('node:fs').appendFileSync('events', 'teardown ');
+    };
+  `);
+  const config = source => write('playwright.config.ts', `import {defineConfig} from '@playwright/test';
+    export default defineConfig({ ${source} });`);
+  config(`
+    webServer:${JSON.stringify(server)}, globalSetup:['./setup.ts','./second.cjs'], globalTeardown:'./teardown.cjs',
+    workers:'50%', use:{baseURL:'${url}'}, outputDir:'artifacts',
+    reporter:[['list'],['json',{outputFile:'reports/results.json'}]],
+    projects:[
+      {name:'web', testMatch:'web.spec.ts', dependencies:['seed'], grep:/@fast/g, grepInvert:[/excluded/]},
+      {name:'clean', testMatch:'clean.spec.ts'},
+      {name:'seed', testMatch:'seed.spec.ts', teardown:'clean'},
+      {name:'other', testMatch:'other.spec.ts'},
+    ]
+  `);
+  const common = `
+    import {test, expect} from '@playwright/test';
+    import {appendFileSync} from 'node:fs';
+    const mark = (name:string) => appendFileSync('events', name + ' ');
+  `;
+  write('seed.spec.ts', common + `test('initialize', () => {
+    process.env.BLOOD_SEED_TEST_VALUE = 'produced';
+    mark('seed');
+    expect(process.env.SETUP_DONE).toBe('yes');
+    if (process.env.BREAK_SEED) throw Error('intentional failure');
+  });`);
+  write('web.spec.ts', common + `
+    test('works', {tag:'@fast'}, async ({baseURL}, info) => {
+      expect(process.env.BLOOD_SEED_TEST_VALUE).toBe('produced');
+      mark('web');
+      expect(await (await fetch(baseURL + '/ready')).text()).toBe('live');
+      expect(info.outputPath('log').startsWith(info.project.outputDir + '/')).toBe(true);
+    });
+    test('excluded @fast', () => { throw Error('excluded') });
+    test('slow', () => { throw Error('wrong tag') });
+  `);
+  write('clean.spec.ts', common + `test('cleanup', () => {
+    expect(process.env.BLOOD_SEED_TEST_VALUE).toBe('produced');
+    mark('clean');
+  });`);
+  write('other.spec.ts', common + "test.skip('independent', () => {});");
+  const args = ['--project=W*', '-g', 'WORKS', 'web.spec.ts'];
+  const names = report => report.specs.map(spec => spec.project);
+  assert.deepEqual(names(await run([...args, '--list'])), ['seed','web','clean']);
+  assert.equal(read('events'), '');
+  assert.deepEqual(names(await run([...args, '--list', '--no-deps'])), ['web']);
+  assert.deepEqual((await run(args)).stats, {expected:3, unexpected:0, flaky:0});
+  assert.equal(read('events'), 'server setup seed web clean second cleanup teardown stopped ');
+  await free(port);
+  const empty = await run(['--project=web', '-g', 'not-found'], 1);
+  assert.deepEqual(empty.specs, []);
+  assert.equal(read('events'), 'server setup second cleanup teardown stopped ');
+  const failed = await run([...args, '--project=other'], 1, {BREAK_SEED:'1'});
+  assert.deepEqual(failed.specs.map(spec => spec.outcome), ['unexpected','skipped','expected']);
+  assert.equal(read('events'), 'server setup seed clean second cleanup teardown stopped ');
+  const report = JSON.parse(read('reports/results.json'));
+  assert.ok(!JSON.stringify(report).includes('BLOOD_SEED_TEST_VALUE'));
+  assert.equal(report.stats.unexpected, 1);
+  assert.equal(report.stats.skipped, 1);
+  assert.equal(report.suites[0].specs[0].tests[0].results[0].status, 'failed');
+  assert.match((await run(args, 1, {BREAK_SETUP:'1'})).errors[0].message, /intentional setup failure/);
+  assert.equal(read('events'), 'server setup cleanup teardown stopped ');
+  await free(port);
+  write('slow.cjs', 'module.exports = () => new Promise(resolve => setTimeout(resolve,30000))');
+  config(`webServer:${JSON.stringify(server)}, globalTimeout:1200, globalSetup:'slow.cjs', globalTeardown:'teardown.cjs'`);
+  assert.match((await run([], 1)).errors[0].message, /Global timeout/);
+  assert.equal(read('events'), 'server teardown stopped ');
+  await free(port);
+  config("projects:[{name:'a', dependencies:['b']},{name:'b', dependencies:['a']}]");
+  assert.match(await run([], 2), /Circular/);
+  config("projects:[{name:'a', dependencies:['absent']}]");
+  assert.match(await run([], 2), /Unknown project/);
+  config("testMatch:'other.spec.ts'");
+  symlinkSync(dir, join(dir, 'alias'), 'dir');
+  assert.equal((await run(['--list','alias/other.spec.ts'])).specs.length, 1);
+  assert.equal((await run(['--grep','missing'], 1)).specs.length, 0);
+  assert.equal((await run(['--grep','missing','--pass-with-no-tests'])).specs.length, 0);
+  assert.equal((await run([])).stats.skipped, 1);
+
+  const external = await listen(port);
+  try {
+    config(`testMatch:'other.spec.ts', webServer:{command:'exit 9', port:${port}}`);
+    assert.match((await run([], 1)).errors[0].message, /already used/);
+    config(`testMatch:'other.spec.ts', webServer:{command:'exit 9', port:${port}, reuseExistingServer:true}`);
+    await run([]);
+    assert.equal(await (await fetch(url)).text(), 'external');
+  } finally { external.close(); }
+  config(`webServer:[${JSON.stringify(server)}, {command:'exit 9', wait:{stdout:/ready/}}]`);
+  assert.match((await run([], 1)).errors[0].message, /exited early/);
+  await free(port);
+  config(`webServer:{...${JSON.stringify(server)}, url:'${url}/missing', timeout:450}`);
+  assert.match((await run([], 1)).errors[0].message, /Timed out/);
+  await free(port);
+  config(`webServer:{...${JSON.stringify(server)}, url:undefined, wait:{stdout:/listening on (?<bound>\\d+)/}}, testMatch:'wait.spec.ts'`);
+  write('wait.spec.ts', common + `test('ready', () => expect(process.env.BOUND).toBe('${port}'));`);
+  await run([]);
+  await free(port);
+  write('events', '');
+  write('wait.spec.ts', common + `test('waiting', async () => {
+    appendFileSync('worker.pid', String(process.pid));
+    mark('running');
+    await new Promise(ok => setTimeout(ok, 15000));
+  });`);
+  const {child, result} = launch([]);
+  for (let i=0; i<200 && !read('events').includes('running'); ++i) await delay(50);
+  child.kill('SIGINT');
+  assert.equal((await result).code, 130);
+  assert.equal(read('events'), 'server running stopped ');
+  const worker = Number(read('worker.pid'));
+  const gone = () => {
+    try { process.kill(worker, 0); return false; }
+    catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+  };
+  for (let i=0; i<40 && !gone(); ++i) await delay(25);
+  assert.ok(gone(), 'An interrupted test worker survived its scheduler');
+  await free(port);
+  console.log('Project lifecycle, dependency failures, reporting and server cleanup passed');
+} finally { rmSync(dir, {recursive:true, force:true}); }

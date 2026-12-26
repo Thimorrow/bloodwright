@@ -106,6 +106,9 @@ case "${1:-help}" in
         node tools/runner-options-test.mjs
         node tools/runner-project-test.mjs
         node tools/runner-discovery-test.mjs
+        node tools/runner-lifecycle-test.mjs
+        node tools/runner-report-test.mjs
+        node tools/runner-artifacts-test.mjs
         node tools/runner-last-failed-test.mjs
         node tools/reference-inline-test.mjs
         node tools/reference-inline-plan-test.mjs

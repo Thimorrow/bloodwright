@@ -331,14 +331,14 @@ priv fn Page.forget_capture_world(mut p: Page) {
 
 // Chromium drops the reply when a navigation commits during the capture. Allow
 // a short time for an image that is already on its way, then give up on it.
-fn Page.capture_call(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.capture_call(mut p: Page, params: str, diagnostic: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
     let active = p.session.clone()
     let request = "{\"id\":$expected,\"method\":\"Page.captureScreenshot\",\"params\":$params,\"sessionId\":${std.json.encode(active)}}\0"
     p.process.write_all(request)?
-    let deadline = std.sys.Clock.now() + CAPTURE_TIMEOUT
+    let deadline = std.sys.Clock.now() + if diagnostic { CAPTURE_GRACE } else { CAPTURE_TIMEOUT }
     let navigated = false
     loop {
         let frame = try { p.receive(deadline)? } catch {
@@ -363,7 +363,7 @@ fn Page.capture_call(mut p: Page, params: str) -> str needs { std.sys.Clock, std
         if navigated || msg.str_or("method", "")? != "Page.frameNavigated" || msg.str_or("sessionId", "")? != active { continue }
         if msg.field("params")?.field("frame")?.opt_str("parentId")?.is_none() {
             navigated = true
-            deadline = std.sys.Clock.now() + CAPTURE_GRACE
+            if !diagnostic { deadline = std.sys.Clock.now() + CAPTURE_GRACE }
         }
     }
 }

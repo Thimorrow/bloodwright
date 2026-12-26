@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
-import { resolve as resolvePath, dirname, sep } from 'node:path';
+import { resolve as resolvePath, dirname, sep, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
@@ -24,6 +24,8 @@ import {
   markSlow,
   buildUpstreamFixtures,
 } from './test.js';
+import { captures } from './project-artifacts.mjs';
+import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
 import { withSelectorScope } from './locators.js';
 import { withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
@@ -69,6 +71,7 @@ const project = process.env.BLOOD_TEST_PROJECT ? JSON.parse(readFileSync(process
 delete process.env.BLOOD_TEST_PROJECT;
 if (project) process.chdir(project.cwd);
 const projectUse = inline?.use ?? project?.use;
+const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : undefined;
 const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? process.env.BLOOD_TEST_TSCONFIG,
   inline?.configFile ?? project?.configSource);
 delete process.env.BLOOD_TEST_TSCONFIG;
@@ -148,6 +151,22 @@ registerHooks({
   },
 });
 
+function projectTitles(titles) {
+  const matchers = Object.fromEntries(Object.entries(project.filters).map(([key, patterns]) =>
+    [key, patterns.map(([source, flags]) => new RegExp(source, flags))]));
+  return titles.filter(title => {
+    const entry = registry.get(title);
+    const positions = project.locations?.[specFile];
+    if (positions && !positions.some(({line, column}) => [...entry.scopes, entry].some(item =>
+      item.location?.line === line && (!column || item.location.column === column)))) return false;
+    const text = [project.name, relative(project.testDir, specFile), ...entry.scopes.map(s => s.title),
+      entry.title, ...entry.scopes.flatMap(s => s.tags), ...entry.tags].filter(Boolean).join(' ');
+    const matches = patterns => patterns.some(re => { re.lastIndex = 0; return re.test(text); });
+    return (!matchers.include.length || matches(matchers.include)) && !matches(matchers.exclude) &&
+      (!matchers.cli.length || matches(matchers.cli)) && !matches(matchers.invert);
+  });
+}
+
 async function loadSpec() {
   resolveProject.validate(specFile);
   // Loading .cts through the ESM translator gives it a require function
@@ -183,6 +202,10 @@ class WorkerSession {
     this.failedSerialScopes = new Set();
 
     this.fixtureRunner.setExternal('browserName', engineName);
+    if (project) {
+      this.fixtureRunner.setExternal('playwright', engines);
+      this.fixtureRunner.setExternal('browserType', engines[engineName]);
+    }
     this.fixtureRunner.setExternalLoader('browser', () => this.ensureBrowser());
     const upstream = buildUpstreamFixtures(engineName);
     if (upstream) {
@@ -208,7 +231,7 @@ class WorkerSession {
       this.browserLaunchPromise = (async () => {
         if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
           this.proxy = await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
-        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : {});
+        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : projectUse?.launchOptions);
         try { await this.proxy?.verify(browser); }
         catch (error) {
           await browser.close().catch(() => {});
@@ -304,11 +327,19 @@ class WorkerSession {
     return errors;
   }
 
-  invoke(...args) {
-    return withSelectorScope(() => this.runCase(...args));
+  invoke(title, retry, options) {
+    return withSelectorScope(async () => {
+      const result = await this.runCase(title, retry, options);
+      if (project) {
+        const info = this.lastInfo;
+        info._captures.finish(result);
+        writeAttempt(project.resultsDir, info, this.engineName, title, result, initialEnv);
+      }
+      return result;
+    });
   }
 
-  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow } = {}) {
+  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow, repeat = 0 } = {}) {
     const entry = registry.get(testTitle);
     if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
 
@@ -331,7 +362,18 @@ class WorkerSession {
     if (notifySlow) info._notifySlow = notifySlow;
     if (project) {
       info.project = project;
-      info.config = { configFile: project.configFile, rootDir: project.rootDir };
+      info.config = project.config;
+      info.repeatEachIndex = repeat;
+      info.snapshotDir = resolvePath(project.snapshotDir, relative(project.testDir, specFile) + '-snapshots');
+      info.testId = testId(project, specFile, info.titlePath, repeat);
+      info.title = entry.title;
+      info.titlePath.unshift(relative(project.testDir, specFile));
+      info.line = entry.location?.line;
+      info.column = entry.location?.column;
+      info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
+      info._captures = captures(info, project.resultsDir);
+      info._steps = [];
+      engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     }
     inline?.configure(info, entry);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
@@ -340,8 +382,8 @@ class WorkerSession {
       info._referenceImageComparator = type => createRequire(import.meta.url)(
         '../bench/node_modules/playwright-core/lib/coreBundle.js').utils.getComparator(type);
     }
-    if (inline) {
-      Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline.debug)});
+    if (inline || project) {
+      Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
       this.lastInfo = info;
     }
     // Allocate on first use. Each worker and retry owns a unique directory.
@@ -358,7 +400,7 @@ class WorkerSession {
           output = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-reference-'));
           (this.outputDirs ??= []).push(output);
         } else {
-          const root = resolvePath('test-results');
+          const root = project?.outputDir ?? resolvePath('test-results');
           mkdirSync(root, {recursive:true});
           const label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
           output = mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
@@ -542,10 +584,9 @@ class WorkerSession {
             await withSoftAssertions(async () => {
               for (let i = 0; i < entry.scopes.length; i++) {
                 const scope = entry.scopes[i];
-                const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.beforeEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
+                  const hookPool = getScopePool(hook.pool, entry.scopes, projectUse);
                   let hookArgs;
                   try {
                     hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
@@ -629,10 +670,9 @@ class WorkerSession {
             withSoftAssertions(async () => {
               for (let i = entry.scopes.length - 1; i >= 0; i--) {
                 const scope = entry.scopes[i];
-                const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.afterEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
+                  const hookPool = getScopePool(hook.pool, entry.scopes, projectUse);
                   try {
                     const hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
                       scope: 'test',
@@ -803,7 +843,7 @@ async function serve() {
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of inputs) {
-      const { title: testTitle, retry: testRetry, file, next } = JSON.parse(line);
+      const { title: testTitle, retry: testRetry, file, next, repeat } = JSON.parse(line);
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {
@@ -812,7 +852,7 @@ async function serve() {
         const notifySlow = inline ? undefined : () => {
           if (activeOutput === output) write('!');
         };
-        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow}));
+        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow, repeat}));
         if (result.blocked) output.blocked = result.blocked;
         if (inline) {
           if (session.lastInfo?._clock?.retire) output.retire = true;
@@ -892,16 +932,21 @@ if (action === 'project-list' && inline) {
   await loadSpec();
   if (action === 'list') {
     let titles = inline ? inline.titles(registry) : listTitles();
+    const beforeFilter = titles.length;
+    if (project) {
+      writeCatalog(project.resultsDir, specFile, registry);
+      titles = projectTitles(titles);
+    }
     if (!inline && process.argv[7] === 'catalog' && titles.some(title => {
       const entry = registry.get(title);
       return entry.locks.length || entry.scopes.some(scope => scope.locks.length);
     })) titles = titles.map(title => ({title, locks:declaredLocks(registry.get(title))}));
-    process.stdout.write(JSON.stringify(titles));
+    process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
     let result;
     try {
-      result = await session.invoke(title, retry, { singleRun: true });
+      result = await session.invoke(title, retry, { singleRun: true, repeat:Number(process.argv[7] ?? 0) });
     } catch (error) {
       const shutdownErrors = await session.shutdown();
       const allErrors = [error, ...shutdownErrors];
