@@ -69,7 +69,7 @@ const value = await page.evaluate(
 );
 ```
 
-Mit `page.on('crash', handler)` lässt sich ein abgestürzter Renderer erkennen. Der Handler erhält die Seite. Bei `connectOverCDP` wertet der Treiber die Meldungen von Browser und Seite aus und meldet denselben Absturz nur einmal. Offene Wartevorgänge und nachfolgende Aktionen melden `Page crashed`. Die Seite bleibt bis zum Schließen über `context.pages()` sichtbar.
+Mit `page.on('crash', handler)` lässt sich ein abgestürzter Renderer erkennen. Der Handler erhält die Seite. Offene Wartevorgänge und nachfolgende Aktionen melden `Page crashed`. Die Seite bleibt bis zum Schließen über `context.pages()` sichtbar.
 
 `page.on('error', handler)` empfängt Fehler aus anderen Event-Handlern der Seite. Das gilt auch für abgelehnte Promises. Fehler aus Skripten im Browser meldet weiterhin `pageerror`. Bei einem Fehler im `error`-Handler selbst wird dieser nicht erneut aufgerufen.
 

@@ -184,18 +184,7 @@ test('CDP clients see pages, popups and closes from each other', native, async t
 test('unresponsive and crashed pages do not block a new CDP client', native, async t => {
   const url = await serve(t, (req, res) => { res.setHeader('content-type', 'text/html'); res.end('<title>ready</title>'); });
   const {endpoint} = await shared(t, ['--site-per-process']);
-  // Use the driver's test-only Page.crash command. Navigating to a debug
-  // URL can fail without crashing the renderer. Keep the second client in
-  // normal mode so its attachment behavior is the one users get.
-  const previousURL = process.env.BLOOD_UPSTREAM_URL;
-  let first;
-  try {
-    process.env.BLOOD_UPSTREAM_URL = url;
-    first = await chromium.connectOverCDP(endpoint);
-  } finally {
-    if (previousURL === undefined) delete process.env.BLOOD_UPSTREAM_URL;
-    else process.env.BLOOD_UPSTREAM_URL = previousURL;
-  }
+  const first = await chromium.connectOverCDP(endpoint);
   t.after(() => first.close().catch(() => {}));
   const [context] = first.contexts();
   const live = await context.newPage();
@@ -204,12 +193,12 @@ test('unresponsive and crashed pages do not block a new CDP client', native, asy
   await crashed.goto(url.replace('127.0.0.1', 'localhost') + '/crash');
   let crashes = 0;
   crashed.on('crash', () => crashes++);
-  const driver = first._driver;
-  const [reported] = await Promise.all([
-    crashed.waitForEvent('crash', {timeout:8000}),
-    driver.run(() => driver.send('page.testCrash', {context:context._id, page:crashed._id})),
-  ]);
-  assert.equal(reported, crashed);
+  // The Linux Headless Shell can stall in its SIGSEGV handler under
+  // seccomp. Terminate this renderer directly and require the real crash
+  // notification before testing attachment to its surviving browser.
+  const crash = crashed.waitForEvent('crash', {timeout:8000});
+  crashed.goto('chrome://kill').catch(() => {});
+  assert.equal(await crash, crashed);
   await assert.rejects(crashed.title(), /Page crashed/);
   const busy = await context.newPage();
   await busy.goto(url.replace('127.0.0.1', 'localhost') + '/busy');

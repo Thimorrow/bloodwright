@@ -243,20 +243,6 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return
     }
     if p.observe_transport(method, msg)? || p.observe_late_page(method, msg)? { return }
-    if source.is_empty() && method == "Target.targetCrashed" && p.attachment.connected {
-        // Browser events carry a target ID, not the owning session ID.
-        // renderer_crashed also deduplicates a later Inspector.targetCrashed.
-        let target = msg.field("params")?.field("targetId")?.as_str()?
-        let owner = ""
-        for key in p.tabs.keys_view() {
-            if p.tabs.get_view(key) is .Some(tab) && tab.target == target {
-                owner = key.clone()
-                break
-            }
-        }
-        if !owner.is_empty() { p.renderer_crashed(owner)? }
-        return
-    }
     if method == "Target.detachedFromTarget" {
         let detached = msg.field("params")?.str_or("sessionId", "")?
         if p.service_workers.remove(detached) is .Some(_) { return }
