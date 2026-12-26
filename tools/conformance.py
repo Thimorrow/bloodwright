@@ -91,6 +91,7 @@ EXTENDED = {
     'page-wait-for-selector-1': 17, 'page-evaluate-no-stall': 3, 'page-transition': 1,
     'firefox-network-response': 5, 'page-goto': 73,
     'library/emulation-focus': 13,
+    'library/browsercontext-base-url': 8, 'library/browsercontext-csp': 5, 'library/downloads-path': 6,
 }
 
 # Event and inline runner tests run once. Some inner projects use Chromium.
@@ -183,8 +184,6 @@ CLI_SPECS = {
 }
 
 CHROMIUM_SPECS = {
-    # NA-091 requires launchPersistentContext.
-    'library/browsercontext-base-url': 8,
     'library/chromium/css-coverage': 10,
     'library/chromium/js-coverage': 7,
     'library/chromium/session': 16,

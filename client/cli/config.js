@@ -53,8 +53,6 @@ export function resolveConfig({cwd, workspace, options}) {
   if (!browser.launchOptions.headless) throw Error('Headed mode is not supported by Playwright in Blood yet.');
   if (options.profile !== undefined) browser.userDataDir = resolve(cwd, options.profile);
   if (options.persistent || browser.userDataDir) browser.isolated = false;
-  if (!browser.isolated && browser.browserName !== 'chromium')
-    throw Error('Persistent profiles are only supported in Chromium.');
   browser.launchOptions.channel = browser.browserName === 'chromium' ? 'chrome-for-testing' : undefined;
   browser.launchOptions.executablePath ??= env[browser.browserName.toUpperCase()];
   return config;

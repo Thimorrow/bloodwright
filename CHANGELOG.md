@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added temporary persistent profiles for Firefox and WebKit, and the `bypassCSP` context option for all three browsers.
+- Clicks check their target again when the press arrives. A press on an element that replaced or covered the target no longer reaches the page and is retried.
+- CDP sessions can send commands, such as `Debugger.resume`, while a call to a paused page is still waiting.
 - Added native Chromium performance traces with categories, optional screenshots and file output.
 - Added form controls, file uploads, touch and drag actions on frames. Firefox retires workers of a replaced frame before reporting its navigation.
 - Added 17 named MCP tools for local applications with inline results behind the explicit `--origin` option.

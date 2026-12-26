@@ -127,12 +127,7 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
         opts = "{\n  modifiers: [${std.text.join(names, ", ")}]\n}"
     } else {
         if button != "left" && button != "right" && button != "middle" { fail BrowserError { message: "Invalid button" } }
-        let _ = p.wait_for(info, "click", "", timeout)?
-        let count: u64 = if double { 2 } else { 1 }
-        for i in 1..=count {
-            p.mouse_down(button, i)?
-            p.mouse_up(button, i)?
-        }
+        p.click_until(info, button, if double { 2 } else { 1 }, timeout)?
         if button != "left" { opts = "{\n  button: '$button'\n}" }
     }
     // A click can schedule navigation in a later task. Process the engine's

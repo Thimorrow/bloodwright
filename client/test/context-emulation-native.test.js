@@ -36,6 +36,48 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.deepEqual(await second.evaluate(read), [true, true]);
   });
 
+  test(name + ' bypasses the content security policy in pages and popups', options, async t => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, {'content-type':'text/html', 'content-security-policy':"default-src 'none'"});
+      res.end('<script>window.inline = 42</script>');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const url = 'http://127.0.0.1:' + server.address().port;
+    const browser = await engines[name].launch();
+    t.after(async () => { await browser.close(); server.close(); });
+    await assert.rejects(browser.newContext({bypassCSP:'yes'}), /bypassCSP must be a boolean/);
+    for (const [bypassCSP, expected] of [[undefined, undefined], [true, 42]]) {
+      const context = await browser.newContext({bypassCSP});
+      const page = await context.newPage();
+      await page.goto(url);
+      assert.equal(await page.evaluate(() => window.inline), expected);
+      const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(url => { window.open(url); }, url)]);
+      await popup.waitForLoadState();
+      assert.equal(await popup.evaluate(() => window.inline), expected);
+      await context.close();
+    }
+  });
+
+  // Playwright's WebKit follows the host for null, so the same test differs
+  // between a light and a dark Mac. EM-004 expects light on every host.
+  test(name + ' resets colorScheme to light regardless of the host theme', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const read = () => ['light', 'dark'].filter(value => matchMedia(`(prefers-color-scheme: ${value})`).matches);
+    for (const [colorScheme, initial] of [[undefined, 'light'], [null, 'light'], ['light', 'light'], ['dark', 'dark']]) {
+      const context = await browser.newContext({colorScheme});
+      const page = await context.newPage();
+      assert.deepEqual(await page.evaluate(read), [initial], 'context ' + colorScheme);
+      await page.emulateMedia({colorScheme:'dark'});
+      assert.deepEqual(await page.evaluate(read), ['dark']);
+      await page.emulateMedia({colorScheme:null});
+      // Firefox keeps the context's own value underneath the page override.
+      assert.deepEqual(await page.evaluate(read), [name === 'firefox' ? initial : 'light'], 'reset in context ' + colorScheme);
+      await context.close();
+    }
+  });
+
   test(name + ' applies locale, timezone and user agent in isolated browser contexts', options, async t => {
     const requests = new Map();
     const server = createServer((req, res) => {

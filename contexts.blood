@@ -35,6 +35,7 @@ fn Page.configure_driver_context(mut p: Page, context: str, options: std.json.Cu
         screen: context_size(options, "screen")?,
         scale: context_scale(options)?,
         mobile: options.bool_or("isMobile", false)?,
+        bypass_csp: options.bool_or("bypassCSP", false)?,
     })?
     // A connected client can leave the browser's own download handling alone.
     if !options.bool_or("noDefaults", false)? { p.setup_downloads(context, options)? }

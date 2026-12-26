@@ -76,6 +76,7 @@ export class Driver {
   #tail = Promise.resolve();
   #eventReads = new WeakMap();
   #backgroundRead;
+  #inspections = [];
 
   constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup }, onClose) {
     this.engine = engine;
@@ -147,6 +148,24 @@ export class Driver {
     const result = this.#tail.then(operation);
     this.#tail = result.catch(() => {});
     return result;
+  }
+
+  // A session command can release the very call which blocks the pipe. While a
+  // page is stopped in the debugger, the driver fetches it ahead of its turn.
+  async inspect(session, request, wanted) {
+    const entry = {session, request, wanted};
+    this.#inspections.push(entry);
+    const claim = () => {
+      const index = this.#inspections.indexOf(entry);
+      return index >= 0 && this.#inspections.splice(index, 1) && wanted();
+    };
+    try {
+      return await this.run(() => {
+        if (!claim()) return '';
+        return request ? this.send('cdp.send', {selector:session, value:JSON.stringify(request)}) :
+          this.send('cdp.detach', {selector:session});
+      });
+    } finally { claim(); }
   }
 
   // All waiters for this page observe the same ordered event stream. A
@@ -265,6 +284,13 @@ export class Driver {
       // A throwing listener must not fail an unrelated command.
       try { this.sessions.get(response.session)?._message(response); }
       catch (error) { queueMicrotask(() => { throw error; }); }
+      return;
+    }
+    if (pending && response?.event === 'debugger') {
+      const commands = this.#inspections.splice(0).filter(entry => entry.wanted())
+        .map(({session, request}) => ({session, request}));
+      const cancel = pending.method !== 'closePage' && this.pages.get(pending.page)?._closing === true;
+      this.#child.stdin.write(JSON.stringify({commands, cancel}) + '\n');
       return;
     }
     if (pending && response?.event === 'popup') {

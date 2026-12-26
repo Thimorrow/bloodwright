@@ -90,6 +90,7 @@ function contextSettings(options, downloadsPath) {
   const credentials = options.httpCredentials === undefined ? undefined : httpCredentials(options.httpCredentials);
   const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
   const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
+  if (options.bypassCSP !== undefined && typeof options.bypassCSP !== 'boolean') throw TypeError('bypassCSP must be a boolean');
   if (options.hasTouch !== undefined && typeof options.hasTouch !== 'boolean') throw TypeError('hasTouch must be a boolean');
   const emulation = {};
   for (const name of ['locale', 'timezoneId', 'userAgent']) {
@@ -104,7 +105,7 @@ function contextSettings(options, downloadsPath) {
   const metrics = contextMetrics(options);
   const media = contextMediaOptions(options);
   if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
-  const settings = { ...emulation, ...metrics, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch };
+  const settings = { ...emulation, ...metrics, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, bypassCSP:options.bypassCSP };
   return {settings, credentials, headers, apply(context) {
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.

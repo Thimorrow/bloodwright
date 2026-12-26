@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import * as engines from '../index.js';
 import { pointerOptions } from '../input.js';
@@ -179,5 +181,55 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         } finally { await plain.close(); }
       });
     } finally { await browser.close(); }
+  });
+}
+
+// The page changes when the press arrives, after the last check of the driver.
+const REPLACED = `<body style="margin:0"><div id="behind" style="height:200px"><button>Save</button></div><script>
+  window.log = [];
+  window.swaps = 1;
+  addEventListener('pointerdown', () => {
+    if (!window.swaps) return;
+    window.swaps--;
+    const old = document.querySelector('button'), next = old.cloneNode(true);
+    next.className = 'new';
+    next.style.marginLeft = innerWidth > 600 && old.style.marginLeft !== '300px' ? '300px' : '150px';
+    old.replaceWith(next);
+  }, true);
+  for (const type of ['mousedown', 'mouseup', 'click'])
+    document.addEventListener(type, e => log.push(type + ' ' + (e.target.className || e.target.id || e.target.tagName)), true);
+</script>`;
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' never presses what replaced the target after the last check', {skip: !process.env[name.toUpperCase()], timeout:45000}, async t => {
+    const server = createServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      const {port} = server.address();
+      response.end(request.url === '/' ? REPLACED :
+        `<body style="margin:0"><iframe style="margin:20px;width:700px;height:300px" src="http://${request.url.slice(1)}:${port}/"></iframe>`);
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const browser = await engines[name].launch();
+    t.after(async () => { await browser.close(); server.closeAllConnections(); server.close(); });
+    const page = await browser.newPage();
+    const root = 'http://localhost:' + server.address().port + '/';
+    for (const path of ['', 'localhost', '127.0.0.1']) {
+      await page.goto(root + path);
+      const scope = path ? page.frameLocator('iframe') : page;
+      await scope.locator('button').click({timeout:5000});
+      const log = scope.locator('body');
+      assert.deepEqual(await log.evaluate(() => window.log), ['mousedown new', 'mouseup new', 'click new'], path);
+
+      // A target which changes on every press never receives one. The next
+      // plain mouse press reaches the page again.
+      await log.evaluate(() => { window.log = []; window.swaps = Infinity; });
+      const started = performance.now();
+      await assert.rejects(scope.locator('button').click({timeout:600}), /Timeout 600ms exceeded/);
+      assert.ok(performance.now() - started < 5000);
+      assert.deepEqual(await log.evaluate(() => window.log), [], path);
+      await log.evaluate(() => { window.swaps = 0; });
+      await page.mouse.click(60, 180);
+      assert.deepEqual(await log.evaluate(() => window.log), ['mousedown behind', 'mouseup behind', 'click behind'], path);
+    }
   });
 }

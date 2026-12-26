@@ -111,7 +111,7 @@ Der Treiber legt pro Kontext einen privaten Ordner an. Mit `launch({ downloadsPa
 
 ## Persistente Profile und CDP
 
-Beides ist nur in Chromium verfügbar und für lokale Tests mit synthetischen Daten gedacht.
+Persistente Profile gibt es in Chromium, Firefox und WebKit, CDP nur in Chromium. Beides ist für lokale Tests mit synthetischen Daten gedacht.
 
 ```js
 const context = await chromium.launchPersistentContext('/tmp/mein-testprofil', { locale: 'de-DE' });
@@ -257,7 +257,7 @@ Der Treiber startet Browser ohne Fenster. Codegen und Inspector lassen sich dahe
 
 ## Grenzen
 
-- Hält eine CDP-Sitzung die Seite an, etwa über `Debugger.pause` oder eine `debugger`-Anweisung, blockiert ein gleichzeitiger Seitenaufruf die Verbindung. Ein `Debugger.resume` aus derselben Sitzung wird erst danach gesendet.
+- Hält eine CDP-Sitzung die Seite an, etwa über `Debugger.pause` oder eine `debugger`-Anweisung, warten weitere Seitenaufrufe auf das Fortsetzen. Befehle derselben Sitzung wie `Debugger.resume` und `detach()` überholen den wartenden Aufruf. Das Schließen der Seite bricht ihn ab. Solange die Seite angehalten ist, warten auch Aufrufe an andere Seiten dieses Browsers, wenn ein Aufruf an die angehaltene Seite läuft.
 - Der Treiber verarbeitet Befehle pro Browser nacheinander. Längere DOM-Prüfungen geben die Verbindung zwischen Versuchen frei. `waitForNavigation()` beobachtet die Hauptseite. Bei Hintergrundanfragen liest der Client die Ereignisse regelmäßig aus der Browserverbindung.
 - Route-Callbacks können Regeln ändern, Cookies abfragen und setzen und den HTTP-Client verwenden. Andere direkte Treiberaufrufe im Callback sind noch nicht unterstützt. Bei synchroner Navigation muss die Entscheidung innerhalb von fünf Sekunden vorliegen. Bei einer laufenden Auswertung oder Ereignisabfrage kann eine Anfrage bis zu 30 Sekunden offen bleiben. HAR, WebSocket-Routing und Streaming fehlen.
 - `evaluate` unterstützt einen Parameter mit verschachtelten Werten und JSHandles. Die Handles sind an ihr Dokument gebunden. Bei einem Dokumentwechsel können laufende Auswertungen abbrechen. Frames anderer Herkunft unterstützen ausgewählte Aktionen und ARIA-Snapshots. Verschachtelte Frames anderer Herkunft, transformierte Screenshot-Ausschnitte und Referenzen über Prozessgrenzen hinweg sind nur teilweise abgedeckt.
