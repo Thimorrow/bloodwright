@@ -656,6 +656,9 @@ function createExpect(defaults = {}, custom = {}) {
       }
       const bucket = opts.soft && softErrors.getStore();
       if (!bucket) throw err;
+      const steps = getActiveTestContext()?.steps;
+      if (steps?.length && bucket.info?._steps && Object.isExtensible(err))
+        Object.defineProperty(err, '_stepPath', {value:steps, configurable:true});
       bucket.errors.push(err);
       if (bucket.info?.errors) {
         bucket.info.errors.push(err);

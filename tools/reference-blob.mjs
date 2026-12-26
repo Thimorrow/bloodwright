@@ -1,0 +1,255 @@
+// Playwright v2 event archives for trusted local inline projects. No runner,
+// reporter code, or filesystem path from an input archive is executed.
+import { testId as projectTestId } from '../client/project-results.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { createWriteStream, writeFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, extname, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+
+const require = createRequire(new URL('./reference-deps/package.json', import.meta.url));
+const digest = value => createHash('sha1').update(value).digest('hex');
+
+export function* cases(report) {
+  function* visit(suite, parents) {
+    for (const spec of suite.specs)
+      for (const test of spec.tests) yield {suite, parents, spec, test};
+    for (const child of suite.suites ?? []) yield* visit(child, [...parents, child.title]);
+  }
+  for (const suite of report.suites) yield* visit(suite, []);
+}
+
+export async function writeBlob(file, report, local) {
+  const zip = new (require('yazl').ZipFile)();
+  const messages = [], resources = new Set(), ids = new Map();
+  const emit = (method, params) => messages.push(JSON.stringify({method, params}));
+  const {rootDir, workers, projects} = report.config;
+  emit('onBlobReportMetadata', {version:2, userAgent:'Bloodwright', pathSeparator:sep});
+  emit('onConfigure', {config:{rootDir, workers, metadata:{}, tags:[], globalTimeout:0, maxFailures:0}});
+  for (const project of projects) {
+    function suiteJSON(suite, parents) {
+      const entries = [];
+      for (const spec of suite.specs) {
+        let repeatEachIndex = 0;
+        for (const test of spec.tests) {
+          if (test.projectId !== project.id) continue;
+          const testId = projectTestId(project, resolve(project.testDir, spec.file), [...parents, spec.title], repeatEachIndex);
+          ids.set(test, testId);
+          entries.push({testId, title:spec.title, location:{file:spec.file, line:spec.line, column:spec.column},
+            parallel:spec.parallel, tags:spec.tags.map(tag => '@' + tag), retries:project.retries, repeatEachIndex:repeatEachIndex++,
+            annotations:test.annotations});
+        }
+      }
+      for (const child of suite.suites) {
+        const value = suiteJSON(child, [...parents, child.title]);
+        if (value.entries.length) entries.push(value);
+      }
+      return {title:suite.title, location:{file:suite.file, line:suite.line, column:suite.column}, entries};
+    }
+    const suites = report.suites.map(s => suiteJSON(s, [])).filter(s => s.entries.length);
+    emit('onProject', {project:{...project, suites, testDir:relative(rootDir, project.testDir),
+      outputDir:relative(rootDir, project.outputDir), snapshotDir:'', use:{}, grep:[], grepInvert:[], testMatch:[], testIgnore:[]}});
+  }
+  emit('onBegin');
+  for (const {test} of cases(report)) {
+    const testId = ids.get(test);
+    if (!testId) throw Error('Missing blob project for ' + test.projectId);
+    for (const result of test.results) {
+      const {workerIndex, parallelIndex, retry, status, duration, errors} = result;
+      const startTime = Date.parse(result.startTime ?? report.stats.startTime);
+      const id = randomUUID();
+      const key = {testId, resultId:id};
+      emit('onTestBegin', {testId, result:{id, retry, workerIndex, parallelIndex, startTime}});
+      const position = {stdout:0, stderr:0};
+      function streams(until) {
+        for (const type of ['stdout','stderr']) {
+          const limit = until?.[type] ?? result[type].length;
+          while (position[type] < limit) {
+            const chunk = result[type][position[type]++];
+            emit('onStdIO', {...key, type, data:chunk.text ?? chunk.buffer, isBase64:chunk.buffer !== undefined});
+          }
+        }
+      }
+      function steps(items, parentStepId) {
+        for (const step of items ?? []) {
+          const id = randomUUID();
+          if (step.begin) streams(step.begin);
+          emit('onStepBegin', {...key, step:{id, parentStepId, title:step.title, category:'test.step',
+            startTime:step.startTime ? Date.parse(step.startTime) : startTime, location:step.location}});
+          steps(step.steps, id);
+          if (step.end) streams(step.end);
+          emit('onStepEnd', {...key, step:{id, duration:step.duration, error:step.error, annotations:[], attachments:step.attachmentIndices}});
+        }
+      }
+      steps(result.steps);
+      streams();
+      if (result.attachments.length) {
+        const attachments = result.attachments.map(({body, path, ...data}) => {
+          if (!path) return {...data, base64:body};
+          const source = local(path);
+          const resource = 'resources/' + digest(source) + extname(source);
+          if (!resources.has(resource) && statSync(source, {throwIfNoEntry:false})?.isFile()) {
+            zip.addBuffer(readFileSync(source), resource);
+            resources.add(resource);
+          }
+          return {...data, path:resource};
+        });
+        emit('onAttach', {...key, attachments});
+      }
+      emit('onTestEnd', {test:{testId, expectedStatus:test.expectedStatus, annotations:result.annotations,
+        timeout:projects.find(p => p.id === test.projectId).timeout}, result:{id, status, duration, errors}});
+    }
+  }
+  for (const error of report.errors) emit('onError', {error});
+  emit('onEnd', {result:{startTime:Date.parse(report.stats.startTime), duration:report.stats.duration,
+    status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'}});
+  zip.addBuffer(Buffer.from(messages.join('\n') + '\n'), 'report.jsonl');
+  mkdirSync(dirname(file), {recursive:true});
+  const done = pipeline(zip.outputStream, createWriteStream(file));
+  zip.end();
+  await done;
+}
+
+async function archive(file) {
+  const zip = await new Promise((ok, fail) => require('yauzl').open(file, {lazyEntries:true},
+    (error, value) => error ? fail(error) : ok(value)));
+  const entries = new Map();
+  let total = 0;
+  try {
+    await new Promise((ok, fail) => {
+      zip.once('error', fail);
+      zip.once('end', ok);
+      zip.on('entry', entry => {
+        const name = entry.fileName;
+        total += entry.uncompressedSize;
+        if (entries.has(name) || total > 64 * 1024 * 1024 ||
+            (name !== 'report.jsonl' && !/^resources\/[\w.-]+$/.test(name)))
+          return fail(Error('Invalid or oversized blob entry: ' + name));
+        zip.openReadStream(entry, (err, stream) => {
+          if (err) return fail(err);
+          const chunks = [];
+          stream.on('data', chunk => chunks.push(chunk));
+          stream.once('error', fail);
+          stream.once('end', () => { entries.set(name, Buffer.concat(chunks)); zip.readEntry(); });
+        });
+      });
+      zip.readEntry();
+    });
+  } finally { zip.close(); }
+  if (!entries.has('report.jsonl')) throw Error('Missing report.jsonl');
+  return entries;
+}
+
+export async function mergeBlobs(files, outputDir) {
+  if (!files.length) throw Error('No blob reports');
+  const projects = new Map(), suites = [], errors = [], seen = new Set();
+  const stats = {expected:0, unexpected:0, flaky:0, skipped:0};
+  let start = Infinity, duration = 0, workers = 0, rootDir;
+  for (const file of files) {
+    const entries = await archive(file);
+    const events = entries.get('report.jsonl').toString().trimEnd().split('\n').map(line => JSON.parse(line));
+    const [meta, config] = events;
+    if (meta.method !== 'onBlobReportMetadata' || meta.params.version !== 2 ||
+        config?.method !== 'onConfigure' || events.at(-1)?.method !== 'onEnd')
+      throw Error('Incomplete or unsupported blob report');
+    const settings = config.params.config;
+    rootDir ??= settings.rootDir;
+    if (rootDir !== settings.rootDir) throw Error('Incompatible blob root directories');
+    workers += settings.workers;
+    const tests = new Map(), active = new Map(), steps = new Map();
+    function collect(nodes, parent, project) {
+      for (const entry of nodes) {
+        const {file, line, column} = entry.location;
+        if (entry.entries) {
+          const list = parent?.suites ?? suites;
+          let suite = list.find(s => s.title === entry.title && s.file === file && s.line === line && s.column === column);
+          if (!suite) list.push(suite = {title:entry.title, file, line, column, specs:[], suites:[]});
+          collect(entry.entries, suite, project);
+        } else {
+          if (!entry.testId || seen.has(entry.testId)) throw Error('Duplicate or missing blob test id');
+          seen.add(entry.testId);
+          let spec = parent.specs.find(s => s.title === entry.title && s.line === line && s.column === column);
+          if (!spec) parent.specs.push(spec = {title:entry.title, file, line, column,
+            parallel:entry.parallel, tags:entry.tags.map(tag => tag.replace(/^@/, '')), tests:[], ok:true});
+          const test = {id:entry.testId, projectId:project.id, projectName:project.name,
+            repeatEachIndex:entry.repeatEachIndex, annotations:entry.annotations, results:[]};
+          spec.tests.push(test);
+          tests.set(entry.testId, test);
+        }
+      }
+    }
+    let begun = false;
+    for (const {method, params:p} of events.slice(2, -1)) {
+      if (method === 'onProject' && !begun) {
+        const {suites, ...project} = p.project;
+        project.id ??= project.name;
+        project.testDir = resolve(rootDir, project.testDir);
+        project.outputDir = resolve(rootDir, project.outputDir);
+        projects.set(project.id, project);
+        collect(suites, null, project);
+      } else if (method === 'onBegin' && !begun) begun = true;
+      else if (method === 'onError') errors.push(p.error);
+      else if (method === 'onTestBegin' && begun) {
+        const {id, startTime, ...rest} = p.result;
+        const test = tests.get(p.testId);
+        if (!test || active.has(id) || rest.retry !== test.results.length) throw Error('Invalid blob attempt');
+        const result = {...rest, startTime:new Date(startTime).toISOString(), attachments:[], stdout:[], stderr:[]};
+        test.results.push(result);
+        active.set(id, {test, result});
+      } else {
+        const end = method === 'onTestEnd';
+        const id = end ? p.result.id : p.resultId;
+        const attempt = active.get(id);
+        if (!attempt || attempt.test !== tests.get(end ? p.test.testId : p.testId))
+          throw Error('Unmatched blob event: ' + method);
+        const {test, result} = attempt;
+        if (end) {
+          const {status, duration, errors} = p.result;
+          if (!['passed','failed','skipped','timedOut','interrupted'].includes(status)) throw Error('Invalid blob status');
+          Object.assign(result, {status, duration, errors, error:errors[0], annotations:p.test.annotations});
+          Object.assign(test, {expectedStatus:p.test.expectedStatus, annotations:p.test.annotations});
+          active.delete(id);
+        } else if (method === 'onStdIO' && ['stdout','stderr'].includes(p.type)) {
+          result[p.type].push(p.isBase64 ? {buffer:p.data} : {text:p.data});
+        } else if (method === 'onAttach') {
+          for (const {base64, path, ...data} of p.attachments) {
+            const resource = path && entries.get(path);
+            if (resource && outputDir) {
+              if (!/^resources\/[a-f0-9]{40}(?:\.[\w-]+)?$/.test(path)) throw Error('Invalid attachment path');
+              const target = resolve(outputDir, path);
+              mkdirSync(dirname(target), {recursive:true});
+              writeFileSync(target, resource, {flag:'wx'});
+              result.attachments.push({...data, path:target});
+            } else result.attachments.push({...data, path, body:resource ? resource.toString('base64') : base64});
+          }
+        } else if (method === 'onStepBegin') {
+          const {id, title, parentStepId, category} = p.step;
+          const owner = parentStepId ? steps.get(parentStepId) : result;
+          if (!owner || steps.has(id)) throw Error('Invalid blob step');
+          const step = {title, category, begin:{stdout:result.stdout.length, stderr:result.stderr.length}};
+          (owner.steps ??= []).push(step);
+          steps.set(id, step);
+        } else if (method === 'onStepEnd') {
+          const {id, duration, error} = p.step;
+          Object.assign(steps.get(id), {duration, error, attachmentIndices:p.step.attachments,
+            end:{stdout:result.stdout.length, stderr:result.stderr.length}});
+          steps.delete(id);
+        } else throw Error('Unsupported blob event: ' + method);
+      }
+    }
+    if (!begun || active.size || steps.size) throw Error('Incomplete blob events');
+    const run = events.at(-1).params.result;
+    start = Math.min(start, run.startTime);
+    duration = Math.max(duration, run.duration);
+  }
+  const report = {config:{rootDir, workers, projects:[...projects.values()]}, suites, errors,
+    stats:{...stats, startTime:new Date(start).toISOString(), duration}};
+  for (const {spec, test} of cases(report)) {
+    const attempts = test.results.filter(r => r.status !== 'skipped' && r.status !== 'interrupted');
+    const matches = attempts.filter(r => r.status === test.expectedStatus).length;
+    test.status = !attempts.length ? 'skipped' : !matches ? 'unexpected' : matches === attempts.length ? 'expected' : 'flaky';
+    if (test.status === 'unexpected') spec.ok = false;
+    ++report.stats[test.status];
+  }
+  return report;
+}

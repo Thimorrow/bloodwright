@@ -659,6 +659,7 @@ function createTestType(pool, groups = []) {
       const children = ctx.activeStep ? ctx.activeStep.steps ??= [] : ctx.info._steps;
       if (ctx.info._captures) Object.assign(record, {startTime:new Date(), location:modifierLocation()});
       children.push(record);
+      ctx.info._stepBoundary?.(record, 'begin');
     }
     const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
     const stepInfo = {
@@ -690,7 +691,10 @@ function createTestType(pool, groups = []) {
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      if (record) record.duration = Math.ceil(performance.now() - now);
+      if (record) {
+        record.duration = Math.ceil(performance.now() - now);
+        ctx.info._stepBoundary?.(record, 'end');
+      }
     }
   };
   step.skip = async (title, body) => {

@@ -44,7 +44,10 @@ ELEMENTS = tuple(f'page/{name}.spec.ts' for name in (
     'eval-on-selector', 'frame-frame-element', 'page-wait-for-selector-1',
     'page-wait-for-selector-2', 'queryselector', 'selectors-frame', 'selectors-register'))
 SUITES = {'dom': DOM, 'events': EVENTS, 'actions': ACTIONS, 'assertions': ASSERTIONS, 'unload': UNLOAD, 'handles': HANDLES, 'elements': ELEMENTS}
-FILES = tuple(path for suite in SUITES.values() for path in suite)
+REPORTERS = {name: 'playwright-test/reporter-' + name + '.spec.ts'
+             for name in ('dot', 'junit', 'line', 'base', 'list')}
+REPORTERS['custom'] = 'playwright-test/reporter.spec.ts'
+FILES = tuple(path for suite in SUITES.values() for path in suite) + tuple(REPORTERS.values())
 BENCH = Path('bench/node_modules').resolve()
 BROWSERS = Path('.reference/browsers').resolve()
 
@@ -148,10 +151,12 @@ require('node:module').syncBuiltinESMExports();
                           timeout=600).returncode
 
 
-def native(files, browser, workers, output):
+def native(files, browser, workers, output, *, force_color=False):
     # Use the same native command and fixture settings as conformance.py.
     env = dict(PATH=os.environ['PATH'], HOME=str(output.parent), PLAYWRIGHT_BROWSERS_PATH=str(BROWSERS),
                BLOOD_UPSTREAM_REFERENCE='1', BLOOD_UPSTREAM_URL='http://127.0.0.1')
+    if force_color:
+        env['FORCE_COLOR'] = '1'
     for key in ('CHROMIUM', 'FIREFOX', 'WEBKIT'):
         if os.environ.get(key):
             env[key] = os.environ[key]

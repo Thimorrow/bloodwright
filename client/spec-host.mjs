@@ -77,7 +77,12 @@ const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? 
 delete process.env.BLOOD_TEST_TSCONFIG;
 registerHooks({
   resolve(specifier, context, next) {
-    if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(specFile).href)
+    if (inlineSuite && !process.permission && context.parentURL === pathToFileURL(realpathSync(specFile)).href &&
+        (specifier === 'colors/safe' || specifier === 'xml2js')) {
+      const fixture = createRequire(new URL('../tools/reference-deps/package.json', import.meta.url));
+      return {url:pathToFileURL(fixture.resolve(specifier)).href, shortCircuit:true};
+    }
+    if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(realpathSync(specFile)).href)
       return {url:new URL('../tools/reference-inline.mjs', import.meta.url).href,shortCircuit:true};
     if (process.env.BLOOD_UPSTREAM_URL && context.parentURL?.includes('/.reference/playwright/tests/')) {
       // Only a permission-locked list command may inspect the original

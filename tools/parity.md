@@ -46,3 +46,29 @@ python3 tools/parity_bench.py --catalog "$run/catalog.json" --pairs 4 --out "$ru
 Nur nach bestandenem Vergleich der betreffenden Fälle und ohne gleichzeitigen Testlauf messen. Der Benchmark startet beide vorkompilierten Projekt-CLIs direkt über Node. Er enthält weder den Blood-Build des Shell-Wrappers noch die Vorbereitung der Testkopien. Die fünf unveränderten Dateien verwenden dieselbe Projektkonfiguration, dieselben lokalen Server-Fixtures, Chromium 1260, einen Worker und keine Wiederholungen bei Fehlern. Jeder einzelne Lauf muss alle 38 Test-IDs in derselben Reihenfolge bestehen. Pro Paar wechseln die Runner ihre Startreihenfolge. Der erste Lauf verwendet neue lokale Compiler- und Transformationscaches, der zweite dieselben Caches. Browser und Runner starten jedes Mal neu. Betriebssystem-Caches bleiben unberührt.
 
 Die Messung erfasst die Dauer des gesamten CLI-Prozesses sowie den höchsten beobachteten Summenwert des RSS seines Prozessbaums. Zwischen zwei Abfragen von `ps` liegen 50 ms zuzüglich Abfragezeit. Gemeinsame Speicherseiten können mehrfach zählen, kurze Spitzen fehlen. Dieser Vergleich erlaubt keine Aussage über den Speicher einer einzelnen Sprache oder die Laufzeit anderer Suites.
+
+## Reporter
+
+Die Reporter verwenden einen eigenen Vergleich mit der originalen Fixture
+`playwright-test-fixtures.ts` und dem lokalen offiziellen CLI. Jede Datei ist
+ein fester Shard mit einem äußeren Worker im Projekt Chromium. Innere Projekte
+laufen wie in der Referenz mit zwei Workern, sofern die Spec nichts anderes
+vorgibt. Die negativen inneren Tests gehören zur Prüfung des Reporters.
+Ausschlaggebend ist der Status des äußeren Tests.
+
+Die vorhandenen Pakete in `tools/reference-deps` und ein lokaler Modulordner
+mit `mime`, `ws` und `debug` werden benötigt. Die letzten drei Imports stammen
+aus der ungenutzten Server-Fixture. Die Vergleichsgruppe fordert sie nicht an.
+Der folgende Aufruf setzt den Modulordner in `REPORT_DEPS` voraus.
+
+```sh
+python3 tools/parity_reporters.py --suite dot --deps "$REPORT_DEPS" \
+  --catalog "$run/catalog.json" --out "$run/dot"
+python3 tools/parity_reporters.py --suite dot --deps "$REPORT_DEPS" \
+  --catalog "$run/catalog.json" --reuse-reference "$run/dot" --out "$run/dot-2"
+```
+
+Weitere Dateigruppen sind `line`, `list`, `junit`, `base` und `custom`.
+Ein Unterschied beendet den Vergleich mit einem Fehlercode. Der Bericht
+enthält auch die fehlschlagenden Fälle. Die Datei für `onlyFailures` bleibt
+wegen ihrer interaktiven CLI- und HTML-/Perfetto-Fixtures separat.

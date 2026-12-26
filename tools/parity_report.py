@@ -27,6 +27,12 @@ def unique(rows):
 
 def first_blocker(error):
     error = re.sub(r'\x1b\[[0-9;]*m', '', error)
+    # Classify explicit adapter rejections before examining assertion text.
+    match = re.match(r'^Error: Unsupported (?:inline )?(?:option|method|fixture|argument|reporter):? ([^\s]+)', error)
+    if match:
+        return 'unsupported: ' + match[1]
+    if error.startswith('Error: Inline blob report merging is unsupported'):
+        return 'unsupported: inline blob merge'
     for pattern, kind in [
         (r"Cannot read properties of undefined \(reading '([^']+)'\)", 'missing member'),
         (r'(\S+) is not a function', 'missing method'),

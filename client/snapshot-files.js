@@ -130,6 +130,9 @@ export function matchSnapshot(value, name, isNot, message, options = {}) {
   if (artifacts.actual) lines.push('Received: ' + artifacts.actual);
   if (artifacts.diff) lines.push('Diff: ' + artifacts.diff);
   if (message) lines.unshift(message, '');
+  // The missing baseline is deterministic. A retry in the same project
+  // would only repeat creation of the actual artifact.
+  if (missing && !isNot) info._hasNonRetriableError = true;
   const error = new Error(lines.join('\n'));
   error.matcherResult = {name: matcher, pass: isNot, expected: snapshot.path, ...artifacts, message: error.message};
   throw error;

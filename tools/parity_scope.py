@@ -90,9 +90,8 @@ group('playwright-test', 'adapter', 'nested traces, snapshots, artifacts or API 
     aria-snapshot-file golden playwright.artifacts playwright.fetch playwright.trace
     playwright.unhandled snapshot-path-template test-step
 ''')
-group('playwright-test', 'adapter', 'requires real blob report creation and merge', '''
-    reporter-base reporter-dot reporter-junit reporter-line reporter-list reporter-only-failures reporter
-''')
+group('playwright-test', 'adapter', 'needs live CLI interaction and HTML/Perfetto report extraction',
+      'reporter-only-failures')
 group('playwright-test', 'adapter', 'custom reporter lifecycle or child output contract', '''
     reporter-perfetto reporter-preprocess fit-to-width
 ''')
