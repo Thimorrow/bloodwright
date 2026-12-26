@@ -16,6 +16,8 @@ Die Testdatei importiert `test` und `expect` aus `@playwright/test`. Nur im Host
 
 Die Konfiguration kann `defineConfig`, `projects`, `testDir`, `testMatch`, `testIgnore`, `respectGitIgnore`, `tsconfig`, `use`, `workers`, `timeout`, `retries`, `repeatEach` und `forbidOnly` verwenden. Dateimuster akzeptieren Globs und reguläre Ausdrücke. Relative Konfigurationspfade beginnen im Konfigurationsordner. Projektwerte in `use` überschreiben globale Werte. Für benutzerdefinierte Optionen gilt `test.extend` mit `{ option: true }`. Werte müssen als JSON darstellbar sein. `test.use` hat Vorrang.
 
+Bei konfigurierten Projekten gelten Änderungen durch `test.setTimeout()` auch im nativen Runner. Der Wert `0` hebt das Testlimit auf. Die eigene Zeitgrenze des Referenzadapters bleibt bestehen. Ändert sich `use.launchOptions` durch `test.use()`, startet die Browser-Fixture für den neuen Geltungsbereich einen frischen Browser. Die [zulässigen Startargumente](../client/README.md) gelten auch hier.
+
 Für lokale Importe haben vorhandene Dateien Vorrang. Bei fehlendem JavaScript sucht der Host passende TypeScript-Quellen, etwa `./fixtures.ts` für `./fixtures.js`, sowie Dateien ohne angegebene Endung und Verzeichnisindizes. Die nächste `tsconfig.json` oder `jsconfig.json` bestimmt `baseUrl` und `paths`. Die Konfigurationsoption `tsconfig` gilt für Tests, `--tsconfig` gilt auch für das Laden der Konfiguration.
 
 ### Start, Abhängigkeiten und Aufräumen

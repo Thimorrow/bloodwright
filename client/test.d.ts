@@ -51,6 +51,7 @@ export interface UpstreamServerInfo {
 
 export interface PlaywrightWorkerArgs {
   browser: Browser;
+  launchOptions?: import('./index.js').LaunchOptions;
   browserName: 'chromium' | 'firefox' | 'webkit';
   isAndroid?: boolean;
   isElectron?: boolean;

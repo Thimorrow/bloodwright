@@ -45,10 +45,23 @@ function install(name) {
         if (index < 0) throw Error('Frame was detached');
         path.unshift(index);
       }
-      // Primitive arguments can travel with the notification itself. This
-      // also delivers pagehide callbacks when the old world is already gone.
-      const direct = copy.every(v => v === null || typeof v === 'string' || typeof v === 'boolean' ||
-        (typeof v === 'number' && Number.isFinite(v) && !Object.is(v, -0)));
+      // Include plain JSON data in the notification. A second trip to
+      // the page can put the callback behind an assertion or navigation.
+      // Shared references and richer values still need the handle codec.
+      const seen = new Set();
+      function plain(value, depth) {
+        if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+        if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0);
+        if (typeof value !== 'object' || depth > 32 || seen.has(value) || typeof value.toJSON === 'function') return false;
+        seen.add(value);
+        if (Array.isArray(value)) {
+          if (Object.keys(value).length !== value.length) return false;
+          for (let i = 0; i < value.length; i++) if (!Object.hasOwn(value,i) || !plain(value[i],depth+1)) return false;
+          return true;
+        }
+        return Object.getPrototypeOf(value) === Object.prototype && Object.values(value).every(item => plain(item,depth+1));
+      }
+      const direct = copy !== args && plain(copy, 0);
       const id = top.__blood_bindings__.add({name:key,args:copy,path,resolve,reject,taken:direct});
       top.__blood_notify__(direct ? JSON.stringify({id, name:key, args:copy, path}) : '');
     });
@@ -128,7 +141,7 @@ export function installBindings(page) {
       await enable();
       const source = '(' + install + ')(' + JSON.stringify(name) + ')';
       script = await page.addInitScript(source, undefined, undefined, false, fromContext || '');
-      const visitFrames = () => page.evaluate(source => {
+      const visitFrames = () => page._bindingEvaluate(source => {
         (function visit(view) {
           try { view.eval(source); } catch { return; }
           for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
@@ -149,7 +162,7 @@ export function installBindings(page) {
     return disposable(async () => {
       await script.dispose();
       bindings.delete(name);
-      if (!page.isClosed()) await page.evaluate(name => {
+      if (!page.isClosed()) await page._bindingEvaluate(name => {
         (function visit(view) {
           try { delete view[name]; } catch { return; }
           for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
@@ -174,7 +187,7 @@ export function installBindings(page) {
       reply = {id,value};
     } catch (value) { reply = {id,failed:true,value}; }
     if (generation !== page._generation || page.isClosed()) return;
-    await page.evaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
+    await page._bindingEvaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
   }
   page._takeBindingCalls = async data => {
     if (data.name !== '__blood_notify__') return;
@@ -190,7 +203,7 @@ export function installBindings(page) {
       return;
     }
     // The document can disappear at any step. Its callers are gone as well.
-    const calls = await page.evaluate(() => globalThis.__blood_bindings__?.take() || []).catch(() => []);
+    const calls = await page._bindingEvaluate(() => globalThis.__blood_bindings__?.take() || []).catch(() => []);
     if (Array.isArray(calls))
       for (const call of calls) answer(call,page._generation).catch(() => {});
   };

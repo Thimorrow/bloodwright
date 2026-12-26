@@ -240,3 +240,29 @@ for (const authenticated of [false, true]) {
     assert.equal(challenged, authenticated);
   });
 }
+
+test('Chromium routes can wait for page actions and inspect the resulting DOM', {
+  skip:!process.env.CHROMIUM, timeout:15000,
+}, async t => {
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({baseURL:'http://127.0.0.1:8080'});
+  await page.route('**/form', route => route.fulfill({contentType:'text/html',
+    body:'<input oninput="window.reply = fetch(\'/save\').then(r => r.text())"><button>ready</button>'}));
+  const started = Promise.withResolvers();
+  await page.route('**/save', async route => {
+    started.resolve();
+    await page.locator('button').click();
+    await route.fulfill({body:await page.inputValue('input')});
+  });
+  await page.goto('/form');
+  await page.fill('input', 'draft');
+  await started.promise;
+  assert.equal(await page.evaluate(() => window.reply), 'draft');
+  const held = Promise.withResolvers();
+  await page.route('**/events', () => held.resolve());
+  await page.evaluate(() => { void fetch('/events').catch(() => {}); });
+  await held.promise;
+  await page.close();
+  assert.equal(page._routeCancellations.size, 0);
+});

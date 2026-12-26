@@ -20,7 +20,7 @@ import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
-import { checkLaunchArgs, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { runLocatorHandlers } from './locator-handlers.js';
@@ -48,9 +48,10 @@ function browserType(engine) {
     executablePath: () => browserExecutablePath(engine),
     async launch(options = {}) {
       const args = checkLaunchArgs(engine, options.args);
+      const visible = showScrollbars(engine, options.ignoreDefaultArgs);
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      const browser = new Browser(type, { ...options, engine, setup: args && {args} });
+      const browser = new Browser(type, { ...options, engine, setup: args || visible ? {args, showScrollbars:visible} : undefined });
       await browser._driver.ready();
       if (args) await watchBrowser(browser, args);
       return browser;
@@ -537,7 +538,9 @@ class Page extends Queries {
           wait(() => !!this._generation || !!request.failure() || !!request._download));
     }
     if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
-    return this._driver.run(() => this.#send(method, selector, value));
+    const response = this._driver.run(() => this.#send(method, selector, value));
+    if (method === 'handle.evaluate') return this.#finishTask(await response, () => {});
+    return response;
   }
 
   // Never hold Driver.run while waiting for the browser to answer. In
@@ -954,7 +957,8 @@ class Page extends Queries {
       const command = retryInClient ? method + '.once' : method;
       try { result = await this.#request(command, selector, payload); }
       catch (err) {
-        const detail = err.message.slice(command.length + 2).split('\n    at ')[0];
+        const message = err.message.startsWith(command + ': ') ? err.message.slice(command.length + 2) : err.message;
+        const detail = message.split('\n    at ')[0];
         err.message = method + ': ' + (/^\w*Error:/.test(detail) ? detail : 'Error: ' + detail) + '\nCall log:\n  - waiting for ' + this.locator(selector);
         throw err;
       }
@@ -1135,10 +1139,27 @@ class Page extends Queries {
     }
     return previous === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
   }
-  textContent(selector, {strict = this._context._strictSelectors} = {}) {
-    return this.#request('textContent', strict ? selector : this.locator(selector).first()._selector);
+  textContent(selector, options) { return this._readControl(null, 'textContent', selector, options); }
+  inputValue(selector, options) { return this._readControl(null, 'inputValue', selector, options); }
+  _readControlOnce(frame, method, selector) {
+    return frame ? this._frameRead(frame, method, selector) : this.#request(method, selector);
   }
-  inputValue(selector) { return this.#request('inputValue', selector); }
+  async _readControl(frame, method, selector, options = {}) {
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const end = timeout ? performance.now() + timeout : Infinity;
+    const target = (options.strict ?? this._context._strictSelectors) ? selector : this.locator(selector).first()._selector;
+    for (;;) {
+      try {
+        return await this._readControlOnce(frame, method, target);
+      } catch (error) {
+        const missing = /^(?:handle\.inFrame|textContent|inputValue): (?:Error: )?waiting for /.test(error.message);
+        if (this._closing || frame?.isDetached() || (!missing && !documentReplaced(error))) throw error;
+        if (performance.now() >= end)
+          throw new TimeoutError(method + ': Timeout ' + timeout + 'ms exceeded waiting for ' + this.locator(selector));
+        await this.waitForTimeout(Math.min(15, end - performance.now()));
+      }
+    }
+  }
   async _expect(selector, state, value) { await this.#request('assert.' + state, selector, value); }
   async expectText(selector, value) { await this.#request('expectText', selector, value); }
 
@@ -1655,8 +1676,8 @@ for (const method of ['innerHTML', 'innerText', 'textContent', 'inputValue', 'ge
   'isVisible', 'isEnabled', 'isDisabled', 'isChecked', 'isEditable']) {
   Frame.prototype[method] = async function(selector, arg) {
     if (!this._parent) return this._page[method](selector, arg);
-    if (method === 'textContent' && !(arg?.strict ?? this._page._context._strictSelectors))
-      selector = this._page.locator(selector).first()._selector;
+    if (method === 'inputValue' || method === 'textContent')
+      return this._page._readControl(this, method, selector, arg);
     const value = await this._page._frameRead(this, method, selector, method === 'getAttribute' ? arg : '');
     return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
   };

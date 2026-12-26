@@ -110,7 +110,7 @@ export class CallbackClock {
       if (this.debug || !slot.timeout) return this.notify(0);
       // Round up because Node timers truncate fractional milliseconds.
       const left = slot.timeout - slot.elapsed - (performance.now() - start);
-      this.notify(Math.min(20000, Math.max(1, Math.ceil(left))));
+      this.notify(Math.min(4294967295, Math.max(1, Math.ceil(left))));
       if (left <= 0) expire();
       else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
     };

@@ -117,13 +117,14 @@ priv fn decode_host_reply(move reply: HostReply, expected_title: str, expected_r
     }
 }
 
-// A grouped host emits !<remaining ms> before callbacks and on changes
-// to test.setTimeout. Reads may join multiple headers, or split one. Keep
-// a 250ms allowance for delivery, never extending the fixture command cap.
-priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) -> Option<u64> {
+// The inline host emits !<remaining ms>, configured projects #<remaining ms>.
+// Reads can join or split updates sent before callbacks or by test.setTimeout.
+// Allow 250ms for delivery without extending the inline fixture command cap.
+priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64, configured: bool = false) -> Option<u64> {
+    let marker: u8 = if configured { 35 } else { 33 }
     let budget = initial
     let offset: u64 = 0
-    while offset < bytes.len() && bytes.view_of()[offset] == 33 {
+    while offset < bytes.len() && bytes.view_of()[offset] == marker {
         let end = std.bytes.find_byte(bytes, offset, bytes.len(), 10)
         if end - offset > 11 { return .None }
         if end == bytes.len() { break }
@@ -131,8 +132,15 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64) 
             let line = std.text.from_utf8_slice(bytes.view_of()[offset + 1..end])?
             std.num.parse_u64(line)?
         } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        budget = if ms == 0 { 20000000000 }
-            else { std.num.min(20000000000, spent + (std.num.min(ms, 20000) + 250) * 1000000) }
+        // The reference adapter has an independent 20 s ceiling. Public
+        // projects use their own test timeout, including zero (no deadline).
+        if configured {
+            if ms > 4294967295 { return .None }
+            budget = if ms == 0 { 0 } else { spent + (ms + 250) * 1000000 }
+        } else {
+            budget = if ms == 0 { 20000000000 }
+                else { std.num.min(20000000000, spent + (std.num.min(ms, 20000) + 250) * 1000000) }
+        }
         offset = end + 1
     }
     if offset > 0 {
@@ -182,8 +190,8 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
             rest.push_bytes(bytes.view_of()[1..bytes.len()])
             bytes = move rest
         }
-        if grouped {
-            let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget) else {
+        if grouped || (!bytes.is_empty() && bytes.view_of()[0] == 35) {
+            let .Some(updated) = consume_deadlines(mut bytes, std.sys.Clock.now() - start, budget, !grouped) else {
                 return WarmAttempt {retry, error: "Invalid test host deadline"}
             }
             budget = updated

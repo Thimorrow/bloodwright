@@ -176,6 +176,7 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
         return p.add_init_script(c.value)?
     }
     if c.method.starts_with("coverage.") { return p.coverage_command(c.method, c.value)? }
+    if c.method == "binding.evaluate" { return p.handle_command("handle.evaluate", "", c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
     if c.method.starts_with("network.") || c.method == "handle.poll" || c.method.starts_with("capture.screenshot.") || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
     // Navigation returns a token before the commit. Taking a synchronous
@@ -204,7 +205,10 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     }
     if result.starts_with("~") { p.tracing.record_log(c.context, call_id, result) }
     p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "" })
-    if !navigating { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }) }
+    // An evaluation can itself trigger navigation or wait for a route.
+    // Do not block the next poll on a screenshot of the old document.
+    let pending = c.method == "handle.evaluate" && result.starts_with("pending:")
+    if !navigating && !pending { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }) }
     result
 }
 
@@ -226,6 +230,7 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if c.method.starts_with("capture.") { return p.capture_command(c.method, c.selector, c.value)? }
     if c.method.starts_with("upload.") { return p.upload_command(c.method, c.selector, c.value)? }
     if c.method.starts_with("input.") { return p.input_command(c.method, c.value)? }
+    if c.method == "handle.evaluate" && p.engine == "chromium" { return p.start_evaluation(c.value)? }
     if c.method.starts_with("handle.") { return p.handle_command(c.method, c.selector, c.value)? }
     if c.method == "expect" { p.expect_dom(c.selector, c.value)?; return "" }
     if c.method == "snapshot" { return p.snapshot()? }

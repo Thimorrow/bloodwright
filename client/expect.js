@@ -264,7 +264,12 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
 export async function pollAssertion(actual, spec, signal, failure) {
   const {timeout} = spec;
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
-  let delay = 15, last;
+  // Use Playwright's assertion retry schedule. No single delay should
+  // consume more than a fifth of the assertion budget. Short timeouts
+  // keep native observation slices to catch changes close to the deadline.
+  const backoff = [0, 20, 50, 100, 100, 500].filter(ms => !timeout || ms <= timeout / 5);
+  const singleProbe = backoff.at(-1) === 500;
+  let attempt = 0, last;
   const observe = raw => {
     const obs = JSON.parse(raw);
     if (obs.preview && obs.preview === last?.preview) obs.repetitions = (last.repetitions ?? 1) + 1;
@@ -282,7 +287,7 @@ export async function pollAssertion(actual, spec, signal, failure) {
     const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
     const final = timeout && (left <= 80 || timeout <= 100);
     const slice = {...spec, timeout: left, totalTimeout: timeout};
-    if (retryInClient) slice.retryInClient = true;
+    if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
     else if (!final) slice.sliceMs = 80;
     try {
       await actual._assert(slice);
@@ -305,8 +310,8 @@ export async function pollAssertion(actual, spec, signal, failure) {
         throw error;
       }
       if (failure && message.length > RETRY_PREFIX.length) last = observe(message.slice(RETRY_PREFIX.length));
-      if (!signal?.aborted) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
-      delay = Math.min(40, delay + 10);
+      const delay = backoff[Math.min(attempt++, backoff.length - 1)];
+      if (!signal?.aborted && delay) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
     }
   }
 }

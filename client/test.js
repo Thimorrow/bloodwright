@@ -240,7 +240,18 @@ export function markSlow(info) {
 
 export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {
   const defs = {
-    browser: { scope: 'worker', external: true },
+    browser: captureLocations ? {
+      scope:'worker',
+      fn:async ({launchOptions, _launchBrowser}, use) => {
+        const browser = await _launchBrowser(launchOptions);
+        try { await use(browser); }
+        finally { await browser.close(); }
+      },
+    } : { scope:'worker', external:true },
+    ...(captureLocations ? {
+      launchOptions:{scope:'worker', isOption:true, value:{}},
+      _launchBrowser:{scope:'worker', external:true},
+    } : {}),
     browserName: { scope: 'worker', external: true },
     contextOptions: { configurable: true, fn: ({}, use) => use({}) },
     actionTimeout: { isOption: true, value: undefined },

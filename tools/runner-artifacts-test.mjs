@@ -61,5 +61,58 @@ try {
   const retry = run(['--reuse-browser','--trace=on-first-retry','--output=retry','-g','retry without']);
   assert.deepEqual(retry.specs[0].attempts.map(a=>a.attachments.map(f=>f.name)), [['screenshot'],['trace']]);
   assert.equal(readdirSync(join(dir,'retry')).length,2);
+  // Both changes of worker options must take effect, including the
+  // transition back to a normal context in the same spec file.
+  writeFileSync(join(dir,'checkout.spec.ts'), `
+    import {test, expect} from '@playwright/test';
+    test.beforeEach(async ({page}) => {
+      await page.route('**/*', route => route.fulfill({ contentType:'text/html', body:'test' }));
+      await page.goto('http://127.0.0.1:43861/checkout');
+    });
+    const detect = page => page.evaluate(() => typeof document.modelContext?.getTools);
+    test('default',async ({page}) => expect(await detect(page)).toBe('undefined'));
+    test.describe('with flag', () => {
+      test.use({launchOptions:{args:['--enable-features=WebMCP']}});
+      test('enabled',async ({page}) => expect(await detect(page)).toBe('function'));
+    });
+    test('isolated',async ({page}) => expect(await detect(page)).toBe('undefined'));
+  `);
+  assert.deepEqual(run(['--retries=0']).stats,{expected:3,unexpected:0,flaky:0});
+  // The host can receive a structured binding call while a locator
+  // assertion is polling. Only the user's evaluation belongs in the trace.
+  writeFileSync(join(dir,'checkout.spec.ts'), `
+    import {test, expect} from '@playwright/test';
+    test('binding reply during assertion', async ({page}) => {
+      await page.exposeFunction('lookup', ({record}) => ({label:record.toUpperCase()}));
+      await page.evaluate(() => {
+        void window.lookup({record:'order'}).then(reply => document.title = reply.label);
+      });
+      await expect(page).toHaveTitle('ORDER');
+    });
+  `);
+  const binding = run(['--trace=on','--retries=0']);
+  const archive = binding.specs[0].attempts[0].attachments.find(a => a.name === 'trace');
+  execFileSync('python3',['-c', [
+    'import json,sys,zipfile',
+    'with zipfile.ZipFile(sys.argv[1]) as archive:',
+    ' events=[json.loads(line) for line in archive.read("trace.trace").splitlines()]',
+    ' assert sum(event.get("method") == "handle.evaluate" for event in events) == 1',
+  ].join('\n'),archive.path]);
+  writeFileSync(join(dir,'checkout.spec.ts'), `
+    import {test, expect} from '@playwright/test';
+    test('evaluation resolves just before navigation', async ({page}) => {
+      await page.route('**/*', route => route.fulfill({ contentType:'text/html', body:'test' }));
+      await page.goto('http://127.0.0.1:43861/start');
+      const result = await page.evaluate(async () => {
+        await new Promise(resolve => setTimeout(resolve,16));
+        setTimeout(() => location.href = '/next', 2);
+        return 42;
+      });
+      expect(result).toBe(42);
+      await page.waitForURL('**/next');
+    });
+  `);
+  for (const trace of ['off','on'])
+    assert.equal(run(['--trace=' + trace,'--retries=0']).stats.expected,1);
   console.log('Chromium project trace, screenshot, nested use, expected failure and retry retention passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

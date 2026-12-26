@@ -143,7 +143,11 @@ export class Driver {
 
   // Queue whole operations, including creation of an owned context and file reads.
   run(operation) {
-    if (this.#inRoute.getStore()) return Promise.reject(new Error('Nested driver operations inside a route are unsupported'));
+    const route = this.#inRoute.getStore();
+    // A deferred route no longer owns the pipe. Queue the operation behind
+    // the current command without propagating the callback into its events.
+    if (route?.pollable || route?.done) return this.detached(operation);
+    if (route) return Promise.reject(new Error('Nested driver operations inside a synchronous route are unsupported'));
     const result = this.#tail.then(operation);
     this.#tail = result.catch(() => {});
     return result;
@@ -324,7 +328,10 @@ export class Driver {
     const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
     // A click can deliver a navigation request before mouse-up returns.
     // The caller may intentionally hold that route until the click resolves.
-    const pollable = page && (pending.method === 'events' || pending.method === 'page.poll' ||
+    // Chromium navigation is itself a pending task. Other requests can
+    // arrive during any command (for example fill or a trace capture), so
+    // their asynchronous decisions must also yield the pipe.
+    const pollable = page && (this.engine === 'chromium' || pending.method === 'events' || pending.method === 'page.poll' ||
       pending.method === 'click' || yieldsToRoutes(pending.method) ||
       (page._opener && pending.page === page._opener._id));
     const resumed = Promise.withResolvers();
@@ -351,17 +358,17 @@ export class Driver {
         deferred = true;
         write({action:'defer'});
       }
-      const result = await Promise.race([
-        decision,
-        closed.promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Route callback timed out')), deferred ? 30000 : 5000);
-          timer.unref();
-        }),
-      ]);
+      // A test may intentionally leave a stream unanswered until page
+      // teardown. Only a route still blocking the pipe needs a watchdog.
+      const outcomes = [decision, closed.promise];
+      if (!deferred) outcomes.push(new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Route callback timed out')), 5000);
+        timer.unref();
+      }));
+      const result = await Promise.race(outcomes);
       await state.tail;
       if (!deferred) return write(result);
-      await this.#resumeRoute(page, event.id, result);
+      if (!page._closing && !page.isClosed()) await this.#resumeRoute(page, event.id, result);
     } catch (error) {
       if (!deferred) {
         pending.routeError = error;

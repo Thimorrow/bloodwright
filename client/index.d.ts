@@ -60,8 +60,11 @@ export interface LaunchOptions {
   artifactsDir?: string;
   driverPath?: string;
   executablePath?: string;
-  /** Chromium only: `--remote-debugging-port=PORT` and `--site-per-process`. */
+  /** Chromium only: `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` or
+   * `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`. */
   args?: readonly string[];
+  /** Only Chromium's headless scrollbar default can be omitted. */
+  ignoreDefaultArgs?: false | readonly '--hide-scrollbars'[];
 }
 export interface PersistentContextOptions extends BrowserContextOptions, LaunchOptions {
   /** Maximum startup time in milliseconds. Defaults to 30000. Use 0 to disable it. */
@@ -575,8 +578,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   selectOption(selector: string, values: SelectValues, options?: ControlOptions): Promise<string[]>;
   dispatchEvent(selector: string, type: string, init?: object, options?: {timeout?: number}): Promise<void>;
   type(selector: string, text: string, options?: {delay?: number}): Promise<void>;
-  textContent(selector: string, options?: {strict?: boolean}): Promise<string>;
-  inputValue(selector: string): Promise<string>;
+  textContent(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
+  inputValue(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
   count(selector: string): Promise<number>;
   isVisible(selector: string): Promise<boolean>;
   expectText(selector: string, value: string): Promise<void>;
@@ -641,8 +644,8 @@ export interface Locator extends Queries {
   waitForFunction<R, A = undefined>(fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: WaitOptions & {polling?: number | 'raf'}): Promise<JSHandle<R>>;
   elementHandle(options?: {timeout?: number}): Promise<ElementHandle>;
   elementHandles(): Promise<ElementHandle[]>;
-  textContent(): Promise<string>;
-  inputValue(): Promise<string>;
+  textContent(options?: {timeout?: number}): Promise<string>;
+  inputValue(options?: {timeout?: number}): Promise<string>;
   count(): Promise<number>;
   isVisible(): Promise<boolean>;
   expectText(value: string): Promise<void>;

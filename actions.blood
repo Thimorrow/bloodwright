@@ -164,9 +164,22 @@ const PROBE: str = r#"({
             }
         }
         if (scroll !== 'none') {
-            const align = [action === 'hover' ? 'nearest' : 'center', 'end', 'start', 'nearest'][alignment % 4]
+            const align = ['nearest', 'end', 'start', 'center'][alignment % 4]
             const anchor = getComputedStyle(el).display === 'contents' ? el.firstElementChild || el.parentElement || el : el
-            anchor.scrollIntoView({block:align, inline:align, behavior:'instant'})
+            // Keep visible controls in place, but center targets outside
+            // the usable viewport. Scroll padding reserves room for sticky UI.
+            let block = align, inline = align
+            if (alignment % 4 === 0 && action !== 'hover') {
+                const view = anchor.ownerDocument.defaultView
+                const root = anchor.ownerDocument.documentElement
+                const style = view.getComputedStyle(root)
+                const box = anchor.getBoundingClientRect()
+                if (box.top < (parseFloat(style.scrollPaddingTop) || 0) ||
+                    box.bottom > view.innerHeight - (parseFloat(style.scrollPaddingBottom) || 0)) block = 'center'
+                if (box.left < (parseFloat(style.scrollPaddingLeft) || 0) ||
+                    box.right > view.innerWidth - (parseFloat(style.scrollPaddingRight) || 0)) inline = 'center'
+            }
+            anchor.scrollIntoView({block, inline, behavior:'instant'})
         }
         let box = measure(el, node)
         if (node !== el && scroll !== 'none' && box) {

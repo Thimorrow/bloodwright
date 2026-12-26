@@ -116,6 +116,21 @@ try {
   assert.equal(run(['--list','--last-failed'],1).specs.length,0);
   write('status.cjs', "module.exports=class { async onEnd(){return {status:'failed'}} }");
   assert.equal(run(['--reporter=./status.cjs'],1).stats.expected,4);
+  write('orders.spec.ts', `
+    import {test} from '@playwright/test';
+    test('longer', async () => {
+      test.setTimeout(8000);
+      await new Promise(resolve => setTimeout(resolve,2200));
+    });
+    test('shorter', async () => {
+      test.setTimeout(80);
+      await new Promise(resolve => setTimeout(resolve,400));
+    });
+    test('normal again', () => {});
+  `);
+  const timed = run(['--project=desktop','--reporter=null','--retries=0','--timeout=1800'],1);
+  assert.deepEqual(timed.specs.map(s => s.attempts[0].status), ['passed','timedOut','passed']);
+  assert.deepEqual(timed.specs.map(s => s.attempts[0].timeout), [8000,80,1800]);
   write('orders.spec.ts', "import {test} from '@playwright/test'; test('wait',async()=>new Promise(r=>setTimeout(r,15000)));");
   assert.match(run(['--reporter=null','--global-timeout=1000'],1).errors[0].message,/Global timeout/);
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');

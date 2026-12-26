@@ -869,6 +869,12 @@ export function installHandles(page, request) {
     },
     waitForFunction(fn,arg,options) { return waitForFunction('',fn,arg,options); },
     _waitForFunction:waitForFunction,
+    // Servicing an exposed function is protocol traffic, not a user
+    // evaluation. Keep it off the screenshot path while an assertion polls.
+    async _bindingEvaluate(fn, arg) {
+      const payload = {...encodeFunctionOrExpression(fn, true), arg:serializeArgument(arg, page)};
+      return parseResult((await run(request, 'binding.evaluate', '', payload)).value);
+    },
     async evaluate(pageFunction, ...args) {
       checkEvaluationOptions(arguments.length, args[1]);
       const { fn, isExpr } = encodeFunctionOrExpression(pageFunction, true);

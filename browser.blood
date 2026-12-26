@@ -101,7 +101,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
-        executable.clone(), "--remote-debugging-pipe", "--headless", "--no-first-run",
+        executable.clone(), "--remote-debugging-pipe", "--headless", "--hide-scrollbars", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
         "--user-data-dir=${dir.path()}", "--no-startup-window",
         // Match Playwright 1.66.1 where a switch changes page behavior or startup.

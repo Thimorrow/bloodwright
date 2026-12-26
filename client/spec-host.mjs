@@ -204,6 +204,7 @@ class WorkerSession {
     this.fixtureRunner.setExternal('browserName', engineName);
     if (project) {
       this.fixtureRunner.setExternal('playwright', engines);
+      this.fixtureRunner.setExternal('_launchBrowser', options => this.ensureBrowser(options));
       this.fixtureRunner.setExternal('browserType', engines[engineName]);
     }
     this.fixtureRunner.setExternalLoader('browser', () => this.ensureBrowser());
@@ -223,15 +224,19 @@ class WorkerSession {
     }
   }
 
-  async ensureBrowser() {
-    if (this.browser) return this.browser;
+  async ensureBrowser(options) {
+    if (this.browser?.isConnected()) return this.browser;
+    if (project && this.browser) {
+      this.browser = null;
+      this.browserLaunchPromise = null;
+    }
     if (!this.browserLaunchPromise) {
       const launcher = engines[this.engineName];
       if (!launcher) throw new Error(`Unknown browser engine: ${this.engineName}`);
       this.browserLaunchPromise = (async () => {
         if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
           this.proxy = await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
-        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : projectUse?.launchOptions);
+        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : options);
         try { await this.proxy?.verify(browser); }
         catch (error) {
           await browser.close().catch(() => {});
@@ -467,6 +472,10 @@ class WorkerSession {
     }
     if (workerChanged) {
       teardownErrors.push(...await this.fixtureRunner.teardownScope('worker'));
+      if (project) {
+        this.browser = null;
+        this.browserLaunchPromise = null;
+      }
     }
 
     const isWorkerModifier = mod => mod.deps.every(name => pool.get(name)?.scope === 'worker');
@@ -839,7 +848,7 @@ async function serve() {
   let closing = false;
   const workerErrors = [];
   const stopCapture = inline && captureWorkerErrors(workerErrors);
-  if (inline) session.progress = ms => { if (!closing) write('!' + ms + '\n'); };
+  if (inline) session.progress = ms => { if (!closing) write('!' + Math.min(ms, 20000) + '\n'); };
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of inputs) {
@@ -849,7 +858,10 @@ async function serve() {
       try {
         await switchModule(file);
         // A late callback from a previous test must not extend the next attempt.
-        const notifySlow = inline ? undefined : () => {
+        if (project) session.progress = ms => {
+          if (!closing && activeOutput === output) write('#' + ms + '\n');
+        };
+        const notifySlow = inline || project ? undefined : () => {
           if (activeOutput === output) write('!');
         };
         const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow, repeat}));

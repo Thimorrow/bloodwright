@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, versionURL } from './cdp-endpoint.js';
 
+const allowedSwitches = new Set(['--site-per-process', '--enable-features=WebMCP',
+  '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
 
 // The driver repeats this check. It never passes on a switch which could
@@ -21,10 +23,18 @@ export function checkLaunchArgs(engine, args) {
   for (const arg of args) {
     if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
     if (arg.startsWith('--user-data-dir')) throw Error('Pass the userDataDir parameter to launchPersistentContext() instead of ' + arg);
-    if (arg !== '--site-per-process' && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
-      throw Error('Unsupported browser argument ' + arg + '. Use --remote-debugging-port=PORT or --site-per-process');
+    if (!allowedSwitches.has(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
+      throw Error('Unsupported browser argument ' + arg);
   }
   return [...args];
+}
+
+export function showScrollbars(engine, ignored) {
+  if (ignored === undefined || ignored === false) return false;
+  if (!Array.isArray(ignored) || ignored.some(arg => arg !== '--hide-scrollbars') ||
+      (engine !== 'chromium' && ignored.length))
+    throw Error('ignoreDefaultArgs only supports --hide-scrollbars in Chromium');
+  return ignored.length > 0;
 }
 
 // Never share a port with a browser which is already running. Checking by
@@ -131,9 +141,10 @@ export async function launchPersistent(Browser, type, userDataDir, options = {})
   if (engine !== 'chromium') throw Error('launchPersistentContext is only supported in Chromium');
   const timeout = checkTimeout(options.timeout);
   const args = checkLaunchArgs(engine, options.args) ?? [];
+  const visible = showScrollbars(engine, options.ignoreDefaultArgs);
   await requireFreePort(args);
   const profile = checkProfile(userDataDir);
-  const browser = new Browser(type, {...options, engine, setup:{args, profile, persistent:true}});
+  const browser = new Browser(type, {...options, engine, setup:{args, profile, persistent:true, showScrollbars:visible}});
   return within(browser, timeout, 'launchPersistentContext', async () => {
     await browser._driver.ready();
     const context = await browser._attachContext(options);
