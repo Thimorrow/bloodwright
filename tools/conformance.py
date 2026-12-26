@@ -272,7 +272,7 @@ def main():
         args.timeout = default_timeout
     specs = []
     for name in (args.specs or group or BASELINE):
-        rel = Path(name if name.endswith('.spec.ts') else name + '.spec.ts')
+        rel = Path(name if name.endswith(('.spec.ts', '.spec.js')) else name + '.spec.ts')
         path = ROOT / (rel if '/' in name else Path('page') / rel)
         if not path.resolve().is_relative_to(ROOT.resolve()) or not path.is_file():
             parser.error('Unknown upstream file: ' + name)

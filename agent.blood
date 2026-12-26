@@ -4,7 +4,10 @@ namespace playwright
 // arbitrary file writes or raw protocol passthrough.
 priv struct Step { op: str, target: str, value: str }
 
+struct ReferenceTab { context: str, session: str, label: str }
+
 struct AgentState {
+    reference_tabs: Vec<ReferenceTab> = []
     context: str
     mcp: bool = false
     reference: str = ""
@@ -155,6 +158,11 @@ fn agent() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
     let tools = if std.sys.Env.var("BLOOD_MCP_ORIGIN") is .Some(origin) {
         "{\"origin\":${std.json.encode(origin)},\"inlineOnly\":true,\"testing\":true,\"network\":true,\"vision\":true}"
     } else { std.sys.Env.var("BLOOD_MCP_REFERENCE") ?? "" }
+    // Reference harness only: the public origin mode sets inlineOnly.
+    if p.engine == "chromium" && !tools.is_empty() && std.sys.Env.var("BLOOD_MCP_ORIGIN") is .None {
+        p.mcp_console = true
+        let _ = p.call("Runtime.enable", "{}")?
+    }
     let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp"), reference: tools }
     let buffer = std.bytes.Bytes.new()
     let offset: u64 = 0

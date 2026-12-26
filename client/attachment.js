@@ -150,6 +150,45 @@ async function within(browser, timeout, label, operation, limit = timeout) {
   } finally { clearTimeout(timer); }
 }
 
+export function launchOptions(type, options) {
+  const merged = {...type._playwright?._defaultLaunchOptions, ...options};
+  if (merged.headless === false) {
+    const env = merged.env ?? process.env;
+    if (process.platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY)
+      throw Error('Looks like you launched a headed browser without having a XServer running. Use headless mode or run with xvfb-run.');
+    throw Error('Headed mode is not supported by Playwright in Blood yet.');
+  }
+  return merged;
+}
+
+// Keep process termination and profile cleanup in Blood even when a
+// conformance hook blocks the graceful shutdown indefinitely.
+export function installCloseHook(browser, options) {
+  if (process.env.BLOOD_UPSTREAM_REFERENCE !== '1' || !options.__testHookGracefullyClose) return;
+  const {__testHookGracefullyClose:hook, __testHookBrowserCloseTimeout:timeout = 30000} = options;
+  const driver = browser._driver;
+  const close = driver.close.bind(driver);
+  let closing;
+  driver.close = settings => {
+    if (settings?.abort || browser.isClosed()) return close(settings);
+    return closing ??= gracefulClose();
+  };
+
+  async function gracefulClose() {
+    let timer;
+    let abort = true;
+    try {
+      abort = await Promise.race([
+        Promise.resolve().then(hook).then(() => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(true), timeout); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      await close({abort});
+    }
+  }
+}
+
 export async function launchPersistent(Browser, type, userDataDir, options = {}) {
   const engine = type.name();
   if (engine !== 'chromium') throw Error('launchPersistentContext is only supported in Chromium');
@@ -165,6 +204,7 @@ export async function launchPersistent(Browser, type, userDataDir, options = {})
     const context = await browser._attachContext(options);
     adoptPages(browser, context);
     await watchBrowser(browser, args);
+    installCloseHook(browser, options);
     return context;
   });
 }
@@ -223,7 +263,7 @@ export async function connect(Browser, type, endpoint, options = {}) {
   const started = performance.now();
   const socket = await discover(endpoint, headers, timeout);
   const browser = new Browser(type, {
-    driverPath:options.driverPath, artifactsDir:options.artifactsDir, engine,
+    driverPath:options.driverPath, artifactsDir:options.artifactsDir, logger:options.logger, engine,
     setup:{endpoint:socket, headers, timeout, node:process.execPath, transport:fileURLToPath(new URL('./cdp-transport.mjs', import.meta.url))},
   });
   browser._connected = true;

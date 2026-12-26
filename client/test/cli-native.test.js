@@ -106,3 +106,38 @@ test('CLI session survives between processes and cleans up', async t => {
   for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) await new Promise(done => setTimeout(done, 100));
   assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
 });
+
+test('CLI clicks a reference inside a data: frame', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pwb-cli-'));
+  const server = createServer((_, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end(`<h1>Hello</h1><iframe src="data:text/html,<button onclick='this.textContent=event.isTrusted'>World</button>` +
+      `<iframe srcdoc='<button>Deep</button>'></iframe>"></iframe>` +
+      `<iframe src="data:text/html,<h1>Should be invisible</h1>" style="display: none;"></iframe>`);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await mkdir(join(dir, '.playwright'));
+  const env = {...process.env, PWTEST_DAEMON_SESSION_DIR:join(dir, 'daemon'), PWTEST_CLI_GLOBAL_CONFIG:dir};
+  delete env.PWTEST_SOCKETS_DIR;
+  const cli = (...args) => new Promise(done => execFile(process.execPath, [main, ...args], {cwd:dir, env, timeout:30000},
+    (error, stdout, stderr) => done({code:error ? error.code : 0, stdout, stderr})));
+  t.after(async () => {
+    await cli('close');
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, {recursive:true, force:true});
+  });
+  const snapshot = async ({stdout}) => readFile(join(dir, /\[Snapshot\]\((.+)\)/.exec(stdout)?.[1] ?? assert.fail(stdout)), 'utf8');
+
+  const before = await snapshot(await cli('open', `127.0.0.1:${server.address().port}`));
+  assert.match(before, /- button "World" \[ref=f1e2\]/);
+  const deep = /- button "Deep" \[ref=(f\d+e\d+)\]/.exec(before)?.[1] ?? assert.fail(before);
+  const nested = await cli('hover', deep);
+  assert.equal(nested.code, 0, nested.stdout);
+  assert.match(nested.stdout, /locator\('iframe'\)\.first\(\)\.contentFrame\(\)\.locator\('iframe'\)\.contentFrame\(\)\.getByRole\('button', \{ name: 'Deep' \}\)\.hover/);
+  const clicked = await cli('click', 'f1e2');
+  assert.equal(clicked.code, 0, clicked.stdout);
+  assert.ok(clicked.stdout.includes("await page.locator('iframe').first().contentFrame().getByRole('button', { name: 'World' }).click();"), clicked.stdout);
+  assert.match(await snapshot(clicked), /- button "true"/);
+  assert.match((await cli('click', 'f1e99')).stdout, /Ref f1e99 not found/);
+});

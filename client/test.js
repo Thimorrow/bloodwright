@@ -238,9 +238,21 @@ export function markSlow(info) {
   info._notifySlow?.();
 }
 
+// Keep fixture setup and teardown separate: use() spans the entire test.
+async function fixtureOperation(name, action, invoke) {
+  const info = getActiveTestContext()?.info;
+  if (!info?._reportStep) return invoke();
+  const fixture = info._reportStep('fixture', 'Fixture "' + name + '"');
+  const api = action && info._reportStep('pw:api', action, fixture.record);
+  try { return await invoke(); }
+  catch (error) { api?.end(error); fixture.end(error); throw error; }
+  finally { api?.end(); fixture.end(); }
+}
+
 export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {
+  const managedBrowser = captureContexts || reference;
   const defs = {
-    browser: captureLocations ? {
+    browser: managedBrowser ? {
       scope:'worker',
       fn:async ({launchOptions, _launchBrowser}, use) => {
         const browser = await _launchBrowser(launchOptions);
@@ -251,7 +263,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         finally { await browser.close(); }
       },
     } : { scope:'worker', external:true },
-    ...(captureLocations ? {
+    ...(managedBrowser || process.env.BLOOD_INLINE_PROJECT ? {
       launchOptions:{scope:'worker', isOption:true, value:{}},
       _launchBrowser:{scope:'worker', external:true},
     } : {}),
@@ -263,8 +275,11 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     screenshot: { isOption:true, value:'off' },
     video: { isOption:true, value:'off' },
     testIdAttribute: { isOption:true, value:'data-testid' },
-    ...(captureLocations ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
-    ...(process.env.BLOOD_INLINE_PROJECT || captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
+    ...(captureContexts ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
+    ...(process.env.BLOOD_INLINE_PROJECT ? {
+      headless:{scope:'worker', configurable:true, fn:({launchOptions}, use) => use(launchOptions.headless ?? true)},
+      channel:{scope:'worker', configurable:true, fn:({launchOptions}, use) => use(launchOptions.channel)},
+    } : captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
       fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent }, use) => {
@@ -276,32 +291,32 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     },
     _combinedContextOptions: {
       box: true,
-      scope: 'test', auto: captureLocations ? 'all-hooks-included' : false,
+      scope: 'test', auto: captureContexts ? 'all-hooks-included' : false,
       fn: async ({
-        contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+        contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors, locateOnlyVisible,
         javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
         userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
         colorScheme, reducedMotion, contrast, forcedColors, proxy, trace, screenshot,
       }, use, info) => {
         const options = {
-          ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+          ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors, locateOnlyVisible,
           javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
           viewport, screen, deviceScaleFactor, isMobile,
           colorScheme, reducedMotion, contrast, forcedColors, proxy,
         };
-        if (captureLocations) info._contextDefaults = {
+        if (captureContexts) info._contextDefaults = {
           options, actionTimeout, navigationTimeout,
           capture: context => info._captures?.start(context, trace, screenshot),
         };
         try { await use(options); }
-        finally { if (captureLocations) delete info._contextDefaults; }
+        finally { if (captureContexts) delete info._contextDefaults; }
       },
     },
     context: {
       scope: 'test',
       fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot, video}, use, info) => {
         const recording = info?._captures?.video(video);
-        const context = await browser.newContext(_combinedContextOptions, recording?.options);
+        const context = await fixtureOperation('context', 'Create context', () => browser.newContext(_combinedContextOptions, recording?.options));
         try {
           recording?.follow(context);
           await configureReferenceClock(context);
@@ -311,7 +326,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           try { await use(context); }
           finally { await stop?.(); }
         } finally {
-          await context.close();
+          await fixtureOperation('context', 'Close context', () => context.close());
           await recording?.save();
         }
       },
@@ -319,18 +334,38 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     page: {
       scope: 'test',
       fn: async ({ context }, use) => {
-        const page = await context.newPage();
-        await use(page);
+        const page = await fixtureOperation('page', 'Create page', () => context.newPage());
+        const info = activeRun.getStore()?.info;
+        if (info?._reportStep) {
+          page._apiStep = async (title, params, invoke) => {
+            const step = info._reportStep('pw:api', title, activeRun.getStore()?.activeStep);
+            if (params) step.record.params = params;
+            try { return await invoke(); }
+            catch (error) { step.end(error); throw error; }
+            finally { step.end(); }
+          };
+          const goto = page.goto, setContent = page.setContent;
+          page.goto = (url, options) => page._apiStep('Navigate ' + url, {url}, () => goto.call(page, url, options));
+          page.setContent = (...args) => page._apiStep('Set content', undefined, () => setContent.apply(page, args));
+        }
+        try { await use(page); }
+        finally {
+          if (info?._reportStep) {
+            await fixtureOperation('page', undefined, () => { delete page._apiStep; delete page.goto; delete page.setContent; });
+          }
+        }
       },
     },
   };
   // A named test.use option overrides its contextOptions counterpart, even
   // when its value is false. Resolve through the pool to honor nested scopes.
-  for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
+  for (const option of ['acceptDownloads','locateOnlyVisible','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
     'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
     'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors','proxy']) {
     defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option])};
   }
+  if (process.env.BLOOD_INLINE_PROJECT)
+    defs.bypassCSP = {configurable:true, fn:({contextOptions}, use) => use(contextOptions.bypassCSP)};
   if (reference) {
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
@@ -447,9 +482,18 @@ function registrationSite() {
 }
 
 const captureLocations = Boolean(process.env.BLOOD_TEST_PROJECT);
+const captureContexts = captureLocations || Boolean(process.env.BLOOD_INLINE_PROJECT);
 const extensions = new WeakMap();
 
 function createTestType(pool, groups = []) {
+  // Reference specs use the short form to override the worker option.
+  function inheritLaunchScope(group) {
+    if (process.env.BLOOD_UPSTREAM_URL && pool.get('launchOptions')?.scope === 'worker' &&
+        typeof group?.launchOptions === 'function')
+      return {...group, launchOptions:[group.launchOptions, {scope:'worker'}]};
+    return group;
+  }
+
   function registerTest(title, second, third, flags = {}) {
     if (process.env.BLOOD_INLINE_PROJECT && scopes().some(scope => scope.definitionFinished))
       throw Error('Playwright Test did not expect test() to be called here.\n' +
@@ -618,13 +662,13 @@ function createTestType(pool, groups = []) {
       throw new TypeError('test.use() expects an options object');
     }
     if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(options, modifierLocation());
-    scopes().at(-1).useOverrides.push(options);
+    scopes().at(-1).useOverrides.push(inheritLaunchScope(options));
   };
 
   testFn.extend = (fixtures = {}) => {
     if (extensions.has(fixtures)) throw Error('test.extend() accepts fixture definitions. Did you mean to call mergeTests()?');
     if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(fixtures, modifierLocation());
-    return createTestType(pool.extend(fixtures), [...groups, fixtures]);
+    return createTestType(pool.extend(inheritLaunchScope(fixtures)), [...groups, fixtures]);
   };
 
   testFn.beforeEach = (first, second) => {
@@ -670,7 +714,7 @@ function createTestType(pool, groups = []) {
     const stepStack = ctx?.steps ?? [];
     const now = performance.now();
     const boxedStack = options.box && ctx?.info?._boxError ? new Error().stack : undefined;
-    const record = ctx?.info?._steps && {title};
+    const record = ctx?.info?._steps && {title, ...(options.params && {params:options.params})};
     if (record) {
       const parent = ctx.activeStep ?? ctx.info._phase;
       const children = parent ? parent.steps ??= [] : ctx.info._steps;

@@ -23,7 +23,10 @@ fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
             stale.push(key.clone())
         }
     }
-    for key in stale { let _ = p.utility_worlds.remove(key) }
+    for key in stale {
+        let _ = p.utility_worlds.remove(key)
+        let _ = p.helpers.remove("$source utility")
+    }
 }
 
 // Include the actual inspector id and frame of each live execution context.
@@ -49,7 +52,7 @@ fn utility_world_params() -> str {
     "{\"source\":\"\",\"worldName\":${std.json.encode(UTILITY_WORLD)},\"runImmediately\":true}"
 }
 
-priv fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
     let key = "${p.session} $target"

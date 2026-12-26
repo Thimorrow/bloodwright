@@ -3,7 +3,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { snapshotFile, snapshotTemplate } from './test-artifacts.js';
 import { withSuffix } from './snapshot-name.js';
 
-function readRegular(path) {
+export function readRegular(path) {
   const stat = lstatSync(path, {throwIfNoEntry: false});
   if (!stat) return;
   if (!stat.isFile()) throw new Error('Expected a regular snapshot file: ' + path);

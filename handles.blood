@@ -614,9 +614,26 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 const waiting = method === 'handle.wait' || method === 'handle.waitForElementState' || method === 'handle.cancelWait'
                 // Firefox suppresses page promise reactions with scripts disabled.
                 // Return synchronous evaluation results before the first await.
-                if (method === 'handle.evaluate' && payload.synchronous) {
+                if (payload.synchronous && (method === 'handle.evaluate' || method === 'handle.locatorEvaluate' || method === 'handle.locatorEvaluateAll')) {
                     const hasArg = HOP.call(payload, 'arg')
-                    const result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, hasArg ? decode(payload.arg) : undefined)
+                    const arg = hasArg ? decode(payload.arg) : undefined
+                    let result
+                    if (method === 'handle.evaluate') {
+                        result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    } else {
+                        const nodes = probe.select(selector)
+                        const all = method === 'handle.locatorEvaluateAll'
+                        if (!all && !nodes.length) {
+                            if (payload.strict === false) throw Error('Failed to find element matching selector "' + selector + '"')
+                            return JSON.stringify({ok:false, missing:true,
+                                error:encode(Error('Locator ' + selector + ' matched no elements after ' + payload.timeout + ' ms'))})
+                        }
+                        if (!all && payload.strict !== false && nodes.length > 1)
+                            throw Error('strict mode violation: ' + selector + ' resolved to ' + nodes.length + ' elements')
+                        const view = !all && nodes[0].ownerDocument?.defaultView
+                        const callback = view && view !== window ? compileFunction(payload.fn, view.eval) : compileFunction(payload.fn)
+                        result = callback(all ? nodes : nodes[0], arg)
+                    }
                     if (result && typeof result.then === 'function') throw Error('Cannot await page scripts with JavaScript disabled')
                     return JSON.stringify({ok:true, value:encode(result)})
                 }
@@ -958,7 +975,12 @@ fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>)
     let world = if context.is_empty() { "" } else { ",\"executionContextId\":$context" }
     let raw = if handle is .Some(id) { p.adopt_element(frame, world, id)? }
         else { p.resolve_frame_node(frame, world, "")? }
-    let reason = if handle.is_some() { "Unable to adopt element handle from a different document" } else { "Frame has been detached." }
+    p.register_resolved_node(raw, probe, context, handle.is_some())?
+}
+
+priv fn Page.register_resolved_node(mut p: Page, raw: str, probe: str, context: str, adopting: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let reason = if adopting { "Unable to adopt element handle from a different document" } else { "Frame has been detached." }
     let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
     let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else { fail BrowserError { message: reason.clone() } }
     let .Some(obj) = node.opt_str("objectId")? else { fail BrowserError { message: reason.clone() } }
@@ -972,6 +994,25 @@ fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>)
         p.call("Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":$source,\"arguments\":[$argument],\"returnByValue\":true}")?
     }
     remote_result(answer)?.field("value")?.as_str()?
+}
+
+// Query once in the utility world. Transfer the inspector reference, never
+// a selector or DOM path, back to the main document's handle registry.
+priv fn Page.utility_match(mut p: Page, selector: str, frame: str, context: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let start = p.place()
+    defer p.go_to(start)
+    p.world = p.utility_world(frame)?
+    let key = "${p.session} utility"
+    let helper = p.helpers.get_cloned(key) ?? ""
+    if helper.is_empty() {
+        helper = p.remote_object(p.dom_expression(true))?
+        p.helpers.insert(key, helper.clone())
+    }
+    let raw = p.invoke_reference(helper, "function(){return this.select(${std.json.encode(selector)})[0] ?? null}")?
+    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
+    defer p.release_remote(obj)?
+    .Some(p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?)
 }
 
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
@@ -1010,6 +1051,17 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
     }
     if !is_handle_method(method) {
         fail BrowserError { message: "Unsupported handle method: $method" }
+    }
+    if method == "handle.elementHandle" && frame.is_none() && !has_frame_control(selector) && std.json.Cursor.new(value).bool_or("checkWorld", false)? {
+        let probe = p.probe()?
+        if p.invoke(probe, "function(){return String(this.useUtility(${std.json.encode(selector)}))}")? == "true" {
+            let main = p.main_frame_id()?
+            let .Some(context) = p.worlds.get_cloned("${p.session} $main") else { fail BrowserError { message: "Execution context was destroyed" } }
+            let _ = p.run_handle("handle.adopt", "", "{}")?
+            let .Some(raw) = p.utility_match(selector, main, context)? else { return r#"{"ok":true,"handle":null}"# }
+            let desc = p.register_resolved_node(raw, std.json.encode(probe), context, true)?
+            return "{\"ok\":true,\"handle\":$desc}"
+        }
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
     if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }

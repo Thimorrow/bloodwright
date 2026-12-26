@@ -1,4 +1,5 @@
 // Adapt project metadata to the native scheduler. No callbacks are run here.
+import { observeWorkers } from './reference-worker.mjs';
 import { interruptRunner } from '../client/project-server.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
@@ -144,16 +145,19 @@ function interruptedPhase(groups, events, workers, next_worker) {
 
 export async function executePhase(runtime, phase, settings) {
   const {workers, firstWorker, limit, strategy, seed, events} = settings;
-  const projects = [], groups = [];
+  const projects = [], groups = [], outputs = [];
   for (const {project, runs} of phase) {
     for (const [repeatEachIndex, specs] of runs.entries()) {
       if (!specs.length) continue;
       const index = projects.length;
       const selected = Object.groupBy(specs, spec => spec.path);
       for (const path of Object.keys(selected)) selected[path] = selected[path].map(spec => spec.title);
-      const entry = {...project, index, repeatEachIndex, selected, events, workers};
+      const planned = Object.fromEntries(Object.entries(Object.groupBy(specs, spec => spec.path)).map(([file, entries]) =>
+        [file, Object.fromEntries(entries.filter(s => s.planned).map(s => [s.title, s.planned]))]));
+      const entry = {...project, index, repeatEachIndex, selected, planned, events, workers};
       const manifest = join(runtime, 'worker-' + index + '.json');
       writeFileSync(manifest, JSON.stringify(entry));
+      outputs.push(project.outputDir);
       projects.push({manifest, limit:project.workers ?? workers});
       for (const batch of testGroups(specs, workers)) groups.push({project:entry, specs:batch});
     }
@@ -163,7 +167,7 @@ export async function executePhase(runtime, phase, settings) {
     groups.sort((a, b) => a.key.localeCompare(b.key));
   }
   const plan = {
-    workers, first_worker:firstWorker, max_failures:limit, strategy, projects,
+    lifecycle:true, stop_ms:settings.stopMs, workers, first_worker:firstWorker, max_failures:limit, strategy, projects,
     groups: groups.map(({project, specs}) => ({
       project:project.index, path:specs[0].path, pool:specs[0].workerPool,
       locks:[...new Set(specs.flatMap(spec => spec.locks))],
@@ -175,7 +179,8 @@ export async function executePhase(runtime, phase, settings) {
     })),
   };
   if (!groups.length) return {workers:0, next_worker:firstWorker, entries:[], streams:[]};
-  const report = await runNative(runtime, plan, settings.deadline, settings.signal);
+  const finish = observeWorkers(runtime, outputs, firstWorker, settings.operate, settings.stopMs);
+  const report = await runNative(runtime, plan, settings.deadline, settings.signal).finally(finish);
   if (!report) return interruptedPhase(groups, events, workers, firstWorker);
   if (report.groups.length !== groups.length) throw Error('Native runner dropped a group');
   const {byKey, streams, environments} = collectEvents(events);
@@ -187,7 +192,7 @@ export async function executePhase(runtime, phase, settings) {
     for (const [i, result] of results.entries()) {
       const item = specs[i];
       if (result.title !== item.title) throw Error('Native runner returned a different test');
-      const attempts = result.attempts.map(({attempt, group, at, worker, slot, blocked, interrupted, worker_error}) => {
+      const attempts = result.attempts.map(({attempt, group, at, worker, slot, blocked, interrupted, worker_error, stop_timeout}) => {
         if (at !== i || group !== g) throw Error('Native attempt belongs to a different test');
         const key = JSON.stringify([project.index, item.path, item.title, attempt.retry]);
         const record = byKey.get(key);
@@ -197,7 +202,9 @@ export async function executePhase(runtime, phase, settings) {
         if (status === 'timedOut' && record?.pending) attempt.error = record.pending;
         if (worker_error) {
           const errors = record?.tail?.workerErrors;
-          workerErrors.push({worker, errors:errors?.length ? errors : ['Error: worker process exited unexpectedly']});
+          const failures = [...(errors ?? [])];
+          if (stop_timeout) failures.push('Error: worker process did not exit within ' + settings.stopMs + 'ms after stop, force-killed it');
+          workerErrors.push({worker, errors:failures.length ? failures : ['Error: worker process exited unexpectedly']});
         }
         return {...attempt, status, order:order.get(key), workerIndex:record?.beforeTestError ? -1 : worker,
           parallelIndex:record?.beforeTestError ? -1 : slot, blocked,

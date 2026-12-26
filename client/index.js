@@ -13,21 +13,27 @@ export { devices } from './third_party/device-descriptors.js';
 import { documentReplaced, installBindings, installContextBindings } from './bindings.js';
 import { contextMediaOptions, installCapture, normalizeViewportSize } from './capture.js';
 import { attachBrowser, attachPage, closeSessions, installCoverage } from './coverage.js';
+import { installTraceCoverage } from './istanbul-coverage.js';
 import { dropPayload, installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
 import { installHar } from './har.js';
+import { installHarTracing } from './har-tracing.js';
 import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
-import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { installCloseHook, launchOptions, checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
+import { Screencast } from './screencast.js';
 import { Videos } from './video.js';
+import { installScreencastActions } from './screencast-actions.js';
 import { runLocatorHandlers } from './locator-handlers.js';
+import { WebMCP } from './webmcp.js';
+import { logCalls } from './logger.js';
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -51,6 +57,7 @@ function browserType(engine) {
     name: () => engine,
     executablePath: () => browserExecutablePath(engine),
     async launch(options = {}) {
+      options = launchOptions(type, options);
       const args = checkLaunchArgs(engine, options.args);
       const visible = showScrollbars(engine, options.ignoreDefaultArgs);
       const proxy = launchProxy(options.proxy);
@@ -60,11 +67,16 @@ function browserType(engine) {
         setup: args || visible || proxy ? {args, showScrollbars:visible, proxy:driverProxy(proxy)} : undefined });
       await browser._driver.ready();
       if (args) await watchBrowser(browser, args);
+      installCloseHook(browser, options);
       return browser;
     },
-    launchPersistentContext: (userDataDir, options) => launchPersistent(Browser, type, userDataDir, options),
+    async launchPersistentContext(userDataDir, options) {
+      return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));
+    },
     connectOverCDP: (endpoint, options) => connect(Browser, type, endpoint, options),
   };
+  if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+    type._playwright = {_defaultLaunchOptions:{headless:true}};
   return type;
 }
 
@@ -93,6 +105,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
   if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
     throw TypeError('serviceWorkers must be "allow" or "block"');
   if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
+  if (options.locateOnlyVisible !== undefined && typeof options.locateOnlyVisible !== 'boolean') throw TypeError('locateOnlyVisible must be a boolean');
   if (options.offline !== undefined && typeof options.offline !== 'boolean') throw TypeError('offline must be a boolean');
   const credentials = options.httpCredentials === undefined ? undefined : httpCredentials(options.httpCredentials);
   const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
@@ -119,6 +132,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.
     context._strictSelectors = options.strictSelectors ?? false;
+    context._locateOnlyVisible = options.locateOnlyVisible ?? false;
     // Recording also needs the frames while the test is idle.
     context._watchTargets = !!video || (!!context._driver.version && context._driver.engine !== 'firefox');
     context._video = video?.key;
@@ -132,6 +146,8 @@ function contextSettings(options, downloadsPath, recordVideo) {
     context._httpCredentials = options.httpCredentials;
     context._proxy = proxy ?? context._browser._proxy;
     context._proxyLogin = proxyLogin(context._driver.engine, context._proxy);
+    context._logger = options.logger ?? context._browser._logger;
+    logCalls(context, 'browserContext', context._logger);
     if (har) recordHar(context, har);
     return context;
   }};
@@ -147,6 +163,7 @@ class Browser {
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
     this._proxy = options.proxy;
+    this._launchArgs = options.setup?.args;
     this._recordVideo = (video, viewport) => (this._driver.videos ??= new Videos(this._driver)).configure(video, viewport, options.artifactsDir);
     installEvents(this);
     this._driver = new Driver(options, () => {
@@ -159,6 +176,8 @@ class Browser {
       this._emit('disconnected', this);
     });
     fixtureBrowsers?.add(this);
+    this._logger = options.logger;
+    logCalls(this, 'browser', this._logger);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
       this._channel = {
         killForTests: () => this._driver.close({abort:true}),
@@ -249,6 +268,21 @@ class Browser {
 
 
   newPage(options) {
+    const defaults = this._contextDefaults?.();
+    const create = async () => {
+      const context = await this._driver.run(() => this.#createContext(true, options));
+      try {
+        // Outside the queue: starting a trace queues its own command.
+        context._stopTestCapture = await defaults.capture(context);
+        const page = await this._driver.run(() => context._createPage());
+        await page._bindingSetup;
+        return page;
+      } catch (error) {
+        await context.close().catch(() => {});
+        throw error;
+      }
+    };
+    if (defaults) return create();
     return this._driver.run(async () => {
       const context = await this.#createContext(true, options);
       try {
@@ -327,6 +361,8 @@ class BrowserContext {
       if (this.isClosed()) throw Error('Context is closed');
       return this._driver.send(method, {context:this._id, value});
     }));
+    installTraceCoverage(this, (method, value) => this._driver.run(() => this._driver.send(method, {context:this._id, value})));
+    installHarTracing(this);
   }
 
   browser() { return this._browser; }
@@ -520,6 +556,7 @@ class Page extends Queries {
     this._context = context;
     this.request = context.request;
     this.clock = context.clock;
+    this.screencast = new Screencast(this);
     this._opener = opener;
     this._navigations = 0;
     this._generation = 0;
@@ -557,8 +594,11 @@ class Page extends Queries {
     installPageEvents(this, request);
     installWebSocketRoutes(this);
     installActionDelay(this);
+    logCalls(this, 'page', context._logger);
+    installScreencastActions(this);
   }
 
+  get webmcp() { return this.mainFrame().webmcp; }
   context() { return this._context; }
   async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
@@ -600,8 +640,21 @@ class Page extends Queries {
         this._remotes.delete(id);
       }
     }
-    if (method === 'handle.evaluate' && this._context._scriptsDisabled && this._driver.engine === 'firefox')
-      value = JSON.stringify({ ...JSON.parse(value), synchronous: true });
+    if (this._context._scriptsDisabled && this._driver.engine === 'firefox' &&
+        ['handle.evaluate', 'handle.locatorEvaluate', 'handle.locatorEvaluateAll'].includes(method)) {
+      // Firefox will not schedule a page promise here. Retry only a missing
+      // element, before the callback has had any opportunity to run.
+      const payload = JSON.parse(value);
+      value = JSON.stringify({...payload, synchronous:true});
+      if (method === 'handle.locatorEvaluate' && payload.strict !== false) {
+        const deadline = performance.now() + payload.timeout;
+        for (;;) {
+          const result = await this._driver.send(method, {context:this._context._id, page:this._id, selector, value});
+          if (!JSON.parse(result).missing || !(performance.now() < deadline)) return result;
+          await this.waitForTimeout(Math.min(25, deadline - performance.now()));
+        }
+      }
+    }
     const result = await this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
     if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
       this._framesDirty = false;
@@ -1135,6 +1188,7 @@ class Page extends Queries {
     await Promise.all([...this.#highlights.keys()].map(frame => this._highlight(frame, undefined, false)));
   }
   _restoreHighlights(frame) {
+    if (!frame.parentFrame()) this.screencast._restore();
     if (!this.#highlights.has(frame)) return;
     this._driver.detached(async () => {
       const current = this.#highlights.get(frame);
@@ -1371,6 +1425,7 @@ class Page extends Queries {
       this.#highlights.delete(frame);
       frame._interruptReads('Frame was detached');
     }
+    if (name === 'framenavigated' && !frame.parentFrame()) this.screencast._restore();
     this._context._emit(name, frame);
     this._emit(name, frame);
   }
@@ -1488,6 +1543,8 @@ class Page extends Queries {
   setChecked(selector, value, options) { return value ? this.check(selector, options) : this.uncheck(selector, options); }
 
   close({reason, runBeforeUnload = false} = {}) {
+    if (this._context._owned && !this._popup && (this._context._stopTestCapture || this._context._captureClosing))
+      return this._context.close({reason});
     if (runBeforeUnload && (!this._context._owned || this._popup)) {
       return this._driver.closePage(this, async () => {
         if (this.isClosed() || this._closing) return;
@@ -1645,6 +1702,7 @@ class Frame extends Queries {
     page._children = [];
     for (const frame of previous.reverse()) page._emitFrame('framedetached',frame);
   }
+  get webmcp() { return this._webmcp ??= new WebMCP(this); }
   page() { return this._page; }
   url() { return this._url; }
   name() { return this._name; }

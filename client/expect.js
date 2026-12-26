@@ -1,3 +1,4 @@
+import { sep } from 'node:path';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
@@ -5,7 +6,8 @@ import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { matchSnapshot } from './snapshot-files.js';
-import { getActiveTestContext } from './test.js';
+import { ariaBaseline } from './snapshot-aria.js';
+import { getActiveTestContext, runWithTestContext } from './test.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 
 const softErrors = new AsyncLocalStorage();
@@ -194,6 +196,7 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
     if (label && label !== '[object Object]') spec.locator = label;
   }
   let [expected, options] = args;
+  let baseline;
   if (key in states) {
     options = expected;
     const [normal, opposite] = states[key];
@@ -220,9 +223,11 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
     if (name === 'role' && typeof expected !== 'string')
       throw new Error('"role" argument in toHaveRole must be a string');
     if (name === 'aria') {
-      if (typeof expected !== 'string') throw TypeError('Expected an ARIA template string');
+      if (typeof expected !== 'string') options = {...options, ...expected};
+      baseline = ariaBaseline(getActiveTestContext()?.info, expected, isNot, callsite);
+      if (!baseline) return;
       spec.expression = 'to.match.aria';
-      spec.template = expected = unindent(expected);
+      spec.template = expected = baseline.withChildren(unindent(baseline.template));
     } else if (name === 'count') {
       if (!Number.isSafeInteger(expected)) throw TypeError('Expected an integer count');
       spec.expectedNumber = expected;
@@ -252,14 +257,25 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   spec.totalTimeout = timeout;
 
   const signal = options?.signal;
-  const failure = (obs, reason, timedOut) => browserFailure(spec, expected, obs, reason, timedOut, callsite);
+  let received;
+  const failure = (obs, reason, timedOut) => {
+    // Only a completed comparison can supply a new baseline.
+    received = obs?.found && !obs.error && !reason && !signal?.aborted ? obs.received : undefined;
+    return browserFailure(spec, expected, obs, reason, timedOut, callsite);
+  };
   if (signal?.aborted) throw failure(null, 'The assertion was aborted: ' + abortMessage(signal));
   if (spec.predicate) return matchURL(actual, expected, spec, signal, failure);
-  if (spec.page && key === 'toMatchAriaSnapshot') actual = actual.locator('body');
+  if (spec.page && key === 'toMatchAriaSnapshot') {
+    actual = actual.locator('body');
+    actual._unfiltered = true; // A page assertion ignores locateOnlyVisible.
+  }
   try {
     await pollAssertion(actual, spec, signal, failure);
   } catch (error) {
-    if (error.matcherResult) throw error;
+    if (error.matcherResult) {
+      if (typeof received?.regex === 'string' && baseline?.settle(received.regex)) return;
+      throw error;
+    }
     if (key === 'toMatchAriaSnapshot' && error.message.startsWith('expect: '))
       throw failure(null, error.message.slice(8).trimEnd());
     throw error;
@@ -628,6 +644,20 @@ async function poll(probe, {intervals = [100, 250, 500, 1000], timeout}, origin)
   throw error;
 }
 
+// These describe one capture. Upstream ignores them in the project config.
+const callOnlyScreenshotOptions = new Set(['clip', 'fullPage', 'mask', 'maskColor', 'omitBackground', 'signal', 'type']);
+const screenshotDefaults = options => options &&
+  Object.fromEntries(Object.entries(options).filter(([key]) => !callOnlyScreenshotOptions.has(key)));
+
+function stepTitle(key, [name]) {
+  if (key === 'toHaveScreenshot') {
+    if (name && typeof name === 'object' && !Array.isArray(name)) name = name.name;
+    if (Array.isArray(name)) name = name.join(sep);
+    if (name) key += '(' + name + ')';
+  }
+  return 'Expect "' + key + '"';
+}
+
 const matcherSets = new WeakMap();
 
 // Combine custom matchers without mutating the source assertions or leaking
@@ -675,7 +705,10 @@ function createExpect(defaults = {}, custom = {}) {
     function run(value, key, args) {
       if (Object.hasOwn(custom, key)) {
         const result = custom[key].call({isNot, equals: matches}, value, ...args);
-        const verifyCustom = r => verify(r.pass, key, value, args[0], isNot, r.message?.());
+        const verifyCustom = r => {
+          if (Boolean(r.pass) !== isNot) return;
+          verify(r.pass, key, value, args[0], isNot, r.message?.());
+        };
         return result?.then ? result.then(verifyCustom) : verifyCustom(result);
       }
       if (Object.hasOwn(states, key) || Object.hasOwn(values, key)) {
@@ -694,9 +727,17 @@ function createExpect(defaults = {}, custom = {}) {
         }
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
         const project = getActiveTestContext()?.info?.project;
-        const defaults = project?.expect?.toHaveScreenshot;
+        const defaults = screenshotDefaults(project?.expect?.toHaveScreenshot);
+        // The step context adds frames of its own between here and the caller.
+        const inner = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
+        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !inner.some(part => line.includes(part)));
         const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
-        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout));
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout))
+          .catch(error => {
+            // Report the assertion instead of the client's own frames.
+            if (error?.matcherResult && frame) error.stack = error.toString() + '\n' + frame;
+            throw error;
+          });
       }
       if (key === 'toPass') {
         if (typeof value !== 'function') throw TypeError('Expected a function');
@@ -728,7 +769,13 @@ function createExpect(defaults = {}, custom = {}) {
       if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key}, origin);
       return (...args) => {
         const ctx = getActiveTestContext();
-        const step = ctx?.info?._reportStep?.('expect', 'Expect "' + key + '"', ctx.activeStep);
+        const locator = ctx?.info?._reportStep && actual?._page?._apiStep && typeof actual._selector === 'string' ? String(actual) : '';
+        const step = ctx?.info?._reportStep?.('expect', stepTitle(key, args) + (locator ? ' ' + locator : ''), ctx.activeStep);
+        if (locator) step.record.params = {locator};
+        // Baselines and images belong to the assertion that attached them.
+        const attaches = step?.record && (key === 'toHaveScreenshot' || key === 'toMatchSnapshot');
+        const invoke = (value, ...rest) => attaches
+          ? runWithTestContext({...ctx, activeStep:step.record}, () => run(value, ...rest)) : run(value, ...rest);
         try {
           let result;
           if (opts.poll) {
@@ -745,10 +792,10 @@ function createExpect(defaults = {}, custom = {}) {
             const promise = typeof actual === 'function' ? actual() : actual;
             if (!promise?.then) throw TypeError('Expected a promise');
             result = Promise.resolve(promise).then(
-              value => { if (opts.promise === 'rejects') assert.fail('Expected rejected promise, received ' + util.inspect(value)); return run(value, key, args); },
-              error => { if (opts.promise === 'resolves') throw error; return run(error, key, args); },
+              value => { if (opts.promise === 'rejects') assert.fail('Expected rejected promise, received ' + util.inspect(value)); return invoke(value, key, args); },
+              error => { if (opts.promise === 'resolves') throw error; return invoke(error, key, args); },
             );
-          } else result = run(actual, key, args);
+          } else result = invoke(actual, key, args);
           if (result?.then) return result.then(value => { step?.end(); return value; },
             error => { step?.end(error); return fail(error); });
           step?.end();

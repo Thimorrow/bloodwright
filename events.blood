@@ -95,11 +95,16 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
         return
     }
     let .Some(params) = msg.opt_field("params")? else { return }
+    p.observe_console(method, params)?
     if method == "Page.javascriptDialogOpening" || method == "Page.dialogOpened" || method == "Dialog.javascriptDialogOpening" {
         return p.dialog(source, params)?
     }
     if !p.interactive || !p.tabs.contains(source) { return }
     if method.starts_with("Network.webSocket") || method.starts_with("Page.webSocket") {
+        if method == "Network.webSocketWillSendHandshakeRequest" || method == "Network.webSocketHandshakeResponseReceived" {
+            let handshake = websocket_handshake(params)?
+            std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"websocket\",\"page\":${std.json.encode(source)},\"data\":$handshake}\n")?
+        }
         let event = websocket_event(method, params)?
         if !event.is_empty() {
             std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"websocket\",\"page\":${std.json.encode(source)},\"data\":$event}\n")?

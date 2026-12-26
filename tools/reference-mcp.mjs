@@ -2,9 +2,10 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { constants, closeSync, openSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, lstatSync, constants, closeSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as base, expect as baseExpect } from '../client/test.js';
+import { resolveConfig } from './reference-mcp-config.mjs';
 
 export async function writeFiles(files, {update = false} = {}) {
   const {writeFiles: writeProject} = await import('./reference-inline.mjs');
@@ -29,7 +30,20 @@ export function formatLog(stderr) {
   return {...entries};
 }
 
+const responseRoots = new WeakMap();
 const driver = fileURLToPath(new URL('../form-test', import.meta.url));
+
+// Logs belong to an explicit, disposable fixture session. Reopen for each
+// entry so a failed write cannot poison subsequent tool calls.
+function sessionEntry(params, response, cwd) {
+  const name = params.name;
+  const {code, page, snapshot, inlineSnapshot, error, result} = parseResponse(response, cwd);
+  const sensitive = /type|cookie|storage|fill|press|secret|evaluate/.test(name);
+  const block = value => ['```json', JSON.stringify(value, null, 2), '```'].join('\n');
+  const args = sensitive ? '[redacted]' : params.arguments ?? {};
+  const data = sensitive ? '[redacted]' : {code, page, snapshot, inlineSnapshot, error, result};
+  return ['### Tool call: ' + name, '- Args', block(args), '- Result', block(data), '', ''].join('\n');
+}
 
 function connect(browser, cwd, config) {
   const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, BLOOD_ENGINE: browser,
@@ -38,8 +52,9 @@ function connect(browser, cwd, config) {
   const key = browser.toUpperCase();
   if (!process.env[key]) throw Error('Missing ' + key + ' executable');
   env[key] = process.env[key];
+  const log = config.saveSession ? mkdtempSync(join(cwd, 'session-')) : undefined;
   const child = spawn(driver, [], { cwd, env, stdio: 'pipe' });
-  let sequence = 0, stderr = '', failure;
+  let sequence = 0, stderr = log ? 'Session: ' + log + '\n' : '', failure;
   const pending = new Map();
   const fail = error => {
     failure ??= error;
@@ -80,7 +95,21 @@ function connect(browser, cwd, config) {
   const client = {
     ping: () => rpc('ping'),
     listTools: params => rpc('tools/list', params),
-    callTool: params => rpc('tools/call', params),
+    async callTool(params) {
+      const result = await rpc('tools/call', params);
+      responseRoots.set(result, cwd);
+      if (log) {
+        try {
+          const entry = sessionEntry(params, result, cwd);
+          const fd = openSync(join(log, 'session.md'), constants.O_APPEND | constants.O_CREAT |
+            constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+          try { writeFileSync(fd, entry); } finally { closeSync(fd); }
+        } catch (error) {
+          stderr = (stderr + 'Session log write failed: ' + error.message + '\n').slice(-65536);
+        }
+      }
+      return result;
+    },
     async close() {
       child.stdin.end();
       const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
@@ -110,25 +139,14 @@ export const test = base.extend({
     const clients = [];
     try {
       await use(async (options = {}) => {
-        for (const key of Object.keys(options))
-          if (!['args', 'clientName', 'noTimeoutForTest'].includes(key)) throw Error('Unsupported MCP client option: ' + key);
-        const config = {origin:server.PREFIX, timeout:options.noTimeoutForTest ? 5000 : 10000};
-        const caps = new Set(mcpCaps || []);
-        const args = [...(mcpArgs || []), ...(options.args || [])];
-        for (let i = 0; i < args.length; i++) {
-          const arg = args[i];
-          if (arg === '--snapshot-boxes') config.boxes = true;
-          else if (arg === '--test-id-attribute' && args[i+1]) config.testId = args[++i];
-          else if (/^--snapshot-mode=(full|none)$/.test(arg)) config.snapshot = arg.split('=')[1];
-          else if (/^--timeout-action=\d+$/.test(arg)) config.timeout = Number(arg.split('=')[1]);
-          else if (arg.startsWith('--caps=')) arg.slice(7).split(',').forEach(cap => caps.add(cap));
-          else if (arg === '--vision') caps.add('vision');
-          else throw Error('Unsupported MCP option: ' + arg);
+        const {browser, config, outputDir} = resolveConfig(options, {origin:server.PREFIX, cwd:info.outputPath(),
+          browser:mcpBrowser, args:mcpArgs, caps:mcpCaps});
+        const cwd = outputDir ? info.outputPath(outputDir) : info.outputPath();
+        if (outputDir) {
+          try { mkdirSync(cwd, {mode:0o700}); }
+          catch (error) { if (error.code !== 'EEXIST' || !lstatSync(cwd).isDirectory()) throw error; }
         }
-        config.testing = caps.has('testing');
-        config.network = caps.has('network');
-        config.vision = caps.has('vision');
-        const session = connect(mcpBrowser, info.outputPath(), config);
+        const session = connect(browser, cwd, config);
         clients.push(session.client);
         await session.initialize(options.clientName);
         return {client:session.client, stderr:session.stderr};
@@ -157,6 +175,7 @@ export function parseResponse(response, cwd) {
   const link = raw?.match(/\[Snapshot\]\(([^)]+)\)/);
   let snapshot, inlineSnapshot;
   if (link && cwd) {
+    cwd = responseRoots.get(response) ?? cwd;
     if (!/^[\w.-]+\.yml$/.test(link[1])) throw Error('Invalid snapshot path');
     const fd = openSync(join(cwd, link[1]), constants.O_RDONLY | constants.O_NOFOLLOW);
     try { snapshot = readFileSync(fd, 'utf8'); } finally { closeSync(fd); }

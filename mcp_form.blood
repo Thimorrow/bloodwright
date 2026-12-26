@@ -1,0 +1,56 @@
+namespace playwright
+
+// Form tools for the private reference harness. The public loopback mode keeps
+// its own browser_type and never reaches this file.
+priv const FORM_TOOLS: str = r#",
+{"name":"browser_fill_form","inputSchema":{"type":"object","properties":{"fields":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"element":{"type":"string"},"name":{"type":"string"},"type":{"enum":["textbox","checkbox","radio","combobox","slider"]},"value":{"type":"string"}},"required":["target","name","type","value"]}}},"required":["fields"]}}"#
+
+fn reference_form_tools() -> str { FORM_TOOLS.replace("\n", "") }
+
+priv fn Page.reference_set_checked(mut p: Page, selector: str, checked: bool, timeout: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let wanted = if checked { "true" } else { "false" }
+    if p.read_element(selector, "isChecked")? == wanted { return }
+    let _ = p.wait_for(selector, "click", "", timeout)?
+    p.mouse_down("left", 1)?
+    p.mouse_up("left", 1)?
+    if p.read_element(selector, "isChecked")? != wanted {
+        fail BrowserError { message: "Clicking the checkbox did not change its state" }
+    }
+}
+
+// Fields are applied in order. A failure stops the form and leaves the earlier
+// fields filled, like the same sequence of locator calls.
+fn Page.reference_fill_form(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let timeout = config.u64_or("timeout", 10000)?
+    let fields = args.field("fields")?
+    let code: Vec<str> = []
+    while fields.next_elem()? is .Some(field) {
+        let _ = field.field("name")?.as_str()?
+        let kind = field.field("type")?.as_str()?
+        let value = field.field("value")?.as_str()?
+        let toggle = kind == "checkbox" || kind == "radio"
+        if !toggle && kind != "textbox" && kind != "slider" && kind != "combobox" {
+            fail BrowserError { message: "Invalid field type" }
+        }
+        if toggle && value != "true" && value != "false" {
+            fail BrowserError { message: "Expected \"true\" or \"false\" for a $kind field" }
+        }
+        let (selector, display) = p.reference_target(config, field)?
+        let operation = ""
+        if toggle {
+            p.reference_set_checked(selector, value == "true", timeout)?
+            operation = if value == "true" { "check()" } else { "uncheck()" }
+        } else if kind == "combobox" {
+            let result = p.control_step(selector, "selectOption", "[{\"label\":${std.json.encode(value)}}]", false)?
+            if result.starts_with("~") { fail BrowserError { message: result } }
+            operation = "selectOption(${reference_quote(value)})"
+        } else {
+            p.fill(selector, value)?
+            operation = "fill(${reference_quote(value)})"
+        }
+        code.push("await page.$display.$operation;")
+    }
+    std.text.join(code, "\n")
+}

@@ -309,7 +309,8 @@ class Response extends HeadersView {
     return {protocol:this._request._end?.metrics?.securityConnection?.protocol,
       subjectName:certificate.subject, validFrom:certificate.validFrom, validTo:certificate.validUntil};
   }
-  async body() {
+  async body() { return this.internalBody(); }
+  async internalBody() {
     if (this.status() >= 300 && this.status() < 400) throw Error('Response body is unavailable for redirect responses');
     if (this._request._fulfilled !== undefined) return Buffer.from(this._request._fulfilled,'base64');
     const error = await this.finished();

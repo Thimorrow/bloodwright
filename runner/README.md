@@ -121,8 +121,9 @@ Sämtliche Versuche dieser Tests bleiben erhalten. Die Umgebungsvariablen
 `PLAYWRIGHT_HTML_ONLY_FAILURES` haben Vorrang. Mit `false` lässt sich ein
 Filter ausschalten. Beim Auflisten mit `--list` gilt kein Filter.
 Blob-Archive und Perfetto-Zeitspannen für Testversuche bleiben vollständig.
-Die Perfetto-Ausgabe enthält derzeit Testzeiten und Worker, keine vollständige
-Aufzeichnung aller Hooks und Browseraktionen.
+Die Perfetto-Ausgabe enthält Versuche, Worker-Spuren, aufgezeichnete Schritte und
+globale Fehler. Sie wird bei `.gz` komprimiert und beachtet
+`PLAYWRIGHT_PERFETTO_OUTPUT_FILE`. Browseraktionen mit Parametern fehlen noch.
 
 ### Lokale Berichte zusammenführen
 
@@ -241,7 +242,7 @@ Mit einem Worker ohne Browserwiederverwendung meldet der Runner jedes Ergebnis s
 
 ## Reine Programme
 
-Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.23 und es ist kein Node erforderlich.
+Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.24 und es ist kein Node erforderlich.
 
 ```sh
 cd runner

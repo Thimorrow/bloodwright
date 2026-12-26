@@ -9,7 +9,7 @@ import { resolveTarget } from './targets.js';
 
 const mimeTypes = {'.json':'application/json', '.html':'text/html', '.txt':'text/plain', '.js':'text/javascript', '.css':'text/css',
   '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.webp':'image/webp', '.xml':'application/xml'};
-const portable = modifier => modifier === (process.platform === 'darwin' ? 'Meta' : 'Control') ? 'ControlOrMeta' : modifier;
+const portable = modifier => ['Control', 'Meta'].includes(modifier) ? 'ControlOrMeta' : modifier;
 
 function clickCode(locator, method, {button, modifiers}) {
   const options = [];

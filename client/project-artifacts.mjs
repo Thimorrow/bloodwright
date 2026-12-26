@@ -74,10 +74,10 @@ export function captures(info, dir) {
           const path = stage('trace', 'application/zip', file, retains(mode, retry));
           await context.tracing.stop({path});
         }
-        if (shot === 'on' || (failed && (shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0)))) {
+        if (shot === 'on' || shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0)) {
           for (const page of context.pages()) {
             if (page.isClosed()) continue;
-            const path = stage('screenshot', 'image/png', 'test-' + (failed ? 'failed-' : 'finished-') + (++number) + '.png', true);
+            const path = stage('screenshot', 'image/png', 'test-' + (failed ? 'failed-' : 'finished-') + (++number) + '.png', shot === 'on');
             await page.screenshot({...shotOptions, path, type:'png'});
           }
         }
@@ -87,7 +87,8 @@ export function captures(info, dir) {
       try {
         for (const {file, name, contentType, path, retain} of pending) {
           if (!retain && result.ok) continue;
-          const destination = info.outputPath(file);
+          const destination = info.outputPath(name === 'screenshot' && !result.ok ?
+            file.replace('test-finished-', 'test-failed-') : file);
           copyFileSync(path, destination);
           info.attachments.push({name, contentType, path:destination});
         }

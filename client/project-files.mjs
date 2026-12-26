@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, matchesGlob, relative, sep } from 'node:path';
 
-function filePatterns(patterns, fallback) {
+function filePatterns(patterns, fallback, root) {
   if (patterns === undefined) return fallback;
   const checks = [patterns].flat().map(pattern => {
     if (typeof pattern !== 'string') {
@@ -9,7 +9,7 @@ function filePatterns(patterns, fallback) {
       return path => { re.lastIndex = 0; return re.test(path); };
     }
     const glob = pattern.startsWith('/') || pattern.startsWith('**/') ? pattern : '**/' + pattern;
-    return path => matchesGlob(path, glob);
+    return path => matchesGlob(pattern.startsWith('/') ? path : relative(root, path), glob);
   });
   return path => checks.some(check => check(path));
 }
@@ -45,8 +45,8 @@ function excluded(path, rules) {
 
 export function projectFiles(project, accept = () => true) {
   const { testDir, testMatch, testIgnore, respectGitIgnore } = project;
-  const include = filePatterns(testMatch, path => /\.(test|spec)\.[cm]?[jt]s$/.test(path));
-  const ignore = filePatterns(testIgnore, () => false);
+  const include = filePatterns(testMatch, path => /\.(test|spec)\.[cm]?[jt]sx?$/.test(path), testDir);
+  const ignore = filePatterns(testIgnore, () => false, testDir);
   // Only regular JS/TS modules in the disposable fixture are candidates.
   // Explicit native runner paths can otherwise name arbitrary executables.
   const paths = [];
@@ -57,7 +57,7 @@ export function projectFiles(project, accept = () => true) {
       if (['.git', 'node_modules', 'test-results'].includes(item.name)) continue;
       const path = join(parent, item.name);
       if (item.isDirectory()) visit(path, rules);
-      if (item.isFile() && /\.[cm]?[jt]s$/.test(item.name) &&
+      if (item.isFile() && /\.[cm]?[jt]sx?$/.test(item.name) &&
           include(path) && !ignore(path) && !excluded(path, rules) &&
           accept(relative(testDir, path), path)) paths.push(path);
     }

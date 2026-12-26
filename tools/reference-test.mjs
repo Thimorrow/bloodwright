@@ -1,7 +1,7 @@
 // The pinned pageTest and browserTest entry points use the Blood fixtures.
 import { expect as baseExpect } from '../client/test.js';
 export * from '../client/test.js';
-export { test as browserTest, test as contextTest, test as playwrightTest } from '../client/test.js';
+export { test as baseTest, test as browserTest, test as contextTest, test as playwrightTest } from '../client/test.js';
 
 // Match pageTest's indentation rules, preserving every nonblank line.
 export const expect = baseExpect.extend({

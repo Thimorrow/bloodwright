@@ -122,6 +122,28 @@ const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
         JSON.stringify({path,depth,nextFrame,mode,boxes,doNotRenderActive,child:true})))
 })"#
 
+priv const FRAME_NAME: str = r#"(function(inner) {
+    if (!this.owner?.isConnected) throw Error('Frame was detached')
+    const path = []
+    for (let node = this.owner; node; node = node.ownerDocument.defaultView.frameElement)
+        path.unshift(this.dom.generateSelectorSimple(node))
+    const selector = [...path, inner.selector].join(' >> internal:control=enter-frame >> ')
+    return JSON.stringify({selector, display:this.dom.utils.asLocator('javascript', selector)})
+})"#
+
+// Each document can only name its own elements. Leave the entered frames one
+// by one and let every parent put the name of the frame owner in front.
+fn Page.name_through_frames(mut p: Page, named: str, depth: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let result = named.clone()
+    while p.hops.len() > depth {
+        p.leave_frames(p.hops.len() - 1)
+        let id = p.probe()?
+        result = p.invoke(id, "function(){return $FRAME_NAME.call(this,JSON.parse(${std.json.encode(result)}))}")?
+    }
+    result
+}
+
 fn Page.aria_in_frame(mut p: Page, raw: str, action: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let request = std.json.Cursor.new(raw)

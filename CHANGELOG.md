@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Added action annotations during screencasts and separate HAR recording for API requests.
+- Added a local UI fixture for listing, filtering, running and watching generated test projects.
+
+- Added inline reporter preprocessing, Perfetto step details and Git change filtering for local test fixtures.
+- Added page traffic recording with `context.tracing.startHar()` and `stopHar()`.
+
+- Added `page.screencast` overlays with `showOverlay`, `showOverlays` and `hideOverlays`. `toHaveScreenshot` leaves them out.
+- Added `page.webmcp` and `frame.webmcp` to list and call WebMCP tools in Chromium launched with `--enable-features=WebMCP`.
+- Recorded WebSocket handshake metadata in HAR and corrected fixture types and inline worker cleanup.
+- Added browser and context API logging without arguments and opt-in Istanbul coverage for trace chunks.
+- Added ARIA snapshot files and comparison of JPEG and WebP snapshots by decoded pixels. The inline test adapter supports ARIA source updates.
+- Added JSX and TSX test discovery, C# device settings and proxy output for C# library recordings.
+- Fixed CLI clicks inside nested frames and synchronous locator reads in Firefox contexts with JavaScript disabled.
+
+- Added the `locateOnlyVisible` context option, which limits locators to visible elements.
+- Codegen can save HAR recordings with `--save-har` and filter requests with `--save-har-glob`. Generated scripts replay the archive.
+
 - Added the `proxy` option for browsers, contexts and API requests in Chromium, Firefox and WebKit, with bypass rules and proxy authentication.
 - Added video recording with `recordVideo` and `page.video()` for Chromium, Firefox and WebKit.
 - Added HAR recording with `recordHar` and replay with `routeFromHAR` for pages and contexts in Chromium, Firefox and WebKit.

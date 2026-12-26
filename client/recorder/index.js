@@ -430,7 +430,7 @@ export class Recorder {
       this.#state.highlight = undefined;
       if (message.text.trim()) {
         try {
-          this.#state.highlight = message.type === 'locator' ? parseLocator(message.text)(this.#testId)
+          this.#state.highlight = message.type === 'locator' ? parseLocator(message.text, findLanguage(this.#language).locator)(this.#testId)
             : 'aria-template=' + await command(this.#context, 'recorder.ariaTemplate', message.text);
         } catch (error) {
           failure = {text:message.text, start:message.text.trimEnd().lastIndexOf('\n') + 1, message:error.message};

@@ -401,6 +401,14 @@ priv fn handle_start_chunk(
     t.contexts.insert(context.clone(), move ctx)
 }
 
+// Istanbul counters which the client collected for this chunk.
+priv fn add_coverage(mut ctx: ContextTrace, stop: std.json.Cursor) fails { std.json.Bad } {
+    let coverage = stop.str_or("coverage", "")?
+    if !coverage.is_empty() {
+        ctx.chunk_resources.insert("trace.coverage", std.bytes.of_str(coverage))
+    }
+}
+
 priv fn handle_stop_chunk(
     mut t: TraceStore,
     context: str,
@@ -421,6 +429,7 @@ priv fn handle_stop_chunk(
     }
     close_all_groups(mut ctx)
     let result = if !path.is_empty() {
+        add_coverage(mut ctx, c)?
         try {
             write_chunk_zip(ctx, path)?
             ""
@@ -458,6 +467,7 @@ priv fn handle_stop(
     }
     close_all_groups(mut ctx)
     if !path.is_empty() {
+        add_coverage(mut ctx, c)?
         write_chunk_zip(ctx, path)?
     }
 }

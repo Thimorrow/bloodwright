@@ -7,6 +7,7 @@ import { basename, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
 import { brotliDecompress } from 'node:zlib';
+import { APIRequestTracing } from './api-har.js';
 import { BrowserCookies, cookieChanges, CookieJar, loadStorageState } from './api-cookies.js';
 import { acquirePool } from './api-worker.js';
 import { normalizeProxySettings } from './proxy.js';
@@ -448,13 +449,17 @@ export class APIRequestContext {
   #closed;
   #responseBodies = new Map();
   #disposePromise;
+  #tracing;
 
   // A session supplies request defaults and owns the cookies. The driver gets
   // a copy of both for each request.
   constructor(pool, session) {
     this.#pool = pool;
     this.#session = session;
+    this.#tracing = new APIRequestTracing(() => session.defaults(), PLAYWRIGHT_VERSION);
   }
+
+  get tracing() { return this.#tracing; }
 
   #assertOpen() {
     const reason = this.#closed ?? this.#session.closed?.();
@@ -517,10 +522,15 @@ export class APIRequestContext {
     request.abort = error => { reject(error); worker.abort(error); };
     try {
       this.#assertOpen();
-      const context = await worker.send('newContext', { payload: JSON.stringify({ ...defaults, storageState: { cookies, origins: [] } }) });
+      const har = this.#tracing.recording;
+      // A recording sends the extra headers with each hop, so that a redirect can drop them.
+      const context = await worker.send('newContext', { payload: JSON.stringify({
+        ...defaults, ...har && { extraHTTPHeaders: [] }, storageState: { cookies, origins: [] },
+      }) });
       let result, failure;
       try {
-        result = await worker.send('fetch', { context, payload: JSON.stringify(payload), lookup });
+        result = har ? await har.fetch({ worker, context, payload, defaults, lookup, decode: decodeBrotli })
+          : await worker.send('fetch', { context, payload: JSON.stringify(payload), lookup });
       } catch (error) {
         if (worker.failed) throw error;
         failure = error;

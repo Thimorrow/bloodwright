@@ -7,6 +7,8 @@ import type { FileChooser, InputFiles, SetInputFilesOptions } from './uploads.js
 import type { CaptureMethods, EmulateMediaOptions, ViewportSize } from './capture.js';
 import type { CDPSession, Coverage } from './coverage.js';
 export type { CDPSession, Coverage } from './coverage.js';
+import type { Screencast } from './screencast.js';
+export type { Screencast } from './screencast.js';
 export type { ViewportSize } from './capture.js';
 import type { ContextStorageMethods, Geolocation, StorageStateInput, WebStorage } from './storage.js';
 import type { Mouse, MouseButton, Keyboard, Touchscreen, DragOptions, DragAndDropOptions, PointerOptions } from './input.js';
@@ -22,7 +24,7 @@ export interface SelectorEngine {
   queryAll(root: Document | Element, selector: string): Iterable<Element>;
 }
 export const selectors: {
-  register(name: string, script: string | (() => SelectorEngine) | {path: string} | {content: string}): Promise<void>;
+  register(name: string, script: string | (() => SelectorEngine) | {path: string} | {content: string}, options?: {contentScript?: boolean}): Promise<void>;
   setTestIdAttribute(name: string): void;
 };
 
@@ -55,7 +57,14 @@ export interface AriaSnapshotNode {
   children?: Array<string | AriaSnapshotNode>;
   [property: string]: unknown;
 }
+/** Receives the start and outcome of the main API calls, without arguments, results or error messages. */
+export interface Logger {
+  isEnabled(name: string, severity: 'verbose'|'info'|'warning'|'error'): boolean;
+  log(name: string, severity: 'verbose'|'info'|'warning'|'error', message: string|Error,
+    args: ReadonlyArray<Object>, hints: {color?: string}): void;
+}
 export interface LaunchOptions {
+  logger?: Logger;
   /** Milliseconds to wait after each browser action. Defaults to 0. */
   slowMo?: number;
   /** Used by every context without a proxy of its own. */
@@ -77,6 +86,7 @@ export interface PersistentContextOptions extends BrowserContextOptions, LaunchO
   timeout?: number;
 }
 export interface ConnectOverCDPOptions {
+  logger?: Logger;
   artifactsDir?: string;
   driverPath?: string;
   headers?: { [name: string]: string };
@@ -123,10 +133,18 @@ export interface Video {
 
 export type BrowserHTTPCredentials = HTTPCredentials;
 export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'> {
+  /** Replaces the browser's logger for this context and its pages. */
+  logger?: Logger;
   httpCredentials?: BrowserHTTPCredentials | BrowserHTTPCredentials[];
   /** Replaces the browser's proxy. Also applies to `context.request`. */
   proxy?: ProxySettings;
   strictSelectors?: boolean;
+  /**
+   * Locators find only visible elements, and first(), last() and nth() count only visible ones.
+   * An explicit visible filter in the same position wins. Selector methods such as page.$$ are unaffected.
+   * Defaults to false.
+   */
+  locateOnlyVisible?: boolean;
   serviceWorkers?: 'allow' | 'block';
   acceptDownloads?: boolean;
   /** Resolves relative navigation, URL assertions and string matchers. Leading * globs stay global. */
@@ -437,6 +455,20 @@ export interface Frame extends Queries {
   goto: Page['goto'];
   waitForURL: Page['waitForURL'];
   waitForLoadState: Page['waitForLoadState'];
+  /** Chromium launched with `--enable-features=WebMCP` only. */
+  readonly webmcp: WebMCP;
+}
+export interface WebMCPTool {
+  name: string;
+  description: string;
+  inputSchema?: any;
+  annotations?: {readOnly?: boolean; untrustedContent?: boolean; consequential?: boolean};
+}
+/** Names, descriptions, schemas and results come from the page. Treat them as untrusted. */
+export interface WebMCP {
+  tools(options?: {timeout?: number}): Promise<WebMCPTool[]>;
+  /** A timeout ends the wait, but does not stop the tool. */
+  callTool(name: string, input?: any, options?: {timeout?: number}): Promise<any>;
 }
 export interface BindingSource { page: Page; context: BrowserContext; frame: Frame }
 interface NetworkEvents extends ListenerEvents {
@@ -535,8 +567,11 @@ type WaitOptions = {timeout?: number; signal?: AbortSignal};
 type WaitEvent<T> = EventPredicate<T> | (WaitOptions & {predicate?: EventPredicate<T>});
 export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<PageEvents>, PageHandles, Omit<CaptureMethods, '_locatorScreenshot'> {
   readonly clock: Clock;
+  readonly screencast: Screencast;
   /** Chromium only. */
   readonly coverage: Coverage;
+  /** Tools of the main frame. Chromium launched with `--enable-features=WebMCP` only. */
+  readonly webmcp: WebMCP;
   readonly localStorage: WebStorage;
   readonly sessionStorage: WebStorage;
   readonly mouse: Mouse;

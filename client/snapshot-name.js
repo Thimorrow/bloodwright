@@ -42,6 +42,10 @@ function segments(name) {
   return [...name];
 }
 
+// The name that the next unnamed assertion will use.
+export const nextSnapshotName = (info, extension) =>
+  sanitize(shorten([...titles(info), (counters.get(info)?.anonymous ?? 0) + 1].join(' '))) + extension;
+
 // Baseline path and artifact label. Repeating a name reuses the baseline but
 // numbers the artifacts, so an earlier result is never replaced.
 export function snapshotTarget(info, name, extension = '.png') {

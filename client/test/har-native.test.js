@@ -278,8 +278,12 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.deepEqual([find('/held').response.status, find('/held').response.bodySize], [-1, -1]);
     const socket = find('/ws');
     assert.equal(socket._resourceType, 'websocket');
-    assert.deepEqual(socket._webSocketMessages, [
-      {type:'send', time:-1, opcode:1, data:'hello'}, {type:'receive', time:-1, opcode:1, data:'hello'}]);
+    const messages = socket._webSocketMessages;
+    assert.deepEqual(messages.map(({type, opcode, data}) => ({type, opcode, data})), [
+      {type:'send', opcode:1, data:'hello'}, {type:'receive', opcode:1, data:'hello'}]);
+    assert.ok(messages.every(m => Number.isFinite(m.time) && m.time > 0));
+    assert.ok(messages[1].time >= messages[0].time);
+    assert.equal(socket.time, messages[1].time - messages[0].time);
 
     // A route handler may close its own page.
     const nested = join(dir, 'nested.har');

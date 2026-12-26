@@ -102,24 +102,6 @@ export async function htmlArchive(report) {
   return Buffer.concat(buffers).toString('base64');
 }
 
-export function perfettoReport(report) {
-  const traceEvents = [];
-  const workers = new Set();
-  for (const {spec,test} of cases(report)) {
-    for (const result of test.results) {
-      const pid = 1, tid = result.workerIndex;
-      if (!workers.has(tid)) {
-        workers.add(tid);
-        traceEvents.push({ph:'M', name:'thread_name', pid,tid,args:{name:'Worker ' + tid}});
-      }
-      traceEvents.push({ph:'X', cat:'test', name:spec.title, pid,tid,
-        ts:Date.parse(result.startTime ?? report.stats.startTime) * 1000, dur:result.duration * 1000,
-        args:{file:spec.file, project:test.projectName, retry:result.retry, status:result.status}});
-    }
-  }
-  return {displayTimeUnit:'ms', metadata:{status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'},traceEvents};
-}
-
 export function failureOutput(report, {quiet, omitTags, slow, live = false} = {}) {
   let output = '';
   const printer = failurePrinter(text => { output += text; });

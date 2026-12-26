@@ -23,6 +23,8 @@ pub struct Page {
     priv reference_proxy: str = ""
     priv enabled: bool = false
     priv interactive: bool = false
+    priv mcp_console: bool = false
+    priv console_log: Vec<str> = []
     priv under_test: bool = false
     priv abort_on_close: bool = false
     priv docs: Map<str, Document>

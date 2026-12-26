@@ -104,3 +104,17 @@ for (const type of [chromium, firefox, webkit]) {
     } finally { await browser.close(); }
   });
 }
+
+test('inspector parses nested selectors and respects language syntax', () => {
+  const parse = (language, code) => parseLocator(code, language)('data-pw');
+  assert.equal(parse('python', 'frame_locator("iframe").first.get_by_text(r"  a\\b")'),
+    'iframe >> nth=0 >> internal:control=enter-frame >> internal:text="  a\\\\b"i');
+  assert.equal(parse('javascript', "locator('div').filter({ hasNotText: /x/i, has: getByTestId('ok') })"),
+    'div >> internal:has-not-text=/x/i >> internal:has=' + JSON.stringify('internal:testid=[data-pw="ok"s]'));
+  assert.equal(parse('java', 'getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setPressed(false))'),
+    'internal:role=button[pressed=false]');
+  assert.equal(parse('csharp', 'GetByText(new Regex(@"a\\d", RegexOptions.IgnoreCase))'), 'internal:text=/a\\d/i');
+  assert.throws(() => parse('javascript', 'get_by_text("x")'), SyntaxError);
+  assert.throws(() => parse('javascript', 'getByText(`hello ${name}`)'), SyntaxError);
+  assert.throws(() => parse('javascript', 'locator("x").filter({has: process.exit()})'), SyntaxError);
+});

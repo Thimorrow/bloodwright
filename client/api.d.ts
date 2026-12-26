@@ -166,7 +166,18 @@ export declare class APIResponse {
   toString(): string;
 }
 
+export interface APIRequestTracing {
+  startHar(path: string, options?: {
+    content?: 'embed' | 'attach' | 'omit';
+    mode?: 'full' | 'minimal';
+    urlFilter?: string | RegExp;
+  }): Promise<{ dispose(): Promise<void>; [Symbol.asyncDispose](): Promise<void> }>;
+  stopHar(): Promise<void>;
+}
+
 export declare class APIRequestContext {
+  /** HAR recording of the requests of this context. */
+  readonly tracing: APIRequestTracing;
   fetch(urlOrRequest: string | RequestLike, options?: APIRequestOptions): Promise<APIResponse>;
   get(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;
   post(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;

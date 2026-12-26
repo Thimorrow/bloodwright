@@ -23,7 +23,7 @@ Ersetze `tests` durch deinen Testpfad. Ohne `chromium` installiert der zweite Be
 
 ### Aus dem Quellcode bauen
 
-Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -46,7 +46,7 @@ Mit `./pw mcp chromium --origin http://127.0.0.1:3000` stehen für eine vertraue
 
 ## Neu einrichten
 
-Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
+Geprüft mit Blood 0.0.24, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
 
 ```sh
 ./pw install
@@ -64,6 +64,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 - WebKit braucht auf macOS für WebP den Encoder `cwebp` aus `brew install webp`. Für die anderen Browser und Bildformate genügt die Standardinstallation.
 - Der [Prüfverlauf](evidence/follow-up.json) zeigt sechs unerwartete Ergebnisse in vier Dateien des großen Laufs. Alle vier bestanden bei der Nachprüfung und bleiben bis zum erfolgreichen Gesamtlauf im Inventar offen.
 - `./pw gaps` gruppiert offene Testdateien nach Imports und Fixtures. `--json` liefert die vollständige Liste. Diese statische Analyse führt keine Tests aus.
+- `./pw probe` plant offene Library-, MCP- und Runner-Dateien. `--run` startet die [gezielte Prüfung](tools/parity.md#offene-dateien-prüfen).
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 

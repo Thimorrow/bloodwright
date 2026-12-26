@@ -29,7 +29,7 @@ Replace `tests` with your test path. Omit `chromium` to install all three browse
 
 ### Build from source
 
-On Apple Silicon macOS, install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
+On Apple Silicon macOS, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -88,6 +88,7 @@ Discovery imports test modules and runs their top-level code. An API inventory e
 | `./pw conformance --extended` | Run all 136 page files and 54 library files on each of the three browser engines |
 | `./pw conformance --all-suites --workers 4 --report matrix` | Run discovery and all five maintained test groups. Check the combined report in `.reference/matrix.json` |
 | `./pw gaps [--json]` | Group unverified specs by shared imports and fixtures without running them |
+| `./pw probe [--run]` | Plan candidate files or build once and group observed failures. See [targeted checks](tools/parity.md#offene-dateien-prüfen) |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 

@@ -34,7 +34,7 @@ export function installFrameSelectors(Locator) {
   const {_evaluate, elementHandle} = Locator.prototype;
   Locator.prototype._evaluate = function(method, fn, arg, options) {
     if (!entersFrame(this)) return _evaluate.call(this, method, fn, arg, options);
-    const attempt = () => this._page[method](this._selector, fn, arg, {...options, timeout:0});
+    const attempt = () => this._page[method](this._target, fn, arg, {...options, timeout:0});
     // Only repeat the attempt while there is no element. The callback itself
     // must never run twice, even if it navigates its own frame.
     return retry(this, deadline(this, options, 3000), attempt, isNoMatch);
@@ -42,9 +42,9 @@ export function installFrameSelectors(Locator) {
   Locator.prototype.elementHandle = async function(options) {
     if (!entersFrame(this)) return elementHandle.call(this, options);
     const page = this._page;
-    try { return await waitForSelector(page, page, this._selector, {...options, state:'attached', strict:true}); }
+    try { return await waitForSelector(page, page, this._target, {...options, state:'attached', strict:true}); }
     catch (error) {
-      error.message = error.message.replace(String(page.locator(this._selector)), () => String(this));
+      error.message = error.message.replace(String(page.locator(this._target)), () => String(this));
       throw error;
     }
   };
@@ -56,8 +56,8 @@ export function installFrameSelectors(Locator) {
       // Frame resolution already owns the deadline and formats the full
       // locator. Keep each strict read to a single driver observation.
       const attempt = method === 'textContent' || method === 'inputValue' || method === 'getAttribute'
-        ? () => this._page._readControlOnce(null, method, this._selector, method === 'getAttribute' ? args[0] : '')
-        : () => this._page[method](this._selector, ...args);
+        ? () => this._page._readControlOnce(null, method, this._target, method === 'getAttribute' ? args[0] : '')
+        : () => this._page[method](this._target, ...args);
       return retry(this, deadline(this, options, 3000), attempt, error =>
         /^\w+: (Error: )?waiting for /.test(error.message) || /Execution context was destroyed/.test(error.message));
     };
@@ -71,7 +71,7 @@ export function installFrameSelectors(Locator) {
         if (entersFrame(this) && error instanceof Error &&
             (error instanceof TimeoutError || /matched elements in multiple frames/.test(error.message))) {
           if (error.message.includes('\nCall log:'))
-            error.message = error.message.replaceAll('waiting for ' + this._selector, () => 'waiting for ' + this);
+            error.message = error.message.replaceAll('waiting for ' + this._target, () => 'waiting for ' + this);
           else error.message += waiting(this);
         }
         throw error;

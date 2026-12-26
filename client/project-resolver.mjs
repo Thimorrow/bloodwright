@@ -1,16 +1,17 @@
 // Process-local resolution for configs, specs and their helpers. Defer package
 // exports, builtins and installed dependencies to Node.
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { transformModule } from './module-transform.mjs';
 
 const require = createRequire(new URL('../bench/package.json', import.meta.url));
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
 const extensions = ['.ts', '.js', '.tsx', '.jsx', '.mts', '.mjs', '.cts', '.cjs'];
 const substitutions = new Map([['.js', ['.ts', '.tsx', '.jsx']], ['.mjs', ['.mts']], ['.cjs', ['.cts']]]);
 
-function candidate(path) {
+function fileCandidate(path) {
   if (file(path)) return path;
   const ext = extname(path);
   for (const suffix of substitutions.get(ext) ?? []) {
@@ -18,8 +19,23 @@ function candidate(path) {
     if (file(source)) return source;
   }
   for (const suffix of extensions) if (file(path + suffix)) return path + suffix;
+}
+
+function candidate(path, mapped = false) {
+  const match = fileCandidate(path);
+  if (match) return match;
   if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
-    if (file(join(path, 'package.json'))) {
+    const manifest = join(path, 'package.json');
+    if (file(manifest)) {
+      // For mapped paths, try TypeScript sources for main before Node falls
+      // back to index.js. Keep Node's directory-main fallback intact.
+      if (mapped) {
+        const { main } = JSON.parse(readFileSync(manifest, 'utf8'));
+        if (typeof main === 'string' && main) {
+          const entry = fileCandidate(resolve(path, main));
+          if (entry) return entry;
+        }
+      }
       try { return require.resolve(path); }
       catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
     }
@@ -37,7 +53,7 @@ const dependency = name => require(dependencies.get(name));
 export function loadProjectModule(url, context, next) {
   if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:tsx|jsx|mts|ts)$/.test(url))
     return next(url, context);
-  if (url.endsWith('.ts')) {
+  if (url.endsWith('.ts') && !/[\r\n]/.test(fileURLToPath(url))) {
     let dir = dirname(fileURLToPath(url));
     while (!file(join(dir, 'package.json')) && dirname(dir) !== dir) dir = dirname(dir);
     const pkg = join(dir, 'package.json');
@@ -45,14 +61,7 @@ export function loadProjectModule(url, context, next) {
   }
   // Node's type stripping retains imports that are only used in type
   // positions. ESM linking then fails if the imported symbol is an interface.
-  process.setSourceMapsEnabled(true);
-  const ts = dependency('typescript/lib/typescript.js');
-  const { outputText } = ts.transpileModule(readFileSync(new URL(url), 'utf8'), {
-    fileName: fileURLToPath(url),
-    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
-      jsx: ts.JsxEmit.ReactJSX, inlineSourceMap:true, inlineSources:true },
-  });
-  return { format:'module', source:outputText, shortCircuit:true };
+  return transformModule(dependency('typescript/lib/typescript.js'), url, readFileSync(new URL(url), 'utf8'));
 }
 
 function readOptions(path, references = true) {
@@ -89,13 +98,15 @@ function alias(name, options) {
     }
   }
   if (key) for (const target of paths[key]) {
-    const path = candidate(resolve(baseUrl ?? pathsBasePath, target.replace('*', () => capture ?? '')));
+    const path = candidate(resolve(baseUrl ?? pathsBasePath, target.replace('*', () => capture ?? '')), true);
     if (path) return path;
   }
-  if (baseUrl) return candidate(resolve(baseUrl, name));
+  if (baseUrl) return candidate(resolve(baseUrl, name), true);
 }
 
 export function projectResolver(tsconfig, configFile) {
+  // Node canonicalizes parent URLs even when the project root is a symlink.
+  const configSource = tsconfig && configFile && file(configFile) ? realpathSync(configFile) : configFile;
   const configs = new Map(), directories = new Map();
   function nearest(dir) {
     if (!directories.has(dir)) {
@@ -123,7 +134,7 @@ export function projectResolver(tsconfig, configFile) {
       const path = candidate(fileURLToPath(url));
       if (path) return resolved(path, url.search + url.hash);
     } else {
-      const config = (from === configFile ? undefined : tsconfig) ?? nearest(dirname(from));
+      const config = (from === configFile || from === configSource ? undefined : tsconfig) ?? nearest(dirname(from));
       if (config) {
         if (!configs.has(config)) configs.set(config, readOptions(config));
         for (const options of configs.get(config)) {

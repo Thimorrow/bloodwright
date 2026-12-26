@@ -61,6 +61,33 @@ test('the hook runs once between preparation and capture', async () => {
   assert.deepEqual(failed.steps, ['.prepare', '.cancel']);
 });
 
+test('the timeout covers a driver command that never answers', async () => {
+  const steps = [];
+  const request = method => {
+    steps.push(method.replace('capture.screenshot', ''));
+    if (method.endsWith('.prepare')) return Promise.resolve('');
+    return new Promise(() => {});
+  };
+  await assert.rejects(takeScreenshot({}, { request, value: '{}', timeout: 60, beforeCapture: () => {} }),
+    { name: 'TimeoutError', message: 'capture.screenshot: Timeout 60ms exceeded' });
+  assert.deepEqual(steps, ['.prepare', '.wait', '.cancel']);
+});
+
+test('the after hook runs once the image exists and counts against the timeout', async t => {
+  const { steps, request } = recorder(['aW1n']);
+  const page = {};
+  installCapture(page, request);
+  await page.screenshot({ __testHookAfterScreenshot: () => { steps.push('hook'); } });
+  assert.deepEqual(steps, ['start', 'hook']);
+
+  let timer;
+  t.after(() => clearTimeout(timer));
+  await assert.rejects(takeScreenshot({}, {
+    request: recorder(['aW1n']).request, value: '{}', timeout: 60,
+    afterCapture: () => new Promise(resolve => { timer = setTimeout(resolve, 5000); }),
+  }), /Timeout 60ms exceeded/);
+});
+
 test('screenshot options are rejected before the driver is used', async () => {
   const page = {};
   installCapture(page, () => assert.fail('No request expected'));

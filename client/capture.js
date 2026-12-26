@@ -40,11 +40,15 @@ function isSimplePngPath(options) {
     /\.png$/i.test(options.path);
 }
 
-// Playwright's own tests pause between the preparation and the image.
-function splitTestHook(options) {
-  if (typeof options?.__testHookBeforeScreenshot !== 'function') return { rest: options };
-  const { __testHookBeforeScreenshot: beforeCapture, ...rest } = options;
-  return { rest, beforeCapture };
+// Playwright's own tests pause before and after the image.
+function splitTestHooks(options) {
+  const rest = { ...options }, hooks = {};
+  for (const [option, hook] of [['__testHookBeforeScreenshot', 'beforeCapture'], ['__testHookAfterScreenshot', 'afterCapture']]) {
+    if (typeof rest[option] !== 'function') continue;
+    hooks[hook] = rest[option];
+    delete rest[option];
+  }
+  return Object.keys(hooks).length ? { rest, hooks } : { rest: options, hooks };
 }
 
 function normalizeScreenshotOptions(page, options, isLocator) {
@@ -68,7 +72,7 @@ function normalizeScreenshotOptions(page, options, isLocator) {
           throw new TypeError('Expected Locator in screenshot.mask');
         if (typeof locator.page === 'function' && locator.page() !== page)
           throw new Error('Mask locator must belong to the same page');
-        return locator._selector;
+        return locator._target ?? locator._selector;
       });
     } else {
       payload[key] = options[key];
@@ -145,7 +149,7 @@ export function installCapture(page, request, viewport = null, media = {}) {
   mediaState.set(page, {...defaultMediaState(), ...media});
 
   const timeoutOf = options => options.timeout ?? page._timeout ?? page._context?._timeout ?? 30000;
-  const capture = async (options, payload, selector, beforeCapture) => {
+  const capture = async (options, payload, selector, hooks) => {
     const format = payload.type ?? (payload.path && extname(payload.path).slice(1).toLowerCase());
     const webp = process.platform === 'darwin' && page._driver?.engine === 'webkit' && format === 'webp';
     const {path, quality} = payload;
@@ -157,7 +161,7 @@ export function installCapture(page, request, viewport = null, media = {}) {
       payload = {...payload, type:'png', path:undefined, quality:undefined};
     }
     const image = Buffer.from(await takeScreenshot(page, {
-      request, selector, value: JSON.stringify(payload), timeout: timeoutOf(options), beforeCapture,
+      request, selector, value: JSON.stringify(payload), timeout: timeoutOf(options), ...hooks,
     }), 'base64');
     if (!webp) return image;
     // macOS WebKit has no WebP encoder. Never write a PNG under a WebP name.
@@ -176,15 +180,15 @@ export function installCapture(page, request, viewport = null, media = {}) {
       await takeScreenshot(page, { request, first: ['screenshot', '', path], value: JSON.stringify({ path }), timeout: timeoutOf({}) });
       return readFile(path);
     }
-    const { rest, beforeCapture } = splitTestHook(options);
-    return capture(rest, normalizeScreenshotOptions(page, rest, false), '', beforeCapture);
+    const { rest, hooks } = splitTestHooks(options);
+    return capture(rest, normalizeScreenshotOptions(page, rest, false), '', hooks);
   };
 
   page._locatorScreenshot = async function _locatorScreenshot(selector, options = {}) {
     if (typeof selector !== 'string' || !selector.length)
       throw new TypeError('Expected non-empty selector string');
-    const { rest, beforeCapture } = splitTestHook(options);
-    return capture(rest, normalizeScreenshotOptions(page, rest, true), selector, beforeCapture);
+    const { rest, hooks } = splitTestHooks(options);
+    return capture(rest, normalizeScreenshotOptions(page, rest, true), selector, hooks);
   };
 
   page.pdf = async function pdf(options = {}) {

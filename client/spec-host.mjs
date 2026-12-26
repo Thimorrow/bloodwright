@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
-import { resolve as resolvePath, dirname, sep, relative } from 'node:path';
+import { resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
 import { attemptDirectory } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -64,6 +64,18 @@ if (process.env.BLOOD_UPSTREAM_REFERENCE && specFile) {
 // a separate Node process. Keep its CommonJS resolver local to that host.
 const specURL = pathToFileURL(specFile).href;
 const eventSuite = process.env.BLOOD_UPSTREAM_URL && specURL.includes('/.reference/playwright/tests/library/events/');
+// These standalone specs need neither the browser fixtures nor the HTTP servers.
+const locatorSuite = process.env.BLOOD_UPSTREAM_URL && process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
+  specURL.endsWith('/.reference/playwright/tests/library/locator-parser.spec.ts');
+const selectorRegistration = process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
+  specURL.endsWith('/.reference/playwright/tests/library/selectors-register.spec.ts');
+const unitSuite = process.env.BLOOD_UPSTREAM_URL && process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
+  new Map([
+    ['code-frame', {module:'reference-unit-frame', imports:['../../../packages/isomorphic/codeFrame', '../../../packages/isomorphic/colors']}],
+    ['timeout-runner', {module:'reference-unit', imports:['../../../packages/isomorphic/timeoutRunner', '../../../packages/isomorphic/time']}],
+    ['serialized-fs', {module:'reference-unit', imports:['@utils/serializedFS']}],
+    ['codegen', {module:'reference-unit-codegen', imports:['../../../packages/trace-viewer/src/ui/codegen']}],
+  ]).get(specURL.match(/\/\.reference\/playwright\/tests\/library\/unit\/([^/]+)\.spec\.ts$/)?.[1]);
 const pageListeners = process.env.BLOOD_UPSTREAM_URL && specURL.endsWith('/.reference/playwright/tests/page/page-listeners.spec.ts');
 if ((action === 'list' && process.permission && specURL.includes('/.reference/playwright/tests/')) || eventSuite || (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/library/')))
   globalThis.require = createRequire(specFile);
@@ -94,6 +106,11 @@ function failures(errors) {
 
 registerHooks({
   resolve(specifier, context, next) {
+    if (inlineSuite && !process.permission && specifier === '../../packages/playwright-core/lib/coreBundle' &&
+        context.parentURL?.endsWith('/.reference/playwright/tests/config/utils.ts'))
+      return {url:new URL('../tools/reference-trace-parser.mjs', import.meta.url).href,shortCircuit:true};
+    if (inlineSuite && !process.permission && context.parentURL === specURL && specifier === './ui-mode-fixtures')
+      return {url:new URL('../tools/reference-ui.mjs', import.meta.url).href, shortCircuit:true};
     if (inlineSuite && !process.permission && context.parentURL?.endsWith('/playwright-test/reporter-only-failures.spec.ts') &&
         specifier === '../../packages/utils/third_party/extractZip')
       return {url:new URL(specifier + '.ts', context.parentURL).href, shortCircuit:true};
@@ -110,6 +127,29 @@ registerHooks({
     if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(realpathSync(specFile)).href)
       return {url:new URL('../tools/reference-inline.mjs', import.meta.url).href,shortCircuit:true};
     if (process.env.BLOOD_UPSTREAM_URL && context.parentURL?.includes('/.reference/playwright/tests/')) {
+      if (locatorSuite && context.parentURL === specURL && [
+        '../../packages/playwright-core/lib/coreBundle', '../../packages/isomorphic/locatorUtils',
+        '../../packages/playwright-core/src/client/locator',
+      ].includes(specifier))
+        return {url:new URL('../tools/reference-locator.mjs', import.meta.url).href, shortCircuit:true};
+      if (unitSuite && context.parentURL === specURL && unitSuite.imports.includes(specifier))
+        return {url:new URL('../tools/' + unitSuite.module + '.mjs', import.meta.url).href, shortCircuit:true};
+      if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
+          /\/\.reference\/playwright\/tests\/image_tools\/(unit|fixtures)\.spec\.ts$/.test(specURL) &&
+          (context.parentURL === specURL || context.parentURL === new URL('./utils.ts', specURL).href)) {
+        const imageImports = new Map([
+          ['../playwright-test/stable-test-runner', '../tools/reference-stable.mjs'],
+          ['playwright-core/lib/utilsBundle', '../tools/reference-images.mjs'],
+          ['../../packages/playwright-core/lib/coreBundle', '../tools/reference-images.mjs'],
+          ['./utils', new URL('./utils.ts', specURL).href],
+          ['ssim.js', '../tools/reference-images-ssim.mjs'],
+        ]);
+        if (imageImports.has(specifier))
+          return {url:new URL(imageImports.get(specifier), import.meta.url).href, shortCircuit:true};
+      }
+      if (specifier === 'playwright-test-plugin' && context.parentURL === specURL &&
+          specURL.endsWith('/tests/installation/fixture-scripts/plugin.spec.ts'))
+        return {url:new URL('../playwright-test-plugin/index.ts', specURL).href, shortCircuit:true};
       // Only a permission-locked list command may inspect the original
       // Electron fixture's exports. No device or browser is launched here.
       if (action === 'list' && process.permission && specifier === 'playwright' &&
@@ -135,7 +175,8 @@ registerHooks({
           return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       }
       const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator|proxy)$/)?.[1];
-      if (config === 'browserTest' || source.endsWith('/tests/page/pageTest'))
+      if (config === 'browserTest' || source.endsWith('/tests/page/pageTest') ||
+          (source.endsWith('/tests/config/baseTest') && context.parentURL.includes('/tests/stress/')))
         return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
       if (config === 'testserver')
         return {url:new URL('../tools/reference-server.mjs',import.meta.url).href,shortCircuit:true};
@@ -179,11 +220,22 @@ registerHooks({
     return resolveProject(specifier, context, next);
   },
   load(url, context, next) {
+    if (inlineSuite && !process.permission && url.endsWith('/tests/playwright-test/ui-mode-fixtures.ts')) {
+      // Preserve the pinned tree serializer and trace locator. The launch
+      // fixture itself belongs to our runner, not the upstream CLI.
+      const source = readFileSync(new URL(url), 'utf8');
+      const start = source.indexOf('export function dumpTestTree');
+      const end = source.indexOf('export const test = base');
+      const trace = source.indexOf('export function traceFrame');
+      if (start < 0 || end <= start || trace <= end) throw Error('Unsupported UI fixture version');
+      const {stripTypeScriptTypes} = createRequire(import.meta.url)('node:module');
+      return {format:'module', source:stripTypeScriptTypes(source.slice(start,end) + source.slice(trace)), shortCircuit:true};
+    }
     if (action !== 'list' && url.startsWith('file:') && !url.includes('/node_modules/') && !hostFrames.some(path => url.startsWith(path + '/')) &&
         /\.[cm]?[jt]sx?$/.test(url))
       sources.set(fileURLToPath(url), readFileSync(fileURLToPath(url), 'utf8'));
-    // Node only strips types. This one upstream fixture also uses decorators.
-    if (process.env.BLOOD_UPSTREAM_URL && url.endsWith('/.reference/playwright/tests/library/inspector/inspectorTest.ts')) {
+    // Node's type stripping cannot compile decorators or TypeScript enums.
+    if (process.env.BLOOD_UPSTREAM_URL && (url.endsWith('/.reference/playwright/tests/library/inspector/inspectorTest.ts') || url.endsWith('/.reference/playwright/packages/injected/src/clock.ts'))) {
       const ts = createRequire(new URL('../bench/package.json', import.meta.url))('typescript');
       const {outputText} = ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
         compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.ESNext},
@@ -243,21 +295,34 @@ class WorkerSession {
     this.browserLaunchPromise = null;
     this.fixtureRunner = new FixtureRunner();
     this.activeScopes = [];
+    this.sharedContexts = new Map();
     this.skippedScopes = new Map();
     this.workerModifiers = new Map();
     this.failedSerialScopes = new Set();
 
     this.fixtureRunner.setExternal('browserName', engineName);
-    if (project) {
-      this.fixtureRunner.setExternal('playwright', engines);
+    const upstream = buildUpstreamFixtures(engineName);
+    if (project || inline || upstream) {
+      let playwright = engines;
+      if (inline || project) {
+        const type = engines[engineName];
+        const launchPersistentContext = async (directory, options) => {
+          const defaults = this.attemptInfo?._contextDefaults;
+          const context = await type.launchPersistentContext(directory, {...defaults?.options, ...options});
+          if (defaults) {
+            try { context._stopTestCapture = await defaults.capture(context); }
+            catch (error) { await context.close().catch(() => {}); throw error; }
+          }
+          return context;
+        };
+        playwright = {...engines, [engineName]:{...type, launchPersistentContext}};
+      }
+      this.fixtureRunner.setExternal('playwright', playwright);
       this.fixtureRunner.setExternal('_launchBrowser', options => this.ensureBrowser(options));
       this.fixtureRunner.setExternal('browserType', engines[engineName]);
     }
-    this.fixtureRunner.setExternalLoader('browser', () => this.ensureBrowser());
-    const upstream = buildUpstreamFixtures(engineName);
+    this.fixtureRunner.setExternalLoader('browser', () => this.ensureBrowser({}));
     if (upstream) {
-      this.fixtureRunner.setExternal('playwright', engines);
-      this.fixtureRunner.setExternal('browserType', engines[engineName]);
       this.fixtureRunner.setExternal('createUserDataDir', async () => {
         const dir = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-profile-'));
         (this.outputDirs ??= []).push(dir);
@@ -279,10 +344,24 @@ class WorkerSession {
     if (!this.browserLaunchPromise) {
       const launcher = engines[this.engineName];
       if (!launcher) throw new Error(`Unknown browser engine: ${this.engineName}`);
+      const fixture = this.attemptInfo?._reportStep?.('fixture', 'Fixture "browser"');
+      const launch = fixture && this.attemptInfo._reportStep('pw:api', 'Launch browser', fixture.record);
       this.browserLaunchPromise = (async () => {
         if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
-          this.proxy = await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
-        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : options);
+          this.proxy ??= await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
+        if (process.env.BLOOD_UPSTREAM_URL) {
+          if (!options || typeof options !== 'object' || Array.isArray(options))
+            throw TypeError('Reference launchOptions must be an object');
+          options = {...options};
+          for (const key of Object.keys(options)) {
+            if (!['args', 'ignoreDefaultArgs', 'slowMo'].includes(key))
+              throw Error('Unsupported reference launchOptions.' + key);
+          }
+          // Keep the blocking proxy authoritative even for fixture overrides.
+          if (this.proxy && options.args?.length)
+            throw Error('Reference proxy does not support custom launch arguments');
+        }
+        const browser = await launcher.launch(this.proxy ? {...options, _referenceProxyPort:this.proxy.port} : options);
         try { await this.proxy?.verify(browser); }
         catch (error) {
           await browser.close().catch(() => {});
@@ -290,7 +369,15 @@ class WorkerSession {
         }
         this.browser = browser;
         return browser;
-      })();
+      })().then(browser => {
+        launch?.end();
+        fixture?.end();
+        return browser;
+      }, error => {
+        launch?.end(error);
+        fixture?.end(error);
+        throw error;
+      });
     }
     return this.browserLaunchPromise;
   }
@@ -348,6 +435,11 @@ class WorkerSession {
       for (const hook of scope.afterAll) {
         const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
         await this.allHook('afterAll', hook, hookPool, hookInfo, teardownErrors);
+      }
+      for (const [context, owner] of this.sharedContexts) {
+        if (owner !== scope) continue;
+        this.sharedContexts.delete(context);
+        try { await context.close(); } catch (error) { teardownErrors.push(error); }
       }
     }
   }
@@ -409,9 +501,9 @@ class WorkerSession {
     const entry = registry.get(testTitle);
     if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
 
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite) {
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite && !unitSuite && !locatorSuite && !selectorRegistration) {
       if (!this.servers) {
-        this.servers = await (await import('../tools/reference-server.mjs')).createServers(/proxy\.spec\.ts$/.test(specFile));
+        this.servers = await (await import('../tools/reference-server.mjs')).createServers(/(?:proxy|cli-codegen-csharp)\.spec\.ts$/.test(specFile));
         this.fixtureRunner.setExternal('server',this.servers.server);
         this.fixtureRunner.setExternal('httpsServer',this.servers.httpsServer);
         this.fixtureRunner.setExternal('proxyServer',this.servers.proxyServer);
@@ -420,6 +512,8 @@ class WorkerSession {
       }
       this.servers.reset();
     }
+    if (selectorRegistration)
+      this.fixtureRunner.setExternal('playwright', (await import('../tools/reference-playwright.mjs')).playwright);
     const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,
@@ -427,6 +521,9 @@ class WorkerSession {
       file: specFile,
       browserName: this.engineName,
     });
+    // Match the pinned playwright-test project's checked-in baselines.
+    if (inlineSuite && !inline && !project)
+      info.snapshotDir = resolvePath(dirname(specFile), '__screenshots__', basename(specFile));
     this.attemptInfo = info;
     if (notifySlow) info._notifySlow = notifySlow;
     if (project) {
@@ -442,15 +539,9 @@ class WorkerSession {
       info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
       info._captures = captures(info, project.resultsDir);
       info._steps = [];
-      engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     }
+    if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     inline?.configure(info, entry);
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
-      // The pinned suite compares JPEG and WebP decoded pixels. Different
-      // platform encoders can legitimately emit different file bytes.
-      info._referenceImageComparator = type => createRequire(import.meta.url)(
-        '../bench/node_modules/playwright-core/lib/coreBundle.js').utils.getComparator(type);
-    }
     if (inline || project) {
       Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
       this.lastInfo = info;
@@ -490,7 +581,7 @@ class WorkerSession {
     }
 
     // Declared skip / fixme / static skip modifier: do not launch browser or run hooks.
-    const declaredSkip = getDeclaredSkip(entry);
+    const declaredSkip = info.expectedStatus === 'skipped' || getDeclaredSkip(entry);
     if (declaredSkip) {
       info.expectedStatus = 'skipped';
       info.status = 'skipped';
@@ -541,7 +632,7 @@ class WorkerSession {
     }
     if (workerChanged) {
       teardownErrors.push(...await this.fixtureRunner.teardownScope('worker'));
-      if (project) {
+      if (project || process.env.BLOOD_UPSTREAM_URL) {
         this.browser = null;
         this.browserLaunchPromise = null;
       }
@@ -615,7 +706,12 @@ class WorkerSession {
             for (const hook of scope.beforeAll) {
               const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
               const from = info.annotations.length;
-              if (await this.allHook('beforeAll', hook, hookPool, info, setupErrors)) {
+              const existing = new Set(this.browser?.contexts());
+              const skip = await this.allHook('beforeAll', hook, hookPool, info, setupErrors);
+              if (inline || project) for (const context of this.browser?.contexts() ?? []) {
+                if (!existing.has(context)) this.sharedContexts.set(context, scope);
+              }
+              if (skip) {
                 this.skippedScopes.set(scope.id, info.annotations.at(-1));
                 skipped = true;
                 break;
@@ -650,6 +746,10 @@ class WorkerSession {
         if (!skipped && setupErrors.length === 0 && teardownErrors.length === 0) {
           try {
             await this.fixtureRunner.setupTestAuto(pool, info);
+            for (const context of this.sharedContexts.keys()) {
+              if (!context.isClosed() && !context._stopTestCapture && info._contextDefaults)
+                context._stopTestCapture = await info._contextDefaults.capture(context);
+            }
           } catch (error) {
             if (error instanceof SkipSignal) skipped = true;
             else setupErrors.push(error);
@@ -680,7 +780,13 @@ class WorkerSession {
                     return;
                   }
                   try {
-                    await runCallback(info, 'beforeEach', () => hook.fn(hookArgs, info), hook.location);
+                    const step = info._reportStep?.('hook', 'beforeEach hook');
+                    try {
+                      await runCallback(info, 'beforeEach', () => step ?
+                        runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(hookArgs, info)) :
+                        hook.fn(hookArgs, info), hook.location);
+                    } catch (error) { step?.end(error); throw error; }
+                    finally { step?.end(); }
                   } catch (error) {
                     if (error instanceof SkipSignal) {
                       skipped = true;
@@ -745,8 +851,13 @@ class WorkerSession {
         info.duration = info._clock.duration;
         info.error ??= setupErrors[0] ?? bodyError ?? teardownErrors[0];
         if (info.error && !info.errors.length) info.errors.push(info.error);
-        if (info._reportError && info.error instanceof Error && info.error.cause !== undefined) {
-          info.errors = info.errors.map(error => info._reportError(error));
+        if (info._reportError && info.error instanceof Error) {
+          info.errors = info.errors.map(error => {
+            const data = info._reportError(error);
+            // Plain Error.message has no name prefix. Keep it enumerable for fixtures.
+            if (error instanceof Error && error.cause === undefined) data.message = error.message;
+            return data;
+          });
           info.error = info.errors[0];
         }
         if (info.status !== 'timedOut')
@@ -796,7 +907,12 @@ class WorkerSession {
       if (this.browser && this.browser.isConnected()) {
         for (const owned of this.browser.contexts()) {
           try {
-            await owned.close();
+            if (this.sharedContexts.has(owned)) {
+              // Close this attempt's recording, but leave the suite's pages for afterAll.
+              const stop = owned._stopTestCapture;
+              owned._stopTestCapture = undefined;
+              await stop?.();
+            } else await owned.close();
           } catch (error) {
             teardownErrors.push(error);
           }
@@ -892,6 +1008,7 @@ class WorkerSession {
 // A reused worker keeps the JS module and browser, never a test context.
 // Keep user logs out of the parent protocol, even for callbacks that run late.
 async function serve() {
+  const signalExit = process.stderr.write.bind(process.stderr);
   const write = process.stdout.write.bind(process.stdout);
   const logs = new AsyncLocalStorage();
   let activeOutput;
@@ -992,11 +1109,20 @@ async function serve() {
       // Finish the protocol before retiring the isolated process. Pending
       // timers belonging to an aborted test must not delay the next host.
       await new Promise(resolve => write('', resolve));
+      await new Promise(resolve => signalExit('!', resolve));
       process.exit(shutdownErrors.length ? EXIT_WORKER_ERROR : process.exitCode ?? 0);
     }
     if (shutdownErrors.length > 0) {
       process.stderr.write(formatErrors(shutdownErrors) + '\n');
       process.exitCode = 1;
+    }
+    // Upstream clock fixtures leave native ticking timers in the disposable host.
+    // End only after fixture teardown and flushing the final protocol result.
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !project &&
+        specURL.includes('/.reference/playwright/tests/library/unit/')) {
+      await new Promise(resolve => write('', resolve));
+      await new Promise(resolve => signalExit('', resolve));
+      process.exit(process.exitCode ?? 0);
     }
   }
 }
@@ -1030,7 +1156,9 @@ async function listProject() {
         results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
       }
     } catch (error) {
-      results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
+      if (inline?.recordLoadError(error, registry))
+        results.push({path, titles:inline.titles(registry), error:''});
+      else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
   }
   write(JSON.stringify(results));

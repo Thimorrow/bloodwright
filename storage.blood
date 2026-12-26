@@ -601,7 +601,7 @@ priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: s
 }
 
 // Evaluates a JS expression returning a string in an explicit tab session without changing p.session.
-priv fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
+fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {

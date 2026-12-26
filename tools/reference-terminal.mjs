@@ -16,17 +16,17 @@ function listRows(lines, options, env) {
   const width = columns > 1 ? columns : 80;
   const printSteps = env.LIST_PRINT_STEPS !== undefined ? env.LIST_PRINT_STEPS !== '0' : options.printSteps;
   let row = 0;
-  function draw(previous, prefix, text) {
+  function draw(previous, prefix, text, pending = '') {
     const replace = previous !== undefined && row - previous <= height;
     const target = replace ? previous : row++;
     if (tty && text.length + prefix.length > width)
       text = '…' + text.slice(prefix.length + 1 - width);
     const status = prefix + text;
-    if (env.debug) lines.push('#' + target + ' : ' + status);
-    else if (!replace) lines.push(status);
+    if (env.debug) lines.push(pending + '#' + target + ' : ' + status);
+    else if (!replace) lines.push(pending + status);
     else {
-      const offset = row - target;
-      lines.push('\x1b[' + offset + 'A\x1b[2K\x1b[0G' + status + '\x1b[0G\x1b[' + offset + 'E');
+      // Keep navigation separate from text so disabling color cannot erase it.
+      lines.push({ pending, offset: row - target, status });
     }
     return target;
   }
@@ -69,12 +69,11 @@ function listRows(lines, options, env) {
     }
     if (tty || printSteps) visit(result.steps, tty && printSteps ? name : title);
     flush();
-    if (pending) ++row;
-    draw(initial, '  ' + mark + '  ' + index + ' ', title + (mark === '-' ? '' : ' (' + elapsed(result.duration) + ')'));
-    if (pending) lines[lines.length - 1] = pending + lines.at(-1);
+    if (pending) row += Math.floor(strip(pending).length / width);
+    draw(initial, '  ' + mark + '  ' + index + ' ', title + (mark === '-' ? '' : ' (' + elapsed(result.duration) + ')'), pending);
     if (tty && (pending || result.stderr.at(-1)?.text === '')) {
       lines.push('');
-      if (!pending) ++row;
+      ++row;
     }
   };
 }
@@ -188,6 +187,10 @@ export function terminalOutput(report, format, options, env) {
   const {expected, unexpected, skipped, flaky} = report.stats;
   for (const [n, status] of [[unexpected,'failed'],[flaky,'flaky'],[skipped,'skipped'],[env.didNotRun,'did not run'],[expected,'passed']])
     if (n) lines.push(n + ' ' + status + (status === 'passed' ? ' (' + elapsed(report.stats.duration) + ')' : ''));
-  const output = lines.join('\n') + '\n';
-  return env.color ? output : strip(output);
+  const display = text => env.color ? text : strip(text);
+  return lines.map(line => {
+    if (typeof line === 'string') return display(line);
+    const { pending, offset, status } = line;
+    return display(pending) + '\x1b[' + offset + 'A\x1b[2K\x1b[0G' + display(status) + '\x1b[0G\x1b[' + offset + 'E';
+  }).join('\n') + '\n';
 }

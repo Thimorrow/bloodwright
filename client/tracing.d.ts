@@ -66,6 +66,10 @@ export declare class Tracing {
   stopChunk(options?: TracingStopOptions): Promise<void>;
   /** Stop tracing and optionally write the active chunk to `options.path`. */
   stop(options?: TracingStopOptions): Promise<void>;
+  /** Record a HAR of the context's pages until `stopHar()` or disposal. Not available on `context.request`. */
+  startHar(path: string, options?: {content?: 'embed' | 'attach' | 'omit'; mode?: 'full' | 'minimal'; urlFilter?: string | RegExp; resourcesDir?: string}): Promise<TracingDisposable>;
+  /** Stop the HAR recording and write its file. */
+  stopHar(): Promise<void>;
   /** Create a named group in the trace until `groupEnd()` or disposal. */
   group(name: string, options?: TracingGroupOptions): Promise<TracingDisposable>;
   /** Close the last group created by `group()`. */

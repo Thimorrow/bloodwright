@@ -9,7 +9,7 @@ The [Bloodwright CLI](https://www.npmjs.com/package/bloodwright) is available on
 
 ## Build the npm CLI
 
-Use Apple Silicon macOS with Blood 0.0.23, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
+Use Apple Silicon macOS with Blood 0.0.24, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
 
 ```sh
 for arch in arm64 amd64; do

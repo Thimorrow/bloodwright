@@ -13,9 +13,11 @@ const usage = `Usage: ./pw codegen [options] [url]
   --device NAME                       --http-credentials USER:PASSWORD
   Credentials are included in the generated source.
   --lang LOCALE   --timezone ID       --user-agent TEXT
-  --load-storage FILE                 --save-storage FILE`;
+  --load-storage FILE                 --save-storage FILE
+  --save-har FILE                     --save-har-glob GLOB
+  --proxy-server URL                 C# library target`;
 // Known upstream options. Refuse them instead of printing a context which was not used.
-const unsupported = ['proxy-server','save-har','save-har-glob','channel'];
+const unsupported = ['channel'];
 
 function fail(message) { console.error(message); process.exit(2); }
 function pair(name, value) {
@@ -30,7 +32,7 @@ async function main() {
     parsed = parseArgs({args:process.argv.slice(2), allowPositionals:true, options:{
       help:{type:'boolean', short:'h'}, browser:{...string, short:'b'}, target:{...string, default:'playwright-test'}, output:{...string, short:'o'},
       device:string, 'http-credentials':string,
-      ...Object.fromEntries(['test-id-attribute','color-scheme','viewport-size','geolocation','lang','timezone','user-agent','load-storage','save-storage',...unsupported].map(name => [name, string])),
+      ...Object.fromEntries(['test-id-attribute','color-scheme','viewport-size','geolocation','lang','timezone','user-agent','load-storage','save-storage','save-har','save-har-glob','proxy-server',...unsupported].map(name => [name, string])),
     }});
   } catch (error) { fail(error.message + '\n' + usage); }
   const {values, positionals} = parsed;
@@ -44,6 +46,9 @@ async function main() {
   if (!['chromium','firefox','webkit'].includes(values.browser)) fail('Unknown browser: ' + values.browser);
   try { findLanguage(values.target); } catch (error) { fail(error.message); }
 
+  if (values['save-har-glob'] !== undefined && !values['save-har']) fail('--save-har-glob requires --save-har');
+  if (values['save-har'] === '' || values['save-har-glob'] === '') fail('Expected a non-empty HAR path and glob');
+  const recordHar = values['save-har'] ? {path:values['save-har'], urlFilter:values['save-har-glob']} : undefined;
   const options = {};   // Passed to newContext() here, and printed.
   const emulated = {};  // Applied to every page here, and printed as context options.
   if (values['http-credentials'] !== undefined) {
@@ -71,19 +76,27 @@ async function main() {
     if (emulated.viewport) await page.setViewportSize(emulated.viewport);
   };
 
-  const browser = await engines[values.browser].launch();
+  const launchOptions = {headless:false};
+  if (values['proxy-server'] !== undefined) {
+    if (values.target !== 'csharp') fail('--proxy-server currently requires --target=csharp');
+    launchOptions.proxy = {server:values['proxy-server']};
+  }
+  const browser = await engines[values.browser].launch({proxy:launchOptions.proxy});
   let closing;
   const close = () => closing ??= (async () => {
-    try { if (values['save-storage'] && !context.isClosed()) await context.storageState({path:values['save-storage']}); }
+    try {
+      if (values['save-storage'] && !context.isClosed()) await context.storageState({path:values['save-storage']});
+      if (recordHar && !context.isClosed()) await context.close();
+    }
     finally { await browser.close(); }
   })();
   let context;
   try {
-    context = await browser.newContext({...device, ...options});
+    context = await browser.newContext({...device, ...options, recordHar});
     let printed;
     await Recorder.for(context).show({
       window:false, language:values.target, testIdAttributeName:values['test-id-attribute'],
-      sourceOptions:{deviceName:values.device, contextOptions:{...options, ...emulated}, saveStorage:values['save-storage']},
+      sourceOptions:{recordHar, launchOptions, deviceName:values.device, contextOptions:{...options, ...emulated}, saveStorage:values['save-storage']},
       onSource(source) {
         if (source === printed) return;
         printed = source;

@@ -2,14 +2,36 @@ import type { Buffer } from 'node:buffer';
 import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, DeviceDescriptor, Page } from './index.js';
 import type { ScreenshotOptions, ViewportSize } from './capture.js';
 import type { TracingStartOptions } from './tracing.js';
-import type { Fixtures } from './fixtures.js';
+import type { FixtureOptions, TestFixture, WorkerFixture } from './fixtures.js';
 import type { Expect } from './expect.js';
 
 export { chromium, firefox, webkit, selectors, request, errors, devices } from './index.js';
 export type { Dialog, WebError, Disposable, EvaluationOptions, LaunchOptions, Browser, BrowserContext, BrowserContextOptions, Request, Response, APIRequestContext, APIResponse, JSHandle, ElementHandle, Download, FileChooser, Cookie, Route, RouteHandler, Page, Locator, Frame, FrameLocator, AriaSnapshotNode, FilePayload, ConsoleMessage, WebSocket, WebSocketRoute, Worker, BindingSource, Clock } from './index.js';
 export { expect, mergeExpects } from './expect.js';
 export type { Expect } from './expect.js';
-export type { FixtureOptions, Fixtures, TestFixture, TestFixtureValue, WorkerFixture, WorkerFixtureValue } from './fixtures.js';
+export type { FixtureOptions, TestFixture, WorkerFixture } from './fixtures.js';
+
+// A function-valued fixture must be supplied through use(), since a bare
+// function in a fixture definition is always invoked as a factory.
+type LiteralFixture<T> = T extends Function ? never : T;
+export type TestFixtureValue<T, Args> = LiteralFixture<T> | TestFixture<T, Args>;
+export type WorkerFixtureValue<T, Args> = LiteralFixture<T> | WorkerFixture<T, Args>;
+
+type Override<Value, Scope> = Value | [Value, Pick<FixtureOptions, 'timeout' | 'box' | 'title'> & { scope: Scope }];
+
+/** Overrides keep their original scope. Only new fixtures may opt into auto or option. */
+export type Fixtures<T = {}, W = {}, ParentTest = {}, ParentWorker = {}> = {
+  [K in keyof ParentWorker]?: Override<WorkerFixtureValue<ParentWorker[K], ParentWorker & W>, 'worker'>;
+} & {
+  [K in keyof ParentTest]?: Override<TestFixtureValue<ParentTest[K], ParentTest & ParentWorker & T & W>, 'test'>;
+} & {
+  [K in Exclude<keyof W, keyof ParentWorker | keyof ParentTest>]?:
+    [WorkerFixtureValue<W[K], ParentWorker & W>, FixtureOptions & { scope: 'worker' }];
+} & {
+  [K in Exclude<keyof T, keyof ParentWorker | keyof ParentTest>]?:
+    TestFixtureValue<T[K], ParentTest & ParentWorker & T & W> |
+    [TestFixtureValue<T[K], ParentTest & ParentWorker & T & W>, FixtureOptions & { scope?: 'test' }];
+};
 
 export interface TestAnnotation {
   location?: {file: string; line: number; column: number};
@@ -119,6 +141,7 @@ export interface TestInfo {
   readonly snapshotDir: string;
   snapshotSuffix: string;
   snapshotPath(...segments: string[]): string;
+  snapshotPath(options: { kind: 'screenshot' }): string;
   snapshotPath(name: string, options: { kind: 'snapshot' | 'screenshot' | 'aria' }): string;
   attach(name: string, options?: TestAttachmentOptions): Promise<void>;
   setTimeout(timeout: number): void;
@@ -158,10 +181,10 @@ export interface TestDescribe extends DescribeFunction {
   configure(options: DescribeConfigureOptions): void;
 }
 
-type TestCallback<Args> = (fixtures: Args, testInfo: TestInfo) => Promise<void> | void;
+type TestCallback<Args> = (fixtures: Args, testInfo: TestInfo) => unknown;
 type ModifierCallback<Args> = (fixtures: Args) => Promise<boolean> | boolean;
 
-export interface TestType<TestArgs extends Record<string, any>, WorkerArgs extends Record<string, any>> {
+export interface TestType<TestArgs extends object, WorkerArgs extends object> {
   readonly expect: Expect;
   (title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
   (title: string, details: TestDetails, callback: TestCallback<TestArgs & WorkerArgs>): void;
@@ -206,11 +229,11 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
 
   describe: TestDescribe;
 
-  use(options: Fixtures<Partial<TestArgs>, Partial<WorkerArgs>> & Record<string, unknown>): void;
+  use(options: Fixtures<{}, {}, TestArgs, WorkerArgs>): void;
 
   extend<
-    T extends Record<string, any> = {},
-    W extends Record<string, any> = {},
+    T extends object = {},
+    W extends object = {},
   >(
     fixtures: Fixtures<T, W, TestArgs, WorkerArgs>,
   ): TestType<TestArgs & T, WorkerArgs & W>;
@@ -219,13 +242,13 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
   beforeEach(title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
   afterEach(callback: TestCallback<TestArgs & WorkerArgs>): void;
   afterEach(title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
-  beforeAll(callback: TestCallback<WorkerArgs>): void;
-  beforeAll(title: string, callback: TestCallback<WorkerArgs>): void;
-  afterAll(callback: TestCallback<WorkerArgs>): void;
-  afterAll(title: string, callback: TestCallback<WorkerArgs>): void;
+  beforeAll(callback: TestCallback<TestArgs & WorkerArgs>): void;
+  beforeAll(title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
+  afterAll(callback: TestCallback<TestArgs & WorkerArgs>): void;
+  afterAll(title: string, callback: TestCallback<TestArgs & WorkerArgs>): void;
 
   step: {
-    <T>(title: string, body: (step: TestStepInfo) => Promise<T> | T, options?: { box?: boolean; timeout?: number }): Promise<T>;
+    <T>(title: string, body: (step: TestStepInfo) => Promise<T> | T, options?: { box?: boolean; timeout?: number; params?: Record<string, unknown> }): Promise<T>;
     skip<T>(title: string, body: (step: TestStepInfo) => Promise<T> | T): Promise<void>;
   };
 }
@@ -285,9 +308,10 @@ export interface PlaywrightTestProject<Options = {}> {
   expect?: {
     timeout?: number;
     toPass?: {timeout?: number; intervals?: number[]};
-    toHaveScreenshot?: Pick<ScreenshotOptions,'animations' | 'caret' | 'scale' | 'omitBackground' | 'timeout'> &
-      {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number; stylePath?: string | string[]; pathTemplate?: string};
+    toHaveScreenshot?: Pick<ScreenshotOptions,'animations' | 'caret' | 'scale' | 'timeout'> &
+      {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number; stylePath?: string | string[]; pathTemplate?: string; type?: 'png' | 'webp'};
     toMatchSnapshot?: {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number};
+    toMatchAriaSnapshot?: {pathTemplate?: string; children?: 'contain' | 'equal' | 'deep-equal'};
   };
   fullyParallel?: boolean;
   snapshotDir?: string;
@@ -308,8 +332,8 @@ export interface PlaywrightTestProject<Options = {}> {
   default?: boolean;
   metadata?: Record<string, unknown>;
 }
-export interface PlaywrightTestConfig<Options = {}> extends PlaywrightTestProject<Options> {
-  projects?: PlaywrightTestProject<Options>[];
+export interface PlaywrightTestConfig<Options = {}, WorkerOptions = {}> extends PlaywrightTestProject<Options & WorkerOptions> {
+  projects?: PlaywrightTestProject<Options & WorkerOptions>[];
   tsconfig?: string;
   forbidOnly?: boolean;
   failOnFlakyTests?: boolean;
@@ -323,4 +347,13 @@ export interface PlaywrightTestConfig<Options = {}> extends PlaywrightTestProjec
   shard?: {current: number; total: number};
   reporter?: string | ([string] | [string, unknown])[];
 }
-export function defineConfig<Options = {}>(config: PlaywrightTestConfig<Options>, ...fragments: PlaywrightTestConfig<Options>[]): PlaywrightTestConfig<Options>;
+/** Config describes just the given options. PlaywrightTestConfig adds the built-in options. */
+export type Config<Options = {}, WorkerOptions = {}> = Omit<PlaywrightTestConfig, 'use' | 'projects'> & {
+  use?: Partial<Options & WorkerOptions>;
+  projects?: (Omit<PlaywrightTestProject, 'use'> & { use?: Partial<Options & WorkerOptions> })[];
+};
+
+export function defineConfig<Options = {}, WorkerOptions = {}>(
+  config: NoInfer<PlaywrightTestConfig<Options, WorkerOptions>>,
+  ...fragments: NoInfer<PlaywrightTestConfig<Options, WorkerOptions>>[]
+): PlaywrightTestConfig<Options, WorkerOptions>;

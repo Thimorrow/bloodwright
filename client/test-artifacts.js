@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync } from 'node:fs';
 import { extname, join, parse, relative, resolve, sep } from 'node:path';
-import { sanitize, sanitizeName, snapshotExtension, testName } from './snapshot-name.js';
+import { nextSnapshotName, sanitize, sanitizeName, snapshotExtension, testName } from './snapshot-name.js';
 
 const mime = {
   '.txt':'text/plain', '.log':'text/plain', '.md':'text/markdown', '.csv':'text/csv',
@@ -33,8 +33,17 @@ export function attemptDirectory(info, project, file) {
   return join(project.outputDir, name);
 }
 
+// Only unnamed screenshots use the configured type.
+export function screenshotExtension(info) {
+  const type = info.project?.expect?.toHaveScreenshot?.type ?? 'png';
+  if (type !== 'png' && type !== 'webp')
+    throw Error('config.expect.toHaveScreenshot.type must be one of "png" or "webp"');
+  return '.' + type;
+}
+
 export function snapshotTemplate({project}, kind) {
-  return kind === 'screenshot' && project?.expect?.toHaveScreenshot?.pathTemplate || project?.snapshotPathTemplate;
+  const matcher = {screenshot:'toHaveScreenshot', aria:'toMatchAriaSnapshot'}[kind];
+  return project?.expect?.[matcher]?.pathTemplate || project?.snapshotPathTemplate;
 }
 
 // An optional character before a token, as in {-projectName}, is a separator.
@@ -56,6 +65,8 @@ export function snapshotFile(info, args) {
   const kind = options?.kind ?? 'snapshot';
   if (!['snapshot', 'screenshot', 'aria'].includes(kind))
     throw Error('testInfo.snapshotPath: unknown kind "' + kind + '"');
+  if (kind === 'screenshot' && (!args.length || (args.length === 1 && args[0] === '')))
+    args = [nextSnapshotName(info, screenshotExtension(info))];
   if (!args.length || args.some(part => typeof part !== 'string')) throw TypeError('Expected a snapshot name');
   const file = args.length === 1 ? sanitizeName(args[0]) : join(...args);
   const ext = snapshotExtension(file);

@@ -102,6 +102,7 @@ case "${1:-help}" in
         (cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
         node tools/browser-dom.mjs --check
         node tools/spec-gaps-test.mjs
+        python3 -m unittest discover -s tools -p "test_gap*.py"
         python3 tools/test_upstream_inventory.py
         python3 tools/test_suite_evidence.py
         bench/node_modules/.bin/tsc -p examples
@@ -116,9 +117,16 @@ case "${1:-help}" in
         node tools/runner-report-test.mjs
         node tools/runner-artifacts-test.mjs
         node tools/runner-last-failed-test.mjs
+        node tools/reference-terminal-test.mjs
+        node tools/reference-github-test.mjs
+        node --test tools/reference-images-test.mjs tools/reference-unit-test.mjs tools/reference-setup-test.mjs tools/reference-blob-compat-test.mjs
+        node tools/reference-mcp-config-test.mjs
+        node tools/reference-inline-types-test.mjs
         node tools/reference-inline-test.mjs
         node tools/reference-inline-plan-test.mjs
+        node tools/reference-inline-preprocess-test.mjs
         node tools/reference-inline-locks-test.mjs
+        node tools/api-har-test.mjs
         node tools/tracing-test.mjs
         python3 tools/agent-test.py
         python3 tools/mcp-test.py
@@ -138,6 +146,9 @@ case "${1:-help}" in
             exit 2
         fi
         ./pw inventory | python3 tools/suite_discovery.py "$@" ;;
+    probe)
+        shift
+        exec python3 tools/gap_probe.py "$@" ;;
     gaps)
         shift
         ./pw inventory | node tools/spec-gaps.mjs "$@" ;;
@@ -152,6 +163,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | discovery [--suite NAME] | gaps [--json] | conformance" ;;
+        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

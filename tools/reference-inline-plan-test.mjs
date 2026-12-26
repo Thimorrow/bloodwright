@@ -1,7 +1,7 @@
 // End-to-end tests, using only small local JS/TS fixture projects.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInlineTest } from './reference-inline.mjs';
@@ -634,4 +634,59 @@ test('a reporter exception fails the command while preserving passing results', 
   assert.equal(result.passed, 1);
   assert.equal(result.report.errors.length, 1);
   assert.match(result.report.errors[0].message, /report failure/);
+});
+
+test('forked output stays inside the attempt and off the worker protocol', async () => {
+  const result = await run({
+    'child.js': "process.stdout.write('from child'); process.stderr.write('warning');",
+    'a.spec.ts': preamble + `
+      import { fork } from 'node:child_process';
+      import { once } from 'node:events';
+      test('child', async () => { await once(fork('child.js'), 'close'); });
+    `,
+  });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.deepEqual(result.results[0].stdout, [{text:'from child'}]);
+  assert.deepEqual(result.results[0].stderr, [{text:'warning'}]);
+});
+
+test('worker exit watchdog preserves the pass and cleans its artifact directory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-worker-'));
+  try {
+    const result = await runInlineTest({outputPath:() => dir}, {
+      'a.spec.ts': preamble + `
+        import { existsSync } from 'node:fs';
+        test('hang on exit', () => {
+          expect(existsSync('test-results/.playwright-artifacts-0')).toBe(true);
+          process.exit = (() => {}) as any;
+          setInterval(() => {}, 1000);
+        });
+      `,
+    }, {}, {PWTEST_CHILD_PROCESS_TIMEOUT:'300'});
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.passed, 1);
+    assert.match(result.report.errors[0].message, /within 300ms after stop, force-killed/);
+    assert.equal(existsSync(join(dir, 'test-results/.playwright-artifacts-0')), false);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('reporter preprocessing prevents skipped bodies and preserves test identity', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default {reporter:'./reporter.ts'}",
+    'reporter.ts': `
+      export default class {
+        preprocess({suite, testRun}) {
+          this.original = suite.allTests()[0];
+          testRun.skip(this.original, 'filtered');
+        }
+        onTestEnd(test, result) {
+          console.log('%%' + (this.original === test) + ':' + result.status);
+        }
+      }`,
+    'a.spec.ts': preamble + "test('omitted', () => { throw Error('unexpected'); }); test('included', () => {});",
+  }, {workers:1});
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(result.passed, 1);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.outputLines, ['true:skipped', 'false:passed']);
 });

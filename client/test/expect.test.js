@@ -206,3 +206,17 @@ test('browser assertions validate class types and report pre-aborted checks befo
     return true;
   });
 });
+
+test('custom matcher messages run only when the assertion fails', async () => {
+  let messages = 0;
+  const assertion = expect.extend({
+    toBeReady: value => ({pass:value, message:() => { ++messages; return 'not ready'; }}),
+    async toBeReadyLater(value) { return {pass:value, message:() => { ++messages; return 'not yet'; }}; },
+  });
+  assertion(true).toBeReady();
+  await assertion(false).not.toBeReadyLater();
+  assert.equal(messages, 0);
+  assert.throws(() => assertion(false).toBeReady(), /not ready/);
+  await assert.rejects(assertion(true).not.toBeReadyLater(), /not yet/);
+  assert.equal(messages, 2);
+});

@@ -1,0 +1,297 @@
+// HAR 1.2 recording of APIRequestContext.tracing, standalone or of a browser
+// context. The driver reports neither redirect hops nor the headers it sent, so
+// while recording this follows redirects itself, one driver call per hop, and
+// rebuilds the request headers from the rules of api/http.blood.
+import { isUtf8 } from 'node:buffer';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
+import { types } from 'node:util';
+import { CookieJar } from './api-cookies.js';
+import { ZipWriter } from './har-zip.js';
+import { compileURLGlob, matchesURL } from './network.js';
+
+const textual = /^(text\/.*?|application\/(json|(x-)?javascript|xml.*?|ecmascript|graphql|x-www-form-urlencoded)|image\/svg(\+xml)?|application\/.*?(\+json|\+xml))(;\s*charset=.*)?$/i;
+const extensions = {'application/json':'json', 'application/x-www-form-urlencoded':'dat', 'text/html':'html', 'text/plain':'txt',
+  'text/css':'css', 'text/javascript':'js', 'application/javascript':'js', 'image/png':'png', 'image/jpeg':'jpeg'};
+
+const find = (headers, name) => headers.findLast(h => h.name.toLowerCase() === name)?.value;
+const without = (headers, ...names) => headers.filter(h => !names.includes(h.name.toLowerCase()));
+
+function setHeader(headers, name, value) {
+  const at = headers.findIndex(h => h.name.toLowerCase() === name.toLowerCase());
+  if (at < 0) headers.push({name, value});
+  else headers[at] = {name, value};
+}
+
+function nameValue(text) {
+  const at = text.indexOf('=');
+  return at < 0 ? {name:'', value:text.trim()} : {name:text.slice(0, at).trim(), value:text.slice(at + 1).trim()};
+}
+
+function isoDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+function parseCookie(text) {
+  const [pair, ...attributes] = text.split(/; */);
+  const cookie = nameValue(pair);
+  for (const attribute of attributes) {
+    const at = attribute.indexOf('=');
+    const name = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
+    const value = at < 0 ? '' : attribute.slice(at + 1).trim();
+    if (name === 'domain' || name === 'path') cookie[name] = value;
+    else if (name === 'expires') cookie.expires = isoDate(value);
+    else if (name === 'max-age') cookie.expires = isoDate(Date.now() + Number(value) * 1000);
+    else if (name === 'httponly') cookie.httpOnly = true;
+    else if (name === 'secure') cookie.secure = true;
+    else if (name === 'samesite') cookie.sameSite = value;
+  }
+  return cookie;
+}
+
+// The headers the driver sends, as far as the client can know them.
+async function sentHeaders(worker, context, url, headers, body) {
+  const sent = [...headers];
+  const add = (name, value) => { if (find(sent, name.toLowerCase()) === undefined) sent.push({name, value}); };
+  setHeader(sent, 'Host', url.host);
+  add('Accept', '*/*');
+  add('Accept-Encoding', 'gzip,deflate,br');
+  add('Connection', 'close');
+  if (url.username || url.password)
+    add('Authorization', 'Basic ' + Buffer.from(decodeURIComponent(url.username) + ':' + decodeURIComponent(url.password)).toString('base64'));
+  const {cookies} = await worker.send('storageState', {context});
+  const matching = await new CookieJar({cookies}).cookies(url.href);
+  if (matching.length) add('Cookie', matching.map(c => c.name + '=' + c.value).join('; '));
+  if (body) setHeader(sent, 'Content-Length', String(body.length));
+  return sent;
+}
+
+// The URL of the first hop, resolved as the driver does it.
+function requestURL(payload, baseURL) {
+  const url = new URL(payload.url, baseURL || undefined);
+  for (const {name, value} of payload.params) url.searchParams.append(name, value);
+  url.hash = '';
+  return url;
+}
+
+function timings(timing = {}) {
+  const phase = (start, end) => start >= 0 && end >= start ? Math.round((end - start) * 1000) / 1000 : -1;
+  return {
+    blocked:-1, dns:phase(timing.domainLookupStart, timing.domainLookupEnd), connect:phase(timing.connectStart, timing.connectEnd),
+    ssl:phase(timing.secureConnectionStart, timing.connectEnd), send:-1,
+    wait:phase(timing.requestStart, timing.responseStart), receive:phase(timing.responseStart, timing.responseEnd),
+  };
+}
+
+// Replace the file as a whole. rename() does not follow a link at the target.
+async function replaceFile(path, data) {
+  const temporary = join(dirname(path), '.' + basename(path) + '.' + randomUUID());
+  try {
+    await writeFile(temporary, data, {flag:'wx', mode:0o600});
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, {force:true});
+    throw error;
+  }
+}
+
+class Recording {
+  #path;
+  #content;
+  #full;
+  #matcher;
+  #version;
+  #entries = [];
+  #files = new Map();
+
+  constructor(path, options, baseURL, version) {
+    if (typeof path !== 'string' || !path) throw TypeError('HAR path must be a non-empty string');
+    const content = options.content ?? (/\.zip$/i.test(path) ? 'attach' : 'embed');
+    const mode = options.mode ?? 'full';
+    if (!['embed', 'attach', 'omit'].includes(content)) throw TypeError('HAR content: expected one of (embed|attach|omit)');
+    if (!['full', 'minimal'].includes(mode)) throw TypeError('HAR mode: expected one of (full|minimal)');
+    const {urlFilter} = options;
+    if (urlFilter !== undefined && typeof urlFilter !== 'string' && !types.isRegExp(urlFilter))
+      throw TypeError('The HAR URL filter must be a string or a regular expression');
+    this.#path = resolve(path);
+    this.#content = content;
+    this.#full = mode === 'full';
+    this.#matcher = typeof urlFilter === 'string' && urlFilter ? compileURLGlob(urlFilter, baseURL) : urlFilter;
+    this.#version = version;
+  }
+
+  #attach(body, mimeType) {
+    const extension = extensions[mimeType.split(';')[0].trim().toLowerCase()] ?? 'dat';
+    const name = createHash('sha1').update(body).digest('hex') + '.' + extension;
+    this.#files.set(name, body);
+    return name;
+  }
+
+  // Returns the entry, to be completed by the response or the failure.
+  #begin(method, url, headers, body) {
+    if (this.#matcher && !matchesURL(this.#matcher, url.href)) return;
+    const full = this.#full;
+    const entry = {
+      startedDateTime:isoDate(Date.now()), time:-1,
+      request:{method, url:url.href, httpVersion:'HTTP/1.1',
+        cookies:full ? headers.filter(h => h.name.toLowerCase() === 'cookie').flatMap(h => h.value.split(';').map(nameValue)) : [],
+        headers, queryString:[...url.searchParams].map(([name, value]) => ({name, value})),
+        headersSize:-1, bodySize:full ? body?.length ?? 0 : -1},
+      response:{status:-1, statusText:'', httpVersion:'HTTP/1.1', cookies:[], headers:[], content:{size:-1, mimeType:'x-unknown'},
+        headersSize:-1, bodySize:-1, redirectURL:''},
+      cache:{}, timings:{send:-1, wait:-1, receive:-1},
+    };
+    if (body) {
+      const mimeType = find(headers, 'content-type') ?? 'application/octet-stream';
+      const type = mimeType.split(';')[0].trim().toLowerCase();
+      const postData = entry.request.postData = {mimeType, text:'', params:[]};
+      if (this.#content === 'embed' && type !== 'application/octet-stream') postData.text = body.toString();
+      if (this.#content === 'attach') postData._file = this.#attach(body, mimeType);
+      if (type === 'application/x-www-form-urlencoded')
+        postData.params = [...new URLSearchParams(body.toString())].map(([name, value]) => ({name, value}));
+    }
+    this.#entries.push(entry);
+    return entry;
+  }
+
+  #respond(entry, result, body, started) {
+    const headers = result.headers.map(({name, value}) => ({name, value}));
+    const response = entry.response;
+    Object.assign(response, {status:result.status, statusText:result.statusText, headers});
+    response.content.mimeType = find(headers, 'content-type') ?? response.content.mimeType;
+    if (!this.#full) return;
+    response.cookies = headers.filter(h => h.name.toLowerCase() === 'set-cookie').map(h => parseCookie(h.value));
+    entry.timings = timings(result.timing);
+    const sum = Object.values(entry.timings).reduce((total, value) => value > 0 ? total + value : total, 0);
+    entry.time = sum || performance.now() - started;
+    if (result.serverAddr?.ipAddress) entry.serverIPAddress = result.serverAddr.ipAddress;
+    if (result.serverAddr?.port) entry._serverPort = result.serverAddr.port;
+    // The body of a followed redirect is not available.
+    if (!body) return;
+    const length = find(headers, 'content-length');
+    response.bodySize = length !== undefined ? Number(length) : find(headers, 'content-encoding') ? -1 : body.length;
+    response.content.size = body.length;
+    if (response.bodySize >= 0) response.content.compression = Math.max(0, body.length - response.bodySize);
+  }
+
+  #body(content, body) {
+    if (this.#content === 'attach') content._file = this.#attach(body, content.mimeType);
+    if (this.#content !== 'embed') return;
+    const text = textual.test(content.mimeType) && isUtf8(body);
+    content.text = body.toString(text ? 'utf8' : 'base64');
+    if (!text) content.encoding = 'base64';
+  }
+
+  // Performs one API request in the given driver context, which must have no
+  // extra headers of its own, and records every hop.
+  async fetch({worker, context, payload, defaults, lookup, decode}) {
+    let headers = [];
+    for (const {name, value} of [...defaults.extraHTTPHeaders, ...payload.headers]) setHeader(headers, name, value);
+    let body = payload.hasBody ? Buffer.from(payload.bodyBase64, 'base64') : undefined;
+    if (body && payload.defaultContentType && find(headers, 'content-type') === undefined)
+      headers.push({name:'Content-Type', value:payload.defaultContentType});
+    let method = payload.method.trim().toUpperCase();
+    let url = requestURL(payload, defaults.baseURL), target = payload.url, params = payload.params;
+    const timeout = payload.timeout ?? defaults.timeout;
+    const maxRedirects = payload.maxRedirects ?? defaults.maxRedirects;
+    const deadline = timeout ? performance.now() + timeout : undefined;
+    for (let redirects = 0; ; redirects++) {
+      const entry = this.#begin(method, url, await sentHeaders(worker, context, url, headers, body), body);
+      const started = performance.now();
+      let result;
+      try {
+        result = await worker.send('fetch', {context, lookup, payload:JSON.stringify({
+          ...payload, url:target, params, method, headers, hasBody:!!body, bodyBase64:body?.toString('base64') ?? '',
+          maxRedirects:0, failOnStatusCode:false,
+          timeout:deadline ? Math.max(1, Math.ceil(deadline - started)) : 0,
+        })});
+      } catch (error) {
+        if (entry) entry.response._failureText = error.message;
+        throw error;
+      }
+      const location = [301, 302, 303, 307, 308].includes(result.status) ? find(result.headers, 'location') : undefined;
+      const follow = location !== undefined && maxRedirects > 0;
+      // A decoding failure is reported by the caller, which decodes again.
+      const decoded = {...result};
+      if (!follow) await decode(decoded).catch(() => {});
+      const received = follow ? undefined : Buffer.from(decoded.bodyBase64 ?? '', 'base64');
+      const next = follow ? new URL(location, result.url) : undefined;
+      if (entry) {
+        if (next) entry.response.redirectURL = next.href;
+        this.#respond(entry, result, received, started);
+        if (received) this.#body(entry.response.content, received);
+      }
+      if (!follow) {
+        if (location === undefined && (payload.failOnStatusCode ?? defaults.failOnStatusCode) && (result.status < 200 || result.status >= 400)) {
+          let preview = received.toString('utf8');
+          if (preview.length > 1000) preview = preview.slice(0, 997) + '...';
+          throw Object.assign(Error(`fetch: ${result.status} ${result.statusText}` + (preview ? '\nResponse text:\n' + preview : '')),
+            {code:'http_status'});
+        }
+        return result;
+      }
+      if (redirects >= maxRedirects)
+        throw Object.assign(Error(`fetch: Max redirect count exceeded (${maxRedirects})`), {code:'max_redirects'});
+      if (!['http:', 'https:'].includes(next.protocol))
+        throw Object.assign(Error(`fetch: Redirect to unsupported scheme: ${next.protocol}`), {code:'unsupported_scheme'});
+      next.hash = '';
+      if (next.origin !== url.origin) headers = without(headers, 'authorization', 'proxy-authorization', 'cookie');
+      if ((result.status === 303 && method !== 'HEAD' && method !== 'GET') ||
+          ((result.status === 301 || result.status === 302) && method === 'POST')) {
+        method = 'GET';
+        body = undefined;
+        headers = without(headers, 'content-type', 'content-length', 'transfer-encoding', 'content-encoding');
+      }
+      url = next;
+      target = next.href;
+      params = [];
+      payload = {...payload, defaultContentType:undefined};
+    }
+  }
+
+  async save() {
+    const har = JSON.stringify({log:{version:'1.2',
+      creator:{name:'Playwright', version:this.#version, comment:'Recorded by Bloodwright'}, entries:this.#entries}}) + '\n';
+    await mkdir(dirname(this.#path), {recursive:true});
+    if (!/\.zip$/i.test(this.#path)) {
+      for (const [name, body] of this.#files) await replaceFile(join(dirname(this.#path), name), body);
+      return replaceFile(this.#path, har);
+    }
+    const zip = new ZipWriter();
+    for (const [name, body] of this.#files) await zip.add(name, body);
+    await zip.addChunks('har.har', [har]);
+    await replaceFile(this.#path, Buffer.concat([...zip.output()]));
+  }
+}
+
+/** The `tracing` object of an APIRequestContext. */
+export class APIRequestTracing {
+  #defaults;
+  #version;
+  #recording;
+
+  constructor(defaults, version) {
+    this.#defaults = defaults;
+    this.#version = version;
+  }
+
+  get recording() { return this.#recording; }
+
+  async startHar(path, options = {}) {
+    const {baseURL} = await this.#defaults();
+    if (this.#recording) throw Error('HAR recording has already been started');
+    const recording = new Recording(path, options, baseURL, this.#version);
+    this.#recording = recording;
+    const dispose = async () => { if (this.#recording === recording) await this.stopHar(); };
+    return {dispose, [Symbol.asyncDispose]:dispose};
+  }
+
+  async stopHar() {
+    const recording = this.#recording;
+    if (!recording) throw Error('HAR recording has not been started');
+    this.#recording = undefined;
+    await recording.save();
+  }
+}

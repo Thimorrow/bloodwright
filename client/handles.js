@@ -1,3 +1,4 @@
+import { customEngines } from './locators.js';
 import { strictQuery, waitForSelector } from './selector-wait.js';
 import { TimeoutError, throwIfAborted } from './errors.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -905,7 +906,8 @@ export function installHandles(page, request) {
     async $(selector, {strict = false} = {}) {
       if (typeof selector !== 'string') throw new TypeError('selector: expected string, got ' + typeof selector);
       if (strict) return strictQuery(page, selector);
-      return queryHandles(selector, false, {strict:false, timeout:0});
+      const checkWorld = customEngines().some(engine => engine.contentScript);
+      return queryHandles(selector, false, {strict:false, timeout:0, checkWorld});
     },
 
     async $$(selector) {

@@ -2,13 +2,13 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid') => {
+const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
     __DOM__
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
-        testIdAttributeName, stableRafCount: 1, customEngines
+        testIdAttributeName, stableRafCount: 1, isUtilityWorld, customEngines: isUtilityWorld ? customEngines.filter(e => e.contentScript) : customEngines
     })
     probe.scriptsDisabled = scriptsDisabled
     probe.dom = dom
@@ -20,6 +20,18 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
     const parse = selector => {
         try { return dom.parseSelector(selector) }
         catch (e) { throw new SyntaxError(e.message) }
+    }
+    // Inspect parsed engines, including nested selectors, without running a query.
+    probe.useUtility = selector => {
+        if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
+        let isolated = false
+        const allowed = parsed => parsed.parts.every(part => {
+            const engine = customEngines.find(e => e.name === part.name)
+            if (engine && !engine.contentScript) return false
+            if (engine) isolated = true
+            return !part.body?.parsed || allowed(part.body.parsed)
+        })
+        return allowed(parse(selector)) && isolated
     }
     // Validate the entire chain even if the first frame does not exist yet.
     const validateFrames = (selector, parsed, nested = false) => {
@@ -202,6 +214,7 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
+    let _ = p.helpers.remove("${p.session} utility")
     if engines != previous.engines {
         let _ = p.helpers.remove(p.session)
     } else if p.helpers.get_cloned(p.session) is .Some(handle) {
@@ -210,11 +223,11 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
 }
 
-fn Page.dom_expression(p: Page) -> str {
+fn Page.dom_expression(p: Page, utility: bool = false) -> str {
     let source = SELECT.replace("__DOM__", DOM_SCRIPT)
     let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
     let disabled = p.scripts_disabled()
-    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)})"
+    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility)"
 }
 
 struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }

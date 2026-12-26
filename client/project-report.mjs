@@ -1,5 +1,6 @@
 import { followAttempts } from './report-live.mjs';
-import { failureOutput, failureReport, flag, htmlArchive, onlyFailures, perfettoReport } from './report-filter.mjs';
+import { failureOutput, failureReport, flag, htmlArchive, onlyFailures } from './report-filter.mjs';
+import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
 import { junit } from './report-junit.mjs';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -281,9 +282,7 @@ export async function reporters(setting, config, values) {
           continue;
         }
         if (name === 'perfetto') {
-          const path = resolve(dir, options?.outputFile ?? 'perfetto.json');
-          mkdirSync(dirname(path), {recursive:true});
-          writeFileSync(path, JSON.stringify(perfettoReport(data)));
+          writePerfetto(perfettoPath(process.env, dir, options?.outputFile, process.cwd()), data);
           continue;
         }
         if (!['json','junit','html'].includes(name)) continue;
