@@ -172,6 +172,7 @@ export interface TestType<TestArgs extends Record<string, any>, WorkerArgs exten
   };
 
   abort(message?: string): never;
+  /** With --reuse-browser, triples the current attempt deadline once. */
   slow(): void;
   slow(description: string): void;
   slow(condition: boolean, description?: string): void;

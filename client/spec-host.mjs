@@ -21,6 +21,7 @@ import {
   getDeclaredSkip,
   getSerialScopes,
   buildTestInfo,
+  markSlow,
   buildUpstreamFixtures,
 } from './test.js';
 import { withSelectorScope } from './locators.js';
@@ -292,7 +293,7 @@ class WorkerSession {
     return withSelectorScope(() => this.runCase(...args));
   }
 
-  async runCase(testTitle, testRetry, { singleRun = false, nextTitle } = {}) {
+  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow } = {}) {
     const entry = registry.get(testTitle);
     if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
 
@@ -312,6 +313,7 @@ class WorkerSession {
       file: specFile,
       browserName: this.engineName,
     });
+    if (notifySlow) info._notifySlow = notifySlow;
     inline?.configure(info, entry);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
       // The pinned suite compares JPEG and WebP decoded pixels. Different
@@ -349,8 +351,7 @@ class WorkerSession {
       return info._localFile ? info._localFile(file) : file;
     };
     if (info.annotations.some(a => a.type === 'slow')) {
-      info._slow = true;
-      info.timeout *= 3;
+      markSlow(info);
     }
 
     // Declared skip / fixme / static skip modifier: do not launch browser or run hooks.
@@ -414,10 +415,7 @@ class WorkerSession {
         info.expectedStatus = 'skipped';
         skipped = true;
       } else if (annotation.type === 'fail') info.expectedStatus = 'failed';
-      else if (annotation.type === 'slow' && !info._slow) {
-        info._slow = true;
-        info.timeout *= 3;
-      }
+      else if (annotation.type === 'slow') markSlow(info);
     };
     const evaluateModifier = async (mod, scope) => {
       inline?.pendingModifier(mod);
@@ -791,7 +789,11 @@ async function serve() {
       activeOutput = output;
       try {
         await switchModule(file);
-        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next}));
+        // A late callback from a previous test must not extend the next attempt.
+        const notifySlow = inline ? undefined : () => {
+          if (activeOutput === output) write('!');
+        };
+        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow}));
         if (result.blocked) output.blocked = result.blocked;
         if (inline) {
           if (session.lastInfo?._clock?.retire) output.retire = true;
@@ -810,6 +812,7 @@ async function serve() {
         output.ok = false;
         output.stderr += inspect(err, { depth: 4 }).slice(0, 65536);
       }
+      if (!inline) activeOutput = undefined;
       write(JSON.stringify(output) + '\n');
       if (!output.ok || output.retire) break;
     }

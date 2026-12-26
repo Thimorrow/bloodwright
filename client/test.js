@@ -226,10 +226,16 @@ function applyRuntimeModifier(kind, args, info) {
   }
   if (kind === 'fail') {
     info.expectedStatus = 'failed';
-  } else if (kind === 'slow' && !info._slow) {
-    info._slow = true;
-    info.timeout = info.timeout * 3;
+  } else if (kind === 'slow') {
+    markSlow(info);
   }
+}
+
+export function markSlow(info) {
+  if (info._slow) return;
+  info._slow = true;
+  info.timeout *= 3;
+  info._notifySlow?.();
 }
 
 export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {

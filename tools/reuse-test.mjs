@@ -72,6 +72,13 @@ try {
   const timed = run(1, '--timeout', '3000')
   assert.deepEqual(timed.specs.map(s => s.attempts[0].status), ['timedOut', 'passed'])
   await writeFile(spec, `import { test } from '@playwright/test'
+    const wait = () => new Promise(resolve => setTimeout(resolve, 1400))
+    test('slow', async () => { test.slow(); test.slow(); await wait() })
+    test('normal', async () => { test.slow(false); await wait() })
+  `)
+  const slow = run(1, '--timeout', '1000')
+  assert.deepEqual(slow.specs.map(s => s.attempts[0].status), ['passed', 'timedOut'])
+  await writeFile(spec, `import { test } from '@playwright/test'
     test('late worker failure', () => { console.error('before exit'); process.exitCode = 17 })
   `)
   const teardown = run(1).specs[0].attempts[0]
