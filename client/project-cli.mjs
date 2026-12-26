@@ -17,7 +17,7 @@ import { projectFiles } from './project-files.mjs';
 const [caller, ...args] = process.argv.slice(2);
 const cwd = realpathSync(caller);
 const root = resolve(import.meta.dirname, '..');
-const runner = resolve(root, 'runner/runner');
+const runner = process.env.BLOOD_RUNNER || resolve(root, 'runner/runner');
 const exists = path => statSync(path, { throwIfNoEntry: false });
 const configAt = dir => ['ts','js','mts','mjs','cts','cjs'].map(ext => join(dir, 'playwright.config.' + ext))
   .find(path => exists(path)?.isFile());

@@ -31,7 +31,8 @@ function candidate(path) {
 }
 
 // Absolute imports avoid re-entering the alias hook with a forced tsconfig.
-const dependency = name => require(fileURLToPath(new URL('../bench/node_modules/' + name, import.meta.url)));
+const dependencies = new Map(['typescript/lib/typescript.js', 'json5'].map(name => [name, require.resolve(name)]));
+const dependency = name => require(dependencies.get(name));
 
 export function loadProjectModule(url, context, next) {
   if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:tsx|jsx|mts|ts)$/.test(url))
