@@ -1,0 +1,179 @@
+// Adapt project metadata to the native scheduler. No callbacks are run here.
+import { spawn } from 'node:child_process';
+import { createHash, randomInt } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { testGroups } from './reference-inline-groups.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const hash = text => createHash('sha1').update(text).digest('hex');
+
+export function normalizedRetries(value) {
+  const rules = Array.isArray(value) ? value : [{count:value}];
+  return rules.map(({count, condition}) => {
+    if (!Number.isInteger(count) || count < 0 || count > 10) throw Error('Invalid retry count');
+    if (condition && typeof condition.source !== 'string') throw Error('Expected a retry condition RegExp');
+    return condition ? {count, condition:{source:condition.source, flags:condition.flags}} : {count};
+  });
+}
+
+export function retriesFor(rules, errors) {
+  let limit = 0;
+  for (const {count, condition} of rules) {
+    if (!condition || errors.some(error => new RegExp(condition.source, condition.flags).test(error?.message ?? String(error))))
+      limit = Math.max(limit, count);
+  }
+  return limit;
+}
+
+export function workerPoolKey(pool) {
+  // Independent processes assign different IDs. Use declaration locations
+  // and actual worker options to compare the catalog with the loaded module.
+  const registrations = [...pool._registrations.values()].filter(r => r.scope === 'worker' && !r.external);
+  return hash(JSON.stringify(registrations.map(r => [r.name, r.location, r.fn?.toString(), r.value])));
+}
+
+export function shuffleSeed(value) {
+  if (value === undefined || value === false) return;
+  if (value === true) return String(randomInt(1, 0x7fffffff));
+  return String(value);
+}
+
+function shuffleKey(seed, {project, specs}) {
+  const spec = specs[0];
+  const suffix = project.repeatEachIndex ? ' (repeat:' + project.repeatEachIndex + ')' : '';
+  const key = '[project=' + project.id + ']' + spec.file + '\x1e' + spec.parts.join('\x1e') + suffix;
+  const id = hash(spec.file).slice(0, 20) + '-' + hash(key).slice(0, 20);
+  return hash(seed + '\x1e' + id);
+}
+
+// Keep the event loop free for loopback fixtures, and terminate only our
+// own children if a generated project outlives the fixture command limit.
+function runNative(runtime, plan) {
+  const path = join(runtime, 'groups.json');
+  writeFileSync(path, JSON.stringify(plan));
+  return new Promise((resolve, reject) => {
+    const env = {
+      PATH: dirname(process.execPath), HOME: runtime, TMPDIR: runtime, NODE_NO_WARNINGS: '1',
+      BLOOD_SUITE_PLAN: path, BLOOD_DRIVER: join(root, 'form-test'),
+    };
+    if (process.env.CHROMIUM) env.CHROMIUM = process.env.CHROMIUM;
+    const child = spawn(join(root, 'runner/runner'), ['--json', '--reuse-browser'], {
+      env, cwd:runtime, detached:process.platform !== 'win32', stdio:['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '', failure;
+    function stop(message) {
+      if (failure) return;
+      failure = Error(message);
+      if (child.pid && child.exitCode === null) {
+        try {
+          if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+          else child.kill();
+        } catch (error) { if (error.code !== 'ESRCH') failure = error; }
+      }
+    }
+    const timer = setTimeout(() => stop('Inline test group deadline exceeded'), 20000);
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      stdout += chunk;
+      if (stdout.length > 8 << 20) stop('Inline report too large');
+    });
+    child.stderr.setEncoding('utf8').on('data', chunk => { if (stderr.length < 65536) stderr += chunk; });
+    child.on('error', error => { failure = error; });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (failure) return reject(failure);
+      if (code !== 0 && code !== 1) return reject(Error(stderr || 'Native runner terminated abnormally'));
+      try {
+        const report = JSON.parse(stdout);
+        if (Boolean(code) !== Boolean(report.failed || report.worker_errors)) throw Error('Inconsistent native runner status');
+        resolve(report);
+      } catch (error) { reject(error); }
+    });
+  });
+}
+
+function collectEvents(events) {
+  const byKey = new Map(), streams = [], environments = [];
+  for (const line of readFileSync(events, 'utf8').split('\n')) {
+    if (!line) continue;
+    const event = JSON.parse(line);
+    if (event.changes) environments.push({id:event.project, changes:event.changes});
+    if (event.stream) streams.push(event);
+    else byKey.set(event.key, event);
+  }
+  return {byKey, streams, environments};
+}
+
+export async function executePhase(runtime, phase, settings) {
+  const {workers, firstWorker, limit, strategy, seed, events} = settings;
+  const projects = [], groups = [];
+  for (const {project, runs} of phase) {
+    for (const [repeatEachIndex, specs] of runs.entries()) {
+      if (!specs.length) continue;
+      const index = projects.length;
+      const selected = Object.groupBy(specs, spec => spec.path);
+      for (const path of Object.keys(selected)) selected[path] = selected[path].map(spec => spec.title);
+      const entry = {...project, index, repeatEachIndex, selected, events, workers};
+      const manifest = join(runtime, 'worker-' + index + '.json');
+      writeFileSync(manifest, JSON.stringify(entry));
+      projects.push({manifest, limit:project.workers ?? workers});
+      for (const batch of testGroups(specs, workers)) groups.push({project:entry, specs:batch});
+    }
+  }
+  if (seed !== undefined) {
+    for (const group of groups) group.key = shuffleKey(seed, group);
+    groups.sort((a, b) => a.key.localeCompare(b.key));
+  }
+  const plan = {
+    workers, first_worker:firstWorker, max_failures:limit, strategy, projects,
+    groups: groups.map(({project, specs}) => ({
+      project:project.index, path:specs[0].path, pool:specs[0].workerPool,
+      locks:[...new Set(specs.flatMap(spec => spec.locks))],
+      tests:specs.map(spec => ({
+        title:spec.title, serial:spec.serial ?? 0, scopes:spec.scopes, skip:spec.expectedStatus === 'skipped',
+        timeout:spec.timeout, retries:retriesFor(spec.retries, []),
+        crash_retries:retriesFor(spec.retries, ['worker process exited unexpectedly']),
+      })),
+    })),
+  };
+  if (!groups.length) return {workers:0, next_worker:firstWorker, entries:[], streams:[]};
+  const report = await runNative(runtime, plan);
+  if (report.groups.length !== groups.length) throw Error('Native runner dropped a group');
+  const {byKey, streams, environments} = collectEvents(events);
+  const entries = [], workerErrors = [];
+  for (const [g, results] of report.groups.entries()) {
+    const {project, specs} = groups[g];
+    if (results.length !== specs.length) throw Error('Native runner dropped a case');
+    for (const [i, result] of results.entries()) {
+      const item = specs[i];
+      if (result.title !== item.title) throw Error('Native runner returned a different test');
+      const attempts = result.attempts.map(({attempt, group, at, worker, slot, blocked, interrupted, worker_error}) => {
+        if (at !== i || group !== g) throw Error('Native attempt belongs to a different test');
+        const record = byKey.get(JSON.stringify([project.index, item.path, item.title, attempt.retry]));
+        const status = interrupted ? 'interrupted' : attempt.status;
+        if (['passed','expectedFailure'].includes(status) && !record)
+          throw Error('Missing callback metadata for ' + item.title);
+        if (status === 'timedOut' && record?.pending) attempt.error = record.pending;
+        if (worker_error) {
+          const errors = record?.tail?.workerErrors;
+          workerErrors.push({worker, errors:errors?.length ? errors : ['Error: worker process exited unexpectedly']});
+        }
+        return {...attempt, status, workerIndex:record?.beforeTestError ? -1 : worker,
+          parallelIndex:record?.beforeTestError ? -1 : slot, blocked,
+          duration:record?.duration ?? attempt.duration, attachments:record?.attachments ?? [], stdio:record?.stdio,
+          startTime:record?.startTime, steps:record?.steps, details:record?.details,
+          annotations:record?.annotations, expectedStatus:record?.expectedStatus,
+          stdout:(attempt.stdout ?? '') + (record?.tail?.stdout ?? ''),
+          stderr:(attempt.stderr ?? '') + (record?.tail?.stderr ?? '')};
+      });
+      if (!attempts.length && result.outcome === 'skipped' && item.expectedStatus === 'skipped')
+        attempts.push({retry:0, status:'skipped', duration:0, workerIndex:-1, parallelIndex:-1});
+      if (!attempts.length && (result.outcome !== 'didNotRun' || (!report.failed && !report.flaky)))
+        throw Error('Missing native attempts');
+      entries.push({project, item, outcome:result.outcome, attempts});
+    }
+  }
+  if (workerErrors.length !== report.worker_errors) throw Error('Inconsistent worker teardown report');
+  return {workers:report.workers, next_worker:report.next_worker, entries, streams, environments, workerErrors};
+}

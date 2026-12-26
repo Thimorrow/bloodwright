@@ -59,6 +59,8 @@ function install(name) {
   else return callback;
 }
 
+export const documentReplaced = error => /Execution context was destroyed/.test(error?.message);
+
 function disposable(remove) {
   let removed;
   const dispose = () => removed ??= remove();
@@ -67,11 +69,17 @@ function disposable(remove) {
 
 export function installBindings(page) {
   const bindings = new Map();
+  const notifications = new Map();
   const documentCallbacks = new Map();
   let ready;
   const enable = () => ready ??= page._enableBindings();
   page._hasBinding = name => bindings.has(name);
-  page._hasBindings = () => bindings.size + documentCallbacks.size > 0;
+  page._hasBindings = () => bindings.size + documentCallbacks.size + notifications.size > 0;
+  page._addBindingNotification = async (name, callback) => {
+    await enable();
+    notifications.set(name, callback);
+    page._listen();
+  };
   page._clearDocumentCallbacks = () => documentCallbacks.clear();
   function register(group, fn) {
     const id = randomUUID();
@@ -119,13 +127,18 @@ export function installBindings(page) {
     try {
       await enable();
       const source = '(' + install + ')(' + JSON.stringify(name) + ')';
-      script = await page.addInitScript(source);
-      await page.evaluate(source => {
+      script = await page.addInitScript(source, undefined, undefined, false, fromContext || '');
+      const visitFrames = () => page.evaluate(source => {
         (function visit(view) {
           try { view.eval(source); } catch { return; }
           for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
         })(window);
       },source);
+      // A popup can replace its first document meanwhile. Installing twice is harmless.
+      for (let attempt = 0;; attempt++) {
+        try { await visitFrames(); break; }
+        catch (error) { if (attempt === 3 || !documentReplaced(error)) throw error; }
+      }
     } catch (err) {
       bindings.delete(name);
       await script?.dispose().catch(() => {});
@@ -171,6 +184,8 @@ export function installBindings(page) {
       try { call = JSON.parse(payload); } catch { return; }
       if (!call || typeof call.name !== 'string' || typeof call.id !== 'string' ||
           !Array.isArray(call.args) || !Array.isArray(call.path) || !call.path.every(Number.isSafeInteger)) return;
+      const notify = notifications.get(call.name);
+      if (notify) return notify(call);
       answer(call, page._generation).catch(() => {});
       return;
     }
@@ -204,12 +219,13 @@ export function installContextBindings(context) {
         throw Error('Function "' + name + '" has been already registered in one of the pages');
       names.add(name);
     }
+    const key = (name === undefined ? 'script:' : 'binding:') + randomUUID();
     const applied = new Map();
     const entry = {
       applied,
       async attach(page, initial) {
         if (page.isClosed() || !entries.has(entry)) return;
-        if (!applied.has(page)) applied.set(page, apply(page, initial));
+        if (!applied.has(page)) applied.set(page, apply(page, initial, key));
         await applied.get(page);
       },
     };
@@ -219,6 +235,9 @@ export function installContextBindings(context) {
       names.delete(name);
       const results = await Promise.allSettled(applied.values());
       applied.clear();
+      if (!context.isClosed()) await context._driver.run(() => {
+        if (!context.isClosed()) return context._driver.send('removeContextScript', {context:context._id, value:key});
+      });
       await Promise.all(results.filter(r => r.status === 'fulfilled').map(r => r.value.dispose()));
     });
     try {
@@ -231,7 +250,7 @@ export function installContextBindings(context) {
   }
   context.exposeBinding = async (name, callback) => {
     if (typeof name !== 'string' || typeof callback !== 'function') throw TypeError('Expected a binding name and callback');
-    return register(name, page => page.exposeBinding(name, callback, true));
+    return register(name, (page, initial, key) => page.exposeBinding(name, callback, key));
   };
   context.exposeFunction = async (name, callback) => {
     if (typeof callback !== 'function') throw TypeError('Expected a callback');
@@ -243,6 +262,6 @@ export function installContextBindings(context) {
       throw TypeError('Either path or content property must be present');
     if (typeof fn !== 'function' && options?.exposeFunctions)
       throw Error('Passing functions requires the init script to be a function');
-    return register(undefined, (page, initial) => page.addInitScript(fn, arg, options, initial));
+    return register(undefined, (page, initial, key) => page.addInitScript(fn, arg, options, initial, key));
   };
 }

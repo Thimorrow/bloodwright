@@ -1,0 +1,25 @@
+namespace playwright
+
+test "derives client hints from the user agent" {
+    let android = user_agent_metadata("Mozilla/5.0 (Linux; Android 14; Pixel 7) Chrome/161 Mobile", true)
+    assert android == r#"{"mobile":true,"model":"","architecture":"arm","platform":"Android","platformVersion":"14"}"#
+    let iphone = user_agent_metadata("Mozilla/5.0 (iPhone; CPU iPhone OS 10_3_1 like Mac OS X)", true)
+    assert iphone == r#"{"mobile":true,"model":"","architecture":"arm","platform":"iOS","platformVersion":"10_3"}"#
+    let mac = user_agent_metadata("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/161", false)
+    assert mac == r#"{"mobile":false,"model":"","architecture":"x86","platform":"macOS","platformVersion":"10_15_7"}"#
+    let windows = user_agent_metadata("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/161", false)
+    assert windows == r#"{"mobile":false,"model":"","architecture":"x86","platform":"Windows","platformVersion":"10.0"}"#
+    let linux = user_agent_metadata("Mozilla/5.0 (X11; Linux x86_64)", false)
+    assert linux == r#"{"mobile":false,"model":"","architecture":"x86","platform":"Linux","platformVersion":""}"#
+    let custom = user_agent_metadata("foobar", false)
+    assert custom == r#"{"mobile":false,"model":"","architecture":"x86","platform":"Windows","platformVersion":""}"#
+}
+
+test "reads popup sizes only when both dimensions are present" {
+    let size = window_features_size(["width=600", "height=300", "noopener"]) ?? ViewportSize { width: 0, height: 0 }
+    assert size.width == 600
+    assert size.height == 300
+    assert window_features_size(["width=600"]).is_none()
+    assert window_features_size(["width=0", "height=300"]).is_none()
+    assert window_features_size(["width=wide", "height=300"]).is_none()
+}

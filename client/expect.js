@@ -3,17 +3,25 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { matchSnapshot } from './snapshot-files.js';
+import { getActiveTestContext } from './test.js';
+import { runLocatorHandlers } from './locator-handlers.js';
 
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
 export async function withSoftAssertions(callback) {
   const errors = [];
+  const state = { errors, info: getActiveTestContext()?.info };
   let result;
-  try { result = await softErrors.run(errors, callback); }
+  try { result = await softErrors.run(state, callback); }
   catch (error) {
     if (!errors.length) throw error;
     errors.push(error);
+  } finally {
+    // Stop pending matchers before another test can reuse the same module.
+    state.closed = true;
+    state.controller?.abort();
   }
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, errors.length + ' soft assertion failures');
@@ -134,7 +142,10 @@ function browserFailure(spec, expected, observation, reason, timedOut, callsite)
   if (showReceived) {
     if (array || name === 'toHaveCount' || spec.expression.endsWith('.array'))
       log.push('locator resolved to ' + observation.count + ' element' + (observation.count === 1 ? '' : 's'));
-    else if (locator && observation.preview) log.push('locator resolved to ' + observation.preview);
+    else if (locator && observation.preview) {
+      const count = observation.repetitions ?? 1;
+      log.push((count > 1 ? count + ' × ' : '') + 'locator resolved to ' + observation.preview);
+    }
     if (received !== undefined) log.push('unexpected value "' + received + '"');
   }
   if (observation?.log) log.push(...observation.log);
@@ -148,14 +159,19 @@ function browserFailure(spec, expected, observation, reason, timedOut, callsite)
   return error;
 }
 
-async function matchURL(page, predicate, spec, signal, callsite) {
-  const end = performance.now() + spec.timeout;
+async function matchURL(page, predicate, spec, signal, failure) {
+  const end = spec.timeout ? performance.now() + spec.timeout : Infinity;
   for (;;) {
+    if (page._locatorHandlers?.size)
+      await runLocatorHandlers(page, end, (log, reason) => failure({log, blocked:true}, reason, !reason), {signal});
     const href = await page.urlAsync();
     const matches = typeof predicate === 'function' ? predicate(new URL(href)) : predicate.test(href);
-    if (Boolean(matches) !== spec.isNot && !signal?.aborted) return;
+    // Predicate assertions use waitForURL's default load state. Keep polling
+    // under the assertion's deadline even if the navigation itself stalls.
+    if (Boolean(matches) !== spec.isNot && !signal?.aborted &&
+        page._loadStates.has('load') && !page._pendingLoad) return;
     if (signal?.aborted || (spec.timeout && performance.now() >= end))
-      throw browserFailure(spec, predicate, {found:true, hasReceived:true, received:href}, signal?.aborted ? abortMessage(signal) : '', !signal?.aborted, callsite);
+      throw failure({found:true, hasReceived:true, received:href}, signal?.aborted ? abortMessage(signal) : '', !signal?.aborted);
     await sleep(spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50);
   }
 }
@@ -222,7 +238,7 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   }
   spec.callArg = callArgFor(key, options);
   // The reference project sets expect.timeout in tests/library/playwright.config.ts.
-  const timeout = options?.timeout ?? defaults.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
+  const timeout = options?.timeout ?? defaults.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
   if (!Number.isSafeInteger(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
   spec.timeout = timeout;
   spec.totalTimeout = timeout;
@@ -230,7 +246,7 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   const signal = options?.signal;
   const failure = (obs, reason, timedOut) => browserFailure(spec, expected, obs, reason, timedOut, callsite);
   if (signal?.aborted) throw failure(null, 'The assertion was aborted: ' + abortMessage(signal));
-  if (spec.predicate) return matchURL(actual, expected, spec, signal, callsite);
+  if (spec.predicate) return matchURL(actual, expected, spec, signal, failure);
   if (spec.page && key === 'toMatchAriaSnapshot') actual = actual.locator('body');
   try {
     await pollAssertion(actual, spec, signal, failure);
@@ -242,52 +258,29 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   }
 }
 
-// Do not re-enter a page handler if the handler itself makes an assertion.
-async function checkHandlers(page, deadline, signal, failure) {
-  if (page._checkingHandlers) return;
-  page._checkingHandlers = true;
-  try {
-    for (const [locator, entry] of page._locatorHandlers) {
-      if (!await locator.isVisible()) continue;
-      if (--entry.times === 0) page._locatorHandlers.delete(locator);
-      const log = ['found ' + locator + ', intercepting action to run the handler'];
-      const failed = (obs, reason, timedOut) => {
-        if (obs?.preview) log.push('locator resolved to visible ' + obs.preview);
-        return failure({log, blocked:true}, reason, timedOut);
-      };
-      let timer;
-      try {
-        const callback = entry.handler(locator);
-        if (deadline === Infinity) await callback;
-        else await Promise.race([callback, new Promise((_, reject) => {
-          timer = setTimeout(() => reject(failed(null, undefined, true)), Math.max(1, deadline - performance.now()));
-        })]);
-      } finally { clearTimeout(timer); }
-      if (!entry.noWaitAfter) {
-        log.push('locator handler has finished, waiting for ' + locator + ' to be hidden');
-        const timeout = deadline === Infinity ? 0 : Math.max(1, Math.ceil(deadline - performance.now()));
-        await pollAssertion(locator, {expression:'to.be.hidden', structured:true, timeout}, signal, failed);
-      }
-    }
-  } finally { page._checkingHandlers = false; }
-}
-
 export async function pollAssertion(actual, spec, signal, failure) {
   const {timeout} = spec;
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
   let delay = 15, last;
+  const observe = raw => {
+    const obs = JSON.parse(raw);
+    if (obs.preview && obs.preview === last?.preview) obs.repetitions = (last.repetitions ?? 1) + 1;
+    return obs;
+  };
   for (;;) {
     if (signal?.aborted) {
       const detail = 'operation was aborted: ' + abortMessage(signal);
       throw failure({...last, log: [detail]}, last ? undefined : detail);
     }
     const owner = actual._page ?? actual;
-    if (failure && owner._locatorHandlers?.size && !owner._checkingHandlers)
-      await checkHandlers(owner, deadline, signal, failure);
+    if (last && deadline <= performance.now()) throw failure(last, undefined, true);
+    const retryInClient = failure && owner._locatorHandlers?.size &&
+      await runLocatorHandlers(owner, deadline, (log, reason) => failure({log, blocked:true}, reason, !reason), {signal});
     const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
     const final = timeout && (left <= 80 || timeout <= 100);
     const slice = {...spec, timeout: left, totalTimeout: timeout};
-    if (!final) slice.sliceMs = 80;
+    if (retryInClient) slice.retryInClient = true;
+    else if (!final) slice.sliceMs = 80;
     try {
       await actual._assert(slice);
       if (signal?.aborted) continue;
@@ -296,7 +289,7 @@ export async function pollAssertion(actual, spec, signal, failure) {
       const message = error.message.replace(/^expect: /, '');
       const failed = '__blood_expect_failed__:';
       if (failure && message.startsWith(failed)) {
-        const obs = JSON.parse(message.slice(failed.length));
+        const obs = observe(message.slice(failed.length));
         if (signal?.aborted && !obs.error) {
           last = obs;
           continue;
@@ -308,7 +301,7 @@ export async function pollAssertion(actual, spec, signal, failure) {
         if (failure && page.isClosed?.()) throw failure(last, page._closeReason ?? error.message);
         throw error;
       }
-      if (failure && message.length > RETRY_PREFIX.length) last = JSON.parse(message.slice(RETRY_PREFIX.length));
+      if (failure && message.length > RETRY_PREFIX.length) last = observe(message.slice(RETRY_PREFIX.length));
       if (!signal?.aborted) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
       delay = Math.min(40, delay + 10);
     }
@@ -538,34 +531,128 @@ const predicates = {
   },
 };
 
+// Format only plain structures ourselves. Do not invoke user getters,
+// toJSON, or custom inspection hooks while describing a failed assertion.
+function display(value, parents = new Set(), budget = {remaining:300}) {
+  const fallback = () => util.inspect(value, {depth:4, customInspect:false, maxArrayLength:50});
+  if (--budget.remaining < 0) return '…';
+  if (util.types.isProxy(value)) return fallback();
+  if (typeof value === 'string') return value.length > 10000 ? fallback() : JSON.stringify(value);
+  if (typeof value === 'function') {
+    const name = Object.getOwnPropertyDescriptor(value, 'name')?.value;
+    return '[Function ' + (typeof name === 'string' && name || 'anonymous') + ']';
+  }
+  if (value === null || typeof value !== 'object') return fallback();
+  const array = Array.isArray(value);
+  if (!array && Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+    return fallback();
+  if (parents.has(value)) return '[Circular]';
+  if (parents.size > 4) return array ? '[Array]' : '[Object]';
+  const keys = Object.keys(value);
+  if (keys.length > 50 || Object.getOwnPropertySymbols(value).length || array && keys.length !== value.length) return fallback();
+  parents.add(value);
+  const parts = keys.map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    const item = descriptor.get || descriptor.set ? '[Accessor]' : display(descriptor.value, parents, budget);
+    return array ? item : JSON.stringify(key) + ': ' + item;
+  });
+  parents.delete(value);
+  return array ? '[' + parts.join(', ') + ']' : '{' + parts.join(', ') + '}';
+}
+
 function verify(pass, key, actual, expected, isNot, message) {
   if (Boolean(pass) !== isNot) return;
-  const error = new assert.AssertionError({actual, expected, operator: (isNot ? 'not.' : '') + key, message});
+  const operator = (isNot ? 'not.' : '') + key;
+  const title = 'expect(received).' + operator + '(expected)' + (key === 'toBe' ? ' // Object.is equality' : '');
+  const detail = title + '\n\nExpected: ' + (isNot ? 'not ' : '') + display(expected) + '\nReceived: ' + display(actual);
+  const error = new assert.AssertionError({actual, expected, operator, message: message ? message + '\n\n' + detail : detail});
   error.matcherResult = {name: key, pass: Boolean(pass), actual, expected, message: () => error.message};
   throw error;
 }
 
-async function poll(callback, {intervals = [100, 250, 500, 1000], timeout = 5000}) {
-  const deadline = performance.now() + timeout;
-  let attempt = 0;
-  while (true) {
-    try { return await callback(); } catch (error) {
-      const delay = intervals[Math.min(attempt++, intervals.length - 1)] ?? 100;
-      const left = deadline - performance.now();
-      if (timeout && left <= 0) throw error;
-      await sleep(timeout ? Math.min(delay, left) : delay);
+// A rejected predicate terminates expect.poll. Only matcher failures are
+// retried. For toPass the callback itself is the matcher.
+async function poll(probe, {intervals = [100, 250, 500, 1000], timeout}, origin) {
+  const state = softErrors.getStore();
+  if (state?.closed) return;
+  const info = state?.info;
+  const signal = state && (state.controller ??= new AbortController()).signal;
+  const start = performance.now();
+  const matcherDeadline = timeout ? start + timeout : Infinity;
+  // Reserve time to report the last observation before the native test deadline.
+  const testDeadline = info?.timeout ? (info._startedMono ?? start) + info.timeout - 250 : Infinity;
+  const deadline = Math.min(matcherDeadline, testDeadline);
+  const stopped = Symbol('stopped');
+  let last;
+  for (let attempt = 0; !signal?.aborted && performance.now() < deadline; ++attempt) {
+    let timer, stop, result;
+    // Each probe owns its timer and abort listener, including unbounded polls.
+    const boundary = new Promise(resolve => {
+      stop = () => resolve(stopped);
+      if (Number.isFinite(deadline)) timer = setTimeout(stop, Math.max(0, deadline - performance.now()));
+      signal?.addEventListener('abort', stop, {once:true});
+    });
+    try {
+      result = await Promise.race([probe(), boundary]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
     }
+    if (result === stopped) break;
+    if (!result) return;
+    last = result.error;
+    const delay = intervals[Math.min(attempt, intervals.length - 1)] ?? 1000;
+    if (performance.now() + delay >= deadline) break;
+    try { await sleep(delay, undefined, {signal}); }
+    catch (error) { if (signal?.aborted) return; throw error; }
   }
+  if (signal?.aborted) return;
+  const reason = testDeadline < matcherDeadline ? 'Test timeout of ' + info.timeout + 'ms exceeded' :
+    'Timeout ' + timeout + 'ms exceeded while waiting on the predicate';
+  const error = new Error(last !== undefined ? (last?.message ?? String(last)) + '\n\nCall Log:\n- ' + reason : reason);
+  if (last?.matcherResult) error.matcherResult = last.matcherResult;
+  error.stack = error.toString() + '\n' + origin.stack.split('\n').slice(1).join('\n');
+  throw error;
+}
+
+const matcherSets = new WeakMap();
+
+// Combine custom matchers without mutating the source assertions or leaking
+// their timeout and soft-assertion preferences to unrelated tests.
+export function mergeExpects(...assertions) {
+  const matchers = assertions.map(assertion => matcherSets.get(assertion) ?? {});
+  return createExpect({}, Object.assign(Object.create(null), ...matchers));
 }
 
 function createExpect(defaults = {}, custom = {}) {
-  const api = (actual, msg) => chain(actual, typeof msg === 'string' ? msg : msg?.message, defaults);
-  function chain(actual, message, opts) {
+  const messageOf = msg => (typeof msg === 'string' ? msg : msg?.message) ?? defaults.message;
+  const assertion = (actual, msg, opts) =>
+    chain(actual, messageOf(msg), opts, typeof actual === 'function' ? new Error() : undefined);
+  const api = (actual, msg) => assertion(actual, msg, defaults);
+  const soft = (actual, msg) => assertion(actual, msg, {...defaults, soft:true});
+  const pollOf = soft => (actual, options) => {
+    if (typeof actual !== 'function')
+      throw new Error('`expect.poll()` accepts only function as a first argument');
+    const opts = typeof options === 'string' ? {message:options} : options;
+    return assertion(actual, opts, {...defaults, ...opts, soft, poll:true});
+  };
+  soft.poll = pollOf(true);
+  function chain(actual, message, opts, origin) {
     const isNot = Boolean(opts.isNot);
     const fail = err => {
+      if (message && err instanceof Error && !err.message.startsWith(message)) {
+        const original = err;
+        err = new Error(message + '\n\n' + original.message);
+        if (original.matcherResult) err.matcherResult = original.matcherResult;
+        if (original.stack) err.stack = err.toString() + original.stack.slice(original.toString().length);
+      }
       const bucket = opts.soft && softErrors.getStore();
       if (!bucket) throw err;
-      bucket.push(err);
+      bucket.errors.push(err);
+      if (bucket.info?.errors) {
+        bucket.info.errors.push(err);
+        bucket.info.error ??= err;
+      }
     };
     function run(value, key, args) {
       if (Object.hasOwn(custom, key)) {
@@ -583,10 +670,27 @@ function createExpect(defaults = {}, custom = {}) {
         return browserMatcher(value, key, args, isNot, opts, frame);
       }
       if (key === 'toHaveScreenshot') {
-        if (args.length > 1) throw TypeError('Screenshot comparison options are unsupported');
-        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot));
+        if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+          const {name, ...options} = args[0];
+          args = [name, options];
+        }
+        if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
+        const timeout = args[1]?.timeout ?? opts.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, args[1], timeout));
       }
-      if (key === 'toPass') return poll(value, args[0] || {});
+      if (key === 'toPass') {
+        if (typeof value !== 'function') throw TypeError('Expected a function');
+        const options = {timeout: 0, ...getActiveTestContext()?.info?.project?.expect?.toPass, ...args[0]};
+        return poll(async () => {
+          try { await value(); }
+          catch (error) { return isNot ? undefined : {error}; }
+          return isNot ? {} : undefined;
+        }, options, origin);
+      }
+      if (key === 'toMatchSnapshot') {
+        if (args.length > 2) throw TypeError('Expected a snapshot name and optional comparison options');
+        return matchSnapshot(value, args[0], isNot, message, args[1]);
+      }
       if (key === 'toBeOK') return verifyOK(value, isNot, message);
       if (key === 'toThrow' || key === 'toThrowError') {
         if (opts.promise === 'rejects') return verify(errorMatches(value, args[0]), key, value, args[0], isNot, message);
@@ -600,13 +704,22 @@ function createExpect(defaults = {}, custom = {}) {
     }
     return new Proxy({}, {get(_, key) {
       if (key === 'then' || typeof key === 'symbol') return undefined;
-      if (key === 'not') return chain(actual, message, {...opts, isNot: !isNot});
-      if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key});
+      if (key === 'not') return chain(actual, message, {...opts, isNot: !isNot}, origin);
+      if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key}, origin);
       return (...args) => {
         try {
           let result;
-          if (opts.poll) result = poll(async () => run(await actual(), key, args), opts);
-          else if (opts.promise) {
+          if (opts.poll) {
+            if (opts.promise || Object.hasOwn(states, key) || Object.hasOwn(values, key) ||
+                ['toBeOK', 'toPass', 'toHaveScreenshot', 'toMatchSnapshot'].includes(key))
+              throw Error('`expect.poll()` does not support "' + (opts.promise ?? key) + '" matcher.');
+            const timeout = opts.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? 5000;
+            result = poll(async () => {
+              const value = await actual();
+              try { await run(value, key, args); }
+              catch (error) { return {error}; }
+            }, {timeout, intervals:opts.intervals}, origin);
+          } else if (opts.promise) {
             const promise = typeof actual === 'function' ? actual() : actual;
             if (!promise?.then) throw TypeError('Expected a promise');
             result = Promise.resolve(promise).then(
@@ -620,9 +733,10 @@ function createExpect(defaults = {}, custom = {}) {
       };
     }});
   }
+  matcherSets.set(api, custom);
   return Object.assign(api, {
-    soft: (a, msg) => chain(a, msg, {...defaults, soft: true}),
-    poll: (fn, opts) => chain(fn, opts?.message, {...defaults, ...opts, poll: true}),
+    soft,
+    poll: pollOf(defaults.soft),
     configure: opts => createExpect({...defaults, ...opts}, custom),
     extend: extra => createExpect(defaults, {...custom, ...extra}),
     any: Ctor => {

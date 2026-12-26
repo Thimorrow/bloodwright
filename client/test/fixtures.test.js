@@ -731,3 +731,34 @@ test('page override, describe.use isolation, beforeAll skip/guard, and TypeScrip
     'Gästeliste › beginnt mit leerem Formular',
   ]);
 });
+
+test('async describe registers nested fixtures in the right suite and surfaces discovery failures', t => {
+  const dir = withTempDir(t);
+  const spec = writeSpec(dir, 'suites.spec.ts', `
+    import { test, expect } from '@playwright/test';
+    test.describe('outer', async () => {
+      await Promise.resolve();
+      test.use({locale: 'de-DE'});
+      test.describe('inner', async () => {
+        await Promise.resolve();
+        test('child', async ({ locale }) => expect(locale).toBe('de-DE'));
+      });
+    });
+    test('sibling', async ({ locale }) => expect(locale).toBeUndefined());
+  `);
+  const result = runHost(spec, 'list');
+  assert.equal(result.status, 0, result.stderr);
+  const titles = JSON.parse(result.stdout);
+  assert.deepEqual(titles.sort(), ['outer › inner › child', 'sibling']);
+  for (const title of titles) {
+    const run = runHost(spec, 'run', {title});
+    assert.equal(run.status, 0, run.stderr);
+  }
+  const broken = writeSpec(dir, 'broken.spec.ts', `
+    import { test } from '@playwright/test';
+    test.describe('bad', async () => { await Promise.resolve(); throw Error('async registration failed'); });
+  `);
+  const failed = runHost(broken, 'list');
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /async registration failed/);
+});

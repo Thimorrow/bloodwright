@@ -32,7 +32,7 @@ pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.S
     }
 }
 
-priv const READ: str = r#"(function(selector,method,arg) {
+priv const READ: str = r#"(function(selector,method,arg,frameVisible=true,origin) {
     const matches = this.select(selector)
     if (method === 'allInnerTexts') return JSON.stringify(matches.map(el => el.innerText))
     if (method === 'allTextContents') return JSON.stringify(matches.map(el => el.textContent))
@@ -48,27 +48,53 @@ priv const READ: str = r#"(function(selector,method,arg) {
     }
     if (method === 'getAttribute') return JSON.stringify(el.getAttribute(arg))
     if (method === 'boundingBox') {
-        const {x,y,width,height} = el.getBoundingClientRect()
-        return JSON.stringify(width && height && this.dom.utils.isElementVisible(el) ? {x,y,width,height} : null)
+        const box = this.boundingBox(el)
+        if (!box || origin === null) return 'null'
+        if (origin) { box.x += origin.x; box.y += origin.y }
+        return JSON.stringify(box)
     }
     if (method === 'inputValue') {
         const control = this.dom.retarget(el, 'follow-label')
         if (!control.matches('input, textarea, select')) throw Error('Node is not an <input>, <textarea> or <select> element')
         return control.value
     }
-    if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),this.frameVisible(el)).matches)
+    if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),frameVisible && this.frameVisible(el)).matches)
     throw Error('Unknown read ' + method)
 })"#
 
 fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if method == "boundingBox" && p.opaque_query(selector)? is .Some(query) {
+        let home = p.session.clone()
+        defer { p.session = home; p.world = ""; p.scope = "" }
+        p.enter_handle_frame(query.frame)?
+        let id = p.probe()?
+        return p.invoke(id, "function(){return $READ.call(this,${std.json.encode(query.selector)},${std.json.encode(method)},${std.json.encode(arg)},${query.visible},JSON.parse(${std.json.encode(query.origin)}))}")?
+    }
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    let inner = p.descend(selector, "")?
     let id = p.probe()?
-    p.invoke(id, "function(){return $READ.call(this,${std.json.encode(selector)},${std.json.encode(method)},${std.json.encode(arg)})}")?
+    p.invoke(id, "function(){return $READ.call(this,${std.json.encode(inner)},${std.json.encode(method)},${std.json.encode(arg)})}")?
 }
 
 pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.dom_read(selector, method, "")?
+}
+
+priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "webkit" { return WEBKIT_VERSION }
+    let product = if p.engine == "firefox" {
+        let reply = p.send_engine("Browser.getInfo", "{}")?
+        std.json.Cursor.new(reply).field("version")?.as_str()?
+    } else {
+        let reply = p.call("Browser.getVersion", "{}")?
+        std.json.Cursor.new(reply).field("product")?.as_str()?
+    }
+    if (try std.text.split_once(product, "/")).ok() is .Some(pair) { return pair.after.clone() }
+    product
 }
 
 priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
@@ -77,15 +103,40 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
         p.abort_on_close = p.under_test && c.value == "abort"
         return ""
     }
+    if c.method == "browser.version" { return p.browser_version()? }
+    if c.method == "browser.startTracing" {
+        if !c.page.is_empty() { let _ = p.validate_tab(c.context, c.page)? }
+        p.begin_performance_trace(c.page, c.value)?
+        return ""
+    }
+    if c.method == "browser.stopTracing" { return p.end_performance_trace()? }
+    // The client installs this library with its recorder and checks templates here.
+    if c.method == "recorder.source" { return DOM_SCRIPT }
+    if c.method == "recorder.ariaTemplate" { return aria_template(c.value)? }
+    if c.method.starts_with("browser.") { return p.browser_command(c.method, c.value)? }
     if c.method == "newContext" { return p.create_driver_context(c.value)? }
+    if c.method == "cdp.attachBrowser" { return p.attach_inspector("", "", "")? }
+    if c.method == "cdp.attach" {
+        if c.page.is_empty() { fail BrowserError { message: "Unknown or closed page" } }
+        return p.attach_inspector(c.context, c.page, c.selector)?
+    }
+    if c.method.starts_with("cdp.") { return p.inspector_command(c.method, c.selector, c.value)? }
+    if c.method == "userAgent" { return p.default_user_agent()? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method == "removeContextScript" { p.remove_context_script(c.context, c.value)?; return "" }
+    if c.method == "setHTTPCredentials" { p.set_http_credentials(c.context, c.value)?; return "" }
+    if c.method == "setContextHeaders" { p.set_context_headers(c.context, c.value)?; return "" }
     if c.method == "setOffline" { p.set_offline(c.context, std.json.Cursor.new(c.value).as_bool()?)?; return "" }
     if c.method.starts_with("download.") {
         return p.download_command(c.context, DownloadCommand { method: c.method.clone(), id: c.selector.clone(), value: c.value.clone() })?
     }
     if c.method.starts_with("trace.") { return p.trace_command(c.context, c.method, c.value)? }
     if c.method.starts_with("storage.") { return p.storage_command(c.context, c.method, c.value)? }
-    if c.method == "newPage" { return p.new_page(c.context)? }
+    if c.method == "clock.update" { return p.update_context_clock(c.context, c.value)? }
+    if c.method == "newPage" {
+        let session = p.new_page(c.context)?
+        return session
+    }
     if c.method == "closeContext" { p.close_context(c.context)?; p.downloads.close_context(c.context)?; return "" }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     if c.method == "network.resume" {
@@ -96,14 +147,37 @@ priv fn dispatch(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.
     // Draining a shared event pipe must not focus background tabs.
     if c.method == "events" {
         let _ = p.validate_tab(c.context, c.page)?
-        let _ = p.pump()?
+        // Let listeners request the next buffered message immediately. Keep
+        // a turn between messages for callbacks and queued page operations.
+        if p.pump()? && p.pending.len() != 0 { return "more" }
         return ""
     }
+    if c.method == "page.poll" || c.method == "page.discard" {
+        let _ = p.validate_tab(c.context, c.page)?
+        return p.poll_task(c.page, c.value, c.method == "page.discard")?
+    }
+    if c.method == "worker.init" || c.method == "worker.evaluate" || c.method == "worker.poll" {
+        let _ = p.validate_tab(c.context, c.page)?
+        return p.worker_command(c.page, WorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
+    }
     p.select_page(c.context, c.page)?
-    if c.method == "frameTree" { return p.publish_document()? }
-    if c.method == "initScript" { return p.add_init_script(c.value)? }
+    if c.method == "page.utilityEvaluate" { return p.utility_evaluate(c.selector, c.value, "evaluate")? }
+    if c.method == "page.rawEvaluate" { return p.raw_evaluate(c.selector, c.value)? }
+    if c.method == "setHighlights" { p.set_highlights(c.selector, c.value)?; return "" }
+    if c.method == "page.testCrash" && p.under_test {
+        if p.engine == "webkit" {
+            p.send_target(c.page, p.document()?.target, WebKitCommand { method: "Page.crash" })?
+        } else { p.send_quietly(c.page, "Page.crash", "{}")? }
+        return ""
+    }
+    if c.method == "frameTree" { return p.publish_document(c.value == "inspectOwners")? }
+    if c.method == "initScript" {
+        if !c.selector.is_empty() { return p.context_script(c.context, c.selector, c.value)? }
+        return p.add_init_script(c.value)?
+    }
+    if c.method.starts_with("coverage.") { return p.coverage_command(c.method, c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
-    if c.method.starts_with("network.") || c.method == "handle.poll" || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
+    if c.method.starts_with("network.") || c.method == "handle.poll" || c.method.starts_with("capture.screenshot.") || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
     let call_id = p.tracing.begin_action(TraceAction {
         context: c.context.clone(),
         page_id: c.page.clone(),
@@ -160,10 +234,27 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         return ""
     }
     if c.method == "network.staticBody" { return p.static_body(c.value)? }
-    if c.method == "network.body" { return p.response_body(c.value)? }
+    if c.method == "network.body" {
+        if c.selector.is_empty() { return p.response_body(c.value)? }
+        if p.workers.get_view(c.selector) is .Some(worker) {
+            if worker.page != c.page { fail BrowserError { message: "Worker belongs to another page" } }
+        } else if p.frame_owner_session(c.selector) != .Some(c.page.clone()) {
+            fail BrowserError { message: "Worker or frame is closed or belongs to another page" }
+        }
+        let owner = p.session.clone()
+        p.session = c.selector.clone()
+        defer { p.session = owner }
+        return p.response_body(c.value)?
+    }
     if c.method == "network.headers" { p.set_http_headers(c.value)?; return "" }
     if c.method == "setRoutes" { p.set_routes(c.value)?; return "" }
-    if c.method == "goto" { return "navigation:${p.start_goto(c.value)?}" }
+    if c.method == "goto" || c.method == "reload" || c.method == "goBack" || c.method == "goForward" {
+        p.flush_style_coverage(true)?
+    }
+    if c.method == "goto" {
+        let token = p.start_goto(c.value, c.selector)?
+        return if p.engine == "chromium" { token } else { "navigation:$token" }
+    }
     if c.method == "reload" { p.start_reload()?; return "navigation:" }
     if c.method == "goBack" || c.method == "goForward" {
         return if p.start_history(c.method)? { "navigation:" } else { "empty" }
@@ -172,19 +263,24 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if c.method == "title" {
         // A commit can reach the driver just before the parser creates the root.
         // Yield one task in this case, without waiting for blocking scripts.
-        return p.eval_string("document.readyState === 'loading' && !document.documentElement ? new Promise(r=>setTimeout(()=>r(document.title),0)) : document.title")?
+        return p.eval_string("document.readyState === 'loading' && !document.documentElement ? new Promise(r=>(globalThis.__pwClock?.builtins.setTimeout ?? setTimeout)(()=>r(document.title),0)) : document.title")?
     }
     if c.method == "content" {
         return p.eval_string("(document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '') + document.documentElement.outerHTML")?
     }
     if c.method == "setContent" {
-        // Let the client choose the lifecycle event. Keep the queue available
-        // for requests that need to run before blocked resources can finish.
-        let _ = p.eval_string("document.open();document.write(${std.json.encode(c.value)});document.close();'ok'")?
-        return "content"
+        let options = std.json.Cursor.new(if c.selector.is_empty() { "{}" } else { c.selector.clone() })
+        let stop = if options.bool_or("stop", false)? { "window.stop();" } else { "" }
+        let marker = if options.opt_str("marker")? is .Some(tag) { "console.debug(${std.json.encode(tag)});" } else { "" }
+        let source = "$stop document.open();$marker document.write(${std.json.encode(c.value)});document.close();"
+        return p.utility_evaluate("", source, "content")?
     }
     if c.method == "fill" || c.method == "fillForce" {
         return p.control_step(c.selector, "fill", c.value, c.method == "fillForce")?
+    }
+    if c.method == "control.drop.once" || c.method == "fill.once" || c.method == "control.selectOption.once" || c.method == "control.selectText.once" {
+        let action = c.method.replace("control.", "").replace(".once", "")
+        return p.control_attempt(c.selector, action, c.value, false, 0)?
     }
     if c.method.starts_with("control.") || c.method.starts_with("force.") {
         let action = c.method.replace("control.", "").replace("force.", "")
@@ -207,6 +303,11 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         let source = "async function(){const nodes=this.select(${std.json.encode(c.selector)});const single='$arg'==='single';if(single)this.strict(${std.json.encode(c.selector)},nodes);if(single&&!nodes.length)throw Error('No matching element');return JSON.stringify(await (${c.value})(single?nodes[0]:nodes)) ?? ''}"
         return p.invoke(handle, source)?
     }
+    if c.method == "frame.gotoWithReferer" {
+        let args = std.json.Cursor.new(c.value)
+        p.navigate_child(c.selector, args.field("url")?.as_str()?, args.field("referer")?.as_str()?)?
+        return ""
+    }
     if c.method == "frame.goto" { p.navigate_child(c.selector, c.value)?; return "" }
     if c.method == "click" || c.method == "hover" || c.method == "focus" || c.method == "blur" || c.method == "check" || c.method == "uncheck" {
         if c.method == "click" && c.value.starts_with("{") && std.json.Cursor.new(c.value).opt_field("modifiers")?.is_some() {
@@ -220,7 +321,10 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         return ""
     }
     if c.method == "expectText" { p.expect_text(c.selector, c.value)?; return "" }
-    if c.method == "screenshot" { p.screenshot(c.value)?; return "" }
+    if c.method == "screenshot" {
+        let image = p.capture_command("capture.screenshot", "", "{\"path\":${std.json.encode(c.value)}}")?
+        return if image.starts_with("~") { image } else { "" }
+    }
     if c.method == "evaluate" {
         let handle = p.remote_object("({})")?
         defer p.release_remote(handle)?
@@ -233,7 +337,7 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if reads.contains(c.method) {
         return try { p.read_element(c.selector, c.method)? } catch {
             BrowserError { message } => {
-                if context_gone(message) {
+                if context_gone(message) || message.contains("Inspected target navigated or closed") {
                     let _ = p.helpers.remove(p.session)
                     if c.method == "count" { return "0" }
                     if c.method == "isVisible" { return "false" }
@@ -251,14 +355,8 @@ priv fn respond(id: str, ok: bool, value: str) needs { std.sys.Stdio } fails { s
     std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":$ok,\"$key\":${std.json.encode(value)}}\n")?
 }
 
-priv fn handle_command(mut p: Page, line: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+priv fn handle_command(mut p: Page, request: Command) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError } {
-    let request = try { parse_command(line)? } catch {
-        std.json.Bad { .. } => {
-            respond("", false, "Invalid driver request")?
-            return false
-        }
-    }
     let value = try {
         dispatch(mut p, request)?
     } catch {
@@ -271,27 +369,46 @@ priv fn handle_command(mut p: Page, line: str) -> bool needs { std.sys.Stdio, st
     request.method == "closeBrowser"
 }
 
-fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+priv fn read_command(mut pending: std.bytes.Bytes) -> Option<Command> needs { std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed } {
-    let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
-    defer browser.close()?
-    browser.interactive = true
-    browser.under_test = std.sys.Env.var("BLOOD_UPSTREAM_URL").is_some()
-    let pending = std.bytes.Bytes.new()
     let offset: u64 = 0
     loop {
         let end = std.bytes.find_byte(pending, offset, pending.len(), 10)
         if end > 16777216 { fail BrowserError { message: "Driver request exceeds 16 MiB" } }
         if end == pending.len() {
             offset = end
-            if std.sys.Stdio.read_in(mut pending)? == 0 { return }
+            if std.sys.Stdio.read_in(mut pending)? == 0 { return .None }
             continue
         }
         let line = std.text.from_utf8_slice(pending.view_of()[0..end])?
-        if handle_command(mut browser, line)? { return }
         let next = std.bytes.Bytes.new()
         next.push_bytes(pending.view_of()[end + 1..pending.len()])
         pending = move next
         offset = 0
+        let request = try { parse_command(line)? } catch {
+            std.json.Bad { .. } => {
+                respond("", false, "Invalid driver request")?
+                continue
+            }
+        }
+        return .Some(request)
+    }
+}
+
+fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, BrowserError, std.Malformed } {
+    let pending = std.bytes.Bytes.new()
+    let .Some(first) = read_command(mut pending)? else { return }
+    // A client can start and close the driver without resolving a browser.
+    if first.method == "closeBrowser" { return respond(first.id, true, "")? }
+    let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+    defer browser.close()?
+    browser.interactive = true
+    browser.under_test = std.sys.Env.var("BLOOD_UPSTREAM_URL").is_some()
+    let request = move first
+    loop {
+        if handle_command(mut browser, request)? { return }
+        let .Some(next) = read_command(mut pending)? else { return }
+        request = move next
     }
 }

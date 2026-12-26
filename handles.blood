@@ -7,7 +7,9 @@ namespace playwright
 // Each initialized probe gets a globally monotonic epoch derived from Page.id,
 // so handles from a previous document or another page/context can never alias
 // newly allocated handles.
-priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
+const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
+    // The page may delete or replace this global after the first evaluation.
+    const {Array} = globalThis
     const nativeStringify = globalThis.JSON.stringify
     const JSON = {parse:globalThis.JSON.parse, stringify(value) {
         // A page can install Array.prototype.toJSON during a callback. The wire
@@ -307,7 +309,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
             catch { return 'JSHandle@node' }
         }
         if (typeof value === 'function') return 'function'
-        if (value === window) return root.browserName === 'firefox' ? 'JSHandle@object' : 'Window'
+        if (typeof window !== 'undefined' && value === window) return root.browserName === 'firefox' ? 'JSHandle@object' : 'Window'
         const tag = TO_STRING.call(value).slice(8,-1)
         if (tag === 'RegExp' || tag === 'Date') return String(value)
         if (tag === 'Array') return 'Array(' + value.length + ')'
@@ -358,6 +360,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
     }
 
     async function selectNodes(probe, selector, strict, timeout, frozen) {
+        const {performance, setTimeout, clearTimeout} = probe.dom.utils.builtins
         const end = performance.now() + Math.max(0, timeout || 0)
         const inspect = () => {
             const nodes = probe.select(selector)
@@ -407,6 +410,9 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
             return probe.dom.elementState(el, 'checked').matches
         }
         if (op === 'isVisible' || op === 'isHidden') {
+            // A wait must re-query when its candidate has been replaced
+            // between selection and the visibility check.
+            if (arg && !el.isConnected) throw new Error('Element is not attached to the DOM')
             return probe.dom.elementState(el, op === 'isVisible' ? 'visible' : 'hidden', probe.frameVisible(el)).matches
         }
         if (op === 'isEnabled' || op === 'isDisabled') {
@@ -415,11 +421,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         if (op === 'isEditable') {
             return probe.dom.elementState(el, 'editable').matches
         }
-        if (op === 'boundingBox') {
-            const rect = el.getBoundingClientRect()
-            if (!rect.width || !rect.height || !probe.dom.utils.isElementVisible(el)) return null
-            return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
-        }
+        if (op === 'boundingBox') return probe.boundingBox(el, arg)
         throw new Error('Unsupported element read operation: ' + op)
     }
 
@@ -569,7 +571,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         clearTimeout(timer)
         if (reply === undefined) {
             runs.set(key, run)
-            return JSON.stringify({ok:true,pending:true})
+            return JSON.stringify({ok:true,pending:true,key})
         }
         runs.delete(key)
         return reply
@@ -579,6 +581,21 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         getHandle, decode,
         register,
         adopt(id, value) { map.set(id, value) },
+        evaluateValue(rawPayload) {
+            const success = value => JSON.stringify({ok:true, value:encode(value)})
+            const failure = error => JSON.stringify({ok:false, error:encode(error)})
+            try {
+                const payload = JSON.parse(rawPayload)
+                const hasArg = HOP.call(payload, 'arg')
+                const value = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, hasArg ? decode(payload.arg) : undefined)
+                if (value && typeof value.then === 'function')
+                    return Promise.resolve(value).then(success).catch(failure)
+                return success(value)
+            } catch (err) {
+                return failure(err)
+            }
+        },
+        drop(id) { map.delete(id) },
         async evaluate(probe, method, selector, rawPayload, frozen) {
             const payload = rawPayload ? JSON.parse(rawPayload) : {}
             try {
@@ -615,7 +632,7 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 if (method === 'handle.wait') {
                     const signal = waits.get(payload.key) || startWait(probe,selector,payload,frozen)
                     await Promise.resolve()
-                    if (!signal.done) return JSON.stringify({ok:true,pending:true})
+                    if (!signal.done) return JSON.stringify({ok:true,pending:true,key:payload.key})
                     waits.delete(payload.key)
                     return JSON.stringify(signal.result)
                 }
@@ -671,7 +688,9 @@ priv const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     if (nodes.length === 0) {
                         if (!strict) throw new Error('Failed to find element matching selector "' + selector + '"')
                         const reason = frozen ? 'at paused clock' : 'after ' + timeout + ' ms'
-                        throw new Error('Locator ' + selector + ' matched no elements ' + reason)
+                        // Flag this case. A callback could throw the same message.
+                        return JSON.stringify({ok:false, missing:true,
+                            error:encode(new Error('Locator ' + selector + ' matched no elements ' + reason))})
                     }
                     const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
                     // The callback's document and globals belong to the matched
@@ -848,6 +867,16 @@ fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.s
         if session.is_empty() {
             // Validate that the requested target is embedded in this page.
             let _ = p.call("DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame)}}")?
+            // The new document can publish its world or renderer while
+            // we resolve the owner. Never attach a second time in that case.
+            if p.worlds.get_cloned(key) is .Some(world) {
+                p.world = world
+                p.scope = key
+                return
+            }
+            session = p.isolated.get_cloned(key) ?? ""
+        }
+        if session.is_empty() {
             let raw = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
             session = std.json.Cursor.new(raw).field("sessionId")?.as_str()?
             p.isolated.insert(key.clone(), session.clone())
@@ -915,7 +944,7 @@ priv fn Page.adopt_element(mut p: Page, frame: str, world: str, handle: str) -> 
     p.resolve_frame_node(frame, world, obj)?
 }
 
-priv fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>) -> str
+fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.run_handle("handle.adopt", "", "{}")?
     let probe = std.json.encode(p.probe()?)
@@ -948,6 +977,7 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
     let frame = scope.field("frame")?.as_str()?
     let home = p.session.clone()
     defer { p.session = home; p.world = ""; p.scope = "" }
+    if scope.opt_field("chain")? is .Some(chain) { p.sync_outer_visibility(chain.decode<Vec<str>>()?)? }
     p.enter_handle_frame(frame)?
     p.scoped_handle(scope.field("method")?.as_str()?, scope.str_or("selector", "")?, value, .Some(frame))?
 }
@@ -978,7 +1008,7 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
     if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }
-    p.run_handle(method, selector, value)?
+    p.run_framed_handle(method, selector, value)?
 }
 
 priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
@@ -1052,7 +1082,7 @@ priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock,
     ""
 }
 
-priv fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
+fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The full argument can be much deeper than Blood's JSON cursor limit.

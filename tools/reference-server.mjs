@@ -2,6 +2,8 @@
 // the matching development dependencies. Keep both sockets on loopback and
 // give each worker fresh ports, so tests can change routes without interference.
 import { readFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,10 +36,11 @@ const deps = {
 const exports = {};
 const init = compileFunction(transpiled.outputText,['exports','require','__dirname'],{filename:file});
 init(exports, key => Object.hasOwn(deps,key) ? deps[key] : require(key), dirname(file));
+export const { TestServer } = exports;
+
 
 async function open(secure) {
   const dir = join(root,'assets');
-  const {TestServer} = exports;
   const server = secure ? await TestServer.createHTTPS(dir,0) : await TestServer.create(dir,0);
   const {port,address} = server._server.address();
   if (address !== '127.0.0.1') { await server.stop(); throw Error('Expected loopback server'); }
@@ -48,14 +51,46 @@ async function open(secure) {
   return server;
 }
 
+// The upstream redirect tests visit localhost, 127.0.0.1 and [::1] on
+// the same port. Share the HTTP parser and route table, never bind a wildcard.
+async function listenIPv6(server) {
+  const sockets = new Set();
+  const listener = createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    server._server.emit('connection', socket);
+  });
+  listener.listen({host:'::1', port:server.PORT, ipv6Only:true});
+  try { await once(listener, 'listening'); }
+  catch (error) {
+    // IPv4 fixtures still work on hosts without IPv6. Tests requiring ::1
+    // will report the actual connection error on such hosts.
+    if (error.code === 'EADDRNOTAVAIL' || error.code === 'EAFNOSUPPORT') return;
+    throw error;
+  }
+  return {
+    reset() { for (const socket of sockets) socket.destroy(); },
+    close() {
+      this.reset();
+      return new Promise(resolve => listener.close(resolve));
+    },
+  };
+}
+
 export async function createServers() {
   const server = await open(false);
-  let httpsServer;
-  try { httpsServer = await open(true); }
-  catch (error) { await server.stop(); throw error; }
+  let httpsServer, ipv6, secureIPv6;
+  try {
+    httpsServer = await open(true);
+    ipv6 = await listenIPv6(server);
+    secureIPv6 = await listenIPv6(httpsServer);
+  } catch (error) {
+    await Promise.all([ipv6?.close(), server.stop(), httpsServer?.stop()]);
+    throw error;
+  }
   return {
     server, httpsServer,
-    reset() { server.reset(); httpsServer.reset(); },
-    async stop() { await Promise.all([server.stop(),httpsServer.stop()]); },
+    reset() { ipv6?.reset(); secureIPv6?.reset(); server.reset(); httpsServer.reset(); },
+    async stop() { await Promise.all([ipv6?.close(), secureIPv6?.close(), server.stop(), httpsServer.stop()]); },
   };
 }

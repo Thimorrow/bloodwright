@@ -56,7 +56,7 @@ test('all HTTP verbs, baseURL, params, headers, userAgent, and httpCredentials',
     baseURL: baseURL + '/api/v1/',
     extraHTTPHeaders: { 'X-Context': 'ctx-val', 'X-Override': 'from-ctx' },
     userAgent: 'TestAgent/1.0',
-    httpCredentials: { username: 'alice', password: 'secret' },
+    httpCredentials: { username: 'alice', password: 'secret', send: 'always' },
   });
   t.after(() => ctx.dispose());
   assert.ok(ctx instanceof APIRequestContext);

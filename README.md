@@ -25,6 +25,8 @@ cd bloodwright
 
 Use `./pw mcp chromium` as an MCP stdio server with one `browser_step` tool. For direct JSON lines, use `./pw agent chromium`. Keep the session open, address elements by reference and request only changes since the last observation. Send ordered actions and checks in one call. See [the agent protocol](AGENT-PROTOCOL.md) for a complete example and safety limits.
 
+Use `./pw mcp chromium --origin http://127.0.0.1:3000` for individual tools such as `browser_navigate`, `browser_type` and `browser_snapshot` against a trusted local development server. Results stay inline. The [origin option](AGENT-PROTOCOL.md#named-tools-for-a-local-application) limits explicit navigation, but page scripts and redirects can reach other sites.
+
 ### For test suites
 
 Pass a test file or a directory. For example, `./pw test --list examples` lists the discovered tests and `./pw test --browser all --workers 2 --reuse-browser examples` runs them.
@@ -59,12 +61,24 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | `./pw build` | Compile the driver, runner and HTTP client |
 | `./run.sh` | Run a local Chromium form using Blood without Node |
 | `./pw verify` | Run tests, type checks, and compare both examples with upstream |
+| `./pw cli open URL` | Control a browser session [from the terminal](client/cli/README.md) |
 | `./pw conformance` | Run three unmodified upstream locator spec files using local fixtures |
-| `./pw conformance --extended` | Run 109 complete upstream files per engine, including downloads, WebSockets, routing, storage, navigation, frames, touch input and assertions |
+| `./pw codegen --help` | Record a headless session and generate test code |
+| `./pw install --reference` | Install the pinned browsers and additional development fixtures for discovery |
+| `./pw discovery --jobs 2` | List cases across the pinned repository without executing test bodies |
+| `./pw conformance --extended` | Run all 136 page files and 54 library files on each of the three browser engines |
+| `./pw conformance --all-suites --workers 4 --report matrix` | Run discovery and all five maintained test groups. Check the combined report in `.reference/matrix.json` |
+| `./pw gaps [--json]` | Group unverified specs by shared imports and fixtures without running them |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
-The default conformance run covers [11 cases on each of three engines](evidence/locators.json). The [extended results](evidence/conformance.json) cover 2,084 cases per engine, with skipped cases and expected failures listed separately. Both runs use local fixtures and unchanged upstream test bodies. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
+The [default locator check](evidence/locators.json) covers 11 cases per engine. The [extended matrix](evidence/conformance.json) contains 3,523 per engine. Four additional groups exercise runner and event fixtures, CLI sessions, MCP tools and Chromium-only APIs. See [the file inventory](evidence/test-files.json) for the group and outcome of each file, including those only listed during discovery.
+
+The current [run history](evidence/follow-up.json) records six unexpected results across four files in the 190-file matrix. The affected files passed on a separate run. They remain open in the inventory until the matrix passes.
+
+Test bodies come from the pinned revision without edits. The Blood runner uses a Node adapter for TypeScript tests and local fixture servers. Some runner features are currently available only to the [development fixtures](tools/reference-inline.md). The MCP adapter also tests disposable file output in a private directory. The [status file](tools/status.json) marks partial API implementations. The trace viewer, UI mode and mobile device runners remain open.
+
+On macOS, WebP output in WebKit requires `cwebp` (`brew install webp`). Chromium, Firefox and other image formats use built-in browser codecs. Use synthetic data for recording. `--http-credentials` includes the supplied credentials in generated code.
 
 ## Performance
 

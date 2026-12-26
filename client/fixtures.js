@@ -1,4 +1,31 @@
 // Dependency-ordered fixture pool and runner for Playwright-compatible JS/TS tests.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { locationLabel } from './fixture-validation.js';
+
+const declarationSites = new WeakMap();
+export function setFixtureSite(group, location) {
+  if (!declarationSites.has(group)) declarationSites.set(group, location);
+}
+
+const dependencyErrors = [];
+function registrationDependencies(fn) {
+  try { return parseFixtureDependencies(fn); }
+  catch (error) {
+    if (!process.env.BLOOD_INLINE_PROJECT) throw error;
+    dependencyErrors.push(error);
+    return [];
+  }
+}
+
+export function checkRegistrationErrors() {
+  if (!dependencyErrors.length) return;
+  throw Error(dependencyErrors.splice(0).map(e => e.stack).join('\n'));
+}
+
+// A worker fixture resumes after use() in the async context of the test
+// that created it. Its teardown belongs to the current worker boundary.
+const workerPhase = new AsyncLocalStorage();
+export const isWorkerTeardown = () => workerPhase.getStore()?.closing === true;
 
 const VALID_OPTION_KEYS = new Set(['scope', 'option', 'auto', 'box', 'title', 'timeout']);
 let nextRegistrationId = 1;
@@ -205,6 +232,9 @@ function parseObjectPatternKeys(pattern) {
     if (i >= inner.length) break;
     if (inner[i] === ',') { i++; continue; }
     if (inner.startsWith('...', i)) {
+      const rest = inner.slice(i).split(',')[0].trim();
+      if (process.env.BLOOD_INLINE_PROJECT)
+        throw new TypeError('Rest property "' + rest + '" is not supported. List all used fixtures explicitly, separated by comma.');
       throw new TypeError('Rest property in fixture destructuring is not supported');
     }
     let key;
@@ -272,6 +302,8 @@ function validateAuto(auto, name) {
 function validateScope(scope, name) {
   if (scope === undefined) return undefined;
   if (scope === 'test' || scope === 'worker') return scope;
+  if (process.env.BLOOD_INLINE_PROJECT)
+    throw new TypeError('Fixture "' + name + '" has unknown { scope: \'' + String(scope) + '\' }.');
   throw new TypeError(`Invalid scope for fixture "${name}": ${String(scope)}`);
 }
 
@@ -288,6 +320,13 @@ function normalizeFixture(name, raw, previous) {
       ? (explicitScope ?? previous?.scope ?? 'test')
       : (explicitScope ?? 'test');
 
+    if (previous && process.env.BLOOD_INLINE_PROJECT) {
+      if (scope !== previous.scope)
+        throw Error('Fixture "' + name + '" has already been registered as a { scope: \'' + previous.scope +
+          '\' } fixture defined in ' + locationLabel(previous.location) + '.');
+      if (options.option !== undefined && Boolean(options.option) !== Boolean(previous.configurable))
+        throw Error('Fixture "' + name + '" has already been registered as a { option: ' + Boolean(previous.configurable) + ' } fixture');
+    }
     if (previous && explicitScope && explicitScope !== previous.scope) {
       throw new Error(`Fixture "${name}" has already been registered as a ${previous.scope} fixture`);
     }
@@ -314,8 +353,8 @@ function normalizeFixture(name, raw, previous) {
       };
     }
 
-    const deps = parseFixtureDependencies(entry);
-    if (deps.includes(name) && !previous) {
+    const deps = registrationDependencies(entry);
+    if (deps.includes(name) && !previous && !process.env.BLOOD_INLINE_PROJECT) {
       throw new Error(`Fixture "${name}" has no previous definition to override`);
     }
     return {
@@ -339,8 +378,8 @@ function normalizeFixture(name, raw, previous) {
     if (previous && previous.scope === 'worker') {
       throw new Error(`Fixture "${name}" has already been registered as a worker fixture`);
     }
-    const deps = parseFixtureDependencies(raw);
-    if (deps.includes(name) && !previous) {
+    const deps = registrationDependencies(raw);
+    if (deps.includes(name) && !previous && !process.env.BLOOD_INLINE_PROJECT) {
       throw new Error(`Fixture "${name}" has no previous definition to override`);
     }
     return {
@@ -373,9 +412,13 @@ function normalizeFixture(name, raw, previous) {
 }
 
 export class FixturePool {
-  constructor(registrations = new Map(), registrationOrder = []) {
+  constructor(registrations = new Map(), registrationOrder = [], parent, definitions) {
     this._registrations = registrations;
     this._order = registrationOrder;
+    this._parent = parent;
+    this._definitions = definitions;
+    this._configured = new WeakMap();
+    this._uses = new WeakMap();
   }
 
   static createBase(defs = {}) {
@@ -386,6 +429,7 @@ export class FixturePool {
         id: nextRegistrationId++,
         name,
         isOption: Boolean(spec.isOption),
+        configurable: Boolean(spec.isOption || spec.configurable),
         value: spec.value,
         fn: spec.fn || null,
         deps: spec.fn ? parseFixtureDependencies(spec.fn) : [],
@@ -408,7 +452,23 @@ export class FixturePool {
     return this._registrations.get(name);
   }
 
-  extend(fixtures = {}) {
+  // Apply project defaults where each option is declared, before later
+  // overrides. A function override can depend on that configured parent.
+  withOptions(options) {
+    if (!options || !Object.keys(options).length) return this;
+    if (this._configured.has(options)) return this._configured.get(options);
+    let pool = this;
+    if (this._parent) {
+      pool = this._parent.withOptions(options).extend(this._definitions, options);
+    } else {
+      const entries = Object.entries(options).filter(([key, value]) => value !== undefined && this.get(key)?.configurable);
+      if (entries.length) pool = this.extend(Object.fromEntries(entries), options);
+    }
+    this._configured.set(options, pool);
+    return pool;
+  }
+
+  extend(fixtures = {}, options) {
     if (!isPlainObject(fixtures)) {
       throw new TypeError('Fixtures definition must be a plain object');
     }
@@ -416,18 +476,33 @@ export class FixturePool {
     const nextOrder = [...this._order];
     for (const [name, raw] of Object.entries(fixtures)) {
       const previous = next.get(name);
-      const reg = normalizeFixture(name, raw, previous);
+      const declared = isFixtureTuple(raw) && raw[1].option;
+      const configured = options && Object.hasOwn(options, name) && options[name] !== undefined &&
+        (declared || previous?.configurable && !this._parent);
+      let reg;
+      if (raw === undefined && previous?.configurable) {
+        reg = previous;
+        while (reg.superReg && !reg.configured) reg = reg.superReg;
+      } else {
+        const value = declared && configured ? [options[name], raw[1]] : raw;
+        const inheritedWorker = process.env.BLOOD_INLINE_PROJECT && previous?.scope === 'worker' && typeof value === 'function';
+        reg = normalizeFixture(name, inheritedWorker ? [value, {scope:'worker'}] : value, previous);
+        reg.location = declarationSites.get(fixtures);
+        reg.configurable = Boolean(declared || previous?.configurable);
+        reg.configured = Boolean(configured);
+      }
       if (!previous) nextOrder.push(name);
       next.set(name, reg);
     }
-    return new FixturePool(next, nextOrder);
+    return new FixturePool(next, nextOrder, this, fixtures);
   }
 
   withUses(useGroups) {
     let pool = this;
     for (const group of useGroups) {
       if (group && Object.keys(group).length > 0) {
-        pool = pool.extend(group);
+        if (!pool._uses.has(group)) pool._uses.set(group, pool.extend(group));
+        pool = pool._uses.get(group);
       }
     }
     return pool;
@@ -468,18 +543,25 @@ async function runFixtureInstance(reg, depsObject, info) {
   });
 
   const use = async (value) => {
+    if (used && process.env.BLOOD_INLINE_PROJECT) throw new Error('Cannot provide fixture value for the second time');
     if (used) throw new Error(`Fixture "${reg.name}" called use() more than once`);
     used = true;
-    readyResolve(value);
+    readyResolve({value});
     await teardownPromise;
   };
 
   let finishError = null;
   let hasFinishError = false;
+  const phase = reg.scope === 'worker' ? {closing: false} : null;
+  const workerInfo = phase && info && {
+    config:info.config, project:info.project, workerIndex:info.workerIndex, parallelIndex:info.parallelIndex,
+  };
+  const invoke = () => reg.fn(depsObject, use, phase ? workerInfo : info);
   const finishPromise = Promise.resolve()
-    .then(() => reg.fn(depsObject, use, info))
+    .then(() => phase ? workerPhase.run(phase, invoke) : invoke())
     .then(() => {
       if (!used) {
+        if (process.env.BLOOD_INLINE_PROJECT) throw Error('use() was not called in fixture "' + reg.name + '"');
         throw new Error(`Fixture "${reg.name}" did not call use()`);
       }
     })
@@ -489,13 +571,15 @@ async function runFixtureInstance(reg, depsObject, info) {
       if (!used) readyReject(error);
     });
 
-  const value = await readyPromise;
+  const {value} = await readyPromise;
   return {
     reg,
     value,
     teardown: async () => {
+      if (phase) phase.closing = true;
       teardownStart();
       await finishPromise;
+      if (phase) phase.closing = false;
       if (hasFinishError) throw finishError;
     },
   };
@@ -530,7 +614,14 @@ export class FixtureRunner {
     return this._workerSignature !== null && this._workerSignature !== pool.workerSignature();
   }
 
-  async resolveFor(pool, deps, { scope = 'test', includeAuto = false, hookName = null, info = undefined } = {}) {
+  async resolveFor(pool, deps, options) {
+    const {args} = await this.resolveArguments(pool, deps, options);
+    return args;
+  }
+
+  // Returning the fixture object directly from an async function would
+  // invoke a user-supplied fixture named "then" as a Promise continuation.
+  async resolveArguments(pool, deps, { scope = 'test', includeAuto = false, hookName = null, info = undefined } = {}) {
     const names = [];
     const seen = new Set();
     if (includeAuto) {
@@ -559,9 +650,9 @@ export class FixtureRunner {
         }
         throw new Error(`Cannot use test-scoped fixture "${name}" in worker scope`);
       }
-      args[name] = await this._resolveReg(reg, pool, resolving, resolvingSet, scope, info);
+      args[name] = (await this._resolveReg(reg, pool, resolving, resolvingSet, scope, info)).value;
     }
-    return args;
+    return {args};
   }
 
   async setupWorkerAuto(pool, info = undefined) {
@@ -576,10 +667,11 @@ export class FixtureRunner {
     }
   }
 
-  async setupTestAuto(pool, info = undefined) {
+  async setupTestAuto(pool, info = undefined, allHook = false) {
     const resolving = [];
     const resolvingSet = new Set();
     for (const reg of pool.autoFixtures('test')) {
+      if (allHook && reg.auto !== 'all-hooks-included') continue;
       await this._resolveReg(reg, pool, resolving, resolvingSet, 'test', info);
     }
   }
@@ -594,12 +686,12 @@ export class FixtureRunner {
           throw new Error(`External fixture "${reg.name}" is not available`);
         }
       }
-      return this._externalValues.get(reg.name);
+      return {value:this._externalValues.get(reg.name)};
     }
 
     const cache = reg.scope === 'worker' ? this._workerInstances : this._testInstances;
     if (cache.has(reg.id)) {
-      return cache.get(reg.id).value;
+      return cache.get(reg.id);
     }
 
     if (resolvingSet.has(reg.id)) {
@@ -611,7 +703,7 @@ export class FixtureRunner {
     if (reg.isOption) {
       const instance = { reg, value: reg.value, teardown: null };
       cache.set(reg.id, instance);
-      return instance.value;
+      return instance;
     }
 
     const stack = reg.scope === 'worker' ? this._workerStack : this._testStack;
@@ -634,20 +726,23 @@ export class FixtureRunner {
         if (callerScope === 'worker' && depReg.scope === 'test') {
           throw new Error(`Worker fixture "${reg.name}" cannot depend on test fixture "${depName}"`);
         }
-        depsObject[depName] = await this._resolveReg(depReg, pool, resolving, resolvingSet, reg.scope, info);
+        depsObject[depName] = (await this._resolveReg(depReg, pool, resolving, resolvingSet, reg.scope, info)).value;
       }
 
-      const instance = await runFixtureInstance(reg, depsObject, info);
+      const time = info?._clock?.fixture(reg);
+      const setup = () => runFixtureInstance(reg, depsObject, info);
+      const instance = time ? await time('setup', setup) : await setup();
+      instance.time = time;
       cache.set(reg.id, instance);
       stack.push(instance);
-      return instance.value;
+      return instance;
     } finally {
       resolving.pop();
       resolvingSet.delete(reg.id);
     }
   }
 
-  async teardownScope(scope) {
+  async teardownScope(scope, info) {
     const isWorker = scope === 'worker';
     const stack = isWorker ? this._workerStack : this._testStack;
     const cache = isWorker ? this._workerInstances : this._testInstances;
@@ -656,9 +751,11 @@ export class FixtureRunner {
       const instance = stack.pop();
       if (instance.teardown) {
         try {
-          await instance.teardown();
+          if (instance.time) await instance.time('teardown', instance.teardown);
+          else await instance.teardown();
         } catch (error) {
           errors.push(error);
+          if (info && info.status !== 'timedOut') info.status = 'failed';
         }
       }
     }

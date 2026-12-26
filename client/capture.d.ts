@@ -84,4 +84,5 @@ export interface CaptureMethods {
 
 export type CaptureRequest = (method: string, selector: string, value: string) => Promise<string>;
 
-export function installCapture<T extends object>(page: T, request: CaptureRequest): T & CaptureMethods;
+export function normalizeViewportSize(viewportSize: ViewportSize): ViewportSize;
+export function installCapture<T extends object>(page: T, request: CaptureRequest, viewport?: ViewportSize | null): T & CaptureMethods;

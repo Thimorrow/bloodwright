@@ -42,6 +42,17 @@ try {
     })
     assert.equal(pids.size, workers)
   }
+  // With two files two workers should load exactly one host per file.
+  const second = join(dir, 'other.spec.mts')
+  await writeFile(second, `import { test } from '@playwright/test'
+    for (let n=0; n<4; n++) test('other ' + n, () => console.log(process.pid + ':' + n))
+  `)
+  const multi = run(0, '--workers', '2', second)
+  assert.deepEqual(multi.specs.map(s => s.path), [...Array(4).fill(second), ...Array(4).fill(spec)])
+  const pids = multi.specs.map(s => s.attempts[0].stdout.trim().split(':')[0])
+  assert.equal(new Set(pids.slice(0, 4)).size, 1)
+  assert.equal(new Set(pids.slice(4)).size, 1)
+  assert.notEqual(pids[0], pids[4])
   await writeFile(spec, `import { test, expect } from '@playwright/test'
     test('retry in a clean process', async (_, info) => {
       console.log(process.pid)
@@ -60,6 +71,20 @@ try {
   `)
   const timed = run(1, '--timeout', '3000')
   assert.deepEqual(timed.specs.map(s => s.attempts[0].status), ['timedOut', 'passed'])
+  await writeFile(spec, `import { test } from '@playwright/test'
+    const wait = () => new Promise(resolve => setTimeout(resolve, 1400))
+    test('slow', async () => { test.slow(); test.slow(); await wait() })
+    test('normal', async () => { test.slow(false); await wait() })
+  `)
+  const slow = run(1, '--timeout', '1000')
+  assert.deepEqual(slow.specs.map(s => s.attempts[0].status), ['passed', 'timedOut'])
+  await writeFile(spec, `import { test } from '@playwright/test'
+    test('late worker failure', () => { console.error('before exit'); process.exitCode = 17 })
+  `)
+  const teardown = run(1).specs[0].attempts[0]
+  assert.equal(teardown.status, 'failed')
+  assert.equal(teardown.error, 'Test host failed during teardown')
+  assert.match(teardown.stderr, /before exit\nWorker teardown: exit code 17/)
   console.log('Warm workers: verified context isolation, worker count, log separation, retry and timeout recovery')
 } finally {
   await rm(dir,{recursive:true,force:true})

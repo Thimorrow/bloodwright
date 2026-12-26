@@ -46,7 +46,15 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await writeFile(join(file + '-snapshots', 'view-' + name + '.png'), await page.screenshot());
     await runWithTestContext({info}, async () => {
       await expect(page).toHaveScreenshot('view.png');
+      const image = await page.screenshot();
+      expect(image).toMatchSnapshot('view.png');
+      assert.throws(() => expect(image).not.toMatchSnapshot('view.png'), /identical/);
+      assert.throws(() => expect(image).toMatchSnapshot('../view.png'), /filename/);
+      assert.throws(() => expect(image).toMatchSnapshot('absent.png'), /ENOENT/);
       await page.setContent('<style>body { background: black }</style>');
+      const changed = await page.screenshot();
+      assert.throws(() => expect(changed).toMatchSnapshot('view.png'), /pixels are different/);
+      expect(changed).not.toMatchSnapshot('view.png');
       const error = await expect(page).toHaveScreenshot('view.png').catch(e => e);
       assert.equal(dirname(error.matcherResult.diff), root);
       assert.equal(info.attachments.length, 3);

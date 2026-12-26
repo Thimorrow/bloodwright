@@ -21,8 +21,11 @@ priv fn respond_ok(id: str, value_json: str) needs { std.sys.Stdio } fails { std
     std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":true,\"value\":$value_json}\n")?
 }
 
-priv fn respond_err(id: str, code: str, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":false,\"code\":${std.json.encode(code)},\"error\":${std.json.encode(message)}}\n")?
+priv fn respond_err(id: str, error: ApiError) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let body_field = if error.body_preview_base64.is_empty() { "" } else {
+        ",\"bodyPreviewBase64\":${std.json.encode(error.body_preview_base64)}"
+    }
+    std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":false,\"code\":${std.json.encode(error.code)},\"error\":${std.json.encode(error.message)}$body_field}\n")?
 }
 
 priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { ApiError } {
@@ -33,20 +36,23 @@ priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { 
             std.json.Bad { .. } => fail api_code_err("bad_request", "Invalid newContext options JSON")
         }
     }
-    if !opts.baseURL.is_empty() {
-        let parsed = try { std.url.parse(opts.baseURL)? } catch {
-            std.Malformed { .. } => fail api_code_err("invalid_url", "Invalid baseURL: ${opts.baseURL}")
-        }
-        let s = std.text.lower(parsed.scheme)
-        if s != "http" && s != "https" {
-            fail api_code_err("unsupported_scheme", "Unsupported baseURL protocol: ${parsed.scheme}:")
+    let base_url = opts.baseURL
+    if !base_url.is_empty() {
+        // Absolute request URLs still work when baseURL is not a URL.
+        if (try std.url.parse(base_url)) is .Ok(parsed) {
+            let s = std.text.lower(parsed.scheme)
+            if s != "http" && s != "https" {
+                fail api_code_err("unsupported_scheme", "Unsupported baseURL protocol: ${parsed.scheme}:")
+            }
+        } else {
+            base_url = ""
         }
     }
     for h in opts.extraHTTPHeaders {
         validate_header(h.name, h.value)?
     }
     let ctx = ApiContext {
-        base_url: opts.baseURL,
+        base_url,
         extra_headers: opts.extraHTTPHeaders,
         timeout_ms: opts.timeout,
         max_redirects: opts.maxRedirects,
@@ -54,6 +60,7 @@ priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { 
         ignore_https_errors: opts.ignoreHTTPSErrors,
         cookies: [],
         next_cookie_order: 1,
+        http_credentials: opts.httpCredentials,
     }
     if opts.storageState is .Some(state) {
         import_cookies(mut ctx, state.cookies, now_sec)
@@ -64,7 +71,7 @@ priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { 
 priv fn dispatch(
     mut server: Server,
     cmd: Command,
-) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { ApiError } {
+) -> str needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { ApiError } {
     if cmd.method == "shutdown" {
         return "null"
     }
@@ -109,6 +116,9 @@ priv fn dispatch(
             statusText: resp.status_text,
             headers: resp.headers,
             bodyBase64: body_b64,
+            serverAddr: resp.server_addr,
+            timing: resp.timing,
+            tls: resp.tls,
         }
         return std.json.encode(out)
     }
@@ -144,7 +154,7 @@ priv fn handle_line(
 ) -> bool needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = try { parse_command(line)? } catch {
         std.json.Bad { .. } => {
-            respond_err("", "bad_request", "Invalid API request JSON")?
+            respond_err("", api_code_err("bad_request", "Invalid API request JSON"))?
             return false
         }
     }
@@ -154,8 +164,8 @@ priv fn handle_line(
             respond_ok(cmd.id, value_json)?
             cmd.method == "shutdown"
         },
-        .Err(ApiError { message, code }) => {
-            respond_err(cmd.id, code, message)?
+        .Err(error) => {
+            respond_err(cmd.id, error)?
             false
         },
     }
@@ -169,7 +179,7 @@ priv fn serve() needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, s
     loop {
         let end = std.bytes.find_byte(pending.view_of(), offset, pending.len(), 10)
         if end > MAX_COMMAND_BYTES {
-            respond_err("", "bad_request", "API request exceeds $MAX_COMMAND_BYTES bytes")?
+            respond_err("", api_code_err("bad_request", "API request exceeds $MAX_COMMAND_BYTES bytes"))?
             return
         }
         if end == pending.len() {

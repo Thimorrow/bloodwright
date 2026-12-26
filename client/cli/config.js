@@ -1,0 +1,61 @@
+// Merge defaults, the global file, the project file, environment and options.
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, resolve } from 'node:path';
+
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function merge(base, extra) {
+  const result = {...base};
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined || key === '__proto__') continue;
+    result[key] = isObject(value) && isObject(result[key]) ? merge(result[key], value) : value;
+  }
+  return result;
+}
+function load(file) {
+  const config = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  if (!isObject(config)) throw Error('Expected an object in ' + file);
+  const base = dirname(file);
+  if (config.outputDir) config.outputDir = resolve(base, config.outputDir);
+  if (config.browser?.userDataDir) config.browser.userDataDir = resolve(base, config.browser.userDataDir);
+  return config;
+}
+function number(name) {
+  const value = process.env[name];
+  if (!value) return undefined;
+  if (!(Number(value) >= 0)) throw Error(`${name} must be a number of milliseconds`);
+  return Number(value);
+}
+
+export function resolveConfig({cwd, workspace, options}) {
+  const root = workspace ?? cwd;
+  let config = {
+    outputDir:resolve(root, '.playwright-cli'),
+    browser:{browserName:'chromium', isolated:true, launchOptions:{headless:true}, contextOptions:{viewport:{width:1280, height:720}}},
+    timeouts:{action:5000, navigation:60000, idle:3600000},
+  };
+  const global = resolve(process.env.PWTEST_CLI_GLOBAL_CONFIG || homedir(), '.playwright', 'cli.config.json');
+  const project = options.config ? resolve(cwd, options.config) : resolve(root, '.playwright', 'cli.config.json');
+  if (existsSync(global)) config = merge(config, load(global));
+  if (project !== global && (options.config || existsSync(project))) config = merge(config, load(project));
+  const env = process.env;
+  config = merge(config, {
+    browser:{browserName:options.browser || env.PLAYWRIGHT_MCP_BROWSER || undefined, launchOptions:{
+      headless:options.headed ? false : env.PLAYWRIGHT_MCP_HEADLESS === 'false' ? false : undefined,
+      executablePath:env.PLAYWRIGHT_MCP_EXECUTABLE_PATH || undefined,
+    }},
+    timeouts:{action:number('PLAYWRIGHT_MCP_TIMEOUT_ACTION'), navigation:number('PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION'), idle:options['idle-timeout']},
+  });
+  const {browser} = config;
+  if (!['chromium', 'firefox', 'webkit'].includes(browser.browserName))
+    throw Error(`Browser "${browser.browserName}" is not supported. Use chromium, firefox or webkit.`);
+  // Report missing driver features instead of silently using a different mode.
+  if (!browser.launchOptions.headless) throw Error('Headed mode is not supported by Playwright in Blood yet.');
+  if (options.profile !== undefined) browser.userDataDir = resolve(cwd, options.profile);
+  if (options.persistent || browser.userDataDir) browser.isolated = false;
+  if (!browser.isolated && browser.browserName !== 'chromium')
+    throw Error('Persistent profiles are only supported in Chromium.');
+  browser.launchOptions.channel = browser.browserName === 'chromium' ? 'chrome-for-testing' : undefined;
+  browser.launchOptions.executablePath ??= env[browser.browserName.toUpperCase()];
+  return config;
+}

@@ -1,0 +1,87 @@
+namespace runner
+
+// The standalone CLI shares the project dispatcher's lock arbiter. The
+// scheduling unit is a file and browser. Its lifetime includes retries and
+// worker teardown. Preserve the chosen per-test process isolation policy.
+priv fn locked_dispatch(jobs: Vec<Job>, lanes: Vec<Lane>, workers: u64) -> Dispatch {
+    let state = Dispatch { pending: [], active: [0], limits: [workers] }
+    for i in 0..lanes.len() {
+        let lane = lanes[i]
+        let names: Vec<str> = []
+        for j in lane.first..(lane.first + lane.count) {
+            if jobs[j] is .Run { locks, .. } {
+                for lock in locks {
+                    if !names.contains(lock) { names.push(lock.clone()) }
+                }
+            }
+        }
+        state.access.push(GroupAccess { project: 0, locks: move names })
+        state.pending.push(Piece { group: i, first: lane.first, end: lane.first + lane.count })
+    }
+    state
+}
+
+priv struct FinishedLane {
+    index: u64
+    results: Vec<Spec>
+}
+
+priv fn run_locked_lanes(jobs: Vec<Job>, options: Options) -> Vec<Vec<Spec>>
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let workers = options.workers.to_u64()
+    let lanes = plan_lanes(jobs, 1)
+    let width = std.num.min(workers, lanes.len())
+    let queue = std.sync.Mutex.new(locked_dispatch(jobs, lanes, width))
+    let failures = std.sync.Atomic.new<u64>(0)
+    let next_worker = std.sync.Atomic.new<u64>(0)
+    let limit = failure_limit(options)
+    let signals: Vec<std.sync.Semaphore> = []
+    let ordered: Vec<Vec<Spec>> = []
+    for _ in 0..width { signals.push(std.sync.Semaphore.new(0)) }
+    for _ in lanes { ordered.push([]) }
+    let workers_done = std.tasks.for_n_bounded<Vec<FinishedLane>>(width, workers) { slot =>
+        let finished: Vec<FinishedLane> = []
+        loop {
+            let .Some(part) = next_piece(queue, limit, signals, slot, failures) else { break }
+            let batch: Vec<Spec> = []
+            if options.reuse_browser {
+                batch = run_lane(jobs, lanes[part.group], options, failures, next_worker, slot)
+            } else {
+                for i in part.first..part.end {
+                    if max_failures_reached(failures, limit) { break }
+                    let spec = run_spec(jobs[i], options)
+                    if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
+                    batch.push(move spec)
+                }
+            }
+            finished.push(FinishedLane { index: part.group, results: move batch })
+            queue.with { mut state =>
+                release_piece(mut state, part)
+                wake_slots(mut state, signals)
+            }
+        }
+        move finished
+    }
+    let _ = std.sync.Mutex.into_inner(move queue)
+    for batches in move workers_done {
+        for batch in move batches { ordered[batch.index] = move batch.results }
+    }
+    ordered
+}
+
+test "CLI locks protect the entire module and unrelated lanes stay available" {
+    let jobs: Vec<Job> = [
+        .Run {path:"one.ts", title:"first", browser:"chromium", locks:[]},
+        .Run {path:"one.ts", title:"second", browser:"chromium", locks:["shared"]},
+        .Run {path:"one.ts", title:"third", browser:"firefox", locks:["shared"]},
+        .Run {path:"two.ts", title:"fourth", browser:"chromium", locks:["different"]}
+    ]
+    let lanes = plan_lanes(jobs, 1)
+    let queue = locked_dispatch(jobs, lanes, 2)
+    let .Some(a) = claim(mut queue) else { assert false; return }
+    let .Some(b) = claim(mut queue) else { assert false; return }
+    assert a.first == 0 && a.end == 2 && b.first == 3
+    release_piece(mut queue, a)
+    let .Some(c) = claim(mut queue) else { assert false; return }
+    assert c.first == 2
+}

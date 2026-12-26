@@ -30,14 +30,16 @@ const PROBE: str = r#"({
   // Chromium hides the values of errors thrown by code from callFunctionOn. Code
   // compiled here belongs to an ordinary script.
   compile: source => (0,eval)(source),
-  async confirm() {
+  confirm() {
     const current = this.candidate
     this.candidate = null
     return current.confirm()
   },
-  async run(selector, action, expected, timeout, frozen) {
+  run(selector, action, expected, timeout, frozen) {
     const pointer = ['click','check','uncheck','hover'].includes(action)
-    const {position, force, trial, scroll} = pointer && expected ? JSON.parse(expected) : {}
+    const usesOptions = pointer || action === 'focus' || action === 'blur'
+    const options = usesOptions && expected ? JSON.parse(expected) : {}
+    const {position, force, trial, scroll, clientAttempt, prepare, resume, steps, button, clickCount} = options
     const checking = action === 'check' || action === 'uncheck'
     const goal = action === 'check'
     const probe = this
@@ -45,28 +47,35 @@ const PROBE: str = r#"({
     const end = clock.performance.now() + timeout
     const select = this.select
     const {strict, dom} = this
+    let resolution = ""
     function lookup() {
-        return strict(selector, select(selector))
+        const matches = select(selector)
+        resolution = matches.length > 1 && options.strict === false
+            ? 'locator resolved to ' + matches.length + ' elements. Proceeding with the first one: ' + dom.previewNode(matches[0]) : ''
+        return options.strict === false ? matches[0] : strict(selector, matches)
     }
 
     function blocked(el) {
         if (force) return
+        if (!probe.frameVisible(el)) return 'element is inside a hidden frame, retrying'
         // Some pages delete window.Node, which the injected retarget helper reads.
         if (typeof Node === 'undefined') {
-            if (el.closest('[inert]') || (action !== 'hover' &&
-                (el.closest(':disabled') || el.closest('[aria-disabled="true"]')))) return 'disabled'
-        } else if (!dom.elementState(el, 'non-inert').matches ||
-            (action !== 'hover' && !dom.elementState(el, 'enabled').matches)) return 'disabled'
+            if (el.closest('[inert]')) return 'inert'
+            if (action !== 'hover' && (el.closest(':disabled') || el.closest('[aria-disabled="true"]'))) return 'disabled'
+        } else {
+            if (!dom.elementState(el, 'non-inert').matches) return 'inert'
+            if (action !== 'hover' && !dom.elementState(el, 'enabled').matches) return 'disabled'
+        }
         if (getComputedStyle(el).visibility !== 'visible') return 'hidden'
     }
 
     // Inline elements may consist of several disjoint fragments. A
     // display:contents element has no box of its own, even for plain text.
-    function measure(el) {
+    function measure(el, node) {
         let target = el
-        if (getComputedStyle(el).display === 'contents') {
+        if (node !== el || getComputedStyle(el).display === 'contents') {
             target = el.ownerDocument.createRange()
-            target.selectNodeContents(el)
+            target.selectNodeContents(node)
         }
         if (position) return target.getBoundingClientRect()
         const rects = Array.from(target.getClientRects()).filter(r => r.width && r.height)
@@ -74,11 +83,52 @@ const PROBE: str = r#"({
         return rects.find(r => r.right > 0 && r.bottom > 0 && r.left < view.innerWidth && r.top < view.innerHeight) || rects[0]
     }
 
-    let alignment = 0
+    // A transformed border box is a parallelogram. Express a local point
+    // relative to its center so the bounding rect already accounts for the
+    // transform origin, translations and scrolling.
+    function project(el, rect, x, y) {
+        const transform = getComputedStyle(el).transform
+        if (transform === 'none') return {x:rect.left+x, y:rect.top+y}
+        const m = new DOMMatrix(transform)
+        const dx = x - el.offsetWidth / 2, dy = y - el.offsetHeight / 2
+        return {x:rect.left + rect.width/2 + m.a*dx + m.c*dy,
+                y:rect.top + rect.height/2 + m.b*dx + m.d*dy}
+    }
+
+    // A clipped, rotated box can have its bounding-rect center outside
+    // the element. Clip its four edges and use a point inside the polygon.
+    function visibleCenter(el, box, width, height) {
+        const center = {x:(Math.max(0,box.left) + Math.min(width,box.right)) / 2,
+                        y:(Math.max(0,box.top) + Math.min(height,box.bottom)) / 2}
+        if ((box.left >= 0 && box.top >= 0 && box.right <= width && box.bottom <= height) ||
+            getComputedStyle(el).transform === 'none' || !el.offsetWidth) return center
+        let points = [[0,0],[1,0],[1,1],[0,1]].map(([x,y]) =>
+            project(el, box, x*el.offsetWidth, y*el.offsetHeight))
+        for (const [axis,edge,sign] of [['x',0,1],['x',width,-1],['y',0,1],['y',height,-1]]) {
+            const clipped = []
+            let a = points.at(-1)
+            for (const b of points) {
+                const inside = (b[axis]-edge)*sign >= 0
+                if (inside !== ((a[axis]-edge)*sign >= 0)) {
+                    const t = (edge-a[axis]) / (b[axis]-a[axis])
+                    clipped.push({x:a.x+t*(b.x-a.x), y:a.y+t*(b.y-a.y)})
+                }
+                if (inside) clipped.push(b)
+                a = b
+            }
+            if (!clipped.length) return center
+            points = clipped
+        }
+        return {x:points.reduce((s,p) => s+p.x,0)/points.length, y:points.reduce((s,p) => s+p.y,0)/points.length}
+    }
+
+    // Preserve the scroll cycle when each attempt yields to locator handlers.
+    let alignment = clientAttempt ? clientAttempt - 1 : 0
 
     function inspect() {
         if (action === 'count') return String(select(selector).length) === expected ? 'ok' : 'count mismatch'
-        const el = lookup()
+        const node = lookup()
+        const el = node?.nodeType === 3 ? node.parentElement : node
         if (!el) return action === 'hidden' ? 'ok' : 'missing'
         if (action === 'value') return el.value === expected ? 'ok' : 'value mismatch'
         if (action === 'checked') return dom.elementState(el, 'checked').matches ? 'ok' : 'unchecked'
@@ -87,7 +137,7 @@ const PROBE: str = r#"({
         }
         if (action === 'visible' || action === 'hidden') {
             const rect = el.getBoundingClientRect()
-            const visible = getComputedStyle(el).visibility === 'visible' && !!rect.width && !!rect.height
+            const visible = getComputedStyle(el).visibility === 'visible' && !!rect.width && !!rect.height && probe.frameVisible(el)
             return visible === (action === 'visible') ? 'ok' : 'visibility mismatch'
         }
         if (action === 'focus' || action === 'keyboard') return dom.focusNode(el,action === 'keyboard') === 'done' ? 'ok' : 'unfocused'
@@ -101,23 +151,47 @@ const PROBE: str = r#"({
         }
         const reason = blocked(el)
         if (reason) return reason
+        const target = typeof Node === 'undefined' ? el : dom.retarget(el, 'button-link')
+        const obstruction = result => result.hitTargetDescription + ' intercepts pointer events: covered'
+        // A host callback can move the element or replace its document. Check
+        // the original point before considering a fresh mouse move.
+        if (resume) {
+            const saved = probe.prepared
+            if (saved?.id !== resume || saved.node.deref() !== node) return 'replaced'
+            if (!force) {
+                const result = dom.expectHitTarget(saved.local, target)
+                if (result !== 'done') return obstruction(result)
+            }
+        }
         if (scroll !== 'none') {
             const align = [action === 'hover' ? 'nearest' : 'center', 'end', 'start', 'nearest'][alignment % 4]
             const anchor = getComputedStyle(el).display === 'contents' ? el.firstElementChild || el.parentElement || el : el
             anchor.scrollIntoView({block:align, inline:align, behavior:'instant'})
         }
-        const box = measure(el)
+        let box = measure(el, node)
+        if (node !== el && scroll !== 'none' && box) {
+            // A text node can sit far from the center of its scrollable parent.
+            const view = el.ownerDocument.defaultView
+            if (box.bottom <= 0 || box.top >= view.innerHeight) {
+                view.scrollBy({top:box.top - view.innerHeight/2, behavior:'instant'})
+                box = measure(el, node)
+            }
+        }
         if (!box?.width || !box.height) {
+            if (force && el.getClientRects().length) throw Error('Element is outside of the viewport')
             if (force) throw Error('Element is not visible')
             return 'empty box'
         }
         const win = el.ownerDocument.defaultView
-        const local = position ? {
-            x:box.left + el.clientLeft + position.x,
-            y:box.top + el.clientTop + position.y
-        } : {
-            x:(Math.max(0,box.left) + Math.min(win.innerWidth,box.right)) / 2,
-            y:(Math.max(0,box.top) + Math.min(win.innerHeight,box.bottom)) / 2
+        const width = win.innerWidth || win.document.documentElement.clientWidth
+        const height = win.innerHeight || win.document.documentElement.clientHeight
+        const local = position ? project(el, box, el.clientLeft + position.x, el.clientTop + position.y)
+            : visibleCenter(el, box, width, height)
+        // Firefox dispatches at integer CSS coordinates. For a fractional
+        // one-pixel box, flooring the center can put it outside the box.
+        if (probe.browserName === 'firefox' && !position) {
+            if (Math.floor(local.x) < box.left && Math.ceil(local.x) < box.right) local.x = Math.ceil(local.x)
+            if (Math.floor(local.y) < box.top && Math.ceil(local.y) < box.bottom) local.y = Math.ceil(local.y)
         }
         // Overlay scrollbars cover part of the client box on macOS. If the
         // scroll container itself receives the hit, try the exposed half of
@@ -137,108 +211,154 @@ const PROBE: str = r#"({
             const frame = view.frameElement
             if (!frame) return 'detached frame'
             const r = frame.getBoundingClientRect()
-            x += r.x + frame.clientLeft
-            y += r.y + frame.clientTop
-            parents.push({frame, point:{x,y}, left:r.left, top:r.top})
+            // The child viewport begins inside the iframe's padding box.
+            const style = frame.ownerDocument.defaultView.getComputedStyle(frame)
+            const localX = x + frame.clientLeft + (parseFloat(style.paddingLeft) || 0)
+            const localY = y + frame.clientTop + (parseFloat(style.paddingTop) || 0)
+            const point = project(frame, r, localX, localY)
+            parents.push({frame, point, localX, localY})
+            x = point.x
+            y = point.y
             view = frame.ownerDocument.defaultView
         }
-        if (local.x < 0 || local.y < 0 || local.x >= win.innerWidth || local.y >= win.innerHeight ||
-            x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+        if (parents.length && probe.browserName === 'firefox' && !position) {
+            x = Math.round(x)
+            y = Math.round(y)
+        }
+        if (local.x < 0 || local.y < 0 || local.x >= width || local.y >= height ||
+            x < 0 || y < 0 || x >= (window.innerWidth || document.documentElement.clientWidth) || y >= (window.innerHeight || document.documentElement.clientHeight)) {
             if (force) throw Error('Element is outside of the viewport')
             ++alignment
             return 'element is outside of the viewport'
         }
-        const hit = () => force || (dom.expectHitTarget(local,el) === 'done' &&
-            parents.every(({frame,point,left,top}) => {
-                const r = frame.getBoundingClientRect()
-                return r.left === left && r.top === top && dom.expectHitTarget(point,frame) === 'done'
-            }))
+        function hitError() {
+            if (force || (prepare && options.deferHitTest)) return
+            const result = dom.expectHitTarget(local, target)
+            if (result !== 'done') return obstruction(result)
+            for (const {frame,point,localX,localY} of parents) {
+                const now = project(frame, frame.getBoundingClientRect(), localX, localY)
+                if (now.x !== point.x || now.y !== point.y) return 'moving'
+                const outer = dom.expectHitTarget(point,frame)
+                if (outer !== 'done') return obstruction(outer)
+            }
+        }
         // Retry against a different edge when a sticky header obscures the center.
-        if (!hit()) { ++alignment; return 'covered' }
+        const obstacle = hitError()
+        if (obstacle) { ++alignment; return obstacle }
         const control = el.closest('button,input,a[href]')
         const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
-        const point = JSON.stringify({x,y,navigable,trial})
+        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount})
+        let size = box
+        let entered = false
         function check() {
-            if (lookup() !== el || !el.isConnected) return 'replaced'
+            // Once the pointer has entered a button its label may change.
+            // Keep the connected node that actually received the movement.
+            if (!node.isConnected || !target.isConnected || (!entered && lookup() !== node)) return 'replaced'
             const reason = blocked(el)
             if (reason) return reason
             if (checking) {
                 if (dom.retarget(el,'follow-label') !== checkbox) return 'replaced'
                 if (dom.elementState(checkbox,'checked').matches === goal) return 'state changed'
             }
-            const now = measure(el)
-            if (!now || ['x','y','width','height'].some(k => box[k] !== now[k])) return 'moving'
-            if (!hit()) return 'covered'
+            const now = measure(el, node)
+            if (!now || now.x !== box.x || now.y !== box.y) return 'moving'
+            if (now.width !== size.width || now.height !== size.height) {
+                size = now
+                return entered ? 'resized' : 'moving'
+            }
+            return hitError()
         }
-        let entered = false
-        const moved = e => { if (e.isTrusted && e.composedPath().includes(el)) entered = true }
-        win.addEventListener('mousemove', moved, true)
+        function confirmed() {
+            if (checking && !trial) probe.verifyChecked = () => {
+                if (!checkbox.isConnected) throw Error('Element is not attached to the DOM')
+                if (dom.elementState(checkbox,'checked').matches !== goal)
+                    throw Error('Clicking the checkbox did not change its state')
+                return ''
+            }
+            return point
+        }
+        // With author scripting disabled the page cannot service timers or
+        // animation callbacks. The driver spaces the two layout samples.
+        if (probe.scriptsDisabled) return {point, confirm: () => check() || confirmed()}
+        const moved = e => { if (e.isTrusted && e.composedPath().includes(target)) entered = true }
+        // A composed event hides nodes inside a closed shadow root from
+        // listeners on the window. Observe it where the target is visible.
+        const root = target.getRootNode()
+        const listener = root.host ? root : win
+        listener.addEventListener('mouseover', moved, true)
+        listener.addEventListener('mousemove', moved, true)
         // Start observing immediately. Mouse movement happens between these
         // samples and the final synchronous hit test, before the button goes down.
         let frame, timer
-        const stable = force ? Promise.resolve() : new Promise((resolve, reject) => {
+        const sampleFrames = duration => new Promise((resolve, reject) => {
             let samples = 0
             function sample() {
                 try {
                     const reason = check()
-                    if (reason || ++samples === 2) resolve(reason)
-                    else frame = clock.requestAnimationFrame(sample)
+                    if (reason === 'resized') samples = 0
+                    else if (reason || ++samples === 2) return resolve(reason)
+                    frame = clock.requestAnimationFrame(sample)
                 } catch (error) {
                     reject(error)
                 }
             }
             frame = clock.requestAnimationFrame(sample)
-            timer = clock.setTimeout(() => resolve('frame timeout'), Math.max(0, end - clock.performance.now()))
+            timer = clock.setTimeout(() => resolve('frame timeout'), duration)
         }).finally(() => {
             clock.clearTimeout(timer)
             clock.cancelAnimationFrame(frame)
         })
+        const stable = force ? Promise.resolve() : sampleFrames(Math.max(0, end - clock.performance.now()))
         // A selector error can occur before the hover command is acknowledged.
         // Keep it for confirm() without emitting an unhandled rejection in the page.
         stable.catch(() => {})
         return {point, async confirm() {
             try {
-                const issue = await stable || check()
+                let issue = await stable || check()
+                // The move may be delivered after both samples. If a hover
+                // handler resized or renamed the node, sample that same node
+                // again instead of losing it by re-running the text selector.
+                if (entered && (issue === 'resized' || issue === 'frame timeout'))
+                    issue = await sampleFrames(Math.min(500, options.remaining || 500)) || check()
                 if (issue) return issue
                 // In quirks mode :hover alone can miss a non-link target.
-                if (!trial && !force && !entered && !el.matches(':hover')) return 'hover not delivered'
-                if (checking && !trial) probe.verifyChecked = () => {
-                    if (!checkbox.isConnected) throw Error('Element is not attached to the DOM')
-                    if (dom.elementState(checkbox,'checked').matches !== goal)
-                        throw Error('Clicking the checkbox did not change its state')
-                    return ''
-                }
-                return point
+                if (!trial && !force && !entered && !target.matches(':hover')) return 'hover not delivered'
+                if (prepare) probe.prepared = {id:prepare, node:new WeakRef(node), local}
+                return confirmed()
             } finally {
-                win.removeEventListener('mousemove', moved, true)
+                listener.removeEventListener('mouseover', moved, true)
+                listener.removeEventListener('mousemove', moved, true)
             }
         }}
     }
 
     const report = state => {
-        if (typeof state !== 'object') return state
+        if (typeof state !== 'object') return resolution && state !== 'ok' ? resolution + '\n    - ' + state : state
         this.candidate = state
         return state.point
     }
     const ready = state => state === 'ok' || typeof state === 'object'
     let state = inspect()
-    if (ready(state) || timeout <= 0 || frozen) return report(state)
-    // Subscribe and inspect in the same JS turn. The timer also catches
-    // changes without DOM mutations, e.g. CSS animations and :focus.
-    let wake
-    const changes = new MutationObserver(() => wake?.())
-    changes.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
-    try {
-        do {
-            await new Promise(resolve => {
-                const timer = clock.setTimeout(resolve, Math.min(action === 'text' ? 100 : 10, end - clock.performance.now()))
-                wake = () => { clock.clearTimeout(timer); resolve() }
-            })
-            state = inspect()
-        } while (!ready(state) && clock.performance.now() < end)
-        return report(state)
-    } finally {
-        changes.disconnect()
+    if (ready(state) || timeout <= 0 || frozen || clientAttempt || probe.scriptsDisabled) return report(state)
+    return waitForChange()
+    async function waitForChange() {
+        // Subscribe and inspect in the same JS turn. The timer also catches
+        // changes without DOM mutations, e.g. CSS animations and :focus.
+        let wake
+        const changes = new MutationObserver(() => wake?.())
+        changes.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
+        try {
+            do {
+                await new Promise(resolve => {
+                    const timer = clock.setTimeout(resolve, Math.min(action === 'text' ? 100 : 10, end - clock.performance.now()))
+                    wake = () => { clock.clearTimeout(timer); resolve() }
+                })
+                state = inspect()
+            } while (!ready(state) && clock.performance.now() < end)
+            return report(state)
+        } finally {
+            changes.disconnect()
+        }
     }
   }
 })"#
@@ -292,54 +412,70 @@ fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     handle
 }
 
-priv fn Page.probe_action(mut p: Page, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.scripts_disabled(p: Page) -> bool {
+    let .Some(tab) = p.tabs.get_view(p.session) else { return false }
+    p.script_disabled.contains(tab.context)
+}
+
+priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.probe()?
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
+    if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
     let point = std.json.Cursor.new(state)
     if !point.bool_or("trial", false)? {
-        p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, 1)?
+        p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, point.u64_or("steps", 1)?)?
     }
+    if p.scripts_disabled() { sleep_ms(32) }
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
-// A quoted text selector can itself contain the frame separator. Consult
-// the parsed selector before treating the first part as an iframe owner.
-priv fn Page.action_frame(mut p: Page, selector: str) -> (str, str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let parts = selector.split(" >> internal:control=enter-frame >> ")
-    if parts.len() != 2 { return ("", "") }
-    let id = p.probe()?
-    let boundary = p.invoke(id, "function(){return String(this.dom.parseSelector(${std.json.encode(selector)}).parts.some(p=>p.name==='internal:control' && p.body==='enter-frame'))}")?
-    if boundary != "true" { return ("", "") }
-    (p.opaque_owner(parts[0])?, parts[1].clone())
+    let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$timeout_ms,${p.frozen})}"
+    p.probe_action(function, expected)?
 }
 
-fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+// Resolve the frames again on each attempt. They can be attached, replaced or
+// navigated while waiting, and no button has been pressed yet.
+priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if (action == "focus" || action == "blur" || action == "keyboard") && p.scope.is_empty() {
-        let (path, inner) = p.action_frame(selector)?
-        if !path.is_empty() {
-            let home = p.session.clone()
-            defer { p.session = home; p.world = ""; p.scope = "" }
-            p.enter_frame(path)?
-            return p.wait_for(inner, action, expected, timeout_ms)?
-        }
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    try {
+        let inner = p.descend(selector, "")?
+        p.attempt(inner, action, expected, if timeout_ms < 100 { timeout_ms } else { 100 })?
+    } catch {
+        BrowserError { message } => {
+            if !context_gone(message) { fail BrowserError { message } }
+            p.forget_probe()
+            let _ = p.pump()?
+            "document changed"
+        },
+        _ => ?
     }
+}
+
+fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, retry_in_client: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let framed = has_frame_control(selector)
     let started = std.sys.Clock.now()
     let remaining = timeout_ms
+    let last = ""
     loop {
-        let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$remaining,${p.frozen})}"
-        let state = p.probe_action(function)?
+        let state = if framed { p.framed_attempt(selector, action, expected, remaining)? } else { p.attempt(selector, action, expected, remaining)? }
         if state == "ok" || state.starts_with("{") { return state }
         let elapsed = (std.sys.Clock.now() - started) / 1000000
         if p.frozen {
             fail BrowserError { message: "$action $selector: $state at paused clock" }
         }
+        if retry_in_client { return state }
+        if state != "frame timeout" || last.is_empty() { last = state.clone() }
         if elapsed >= timeout_ms {
-            fail BrowserError { message: "$action $selector: $state after $timeout_ms ms" }
+            fail BrowserError { message: "$action $selector: $last after $timeout_ms ms" }
         }
+        if p.scripts_disabled() { sleep_ms(10) }
         remaining = timeout_ms - elapsed
     }
 }
@@ -369,24 +505,30 @@ pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.
 priv fn Page.click_count(mut p: Page, selector: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let point = p.wait_for(selector, "click", "", 3000)?
-    p.commit_click(point, times)?
+    p.commit_click(point, times, 0)?
 }
 
 // A short wait lets the driver accept navigation and DOM updates between
 // attempts. Only retry before mouse-down, never after dispatching a click.
 fn Page.action_step(mut p: Page, selector: str, action: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let started = std.sys.Clock.now()
     let options = if value.starts_with("{") { value.clone() } else { "" }
     let timeout = if !options.is_empty() { std.json.Cursor.new(options).u64_or("timeout", 100)? }
         else if !value.is_empty() { std.json.Cursor.new(value).as_u64()? }
         else { 100 }
+    let retry_in_client = !options.is_empty() && std.json.Cursor.new(options).u64_or("clientAttempt", 0)? > 0
+    let remaining = if options.is_empty() { 0 } else { std.json.Cursor.new(options).u64_or("remaining", 0)? }
+    let deadline = if remaining > 0 { started / 1000000 + remaining } else { 0 }
+    let framed = ""
     if action == "click" && p.scope.is_empty() {
         let path = if options.is_empty() { "" } else { std.json.Cursor.new(options).str_or("framePath", "")? }
-        if !path.is_empty() { return p.frame_click(selector, path, options, timeout)? }
-        let (opaque, inner) = p.action_frame(selector)?
-        if !opaque.is_empty() { return p.frame_click(inner, opaque, options, timeout)? }
+        framed = path
     }
-    let point = try { p.wait_for(selector, action, options, timeout)? } catch {
+    let point = try {
+        if framed.is_empty() { p.wait_for(selector, action, options, timeout, retry_in_client)? }
+        else { p.frame_click(selector, framed, options, timeout, retry_in_client)? }
+    } catch {
         BrowserError { message } => {
             if message.starts_with("$action $selector: ") && message.ends_with(" after $timeout ms") { return message }
             if context_gone(message) {
@@ -397,21 +539,54 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str) -> str 
         },
         _ => ?
     }
-    if point == "ok" || action == "hover" || std.json.Cursor.new(point).bool_or("trial", false)? { return "" }
-    p.commit_click(point, 1)?
+    if point == "ok" { return "" }
+    if !point.starts_with("{") { return point }
+    if action == "hover" || std.json.Cursor.new(point).bool_or("trial", false)? { return "" }
+    p.commit_click(point, std.json.Cursor.new(point).u64_or("clickCount", 1)?, deadline)?
     if action == "check" || action == "uncheck" {
-        let id = p.probe()?
-        let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify()}")?
+        p.verify_checked(selector)?
     }
     ""
 }
 
-priv fn Page.commit_click(mut p: Page, point: str, times: u64) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    if has_frame_control(selector) {
+        // A listener of the control may have removed or navigated the frame.
+        let kept = try { let _ = p.descend(selector, "")?; true } catch {
+            BrowserError { message } => {
+                if message != FRAME_REPLACED { fail BrowserError { message } }
+                false
+            },
+            _ => ?
+        }
+        if !kept { return }
+    }
+    let id = p.probe()?
+    let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify?.() ?? ''}")?
+}
+
+fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let before = p.navigations
+    let button = std.json.Cursor.new(point).str_or("button", "left")?
     for count in 1..=times {
-        p.mouse_down("left", count)?
-        p.mouse_up("left", count)?
+        // A slow renderer can acknowledge the probe after the client's
+        // deadline. Never begin a press then, and always finish an active one.
+        if deadline > 0 && std.sys.Clock.now() / 1000000 >= deadline { fail BrowserError { message: "Pointer action timed out" } }
+        p.mouse_down(button, count)?
+        let session = p.session.clone()
+        try { p.mouse_up(button, count)? } catch {
+            BrowserError { message } => {
+                // A click handler can close its own page before the browser
+                // acknowledges the final release. Earlier failures still fail.
+                if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" { return }
+                fail BrowserError { message }
+            },
+            _ => ?
+        }
     }
     // Form submission is queued after mouse-up. One empty 12 ms pump
     // can precede requestWillBeSent, even when the browser has already

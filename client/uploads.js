@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 import { ElementHandle } from './handles.js';
 
 // Keep aligned with driver.blood's 16 MiB single-line request cap.
@@ -138,6 +139,30 @@ export function normalizeUploadPayload(files, options = {}) {
     );
   }
   return body;
+}
+
+// A synthetic DragEvent requires File objects in the target document.
+export async function dropPayload({files, data} = {}, position) {
+  const values = Object.entries(data ?? {});
+  if (values.some(([,value]) => typeof value !== 'string')) throw TypeError('Drop data values must be strings');
+  if (position && (!Number.isFinite(position.x) || !Number.isFinite(position.y)))
+    throw TypeError('Drop position must have finite x and y coordinates');
+  let payload = normalizeUploadPayload(files ?? []);
+  if (payload.kind === 'paths') {
+    const buffers = [];
+    let total = 0;
+    for (const path of payload.paths) {
+      const file = await stat(path);
+      if (!file.isFile()) throw Error('Drop requires regular files');
+      total += file.size;
+      if (total > MAX_DRIVER_LINE_BYTES * 3 / 4) throw Error('Drop files exceed the Blood driver line limit');
+      buffers.push({name:basename(path), buffer:await readFile(path), lastModifiedMs:file.mtimeMs});
+    }
+    payload = normalizeUploadPayload(buffers);
+  }
+  if (!values.length && !payload.payloads?.length)
+    throw Error('At least one of "files" or "data" must be provided.');
+  return JSON.stringify({files:payload.payloads ?? [], data:values, position});
 }
 
 function normalizeChooserTarget(info) {

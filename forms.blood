@@ -2,14 +2,39 @@ namespace playwright
 
 // Each slice is atomic for readiness and action. Waiting briefly yields the
 // transport so another page command can enable this control or add its options.
-priv const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ariaSnapshot) {
+priv const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ariaSnapshot, timeout) {
     const {dom} = this
     const clock = dom.utils.builtins
-    const end = clock.performance.now() + 35
+    const end = clock.performance.now() + timeout
     const inspect = () => {
         let el = this.strict(selector,this.select(selector))
         if (ariaSnapshot) return ariaSnapshot.call(this, el, action, arg, selector)
         if (!el) return '~waiting for ' + dom.utils.asLocator('javascript', selector)
+        if (action === 'drop') {
+            if (!dom.elementState(el, 'visible', this.frameVisible(el)).matches) return '~element is not visible'
+            if (!dom.elementState(el, 'non-inert').matches) return '~element is inert'
+            el.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'})
+            const box = el.getBoundingClientRect()
+            const view = el.ownerDocument.defaultView
+            const x = box.left + (arg.position ? el.clientLeft + arg.position.x : box.width/2)
+            const y = box.top + (arg.position ? el.clientTop + arg.position.y : box.height/2)
+            if (dom.expectHitTarget({x,y}, el) !== 'done') return '~another element intercepts pointer events'
+            const transfer = new view.DataTransfer()
+            for (const file of arg.files) {
+                const bytes = Uint8Array.from(view.atob(file.buffer), c => c.charCodeAt(0))
+                transfer.items.add(new view.File([bytes], file.name, {type:file.mimeType, lastModified:file.lastModifiedMs}))
+            }
+            for (const [mime, value] of arg.data) transfer.setData(mime, value)
+            const send = type => el.dispatchEvent(new view.DragEvent(type, {bubbles:true, cancelable:true,
+                composed:true, dataTransfer:transfer, clientX:x, clientY:y}))
+            send('dragenter')
+            if (send('dragover')) {
+                send('dragleave')
+                throw Error('Drop target did not accept the drop. The dragover handler must call preventDefault().')
+            }
+            send('drop')
+            return ''
+        }
         if (action === 'dispatchEvent') {
             const init = arg.encoded ? this.__bh.decode(arg.encoded) : arg.init
             const view = el.ownerDocument.defaultView
@@ -46,7 +71,7 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
         return '~element is not attached'
     }
     let status = inspect()
-    if (!status.startsWith('~') || frozen) return status
+    if (!status.startsWith('~') || frozen || timeout === 0) return status
     let wake
     const observer = new MutationObserver(() => wake?.())
     observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
@@ -64,9 +89,25 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
 
 fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.control_attempt(selector, action, value, force, 35)?
+}
+
+fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let depth = p.hops.len()
+    defer p.leave_frames(depth)
+    // An ARIA capture follows its own frames to keep their references.
+    let inner = try { if action.starts_with("ariaSnapshot") { selector.clone() } else { p.descend(selector, "")? } } catch {
+        BrowserError { message } => {
+            if message != FRAME_REPLACED { fail BrowserError { message } }
+            let _ = p.pump()?
+            return "~waiting for frame"
+        },
+        _ => ?
+    }
     let arg = if action == "fill" { std.json.encode(value) } else { "JSON.parse(${std.json.encode(value)})" }
     let aria = if action.starts_with("ariaSnapshot") { ARIA_SNAPSHOT } else { "null" }
-    let source = "function(){return $CONTROL.call(this,${std.json.encode(selector)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria)}"
+    let source = "function(){return $CONTROL.call(this,${std.json.encode(inner)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria,$timeout)}"
     let status = try {
         let id = p.probe()?
         p.invoke(id, source)?
@@ -87,9 +128,23 @@ fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force:
         return p.aria_in_frame(status[12..status.len()].clone(), action, value)?
     }
     if action == "fill" && status == "insert" {
+        // Keyboard input belongs to the page, also for a separate renderer.
+        p.leave_frames(depth)
         if value.is_empty() { p.press_key("Delete")? }
         else { p.keyboard_insert_text(value)? }
         return ""
     }
     status
+}
+
+// A locator created on a child frame needs that document's injected script.
+// Replace the full list in one operation so hiding one locator keeps the rest.
+fn Page.set_highlights(mut p: Page, frame: str, items: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let home = p.session.clone()
+    defer { p.session = home; p.world = ""; p.scope = "" }
+    if !frame.is_empty() { p.enter_handle_frame(frame)? }
+    let id = p.probe()?
+    let body = "function(){const items=JSON.parse(${std.json.encode(items)});this.dom.setHighlights(items.map(([text,cssStyle])=>({selector:this.dom.parseSelector(text),cssStyle})));return ''}"
+    let _ = p.invoke(id, body)?
 }

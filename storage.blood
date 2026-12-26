@@ -1112,8 +1112,9 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
     if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
     let prev = p.session.clone()
     let previous_loads = p.loaded.clone()
-    let created = p.cdp_call("", "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(context)}}")?
-    let target = std.json.Cursor.new(created).field("targetId")?.as_str()?
+    p.creating = context.clone()
+    defer { p.creating = "" }
+    let target = p.create_target("{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(context)}}")?
     let attached = try {
         p.cdp_call("", "Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
     } catch {
@@ -1342,7 +1343,11 @@ pub fn Page.storage_command(mut p: Page, context: str, method: str, value: str) 
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_context(context)?
-    if method == "storage.disableJavaScript" { p.disable_javascript(context)?; return "" }
+    if method == "storage.disableJavaScript" {
+        p.disable_javascript(context)?
+        let _ = p.script_disabled.insert(context.clone())
+        return ""
+    }
     if method == "storage.cookies" { return p.storage_cookies(context, value)? }
     if method == "storage.addCookies" { p.storage_add_cookies(context, value)?; return "" }
     if method == "storage.clearCookies" { p.storage_clear_cookies(context, value)?; return "" }

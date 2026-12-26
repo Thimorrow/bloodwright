@@ -133,9 +133,9 @@ test "cookie jar enforces domain, path, secure, ordering, expiry, and storageSta
     set_cookie_from_header(mut ctx, "evil=5; Domain=other.example.com", u_http, now)
     set_cookie_from_header(mut ctx, "exp=6; Max-Age=60; Path=/", u_http, now)
 
-    // Longer path cookie (/app) precedes / cookies.
-    assert cookie_header_for_url(mut ctx, u_http, now) == "shared=2; hostonly=1; exp=6"
-    assert cookie_header_for_url(mut ctx, u_https, now) == "shared=2; hostonly=1; sec=4; exp=6"
+    // Cookies go out in creation order, like Playwright's own cookie store.
+    assert cookie_header_for_url(mut ctx, u_http, now) == "hostonly=1; shared=2; exp=6"
+    assert cookie_header_for_url(mut ctx, u_https, now) == "hostonly=1; shared=2; sec=4; exp=6"
     assert cookie_header_for_url(mut ctx, u_other, now) == "shared=2"
     assert cookie_header_for_url(mut ctx, u_root, now) == "hostonly=1; exp=6"
 

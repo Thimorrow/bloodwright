@@ -25,6 +25,10 @@ priv struct Options {
     pass_with_no_tests: bool,
     @cli.Command(help: "List selected tests without executing them")
     list: bool,
+    @cli.Command(help: "Run only tests that failed in the previous run")
+    last_failed: bool,
+    @cli.Command(value_name: "PATH", help: "Path for last-run state (default: test-results/.last-run.json)")
+    last_failed_file: Option<str>,
     @cli.Command(help: "Run only shard N of M (format: N/M, 1-based)")
     shard: Option<str>,
     @cli.Command(default: "1", help: "Number of times to repeat each selected test (at least 1)")
@@ -44,7 +48,7 @@ priv struct Options {
 }
 
 priv enum Job {
-    Run { path: str, title: str, browser: str },
+    Run { path: str, title: str, browser: str, locks: Vec<str> },
     DiscoveryError { path: str, error: str },
 }
 
@@ -373,7 +377,7 @@ priv fn record(mut stats: Stats, spec: Spec) needs { std.sys.Stdio } {
 
 priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, std.sys.Clock } {
     let spec = match job {
-        .Run { path, title, browser } => Spec {
+        .Run { path, title, browser, .. } => Spec {
             path: path.clone(), title: title.clone(), browser: browser.clone(), outcome: .Unexpected, attempts: []
         },
         .DiscoveryError { path, error } => {
@@ -427,9 +431,15 @@ priv fn project_browsers(options: Options) -> Vec<str> {
     engines
 }
 
-priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, submit: (move Job) -> ()) {
+@derive(std.Json)
+priv struct CatalogItem {
+    title: str
+    locks: Vec<str>
+}
+
+priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, submit: (move Job) -> ()) {
     for _ in 0..repeat_each.to_u64() {
-        submit(.Run { path: path.clone(), title: title.clone(), browser: browser.clone() })
+        submit(.Run { path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
     }
 }
 
@@ -445,7 +455,7 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             continue
         }
         if !is_js_spec(path) {
-            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", submit) }
+            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], submit) }
             continue
         }
         if options.forbid_only {
@@ -466,6 +476,7 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             }
         }
         let cmd = host(path, 0, "", "")
+        cmd.args.push("catalog")
         std.sys.timeout(mut cmd, 30000000000)
         let output = try { std.sys.Process.run_status(cmd)? } catch {
             std.sys.IoError { kind, .. } => {
@@ -477,15 +488,24 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             submit(.DiscoveryError { path: path.clone(), error: "Discovery failed: ${output.stderr}" })
             continue
         }
-        let titles = std.json.decode<Vec<str>>(output.stdout) ?? []
+        let titles: Vec<CatalogItem> = try {
+            let names = std.json.decode<Vec<str>>(output.stdout)?
+            let items: Vec<CatalogItem> = []
+            for title in move names {
+                items.push(CatalogItem { title: move title, locks: [] })
+            }
+            move items
+        } catch {
+            std.json.Bad { .. } => std.json.decode<Vec<CatalogItem>>(output.stdout) ?? []
+        }
         if titles.is_empty() {
             submit(.DiscoveryError { path: path.clone(), error: "No test titles returned" })
             continue
         }
         for engine in engines {
             for title in titles {
-                if selected(options, path, title) {
-                    submit_repeated(options.repeat_each, path, title, engine, submit)
+                if selected(options, path, title.title) {
+                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, submit)
                 }
             }
         }
@@ -498,7 +518,7 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
 priv struct Lane { first: u64, count: u64 }
 
 priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
-    let lanes: Vec<Lane> = []
+    let groups: Vec<Lane> = []
     let i: u64 = 0
     while i < jobs.len() {
         let end = i + 1
@@ -509,11 +529,30 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
                 end += 1
             }
         }
-        let parts = std.num.min(workers, end - i)
+        groups.push(Lane { first: i, count: end - i })
+        i = end
+    }
+
+    // Prefer parallel files and engines over launching duplicate hosts for
+    // every small group. Only split a module when workers would sit idle.
+    let target = std.num.min(workers, jobs.len())
+    if groups.len() >= target { return move groups }
+    let lanes: Vec<Lane> = []
+    let spare = target - groups.len()
+    let capacity = jobs.len() - groups.len()
+    for group in groups {
+        let room = group.count - 1
+        let extra = if capacity == 0 { 0 } else { (spare * room + capacity / 2) / capacity }
+        spare -= extra
+        capacity -= room
+        let parts = extra + 1
+        let first = group.first
+        let remaining = group.count
         for part in 0..parts {
-            let count = (end - i + (parts - part) - 1) / (parts - part)
-            lanes.push(Lane { first: i, count })
-            i += count
+            let count = (remaining + (parts - part) - 1) / (parts - part)
+            lanes.push(Lane { first, count })
+            first += count
+            remaining -= count
         }
     }
     lanes
@@ -523,7 +562,8 @@ priv fn failure_limit(options: Options) -> u64 {
     if options.fail_fast { 1 } else { options.max_failures.to_u64() }
 }
 
-priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.sync.Atomic<u64>) -> Vec<Spec>
+priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.sync.Atomic<u64>,
+    next_worker: std.sync.Atomic<u64>, slot: u64) -> Vec<Spec>
     needs { std.sys.Process, std.sys.Clock } {
     let max_failures = failure_limit(options)
     if max_failures_reached(failures, max_failures) { return [] }
@@ -543,7 +583,7 @@ priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.syn
         if jobs[i] is .Run { title, .. } { titles.push(title.clone()) }
     }
     let specs: Vec<Spec> = []
-    for item in move warm_cases(path, browser, titles, options.timeout, options.retries, max_failures, failures) {
+    for item in move warm_cases(path, browser, titles, options.timeout, options.retries, max_failures, failures, next_worker, slot) {
         let attempts: Vec<Attempt> = []
         let outcome = Outcome.Unexpected
         for a in move item.attempts {
@@ -579,12 +619,32 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options) -> Report
     let specs: Vec<Spec> = []
     let max_failures = failure_limit(options)
     let stopped = false
-    if options.reuse_browser {
+    let has_locks = for job in jobs {
+        if job is .Run { locks, .. } && !locks.is_empty() { break true }
+    } else { false }
+    if has_locks && options.workers > 1 {
+        for batch in move run_locked_lanes(jobs, options) {
+            for spec in move batch {
+                record(mut stats, spec)
+                specs.push(move spec)
+            }
+        }
+        stopped = max_failures > 0 && specs.len() < jobs.len() && stats.unexpected >= max_failures
+    } else if options.reuse_browser {
         let failures = std.sync.Atomic.new<u64>(0)
         let lanes = plan_lanes(jobs, options.workers.to_u64())
+        let next_worker = std.sync.Atomic.new<u64>(0)
+        let slots: Vec<u64> = []
+        for i in 0..options.workers.to_u64() { slots.push(options.workers.to_u64() - i - 1) }
+        let available = std.sync.Mutex.new(move slots)
         let batches = std.tasks.for_n_bounded<Vec<Spec>>(lanes.len(), options.workers.to_u64()) { i =>
-            run_lane(jobs, lanes[i], options, failures)
+            // A slot stays with its lane when a failed host is replaced.
+            let slot = available.with { mut pool => pool.pop() ?? 0 }
+            let batch = run_lane(jobs, lanes[i], options, failures, next_worker, slot)
+            available.with { mut pool => pool.push(slot) }
+            move batch
         }
+        let _ = std.sync.Mutex.into_inner(move available)
         for batch in move batches {
             for spec in move batch {
                 record(mut stats, spec)
@@ -665,7 +725,7 @@ priv fn list_jobs(move jobs: Vec<Job>, options: Options, shard: Option<Shard>, t
     let runnable: u64 = 0
     for job in move jobs {
         match job {
-            .Run { path, title, browser } => {
+            .Run { path, title, browser, .. } => {
                 if !files.contains(path) { files.push(path.clone()) }
                 runnable += 1
                 if !options.json {
@@ -713,7 +773,7 @@ priv fn summary_text(stats: Stats) -> str {
     text
 }
 
-priv fn execute(options: Options) -> u8
+priv fn execute(options: Options, default_last_run: Option<str> = .None) -> u8
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
     if options.workers == 0 || options.workers > 16 {
         std.sys.Stdio.eprintln("--workers must be between 1 and 16")
@@ -742,17 +802,26 @@ priv fn execute(options: Options) -> u8
         }
         shard = .Some(parsed)
     }
-    if options.list {
-        let (jobs, total_before_shard) = collect_jobs(options, shard)
-        return list_jobs(move jobs, options, shard, total_before_shard)?
+    if options.last_failed_file == .Some("") {
+        std.sys.Stdio.eprintln("--last-failed-file must be a non-empty path")
+        return 2
     }
-    let (report, total_before_shard) = if options.workers == 1 && !options.reuse_browser && shard.is_none() {
+    let last_run_path = options.last_failed_file ?? (default_last_run ?? DEFAULT_LAST_RUN)
+    let previous_failures: Option<Set<TestIdentity>> =
+        if options.last_failed { load_last_failed(last_run_path) } else { .None }
+    let (report, total_before_shard) = if !options.list && previous_failures.is_none()
+        && options.workers == 1 && !options.reuse_browser && shard.is_none() {
         let r = run(options)
         let n = r.specs.len()
         (r, n)
     } else {
         let (jobs, total) = collect_jobs(options, shard)
-        (run_with_jobs(move jobs, options), total)
+        // Keep the same shard boundaries as in the original run.
+        let selected = filter_last_failed(move jobs, previous_failures)
+        if options.list {
+            return list_jobs(move selected, options, shard, total)?
+        }
+        (run_with_jobs(move selected, options), total)
     }
     let stats = report.stats
     std.sys.Stdio.eprintln(summary_text(stats))
@@ -766,12 +835,25 @@ priv fn execute(options: Options) -> u8
     if report.specs.is_empty() {
         return empty_selection_status(options, shard, total_before_shard)
     }
+    if (options.last_failed_file.is_some() || default_last_run.is_some()) &&
+        save_last_run(last_run_path, report, options.fail_on_flaky_tests) is .Some(reason) {
+        std.sys.Stdio.eprintln("Cannot save last-run file '$last_run_path': $reason")
+        if options.last_failed_file.is_some() { return 1 }
+    }
     if stats.unexpected > 0 || (options.fail_on_flaky_tests && stats.flaky > 0) { 1 } else { 0 }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     try {
-        provide { std.tasks.PoolTasks } { execute(cli.parse_self<Options>()?)? }
+        let options = cli.parse_self<Options>()?
+        if options.json && options.list && std.sys.Env.var("BLOOD_INLINE_PROJECT").is_some() {
+            return discover_project(options)?
+        }
+        if options.json && options.reuse_browser && std.sys.Env.var("BLOOD_SUITE_PLAN") is .Some(path) {
+            return provide { std.tasks.PoolTasks } { execute_group_plan(path)? }
+        }
+        let state = std.sys.Env.var("BLOOD_LAST_FAILED_FILE") ?? DEFAULT_LAST_RUN
+        provide { std.tasks.PoolTasks } { execute(options, .Some(state))? }
     } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Cannot write report: ${kind.message()}")

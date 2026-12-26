@@ -4,34 +4,61 @@ namespace playwright
 pub struct BrowserError { message: str }
 
 pub struct Page {
+    priv page_tasks: Map<u64, PageTask>
+    priv utility_worlds: Map<str, str>
+    priv workers: Map<str, WorkerTarget>
+    priv service_workers: Map<str, str>
+    priv worker_runs: Map<u64, WorkerRun>
+    priv worker_replies: Map<u64, WorkerReply>
+    priv wait_for_worker_script: bool = true
     priv downloads: DownloadStore
     priv tracing: TraceStore
+    // CDP performance traces are independent of context tracing archives.
+    priv trace_session: Option<str> = .None
+    priv trace_stream: str = ""
+    priv inspector: InspectorStore
     priv trace_requests: Map<str, TraceRequest>
     priv engine: str
+    priv reference_proxy: str = ""
     priv enabled: bool = false
     priv interactive: bool = false
     priv under_test: bool = false
     priv abort_on_close: bool = false
     priv docs: Map<str, Document>
     priv offered: str = ""
+    priv creating: str = ""
     priv process: std.sys.IoChild
     priv session: str = ""
     priv loaded: Set<str>
     priv id: u64 = 0
     priv inputs: Map<str, InputState>
     priv custom_engines: Map<str, str>
+    priv context_scripts: Map<str, Vec<ContextScript>>
     priv scripts: Map<str, Vec<str>>
+    priv chromium_scripts: Map<str, Vec<ChromiumScript>>
+    priv clock_sources: Map<str, str>
+    priv clock_ids: Map<str, str>
+    priv clock_pending: Map<u64, str>
     priv helpers: Map<str, str>
     priv tabs: Map<str, Tab>
     priv spare: Spare = Spare {}
+    priv attachment: Attachment
     priv created: u64 = 0
     priv contexts: Set<str>
     priv storage_session: str = ""
     priv storage_overrides: Map<str, Vec<StorageOverride>>
     priv context_emulation: Map<str, ContextEmulation>
+    priv script_disabled: Set<str>
+    priv page_sizes: Map<str, PageSize>
+    priv popup_sizes: Map<str, ViewportSize>
     priv touch_contexts: Set<str>
     priv offline_states: Map<str, bool>
-    priv webkit_headers: Map<str, str>
+    priv http_credentials: Map<str, str>
+    priv auth_attempts: Set<str>
+    priv route_types: Map<str, str>
+    priv auth_requests: Map<str, str>
+    priv context_headers: Map<str, str>
+    priv page_headers: Map<str, str>
     priv navigations: u64 = 0
     priv file_choosers: Set<str>
     priv routing: Set<str>
@@ -46,6 +73,10 @@ pub struct Page {
     // Set while a command runs in a cross-origin frame.
     priv world: str = ""
     priv scope: str = ""
+    // Outer documents of the frame selected by the current command.
+    priv hops: Vec<FramePlace> = []
+    priv framed_runs: Map<str, FramePlace>
+    priv frame_commits: u64 = 0
     priv frozen: bool = false
     priv tick_done: bool = false
     priv pending: std.bytes.Bytes
@@ -58,6 +89,14 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     if engine != "chromium" && engine != "firefox" && engine != "webkit" {
         fail std.sys.io(.Invalid, "Unknown browser engine $engine")
     }
+    let reference_proxy = ""
+    if std.sys.Env.var("BLOOD_UPSTREAM_REFERENCE") == .Some("1") &&
+        std.sys.Env.var("BLOOD_REFERENCE_PROXY_PORT") is .Some(port) {
+        let .Some(n) = (try std.num.parse_u64(port)).ok() else { fail std.sys.io(.Invalid, "Expected a local reference proxy port") }
+        if n == 0 || n > 65535 { fail std.sys.io(.Invalid, "Invalid local reference proxy port") }
+        reference_proxy = "$n"
+    }
+    let setup = read_browser_setup()?
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
     let cmd = std.sys.command("/bin/sh")
@@ -82,10 +121,20 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         cmd.args = ["-c", r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
     }
+    if engine == "chromium" && !reference_proxy.is_empty() {
+        cmd.args.push("--proxy-server=http://127.0.0.1:$reference_proxy")
+        cmd.args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
+    }
     // Opt in for functional tests only. Animation timing and CPU use can change.
     if engine == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
         cmd.args.push("--disable-frame-rate-limit")
         cmd.args.push("--run-all-compositor-stages-before-draw")
+    }
+    let attachment = try { setup.apply(engine, dir.path(), mut cmd)? } catch {
+        e => {
+            dir.close_quiet()
+            fail e
+        }
     }
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .Inherit
@@ -96,28 +145,40 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         }
     }
     Page {
-        process, engine, profile: dir, downloads: DownloadStore.new(),
-        tracing: TraceStore.new(), trace_requests: Map.new<str, TraceRequest>(),
+        process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
+        page_tasks: Map.new<u64, PageTask>(),
+        utility_worlds: Map.new<str, str>(),
+        workers: Map.new<str, WorkerTarget>(),
+        service_workers: Map.new<str, str>(),
+        worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
+        tracing: TraceStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
-        scripts: Map.new<str, Vec<str>>(),
+        context_scripts: Map.new<str, Vec<ContextScript>>(),
+        scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
+        clock_sources: Map.new<str, str>(), clock_ids: Map.new<str, str>(), clock_pending: Map.new<u64, str>(),
         custom_engines: Map.new<str, str>(),
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),
         context_emulation: Map.new<str, ContextEmulation>(),
-        touch_contexts: Set.new<str>(),
+        page_sizes: Map.new<str, PageSize>(), popup_sizes: Map.new<str, ViewportSize>(),
+        script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
         offline_states: Map.new<str, bool>(),
-        webkit_headers: Map.new<str, str>(), routing: Set.new<str>(), paused_routes: Map.new<str, str>(), file_choosers: Set.new<str>(),
+        route_types: Map.new<str, str>(),
+        http_credentials: Map.new<str, str>(), auth_attempts: Set.new<str>(), auth_requests: Map.new<str, str>(),
+        context_headers: Map.new<str, str>(),
+        page_headers: Map.new<str, str>(), routing: Set.new<str>(), paused_routes: Map.new<str, str>(), file_choosers: Set.new<str>(),
         webkit_settings: Map.new<str, Vec<WebKitCommand>>(),
         quiet: Set.new<u64>(), bound: Set.new<str>(),
         worlds: Map.new<str, str>(), isolated: Map.new<str, str>(), openers: Map.new<str, str>(),
+        framed_runs: Map.new<str, FramePlace>(),
         loaded: Set.new<str>(), pending: std.bytes.Bytes.new()
     }
 }
 
 pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BrowserError } {
     p.tracing.clear()
-    let Page { process, profile, engine, downloads, abort_on_close, .. } = move p
+    let Page { process, profile, engine, downloads, abort_on_close, attachment, .. } = move p
     defer profile.close()?
     defer downloads.clear()?
     defer process.abort()
@@ -125,8 +186,9 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
     // sending a graceful close. Still reap it and dispose all temporary files.
     if abort_on_close { return }
     let method = if engine == "webkit" { "Playwright.close" } else { "Browser.close" }
-    process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")?
-    if engine == "firefox" { process.close_stdin() }
+    // Only disconnect from a browser which this driver did not start.
+    if !attachment.connected { process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")? }
+    if engine == "firefox" || attachment.connected { process.close_stdin() }
     let status = process.wait_within(8000000000)?
     if status is .Some(.Code(code)) {
         if code != 0 { fail BrowserError { message: "$engine exit code $code" } }
@@ -161,20 +223,71 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
 }
 
 // Load may arrive before the navigate response. Match it to the document, not the URL.
-fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, BrowserError, std.sys.IoError } {
+fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
     let source = msg.str_or("sessionId", "")?
     let method = msg.str_or("method", "")?
 
     if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
-    if p.quiet.remove(msg.u64_or("id", 0)?) { return }
+    let id = msg.u64_or("id", 0)?
+    if p.quiet.remove(id) {
+        if p.task_reply(msg)? { return }
+        p.record_clock_script(id, msg)?
+        p.preload_reply(source, msg)?
+        return p.popup_tree(source, msg)?
+    }
+    if p.worker_reply(msg)? { return }
+    if p.observe_inspector(source, method, msg)? { return }
+    if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
+        p.trace_stream = msg.field("params")?.field("stream")?.as_str()?
+        return
+    }
+    if p.observe_transport(method, msg)? || p.observe_late_page(method, msg)? { return }
     if method == "Target.detachedFromTarget" {
-        return p.detached(msg.field("params")?.str_or("sessionId", "")?)?
+        let detached = msg.field("params")?.str_or("sessionId", "")?
+        if p.service_workers.remove(detached) is .Some(_) { return }
+        if p.is_worker(detached) { return p.remove_worker(detached)? }
+        return p.detached(detached)?
     }
     if p.interactive && method == "Target.attachedToTarget" {
-        return p.observe_target(source, msg.field("params")?)?
+        let params = msg.field("params")?
+        if params.field("targetInfo")?.str_or("type", "")? == "service_worker" {
+            return p.attach_service_worker(params)?
+        }
+        if params.field("targetInfo")?.str_or("type", "")? == "worker" {
+            return p.chromium_worker_attached(source, params)?
+        }
+        return p.observe_target(source, params)?
     }
+    if p.service_workers.contains(source) { return }
+    if p.workers.get_cloned(source) is .Some(worker) {
+        if method.starts_with("Network.") { return p.relay(worker.page, msg)? }
+        return p.worker_event(source, msg)?
+    }
+    if method == "Page.windowOpen" { p.record_window_open(source, msg.field("params")?)? }
     p.record_world(source, msg)?
+    // A cross-site frame starts its navigation in the parent session but
+    // can commit it and finish the response in a separate renderer.
+    if !p.isolated.is_empty() && (method.starts_with("Network.") || method == "Log.entryAdded" || method == "Page.frameNavigated" ||
+        method == "Page.navigatedWithinDocument" || method == "Page.frameAttached" || method == "Page.frameDetached") &&
+        p.frame_owner_session(source) is .Some(owner) {
+        return p.relay(owner, msg, true)?
+    }
     p.relay(source, msg)?
+    if method == "Fetch.authRequired" { return p.challenge(source, msg.field("params")?)? }
+    if method == "Network.requestWillBeSent" && p.routing.contains(source) {
+        let data = msg.field("params")?
+        let kind = data.str_or("type", "")?
+        if kind == "Fetch" || kind == "XHR" {
+            let id = data.field("requestId")?.as_str()?
+            p.route_types.insert("$source $id", std.text.ascii_lower_str(kind))
+        }
+    }
+    if (method == "Network.loadingFinished" || method == "Network.loadingFailed") && (!p.auth_requests.is_empty() || !p.route_types.is_empty()) {
+        let id = msg.field("params")?.field("requestId")?.as_str()?
+        let _ = p.route_types.remove("$source $id")
+        if p.auth_requests.remove("$source $id") is .Some(key) { let _ = p.auth_attempts.remove(key) }
+    }
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?, "")? }
     if msg.opt_field("error")? is .Some(err) {
         fail BrowserError { message: err.str_or("message", "Route command failed")? }
@@ -209,6 +322,10 @@ fn Page.call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock
         let msg = std.json.Cursor.new(frame)
         if msg.u64_or("id", 0)? != expected {
             p.observe(msg)?
+            if !session.is_empty() && p.has_crashed(active) {
+                let _ = p.quiet.insert(expected)
+                fail BrowserError { message: "Page crashed" }
+            }
             if !session.is_empty() && active != p.session {
                 // A late protocol error belongs to the detached session, not
                 // the following context or browser shutdown command.

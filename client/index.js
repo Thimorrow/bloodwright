@@ -1,93 +1,210 @@
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { installEvents, installPageEvents } from './events.js';
 import { waitForSelector } from './selector-wait.js';
-import { checkEvaluationOptions, installHandles, ElementHandle, serializeArgument } from './handles.js';
-import { installInput, pointerOptions, tapOptions } from './input.js';
+import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, serializeArgument } from './handles.js';
+import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
 import { Queries, Locator, selectors, customEngines } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
-import { installBindings, installContextBindings } from './bindings.js';
-import { installCapture } from './capture.js';
-import { installUploads } from './uploads.js';
+export { devices } from './third_party/device-descriptors.js';
+import { documentReplaced, installBindings, installContextBindings } from './bindings.js';
+import { contextMediaOptions, installCapture, normalizeViewportSize } from './capture.js';
+import { attachBrowser, attachPage, closeSessions, installCoverage } from './coverage.js';
+import { dropPayload, installUploads } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
+import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
-import { Driver } from './driver.js';
+import { checkLaunchArgs, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
+import { Clock } from './clock.js';
+import { runLocatorHandlers } from './locator-handlers.js';
+
+function httpCredentials(input) {
+  if (input === null) return '[]';
+  const items = Array.isArray(input) ? input : [input];
+  return JSON.stringify(items.map(item => {
+    if (typeof item?.username !== 'string' || typeof item.password !== 'string')
+      throw TypeError('httpCredentials must include a username and password');
+    const { username, password } = item;
+    if (item.origin === undefined) return { username, password };
+    let url;
+    try { url = new URL(item.origin); } catch {}
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.pathname !== '/' || url.search || url.hash)
+      throw TypeError('httpCredentials.origin must be an HTTP or HTTPS origin');
+    return { username, password, origin: url.origin };
+  }));
+}
 
 function browserType(engine) {
-  return {
+  const type = {
     name: () => engine,
+    executablePath: () => browserExecutablePath(engine),
     async launch(options = {}) {
-      const browser = new Browser({ ...options, engine });
+      const args = checkLaunchArgs(engine, options.args);
+      // Otherwise start the driver now, with the environment the caller has set.
+      if (args) await requireFreePort(args);
+      const browser = new Browser(type, { ...options, engine, setup: args && {args} });
       await browser._driver.ready();
+      if (args) await watchBrowser(browser, args);
       return browser;
     },
+    launchPersistentContext: (userDataDir, options) => launchPersistent(Browser, type, userDataDir, options),
+    connectOverCDP: (endpoint, options) => connect(Browser, type, endpoint, options),
   };
+  return type;
 }
 
 export const chromium = browserType('chromium');
 export const firefox = browserType('firefox');
 export const webkit = browserType('webkit');
 
-class Browser {
-  _contexts = new Set();
-  #closed = false;
-
-  constructor(options) {
-    const downloadsPath = options.downloadsPath ?? options.artifactsDir;
-    if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
-    installEvents(this);
-    this._driver = new Driver(options, () => {
-      this.#closed = true;
-      for (const context of this._contexts)
-        context._didClose();
-      this._emit('disconnected', this);
-    });
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
-      this._channel = {killForTests: () => this._driver.close({abort:true})};
+// Match Playwright's context defaults. A null viewport keeps the native window size.
+function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
+  if (isMobile !== undefined && typeof isMobile !== 'boolean') throw new TypeError('isMobile must be a boolean');
+  if (deviceScaleFactor !== undefined && !(Number.isFinite(deviceScaleFactor) && deviceScaleFactor > 0))
+    throw new TypeError('deviceScaleFactor must be a positive number');
+  if (viewport === null) {
+    if (deviceScaleFactor !== undefined) throw new Error('"deviceScaleFactor" option is not supported with null "viewport"');
+    if (isMobile) throw new Error('"isMobile" option is not supported with null "viewport"');
+    return {};
   }
+  return {
+    viewport: normalizeViewportSize(viewport ?? { width: 1280, height: 720 }, 'viewport'),
+    screen: screen === undefined ? undefined : normalizeViewportSize(screen, 'screen'),
+    deviceScaleFactor, isMobile,
+  };
+}
 
-  contexts() { return [...this._contexts]; }
-  isClosed() { return this.#closed; }
-  isConnected() { return !this.#closed; }
-
-  async #createContext(owned, options = {}) {
-    if (options.offline !== undefined && typeof options.offline !== 'boolean') throw TypeError('offline must be a boolean');
-    const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
-    const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
-    if (options.hasTouch !== undefined && typeof options.hasTouch !== 'boolean') throw TypeError('hasTouch must be a boolean');
-    const emulation = {};
-    for (const name of ['locale', 'timezoneId', 'userAgent']) {
-      const option = options[name];
-      if (option === undefined) continue;
-      if (typeof option !== 'string') throw new TypeError(`${name} must be a string`);
-      if (option) emulation[name] = option;
-    }
-    if (emulation.locale) Intl.getCanonicalLocales(emulation.locale);
-    if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
-      throw new TypeError('userAgent contains invalid header characters');
-    const settings = { ...emulation, downloadsPath:this._downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch };
-    const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    const id = await this._driver.send('newContext', {value});
-    const context = new BrowserContext(this, id, owned);
-    // Chromium pauses new child renderers before their first script so the
-    // driver can apply the context's settings. Drain those events even when
-    // the test is waiting exclusively on a local server.
-    context._watchTargets = this._driver.engine === 'chromium' && (options.hasTouch || Object.keys(emulation).length > 0);
+function contextSettings(options, downloadsPath) {
+  if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
+    throw TypeError('serviceWorkers must be "allow" or "block"');
+  if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
+  if (options.offline !== undefined && typeof options.offline !== 'boolean') throw TypeError('offline must be a boolean');
+  const credentials = options.httpCredentials === undefined ? undefined : httpCredentials(options.httpCredentials);
+  const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
+  const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
+  if (options.hasTouch !== undefined && typeof options.hasTouch !== 'boolean') throw TypeError('hasTouch must be a boolean');
+  const emulation = {};
+  for (const name of ['locale', 'timezoneId', 'userAgent']) {
+    const option = options[name];
+    if (option === undefined) continue;
+    if (typeof option !== 'string') throw new TypeError(`${name} must be a string`);
+    if (option) emulation[name] = option;
+  }
+  if (emulation.locale) Intl.getCanonicalLocales(emulation.locale);
+  if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
+    throw new TypeError('userAgent contains invalid header characters');
+  const metrics = contextMetrics(options);
+  const media = contextMediaOptions(options);
+  if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
+  const settings = { ...emulation, ...metrics, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch };
+  return {settings, credentials, headers, apply(context) {
+    // New workers and emulated subframes can start paused even when the
+    // test is only waiting on a server, without any page event listeners.
+    context._strictSelectors = options.strictSelectors ?? false;
+    context._watchTargets = !!context._driver.version && context._driver.engine !== 'firefox';
+    context._viewport = metrics.viewport ?? null;
+    context._media = media;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
     context._headers = headers;
     context._scriptsDisabled = options.javaScriptEnabled === false;
     context._baseURL = baseURL;
+    context._userAgent = emulation.userAgent;
+    context._httpCredentials = options.httpCredentials;
+    return context;
+  }};
+}
+
+class Browser {
+  _contexts = new Set();
+  #closed = false;
+  #type;
+
+  constructor(type, options) {
+    this.#type = type;
+    const downloadsPath = options.downloadsPath ?? options.artifactsDir;
+    if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
+    installEvents(this);
+    this._driver = new Driver(options, () => {
+      fixtureBrowsers?.delete(this);
+      this.#closed = true;
+      for (const context of this._contexts)
+        context._didClose();
+      closeSessions(this._driver);
+      this._emit('disconnected', this);
+    });
+    fixtureBrowsers?.add(this);
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+      this._channel = {
+        killForTests: () => this._driver.close({abort:true}),
+        defaultUserAgentForTest: async () => JSON.parse(await this._driver.run(() => this._driver.send('browser.versionInfo'))),
+      };
+  }
+
+  browserType() { return this.#type; }
+  version() { return this._version || this._driver.version; }
+  contexts() { return [...this._contexts]; }
+  isClosed() { return this.#closed; }
+  isConnected() { return !this.#closed; }
+  // The browser already owns this context and possibly some of its pages.
+  _attachContext(options = {}, connection) {
+    return this._driver.run(async () => {
+      const {settings, credentials, headers, apply} = contextSettings(connection ? {viewport:null, ...options} : options, this._downloadsPath);
+      const value = JSON.stringify({...settings, ...connection});
+      const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
+      this._version = version;
+      const context = apply(new BrowserContext(this, id, false));
+      context._default = true;
+      if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
+      if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
+      if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
+      await initializeStorage(context, options, (method, value) => this._driver.send(method, { context: id, value }));
+      await this._driver.send('browser.settings');
+      if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
+      this._contexts.add(context);
+      this._emit('context', context);
+      const adopted = new Map();
+      for (const {id, url, opener} of pages) {
+        const page = context._addPage(id, adopted.get(opener));
+        page.mainFrame()._url = url;
+        adopted.set(id, page);
+        await context._preparePage(page);
+      }
+      return context;
+    });
+  }
+
+  async #createContext(owned, options = {}) {
+    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath);
+    const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
+    const id = await this._driver.send('newContext', {value});
+    const context = apply(new BrowserContext(this, id, owned));
     try {
+      if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
+      if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
+      if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
       await initializeStorage(context, options, (method, value) => this._driver.send(method, { context: id, value }));
       if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
       this._contexts.add(context);
+      // Install before any pages or popups exist. The constructor check also
+      // handles opaque frames where reading navigator.serviceWorker throws.
+      if (options.serviceWorkers === 'block') await context.addInitScript(() => {
+        if (typeof ServiceWorkerContainer === 'undefined') return;
+        ServiceWorkerContainer.prototype.register = async function() {
+          console.warn('Service Worker registration blocked by Playwright');
+        };
+      });
+      this._emit('context', context);
       return context;
     } catch (error) {
+      this._contexts.delete(context);
       await this._driver.send('closeContext', { context: id }).catch(() => {});
       throw error;
     }
@@ -96,6 +213,7 @@ class Browser {
   newContext(options) {
     return this._driver.run(() => this.#createContext(false, options));
   }
+
 
   newPage(options) {
     return this._driver.run(async () => {
@@ -106,14 +224,55 @@ class Browser {
         await context._close().catch(() => {});
         throw error;
       }
+    }).then(async page => {
+      try { await page._bindingSetup; }
+      catch (error) { await page.close().catch(() => {}); throw error; }
+      return page;
     });
   }
 
+  newBrowserCDPSession() { return attachBrowser(this._driver); }
+
+  #tracePath;
+  async startTracing(page, {path, screenshots = false, categories} = {}) {
+    if (page != null && (!(page instanceof Page) || page._driver !== this._driver))
+      throw TypeError('Expected a page owned by this browser');
+    if (path !== undefined && (typeof path !== 'string' || !path)) throw TypeError('Expected a non-empty path');
+    if (typeof screenshots !== 'boolean') throw TypeError('Expected screenshots to be a boolean');
+    if (categories !== undefined && (!Array.isArray(categories) || !Array.from(categories).every(c => typeof c === 'string')))
+      throw TypeError('Expected categories to be an array of strings');
+    const output = path && resolve(path);
+    const value = JSON.stringify({screenshots, categories});
+    await this._driver.run(async () => {
+      if (page?.isClosed()) throw Error('Trace page was closed');
+      await this._driver.send('browser.startTracing', {context:page?._context._id, page:page?._id, value});
+      this.#tracePath = output;
+    });
+  }
+
+  async stopTracing() {
+    const {path, chunks} = await this._driver.run(async () => {
+      const path = this.#tracePath;
+      this.#tracePath = undefined;
+      return {path, chunks:JSON.parse(await this._driver.send('browser.stopTracing'))};
+    });
+    const data = Buffer.concat(chunks.map(part => Buffer.from(part.slice(1), part[0] === 'b' ? 'base64' : 'utf8')));
+    if (path) {
+      await mkdir(dirname(path), {recursive:true});
+      await writeFile(path, data, {mode:0o600});
+    }
+    return data;
+  }
+
   close() {
-    for (const context of this._contexts) for (const page of context.pages()) page._beginClose();
+    this._closing = true;
+    for (const context of this._contexts) for (const page of context._pages) page._beginClose();
     return this._driver.close();
   }
 }
+
+// Most sessions never record. Load the recorder on first use.
+async function recorderFor(context) { return (await import('./recorder/index.js')).Recorder.for(context); }
 
 class BrowserContext {
   _pages = new Set();
@@ -125,8 +284,10 @@ class BrowserContext {
     this._id = id;
     this._owned = owned;
     this.request = browserRequests(this);
+    this.clock = new Clock(this);
     installContextBindings(this);
     installRoutes(this);
+    installWebSocketRoutes(this);
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
       if (this.isClosed()) throw Error('Context is closed');
       return this._driver.send(method, {context:this._id, value});
@@ -134,14 +295,27 @@ class BrowserContext {
   }
 
   browser() { return this._browser; }
-  pages() { return [...this._pages]; }
+  pages() { return [...this._pages].filter(page => !page._pendingPage); }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
-  setDefaultNavigationTimeout(value) { this._navigationTimeout = checkedTimeout(value); }
+  setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
+  async setHTTPCredentials(input) {
+    const value = httpCredentials(input);
+    await this._driver.run(async () => {
+      if (this.isClosed()) throw Error('Context is closed');
+      await this._driver.send('setHTTPCredentials', {context:this._id, value});
+      this._httpCredentials = input ?? undefined;
+    });
+  }
   async setExtraHTTPHeaders(headers) {
     const next = headerList(headers);
     return this._driver.run(async () => {
       if (this.isClosed()) throw Error('Context is closed');
-      for (const page of this._pages) await page._applyHeaders(next);
+      await this._driver.send('setContextHeaders', {context:this._id, value:JSON.stringify(next)});
+      if (this._driver.engine === 'chromium') this._watchTargets = true;
+      for (const page of this._pages) {
+        if (this._watchTargets) page._listen();
+        if (this._driver.engine !== 'firefox') await page._applyHeaders(next);
+      }
       this._headers = next;
     });
   }
@@ -154,10 +328,17 @@ class BrowserContext {
   }
   isClosed() { return !this._browser._contexts.has(this); }
 
+  async newCDPSession(target) {
+    if (target instanceof Page) return attachPage(target);
+    if (!(target instanceof Frame)) throw Error('page: expected Page or Frame');
+    if (target.isDetached()) throw Error('Frame has been detached.');
+    return attachPage(target._page, target._parent ? target._id : '');
+  }
+
   newPage() {
     return this._driver.run(() => {
       if (this._owned)
-        throw new Error('Use browser.newContext() to create multiple pages');
+        throw new Error('Please use browser.newContext() to create multiple pages');
       return this._createPage();
     }).then(async page => {
       try { await page._bindingSetup; }
@@ -169,38 +350,73 @@ class BrowserContext {
   async _createPage() {
     if (this.isClosed())
       throw new Error('Context is closed');
-    const id = await this._driver.send('newPage', { context: this._id });
+    const id = await this._driver.send('newPage', {context:this._id});
     const page = this._addPage(id);
-    if (this._routes.length) await page._syncRoutes();
-    if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:id});
-    if (this._headers) await page._applyHeaders(this._headers);
+    await this._preparePage(page);
     return page;
   }
 
-  _addPage(id, opener = null) {
-    const page = new Page(this, id, opener);
+  async _preparePage(page) {
+    if (this._routes.length) await page._syncRoutes();
+    if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
+    if (this._headers && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
+  }
+
+  _addPage(id, opener = null, pending = false, viewport = this._viewport) {
+    const page = new Page(this, id, opener, viewport);
     this._pages.add(page);
-    if (this._watchTargets) page._listen();
-    if (opener && this._routes.length) {
+    // Keep draining the new target until its first document arrives even
+    // when the caller only inspects context.pages() and has no listeners.
+    if (pending || this._watchTargets) page._listen();
+    if (pending && this._routes.length) {
       page._routing = {context:true,page:false};
       page._refreshRoutes();
     }
+    page._popup = pending;
+    page._pendingPage = pending;
     const announce = () => {
+      if (pending && !page._pendingPage) return;
+      page._pendingPage = false;
       this._emit('page',page);
       for (const name of this._eventNames()) page._listen(name);
+      if (opener && !opener.isClosed()) opener._emit('popup',page);
+      for (const data of page._earlyBindings ?? []) {
+        if (!page._closing && !page.isClosed()) page._bindingDispatch = page._takeBindingCalls(data);
+      }
+      page._earlyBindings = undefined;
     };
-    const setup = this._setupBindings(page);
-    if (setup) {
-      page._bindingSetup = setup.then(announce);
-      page._bindingSetup.catch(error => { page._eventFailure = error; });
-    } else announce();
+    page._publish = () => {
+      if (!page._publish) return;
+      page._publish = undefined;
+      const setup = [this._setupBindings(page), page._setupWebSocketRoutes()].filter(Boolean);
+      if (setup.length) {
+        page._bindingSetup = Promise.all(setup).then(announce);
+        page._bindingSetup.catch(error => {
+          if (pending && page.isClosed() && !this.isClosed()) announce();
+          else (opener || page)._eventFailure = error;
+        });
+      } else announce();
+    };
+    if (!pending) page._publish();
     return page;
   }
 
-  close() {
+  close(options) {
+    if (!this.isClosed()) this._closeReason ??= options?.reason;
+    this.request._abort(this._closeReason ?? 'Request context disposed.');
+    if (this._recorder) return this._recorder.stop().then(() => this.#close());
+    return this.#close();
+  }
+  #close() {
     for (const page of this._pages) page._beginClose();
+    // The default context lives as long as its browser or the connection.
+    if (this._default) return this.isClosed() ? Promise.resolve() : this._browser.close();
     return this._driver.run(() => this._close());
   }
+
+  async _startRecording(options, log) { await (await recorderFor(this)).startRecording(options, log); }
+  async _stopRecording() { await this._recorder?.stopRecording(); }
+  async _showRecorder(options) { await (await recorderFor(this)).show(options); }
 
   async _close() {
     if (this.isClosed())
@@ -212,6 +428,8 @@ class BrowserContext {
   _didClose() {
     if (this.isClosed()) return;
     this._browser._contexts.delete(this);
+    // Release response bodies even if user code removed all close listeners.
+    this.request.dispose().catch(() => {});
     for (const page of this._pages) {
       this._pages.delete(page);
       page._closed();
@@ -223,10 +441,11 @@ class BrowserContext {
 }
 
 class Page extends Queries {
-  constructor(context, id, opener) {
+  constructor(context, id, opener, viewport) {
     super();
     this._context = context;
     this.request = context.request;
+    this.clock = context.clock;
     this._opener = opener;
     this._navigations = 0;
     this._generation = 0;
@@ -235,15 +454,26 @@ class Page extends Queries {
     this._id = id;
     this._driver.pages.set(id, this);
     const request = this.#request.bind(this);
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      // The pinned crash fixture uses this private inspector entry point on
+      // Firefox and WebKit. It accepts no arbitrary protocol method or args.
+      const _contextIdToContext = new Map();
+      this.delegate = {_contextIdToContext, _mainFrameSession:{_contextIdToContext}, _session:{send:async method => {
+        if (method !== 'Page.crash') throw Error('Unsupported inspector command');
+        return request('page.testCrash');
+      }}};
+    }
     installHandles(this, request);
     installPageStorage(this);
     installInput(this, request);
-    installCapture(this, request);
+    installCapture(this, request, viewport, context._media);
+    installCoverage(this, request);
     installUploads(this, request);
     installBindings(this);
     installRoutes(this);
     installNetwork(this, request);
     installPageEvents(this, request);
+    installWebSocketRoutes(this);
   }
 
   context() { return this._context; }
@@ -253,7 +483,8 @@ class Page extends Queries {
   #engines = '[]';
   async #send(method, selector, value) {
     if (this.isClosed())
-      throw new Error('Page is closed');
+      throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
+    if (this._crashed && method !== 'closePage') throw Error('Page crashed');
     if (this._eventFailure && method !== 'closePage') {
       const error = this._eventFailure;
       this._eventFailure = undefined;
@@ -264,7 +495,10 @@ class Page extends Queries {
       await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, value:custom});
       this.#engines = custom;
     }
-    if (this._framesDirty && method === 'frameTree') this._framesDirty = false;
+    if (method === 'frameTree') {
+      this._framesDirty = false;
+      if (this._framePaths.size) value = 'inspectOwners';
+    }
     if (this._remotes.size) {
       // Only handle references can trigger adoption. Ignore IDs in user text and script source.
       const ids = new Set();
@@ -284,14 +518,53 @@ class Page extends Queries {
     const result = await this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
     if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
       this._framesDirty = false;
-      await this._driver.send('frameTree', {context:this._context._id, page:this._id});
+      await this._driver.send('frameTree', {context:this._context._id, page:this._id,
+        value:this._framePaths.size ? 'inspectOwners' : ''});
     }
     return result;
   }
 
   async #request(method, selector, value) {
     if (this._initialRoute && method !== 'events') await this._initialRoute;
+    if (this._opener && !this._generation && this._driver.engine === 'webkit' &&
+        (method === 'handle.evaluate' || method === 'handle.evaluateHandle')) {
+      // WebKit can announce the popup while its provisional page is still
+      // about:blank. Do not execute user code in a world about to be retired.
+      if (!this._documentRequest) await this.urlAsync();
+      const request = this._documentRequest;
+      if (!this._generation && request?._initialPopup)
+        await this.#withNavigationTimeout(this.evaluate, {waitUntil:'commit'}, wait =>
+          wait(() => !!this._generation || !!request.failure() || !!request._download));
+    }
+    if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
     return this._driver.run(() => this.#send(method, selector, value));
+  }
+
+  // Never hold Driver.run while waiting for the browser to answer. In
+  // particular, a new navigation must be able to interrupt the previous one.
+  async #finishTask(result, check) {
+    if (!result.startsWith('pending:')) return result;
+    const token = result.slice('pending:'.length);
+    try {
+      while (result.startsWith('pending:')) {
+        check();
+        result = await this.#request('page.poll', '', token);
+      }
+      return result;
+    } finally {
+      if (result.startsWith('pending:') && !this._closing)
+        await this.#request('page.discard', '', token).catch(() => {});
+    }
+  }
+
+  async _rawEvaluate(frame, expression, check) {
+    const result = await this._driver.run(() => {
+      check();
+      return this.#send('page.rawEvaluate', frame.parentFrame() ? frame._id : '', expression);
+    });
+    const raw = await this.#finishTask(result, check);
+    check();
+    return raw === '' ? undefined : JSON.parse(raw);
   }
 
   _refreshRoutes() {
@@ -310,13 +583,29 @@ class Page extends Queries {
   }
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
+  async pause() { await (await recorderFor(this._context)).pause(this); }
+  async pickLocator() {
+    const token = this._picking = {};
+    const recorder = await recorderFor(this._context);
+    if (this.isClosed() || this._closing) throw Error('Target page, context or browser has been closed');
+    if (this._picking !== token) throw Error('Locator picking was cancelled');
+    return recorder.pickLocator(this);
+  }
+  async cancelPickLocator() {
+    this._picking = undefined;
+    await this._context._recorder?.cancelPickLocator(this);
+  }
   async bringToFront() { await this.#request('bringToFront'); }
   async requestGC() { await this.#request('requestGC'); }
   _enableBindings() { return this.#request('enableBindings'); }
   goto(url, options) {
-    if (this._context._baseURL) url = new URL(url,this._context._baseURL).href;
+    if (this._context._baseURL) {
+      try { url = new URL(url, this._context._baseURL).href; }
+      catch { /* Let the browser report a malformed URL as a navigation error. */ }
+    }
+    url = completeURL(url);
     const navigation = this.#navigate('goto', url, options).catch(error => {
-      if (error instanceof TimeoutError) error.message += '\nCall log:\n  - navigating to "' + url + '", waiting until "' + (options?.waitUntil ?? 'load') + '"';
+      if (error instanceof Error) error.message += '\nCall log:\n  - navigating to "' + url + '", waiting until "' + (options?.waitUntil ?? 'load') + '"';
       throw error;
     });
     if ((options?.waitUntil ?? 'load') === 'load') {
@@ -330,16 +619,49 @@ class Page extends Queries {
   addScriptTag(options) { return addTag(this,'script',options); }
   addStyleTag(options) { return addTag(this,'style',options); }
   async setContent(html, options) {
-    await this.#withNavigationTimeout(this.setContent, options, async wait => {
-      const result = await this._driver.run(() => {
-        this._loadStates.clear();
-        return this.#send('setContent', '', html);
-      });
-      if (result === 'content') {
-        await wait(() => true);
-        await this._refreshDocument();
-      }
+    // A previous load may still be buffered when the command is sent.
+    // The marker is emitted in the isolated world just after document.open().
+    const marker = this._driver.nextContentMarker();
+    let opened = false;
+    const write = {};
+    (this._contentMarkers ??= new Map()).set(marker, () => {
+      this._loadStates.clear();
+      this._resetNetworkIdle();
+      this._lastContentWrite = write;
+      write.generation = this._generation;
+      opened = true;
     });
+    try {
+      await this.#withNavigationTimeout(this.setContent, options, async (wait, check) => {
+        const started = await this._driver.run(() => {
+          check();
+          // A resource of an earlier timed-out document can keep the next
+          // document's load event pending forever. Stop it only on replacement.
+          const previous = this._lastContentWrite;
+          const stop = previous?.expired && previous.generation === this._generation &&
+            !this._loadStates.has('load') && !this.mainFrame()._pendingDocument;
+          this._loadStates.clear();
+          this._resetNetworkIdle();
+          return this.#send('setContent', JSON.stringify({marker, stop}), html);
+        });
+        const result = await this.#finishTask(started, check);
+        if (result === 'content') {
+          await wait(() => opened || started === 'content');
+          await this._refreshDocument();
+        }
+      });
+    } catch (error) {
+      if (error instanceof TimeoutError) write.expired = true;
+      throw error;
+    } finally { this._contentMarkers.delete(marker); }
+  }
+  async _utilityEvaluate(frame, expression) {
+    const started = await this.#request('page.utilityEvaluate', frame.parentFrame() ? frame._id : '', expression);
+    const raw = await this.#finishTask(started, () => {
+      if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
+      if (frame.isDetached()) throw Error('Frame was detached');
+    });
+    return raw === '' ? undefined : JSON.parse(raw);
   }
   reload(options) { return this.#navigate('reload', '', options); }
   goBack(options) { return this.#navigate('goBack', '', options); }
@@ -348,16 +670,19 @@ class Page extends Queries {
   // Snapshot at command dispatch, before any interleaved protocol events.
   // Never occupy the serialized driver queue while waiting for load.
   async #navigate(method, value, options) {
-    return this.#withNavigationTimeout(this[method], options, async wait => {
-      let generation, navigations, previous, aborted, previousDownload;
-      const result = await this._driver.run(() => {
+    return this.#withNavigationTimeout(this[method], options, async (wait, check) => {
+      let generation, navigations, previous, aborted, previousDownload, committedRequest;
+      const started = await this._driver.run(() => {
+        check();
         generation = this._generation;
         navigations = this._navigations;
         previous = this._documentRequest;
         aborted = this._navigationAborted;
         previousDownload = this._downloadRequest;
-        return this.#send(method, '', value);
+        const referer = method === 'goto' ? navigationReferer(this, options?.referer) : '';
+        return this.#send(method, referer, value);
       });
+      const result = await this.#finishTask(started, check);
       if (result === 'empty') return null;
       if (result.startsWith('navigation:')) {
         const loader = result.slice('navigation:'.length);
@@ -371,22 +696,49 @@ class Page extends Queries {
               (download && download !== previousDownload && loader && (download._id === loader || download._loader === loader)))
             throw Error('Download is starting');
           const error = this._navigationAborted;
-          if (error !== aborted && loader && (error.navigationId ?? error.loaderId) === loader)
-            throw Error(method + ': Navigation failed: ' + (error.errorText ?? error.error));
-          const failure = this._documentRequest !== previous && this._documentRequest?.failure();
-          if (failure) throw Error(method + ': Navigation failed: ' + failure.errorText);
-          if (loader && this._generation !== generation && this._loader !== loader)
-            throw Error(method + ': Navigation interrupted by another navigation');
-          if (loader) return committed = this._loader === loader && this._generation !== generation;
+          const failed = error !== aborted && loader && (error.navigationId ?? error.loaderId) === loader;
+          const request = this._documentRequest;
+          const failure = request !== previous && request?.failure();
+          if (loader && this._driver.engine === 'webkit' && this._pendingNavigation?.replaces === loader &&
+              (failed || failure)) return false;
+          if (loader && this._generation !== generation && this._loader !== loader) {
+            // Chromium can commit the previous request's error document after
+            // the next request has started. Its load cannot satisfy this goto.
+            if (previous?.failure() && this._loader === previous._loader && !failed) return false;
+            throw Error('Navigation to "' + value + '" is interrupted by another navigation to "' + this.url() + '"');
+          }
+          if (failure && (!loader || !request._loader || request._loader === loader))
+            throw Error(method + ': Navigation failed: ' + failure.errorText);
+          if (failed) throw Error(method + ': Navigation failed: ' + (error.errorText ?? error.error));
           // A pushState during reload cannot commit the replacement document.
-          return method === 'reload' ? this._generation !== generation : this._navigations !== navigations;
+          committed = loader ? this._loader === loader && this._generation !== generation :
+            method === 'reload' ? this._generation !== generation : this._navigations !== navigations;
+          if (committed && this._generation !== generation && this._documentRequest !== previous)
+            committedRequest = this._documentRequest;
+          return committed;
         });
-        await this._refreshDocument();
+        check();
+        // A single loaded HTTP document already has an authoritative URL
+        // and frame id. Keep the inspector query for child frames, reloads,
+        // history traversal, client redirects and provisional replacements.
+        const address = this.url();
+        if (method === 'goto' && loader && this._loader === loader &&
+            this._generation === generation + 1 && this._navigations === navigations + 1 &&
+            this._loadStates.has('load') && !this._pendingNavigation &&
+            committedRequest?._main && committedRequest._loader === loader && committedRequest._frameId &&
+            committedRequest === this._documentRequest && /^https?:/.test(address) && address === committedRequest.url() &&
+            !this._framesDirty && !this._children?.length && !this._framePaths.size) {
+          this._document({url:address, main:committedRequest._frameId, groups:[]});
+        } else await this._refreshDocument();
+      } else if (this._documentRequest !== previous) {
+        // Older line-protocol drivers return a completed URL directly.
+        committedRequest = this._documentRequest;
       }
-      return previous === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
+      return committedRequest?.existingResponse() ?? null;
     });
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
+    if (this._driver.engine === 'firefox') contextHeaders = [];
     const merged = new Map();
     for (const field of [...(contextHeaders || []), ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
     await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
@@ -398,7 +750,7 @@ class Page extends Queries {
       this._headers = next;
     });
   }
-  async addInitScript(fn, arg, options, initial = false) {
+  async addInitScript(fn, arg, options, initial = false, contextKey = '') {
     if (options?.exposeFunctions) return this._callbackScript(fn, arg, initial);
     let source;
     if (typeof fn === 'function') source = '(' + fn + ')(' + (JSON.stringify(arg) ?? 'undefined') + ')';
@@ -406,23 +758,34 @@ class Page extends Queries {
     else if (fn?.path) source = await (await import('node:fs/promises')).readFile(fn.path, 'utf8');
     else source = fn?.content;
     if (typeof source !== 'string') throw TypeError('Either path or content property must be present');
-    const id = await this.#request('initScript', '', source);
+    const result = await this.#request('initScript', contextKey, source);
+    const inherited = result.startsWith('inherited:');
+    const id = inherited ? result.slice('inherited:'.length) : result;
     let disposed = false;
     const dispose = async () => {
-      if (disposed || this.isClosed()) return;
+      if (!id || disposed || this.isClosed()) return;
       await this.#request('removeInitScript', '', id);
       disposed = true;
     };
-    if (initial) {
+    if (initial && !inherited) {
       try { await this.evaluate(source); }
-      catch (error) { await dispose().catch(() => {}); throw error; }
+      catch (error) {
+        // The document that replaced this one runs the registered script itself.
+        if (!documentReplaced(error)) { await dispose().catch(() => {}); throw error; }
+      }
     }
     return {dispose,[Symbol.asyncDispose]:dispose};
   }
   title() { return this.#request('title'); }
   urlAsync() { return this.#request('url'); }
-  content(options) {
-    return options?.includeShadow ? this._frameContent(this.mainFrame(), true) : this.#request('content');
+  async content(options) {
+    try {
+      return await (options?.includeShadow ? this._frameContent(this.mainFrame(), true) : this.#request('content'));
+    } catch (error) {
+      if (/context was destroyed|cannot find context|target navigated|missing injected script|documentElement.*null|null.*outerHTML/i.test(error.message))
+        throw Error('Unable to retrieve content because the page is navigating and changing the content.', {cause:error});
+      throw error;
+    }
   }
   async press(selector, key, options = {}) {
     if (options.delay) await this.#request('pressDelayed',selector,JSON.stringify({text:key, delay:options.delay}));
@@ -432,8 +795,14 @@ class Page extends Queries {
     if (typeof text !== 'string') throw TypeError('Expected text');
     await this.#request('type',selector,JSON.stringify({text,delay}));
   }
-  _navigateChild(id, url) { return this.#request('frame.goto', id, url); }
-  async dblclick(selector) { await this.#request('dblclick', selector); }
+  _navigateChild(id, url, referer) {
+    const header = navigationReferer(this, referer);
+    return header ? this.#request('frame.gotoWithReferer', id, JSON.stringify({url, referer:header})) :
+      this.#request('frame.goto', id, url);
+  }
+  async dblclick(selector, options = {}) {
+    await this.click(selector, {...options, clickCount:2, noWaitAfter:true});
+  }
   async tap(selector, options = {}) {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const payload = tapOptions(options);
@@ -455,64 +824,147 @@ class Page extends Queries {
       await new Promise(resolve => setTimeout(resolve, timeout ? Math.min(15, remaining) : 15));
     }
   }
+  #nextAction = 0;
   async #action(method, selector, options, timeout, end, frame) {
     const payload = method === 'focus' || method === 'blur' ? {} : pointerOptions(options, method);
+    if (method === 'click' && options.strict === undefined) payload.strict = this._context._strictSelectors;
     if (method === 'click' && options.modifiers !== undefined) {
       if (!Array.isArray(options.modifiers)) throw TypeError('Expected an array of click modifiers');
       payload.modifiers = options.modifiers;
     }
-    const hasOptions = !!frame || Object.keys(payload).length > 0;
+    const progress = actionProgress(method, selector, options, timeout, end);
+    const {__testHookBeforeStable, __testHookAfterStable, __testHookBeforeHitTarget,
+      __testHookBeforePointerAction, __testHookAfterPointerAction} = options;
+    const prepare = options.signal || __testHookAfterStable || __testHookBeforeHitTarget || __testHookBeforePointerAction;
     // During a native drag WebKit can delay animation frames. Avoid repeating
     // a delivered mouse move while waiting for the two stability samples.
     const interval = method === 'hover' ? 500 : 100;
+    const log = [];
+    let attempt = 0;
+    const failure = (log, reason) => actionFailure(timeout, selector, log, reason);
+    let before;
+    const dispatch = async params => {
+      if (this._initialRoute) await this._initialRoute;
+      return this._driver.run(() => {
+        // The driver may have been occupied by another command until now.
+        progress.check();
+        const remaining = timeout ? Math.max(1, Math.ceil(end - performance.now())) : 0;
+        const slice = timeout ? Math.min(interval, remaining) : interval;
+        const value = Object.keys(params).length ? JSON.stringify({...params, timeout:slice, remaining}) : slice === 100 ? '' : String(slice);
+        before = {request:this._documentRequest, pending:this._pendingNavigation};
+        return this.#send(method, selector, value).catch(error => {
+          if (error.message === method + ': Pointer action timed out') throw progress.expired();
+          throw error;
+        });
+      });
+    };
     for (;;) {
-      const slice = timeout ? Math.min(interval, Math.max(1, Math.ceil(end - performance.now()))) : interval;
+      progress.check();
+      const retryInClient = !options.force && this._locatorHandlers?.size &&
+        await runLocatorHandlers(this, end, failure, {log, signal:options.signal});
+      if (retryInClient) payload.clientAttempt = ++attempt;
+      else delete payload.clientAttempt;
+      if (__testHookBeforeStable) {
+        const generation = this._generation;
+        await progress.wait(__testHookBeforeStable());
+        if (generation !== this._generation) progress.log('element was detached from the DOM, retrying');
+      }
       if (frame) {
         if (this._framesDirty) await this._refreshDocument();
         if (frame.isDetached()) throw Error('Frame was detached');
         payload.framePath = frame._path.join('.');
       }
-      const before = this._documentRequest;
-      const value = hasOptions ? JSON.stringify({...payload, timeout:slice}) : slice === 100 ? '' : String(slice);
-      const retry = await this.#request(method, selector, value);
-      if (!retry) {
+      if (prepare) {
+        // Release the driver queue for host callbacks. The renderer retains
+        // only a weak reference and rechecks the target before dispatch.
+        const id = ++this.#nextAction;
+        const retry = await progress.wait(dispatch({...payload, modifiers:undefined, resume:undefined,
+          trial:true, prepare:id, deferHitTest:!!__testHookBeforeHitTarget}));
+        if (retry) {
+          await progress.retry(retry);
+          if (retryInClient && performance.now() < end)
+            await this.waitForTimeout(Math.min(15, end - performance.now()));
+          continue;
+        }
+        if (__testHookAfterStable) await progress.wait(__testHookAfterStable());
+        if (__testHookBeforeHitTarget && !payload.force) await progress.wait(__testHookBeforeHitTarget());
+        if (__testHookBeforePointerAction) await progress.wait(__testHookBeforePointerAction());
+        payload.resume = id;
+      }
+      const navigated = frame => progress.log('navigated to ' + JSON.stringify(frame.url()));
+      if (__testHookAfterPointerAction) this.on('framenavigated', navigated);
+      try {
+        const pending = dispatch(payload);
+        const retry = method === 'click' ? await progress.wait(pending) : await pending;
+        if (retry) {
+          await progress.retry(retry);
+          if (retryInClient && performance.now() < end)
+            await this.waitForTimeout(Math.min(15, end - performance.now()));
+          continue;
+        }
+        if (__testHookAfterPointerAction) {
+          progress.log('waiting for scheduled navigations to finish');
+          await progress.wait(__testHookAfterPointerAction());
+        }
+        // Chromium can acknowledge mouse-up just before forwarding console
+        // messages from synchronous click listeners. Drain the event pipe
+        // before resolving the action when the caller observes those messages.
+        if (method === 'click' && !payload.trial && this._driver.engine === 'chromium' &&
+            (this.listenerCount('console') || this._context.listenerCount('console')))
+          await progress.wait(this.#request('events'));
         // Binding callbacks triggered by native events run outside the driver's queue.
         await this._bindingDispatch;
         return before;
+      } finally {
+        if (__testHookAfterPointerAction) this.off('framenavigated', navigated);
       }
-      if (timeout && performance.now() >= end)
-        throw new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting for ' + selector + ': ' + retry);
     }
   }
   async click(selector, options = {}, frame) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
-    const end = performance.now() + timeout;
+    const end = timeout ? performance.now() + timeout : Infinity;
     const before = await this.#action('click', selector, options, timeout, end, frame);
-    if (options.noWaitAfter || this._documentRequest === before) return;
-    // A response can precede the history commit. Allow a request handler to
-    // cancel this navigation (for example by starting a reload) in the meantime.
-    const request = this._documentRequest;
+    if (options.noWaitAfter) return;
+    // In WebKit a process swap can delay the request event well beyond the
+    // policy check. Wait for that specific navigation, including cancellation.
+    const pending = this._pendingNavigation !== before.pending && this._pendingNavigation;
+    const request = this._documentRequest !== before.request && this._documentRequest;
+    if (!pending && !request) return;
     const remaining = timeout ? Math.max(1, end - performance.now()) : 0;
     await this.#withNavigationTimeout(this.click, {waitUntil:'commit',timeout:remaining}, wait =>
-      wait(() => this._generation !== request._generation || request._download || request.failure() ||
-        [204,205].includes(request.existingResponse()?.status())));
+      wait(() => {
+        if (pending && pending !== this._pendingNavigation) return true;
+        const doc = pending?.request || request;
+        return doc && (this._generation !== doc._generation || doc._download || doc.failure() ||
+          [204,205].includes(doc.existingResponse()?.status()));
+      }));
   }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
-  setDefaultNavigationTimeout(value) { this._navigationTimeout = checkedTimeout(value); }
+  setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
   async #control(method, selector, payload, options) {
     const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
-    const start = performance.now();
+    const end = timeout ? performance.now() + timeout : Infinity;
+    const precheck = method === 'control.drop' || method === 'fill' || method === 'control.selectOption' || method === 'control.selectText';
+    const log = [];
+    let result;
+    const failure = (log, reason) => actionFailure(timeout, selector, log, reason, result?.slice(1));
     for (;;) {
-      let result;
-      try { result = await this.#request(method, selector, payload); }
+      if (result && performance.now() >= end) {
+        if (log.length) throw failure(log);
+        throw Error(method + ': Timeout ' + timeout + 'ms exceeded\nCall log:\n  - ' + result.slice(1));
+      }
+      const retryInClient = precheck && this._locatorHandlers?.size &&
+        await runLocatorHandlers(this, end, failure, {log});
+      const command = retryInClient ? method + '.once' : method;
+      try { result = await this.#request(command, selector, payload); }
       catch (err) {
-        const detail = err.message.slice(method.length + 2).split('\n    at ')[0];
+        const detail = err.message.slice(command.length + 2).split('\n    at ')[0];
         err.message = method + ': ' + (/^\w*Error:/.test(detail) ? detail : 'Error: ' + detail) + '\nCall log:\n  - waiting for ' + this.locator(selector);
         throw err;
       }
       if (!result.startsWith('~')) return result;
-      if (timeout && performance.now() - start >= timeout)
-        throw Error(method + ': Timeout ' + timeout + 'ms exceeded\nCall log:\n  - ' + result.slice(1));
+      if (retryInClient && performance.now() < end)
+        await this.waitForTimeout(Math.min(15, end - performance.now()));
     }
   }
   async fill(selector, value, options = {}) {
@@ -539,6 +991,36 @@ class Page extends Queries {
   }
   async selectText(selector, options) { await this.#control('control.selectText',selector,'{}',options); }
   async scrollIntoViewIfNeeded(selector, options) { await this.#control('control.scroll',selector,'{}',options); }
+  async _drop(selector, payload, options) {
+    await this.#control('control.drop', selector, await dropPayload(payload, options?.position), options);
+  }
+  #highlights = new Map();
+  async _highlight(frame, selector, visible, style) {
+    await this._driver.run(async () => {
+      if (frame.isDetached()) throw Error('Frame was detached');
+      const items = new Map(this.#highlights.get(frame));
+      if (visible) items.set(selector, style);
+      else if (selector === undefined) items.clear();
+      else items.delete(selector);
+      await this.#send('setHighlights', frame.parentFrame() ? frame._id : '', JSON.stringify([...items]));
+      if (items.size) this.#highlights.set(frame, items);
+      else this.#highlights.delete(frame);
+    });
+  }
+  async hideHighlight() {
+    await Promise.all([...this.#highlights.keys()].map(frame => this._highlight(frame, undefined, false)));
+  }
+  _restoreHighlights(frame) {
+    if (!this.#highlights.has(frame)) return;
+    this._driver.detached(async () => {
+      const current = this.#highlights.get(frame);
+      if (this.isClosed() || this._closing || frame.isDetached() || !current) return;
+      await this.#send('setHighlights', frame.parentFrame() ? frame._id : '', JSON.stringify([...current]));
+    }).catch(error => {
+      if (!this.isClosed() && !frame.isDetached() && !/Execution context was destroyed/.test(error.message))
+        this._eventFailure = error;
+    });
+  }
   async dispatchEvent(selector, type, init = {}, options) {
     if (selector.includes('internal:control=')) {
       const element = await this.waitForSelector(selector, {...options, strict:true, state:'attached'});
@@ -572,11 +1054,12 @@ class Page extends Queries {
     const {selector, display} = JSON.parse(await this.#control('control.ariaSnapshotRef', ref, '{}'));
     return this._query(selector, display);
   }
-  _selectorVisible(handle) { return this.isVisible('handle:' + serializeArgument(handle, this).h); }
+  _selectorVisible(handle) { return handle._visible(true); }
   waitForSelector(selector, options) { return waitForSelector(this, this, selector, options); }
   async waitForTimeout(ms) { await new Promise(resolve => setTimeout(resolve, ms)); }
   async #withNavigationTimeout(api, {waitUntil = 'load', timeout = this._navigationTimeout ?? this._timeout ?? this._context._navigationTimeout ?? this._context._timeout ?? 30000} = {}, run) {
     checkedTimeout(timeout);
+    if (waitUntil === 'networkidle0') waitUntil = 'networkidle';
     if (!['load','commit','domcontentloaded','networkidle'].includes(waitUntil)) {
       const field = api === this.waitForLoadState ? 'state' : 'waitUntil';
       throw Error(field + ': expected one of (load|domcontentloaded|networkidle|commit)');
@@ -584,18 +1067,22 @@ class Page extends Queries {
     const failure = new TimeoutError((api === this.goto ? 'page.goto: ' : '') + 'Timeout ' + timeout + 'ms exceeded.');
     Error.captureStackTrace(failure, api);
     let expired = false, timer;
+    const check = () => {
+      if (expired) throw failure;
+      if (this._crashed) throw Error('Page crashed');
+      if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
+    };
     const wait = async matches => {
       for (;;) {
-        if (expired) throw failure;
-        if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
+        check();
         if (matches() && (waitUntil === 'commit' || this._loadStates.has(waitUntil) ||
             (waitUntil === 'networkidle' && this._networkIdle()))) return;
         await this.#request('events');
       }
     };
     try {
-      if (!timeout) return await run(wait);
-      return await Promise.race([run(wait), new Promise((_,reject) => {
+      if (!timeout) return await run(wait, check);
+      return await Promise.race([run(wait, check), new Promise((_,reject) => {
         timer = setTimeout(() => { expired = true; reject(failure); }, timeout);
       })]);
     } catch (error) {
@@ -654,7 +1141,9 @@ class Page extends Queries {
     }
     return previous === this._documentRequest ? null : this._documentRequest?.existingResponse() ?? null;
   }
-  textContent(selector) { return this.#request('textContent', selector); }
+  textContent(selector, {strict = this._context._strictSelectors} = {}) {
+    return this.#request('textContent', strict ? selector : this.locator(selector).first()._selector);
+  }
   inputValue(selector) { return this.#request('inputValue', selector); }
   async _expect(selector, state, value) { await this.#request('assert.' + state, selector, value); }
   async expectText(selector, value) { await this.#request('expectText', selector, value); }
@@ -685,7 +1174,7 @@ class Page extends Queries {
   async boundingBox(selector) { return JSON.parse(await this.#request('boundingBox', selector)); }
   async #elementAction(method, selector, options = {}) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
-    await this.#action(method, selector, options, timeout, performance.now() + timeout);
+    await this.#action(method, selector, options, timeout, timeout ? performance.now() + timeout : Infinity);
   }
   hover(selector, options) { return this.#elementAction('hover', selector, options); }
   focus(selector, options) { return this.#elementAction('focus', selector, options); }
@@ -703,7 +1192,12 @@ class Page extends Queries {
       (options.url === undefined || urlMatches(options.url,frame.url()))) || null;
   }
   _refreshDocument() { return this.#request('frameTree'); }
+  _readFrameEvents() { return this.#request('events'); }
   _emitFrame(name, frame) {
+    if (name === 'framedetached') {
+      this.#highlights.delete(frame);
+      frame._interruptReads('Frame was detached');
+    }
     this._context._emit(name, frame);
     this._emit(name, frame);
   }
@@ -731,9 +1225,23 @@ class Page extends Queries {
     this._children = this._children.filter(item => item !== frame);
     this._emitFrame('framedetached',frame);
   }
-  _document({url, main, groups}) {
+  _updateExecutionContexts(contexts) {
+    if (!this.delegate || !contexts) return;
+    const byId = this.delegate._contextIdToContext;
+    byId.clear();
+    for (const context of contexts) byId.set(context.id, context);
+  }
+  _document({url, main, groups, contexts}) {
+    this._updateExecutionContexts(contexts);
     this._framesDirty = false;
     const root = this.mainFrame();
+    // The address bar can retain userinfo while location.href omits it.
+    // Never carry those credentials over to a different document.
+    if (root.url().includes('@') && root.url() !== url && URL.canParse(root.url())) {
+      const current = new URL(root.url());
+      current.username = current.password = '';
+      if (current.href === url) url = root.url();
+    }
     root._url = url;
     recordStorageOrigin(this._context, url);
     root._id = main;
@@ -752,6 +1260,7 @@ class Page extends Queries {
       frame._url = url;
       recordStorageOrigin(this._context, url);
       frame._remote = remote || !!parent._remote;
+      frame._protocolOnly = !!parent._protocolOnly;
       frame._prefix = parent._prefix + 'iframe, frame >> nth=' + index + ' >> internal:control=enter-frame >> ';
       frame._path = [...parent._path,slot];
       all.push(frame);
@@ -774,7 +1283,8 @@ class Page extends Queries {
     for (const [id,path] of this._framePaths) {
       if (known.has(id) || id === main) continue;
       const parent = path.slice(0,-1).reduce((parent,i) => all.filter(f => f._parent === parent)[i],root);
-      if (parent) add(id,parent,path.at(-1),path.at(-1),'','about:blank',true);
+      const current = previous.get(id);
+      if (parent) add(id,parent,path.at(-1),path.at(-1),current?.name() ?? '',current?.url() || 'about:blank',true)._protocolOnly = true;
     }
     this._children = all.slice(1);
     this._networkFrames.clear();
@@ -784,13 +1294,19 @@ class Page extends Queries {
     for (const frame of navigated) this._emitFrame('framenavigated',frame);
   }
   async addLocatorHandler(locator, handler, {times = Infinity, noWaitAfter = false} = {}) {
-    if (locator.page() !== this) throw Error('Locator must belong to this page');
+    if (locator._frame !== this.mainFrame()) throw Error('Locator must belong to the main frame of this page');
     if (typeof handler !== 'function') throw TypeError('Expected a locator handler function');
+    if (times === 0) return;
     if (times !== Infinity && (!Number.isSafeInteger(times) || times < 1))
       throw TypeError('times must be a positive integer');
-    (this._locatorHandlers ??= new Map()).set(locator, {handler, times, noWaitAfter});
+    (this._locatorHandlers ??= new Set()).add({locator, handler, times, noWaitAfter});
   }
-  async removeLocatorHandler(locator) { this._locatorHandlers?.delete(locator); }
+  async removeLocatorHandler(locator) {
+    for (const entry of this._locatorHandlers ?? []) {
+      if (entry.locator._frame === locator._frame && entry.locator._selector === locator._selector)
+        this._locatorHandlers.delete(entry);
+    }
+  }
 
   async _assert(options, selector = ':root') {
     await this.#request('expect', selector, JSON.stringify({isNot: false, ...options}));
@@ -801,10 +1317,10 @@ class Page extends Queries {
   close({reason} = {}) {
     this._closeReason ??= reason;
     this._beginClose();
-    return this._driver.run(async () => {
+    return this._driver.closePage(this, async () => {
       if (this.isClosed())
         return;
-      if (this._context._owned && !this._opener)
+      if (this._context._owned && !this._popup)
         return this._context._close();
       await this.#send('closePage');
       this._driver.routes.delete(this._id);
@@ -862,9 +1378,30 @@ async function addTag(frame, kind, options) {
   },{kind,url,type,content});
 }
 
+function completeURL(url) {
+  return typeof url === 'string' && /^(?:localhost|127\.0\.0\.1)(?:[/:?#]|$)/.test(url) ? 'http://' + url : url;
+}
+
+// The protocol sets the referrer on the initial document request only. A
+// global extra header would also overwrite each subresource's own policy.
+function navigationReferer(page, value) {
+  const header = page._headers?.findLast(h => h.name.toLowerCase() === 'referer')?.value;
+  if (value === undefined) return header ?? '';
+  if (typeof value !== 'string') throw TypeError('referer must be a string');
+  headerList({referer:value});
+  if (header !== undefined && header !== value) throw Error('"referer" is already specified as extra HTTP header');
+  return value;
+}
+
 function checkedTimeout(value) {
   if (!Number.isFinite(value) || value < 0) throw TypeError('Expected a non-negative timeout');
   return value;
+}
+
+function actionFailure(timeout, selector, log, reason, retry) {
+  const callLog = log.length ? '\nCall log:\n  - ' + log.join('\n  - ') : '';
+  if (reason) return Error(reason + callLog);
+  return new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting for ' + selector + (retry ? ': ' + retry : '') + callLog);
 }
 
 function navigationError(error, options, visited) {
@@ -889,6 +1426,15 @@ class Frame extends Queries {
     this._parent = null;
     this._name = '';
     this.#generation = page._generation;
+    // The pinned implementation fixtures can inspect weak references in
+    // either execution world. Keep this internal API off the public Frame.
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      this.context = async world => {
+        if (world !== 'main' && world !== 'utility') throw Error('Unknown execution world');
+        return { evaluate: (fn, arg) => this.evaluateExpression(undefined, String(fn),
+          {isFunction:typeof fn === 'function', world}, arg) };
+      };
+    }
   }
   get _url() { return this.#url; }
   set _url(url) {
@@ -911,13 +1457,48 @@ class Frame extends Queries {
     return this._parent ? this._page._frameContent(this, options?.includeShadow) : this._page.content(options);
   }
   waitForTimeout(ms) { return this._page.waitForTimeout(ms); }
+  // Server-side frame hook used by the inspector and test fixtures. Keep
+  // utility-world instrumentation out of the web page's own global object.
+  async evaluateExpression(progress, expression, {isFunction, world = 'main'} = {}, arg) {
+    if (this.isDetached()) throw Error('Frame was detached');
+    if (typeof expression !== 'string') throw TypeError('Expected script source');
+    const source = isFunction ? '(' + expression + ')(' + (JSON.stringify(arg) ?? '') + ')' : expression;
+    const evaluation = world === 'utility' ? this._page._utilityEvaluate(this, source) : this.evaluate(source);
+    return progress?.race ? progress.race(evaluation) : evaluation;
+  }
+  // Internal inspector read. Unlike evaluate(), this must not wait for a
+  // paused navigation, a dialog or a replacement execution context.
+  async nonStallingRawEvaluateInExistingMainContext(expression) {
+    const page = this._page;
+    if (this._parent && this.isDetached()) throw Error('Frame was detached');
+    if (this._pendingDocument || (!this._parent && page._pendingNavigation))
+      throw Error('Frame is currently attempting a navigation');
+    if (page._dialog) throw Error('Open JavaScript dialog prevents evaluation');
+    if (this._parent && !this.url()) throw Error('Frame does not yet have a main execution context');
+    const interrupted = Promise.withResolvers();
+    const check = () => { if (interrupted.error) throw interrupted.error; };
+    (this._reads ??= new Set()).add(interrupted);
+    try {
+      return await Promise.race([page._rawEvaluate(this, expression, check), interrupted.promise]);
+    } finally {
+      this._reads.delete(interrupted);
+    }
+  }
+  _interruptReads(message = 'Navigation interrupted the evaluation') {
+    if (!this._reads?.size) return;
+    for (const read of this._reads) {
+      read.error = Error(message);
+      read.reject(read.error);
+    }
+  }
   async goto(url, options = {}) {
     if (!this._parent) return this._page.goto(url, options);
     if (this.isDetached()) throw Error('Frame was detached');
     const before = this._documentRequest;
     const commit = this._commits;
-    const target = new URL(url, this._page._context._baseURL).href;
-    await this._page._navigateChild(this._id, target);
+    const base = this._page._context._baseURL;
+    const target = new URL(base ? url : completeURL(url), base).href;
+    await this._page._navigateChild(this._id, target, options.referer);
     await this.#waitForDocument(options, () => {
       const request = this._documentRequest;
       if (request && request !== before && request.failure()) throw Error(request.failure().errorText);
@@ -967,7 +1548,13 @@ class Frame extends Queries {
         if (!/context|navigation|target navigated|detached/i.test(error.message)) throw error;
       });
       if (this.isDetached() || !page._networkFrames.has(this._id)) throw Error('Frame was detached');
-      if (state && matches(state[0]) && (waitUntil === 'commit' || (waitUntil === 'load' && state[1] === 'complete') ||
+      // A local lookup can fail between execution contexts without reading
+      // the browser pipe. Let the next commit, context or detach arrive.
+      if (!state) {
+        await page._readFrameEvents();
+        continue;
+      }
+      if (matches(state[0]) && (waitUntil === 'commit' || (waitUntil === 'load' && state[1] === 'complete') ||
           (waitUntil === 'domcontentloaded' && state[1] !== 'loading') ||
           (waitUntil === 'networkidle' && page._networkIdle()))) {
         this._url = state[0];
@@ -981,9 +1568,33 @@ class Frame extends Queries {
     if (this.isDetached()) return Promise.reject(Error('Frame was detached'));
     return this._page.click(selector, options, this);
   }
-  press(selector, key, options) { return this._page.press(this._prefix + selector, key, options); }
-  hover(selector, options) { return this._page.hover(this._prefix + selector, options); }
-  fill(selector, value, options) { return this._page.fill(this._prefix + selector, value, options); }
+  // A Frame already has an identity. Its index can change when a sibling
+  // is inserted, and a closed shadow root may hide the owner from selectors.
+  _targetSelector(selector) {
+    if (this.isDetached()) throw Error('Frame was detached');
+    if (typeof selector !== 'string') throw TypeError('Expected string selector');
+    return this._parent ? 'internal:frames=' + JSON.stringify({chain:frameChain(this), selector}) : selector;
+  }
+  async #act(method, selector, ...args) {
+    return this._page[method](this._targetSelector(selector), ...args);
+  }
+  press(selector, key, options) { return this.#act('press', selector, key, options); }
+  focus(selector, options) { return this.#act('focus', selector, options); }
+  blur(selector, options) { return this.#act('blur', selector, options); }
+  check(selector, options) { return this.#act('check', selector, options); }
+  uncheck(selector, options) { return this.#act('uncheck', selector, options); }
+  setChecked(selector, checked, options) { return this.#act('setChecked', selector, checked, options); }
+  dblclick(selector, options) { return this.#act('dblclick', selector, options); }
+  type(selector, text, options) { return this.#act('type', selector, text, options); }
+  selectOption(selector, values, options) { return this.#act('selectOption', selector, values, options); }
+  dispatchEvent(selector, type, init, options) { return this.#act('dispatchEvent', selector, type, init, options); }
+  hover(selector, options) { return this.#act('hover', selector, options); }
+  fill(selector, value, options) { return this.#act('fill', selector, value, options); }
+  tap(selector, options) { return this.#act('tap', selector, options); }
+  setInputFiles(selector, files, options) { return this.#act('setInputFiles', selector, files, options); }
+  async dragAndDrop(source, target, options) {
+    return this._page.dragAndDrop(this._targetSelector(source), this._targetSelector(target), options);
+  }
   async isHidden(selector) { return !await this.isVisible(selector); }
   async frameElement() {
     if (!this._parent || this.isDetached()) throw Error('Frame has been detached.');
@@ -1020,7 +1631,10 @@ class Frame extends Queries {
     return this._page._evaluateInFrame(this, fn, arg, true, options);
   }
   waitForFunction(fn,arg,options) { return this._page._waitForFunction('',fn,arg,options,this._path); }
-  waitForSelector(selector,options) { return this._page.waitForSelector(this._prefix + selector,options); }
+  waitForSelector(selector, options) {
+    if (!this._parent) return this._page.waitForSelector(selector, options);
+    return waitForSelector(this, this._page, selector, options);
+  }
   async setContent(html, options) {
     if (!this._parent) return this._page.setContent(html, options);
     if (this.isDetached()) throw Error('Frame was detached');
@@ -1051,6 +1665,8 @@ for (const method of ['innerHTML', 'innerText', 'textContent', 'inputValue', 'ge
   'isVisible', 'isEnabled', 'isDisabled', 'isChecked', 'isEditable']) {
   Frame.prototype[method] = async function(selector, arg) {
     if (!this._parent) return this._page[method](selector, arg);
+    if (method === 'textContent' && !(arg?.strict ?? this._page._context._strictSelectors))
+      selector = this._page.locator(selector).first()._selector;
     const value = await this._page._frameRead(this, method, selector, method === 'getAttribute' ? arg : '');
     return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
   };

@@ -1,0 +1,158 @@
+namespace runner
+
+priv fn group_test(title: str, serial: u64 = 0, skip: bool = false) -> GroupTest {
+    GroupTest { title: title.clone(), timeout: 1000, retries: 1, crash_retries: 1,
+        serial, scopes: [1, serial], skip }
+}
+
+priv fn sample_plan() -> GroupPlan {
+    GroupPlan {
+        workers: 3, first_worker: 0, max_failures: 0, strategy: "immediate",
+        projects: [
+            GroupProject {manifest: "a.json", limit: 1},
+            GroupProject {manifest: "b.json", limit: 2}
+        ],
+        groups: [
+            TestGroup {path: "a.spec.ts", project: 0, pool: "one", tests: [
+                group_test("a", 7), group_test("b", 7), group_test("c", 7), group_test("outside")
+            ]},
+            TestGroup {path: "b.spec.ts", project: 0, pool: "one", tests: [group_test("d")]},
+            TestGroup {path: "c.spec.ts", project: 1, pool: "other", tests: [group_test("e")]},
+            TestGroup {path: "x.spec.ts", project: 1, pool: "other", tests: [group_test("skip", 0, true)]}
+        ]
+    }
+}
+
+test "project caps do not block unrelated work and static skips claim no host" {
+    let plan = sample_plan()
+    let state = new_dispatch(plan)
+    let .Some(a) = claim(mut state) else { assert false; return }
+    let .Some(c) = claim(mut state) else { assert false; return }
+    assert a.group == 0 && c.group == 2 && state.busy == 2
+    assert claim(mut state).is_none()
+    release_piece(mut state, a)
+    let .Some(b) = claim(mut state) else { assert false; return }
+    assert b.group == 1
+    assert claim(mut state).is_none()
+}
+
+test "a serial retry replays the prefix, keeping independent tests at retry zero" {
+    let plan = sample_plan()
+    let state = new_dispatch(plan)
+    let .Some(a) = claim(mut state) else { assert false; return }
+    release_piece(mut state, a)
+    reschedule(mut state, plan, a, 1, 0, true)
+    assert state.pending.len() == 4
+    let retry = state.pending[0]
+    assert retry.first == 0 && retry.end == 3 && retry.retry == 1
+    let remainder = state.pending[1]
+    assert remainder.first == 3 && remainder.end == 4 && remainder.retry == 0
+}
+
+test "isolated retries wait until other first attempts finish" {
+    let plan = sample_plan()
+    plan.strategy = "isolated"
+    let state = new_dispatch(plan)
+    let .Some(a) = claim(mut state) else { assert false; return }
+    let .Some(c) = claim(mut state) else { assert false; return }
+    release_piece(mut state, a)
+    reschedule(mut state, plan, a, 0, 1, true)
+    let .Some(b) = claim(mut state) else { assert false; return }
+    assert b.group == 1
+    release_piece(mut state, b)
+    assert claim(mut state).is_none()
+    release_piece(mut state, c)
+    let .Some(retry) = claim(mut state) else { assert false; return }
+    assert retry.group == 0 && retry.end == 4 && retry.retry == 1
+}
+
+test "reports retain failure, interruption, skipped and never-run distinctions" {
+    let plan = sample_plan()
+    let first = Piece {group: 0, first: 0, end: 4}
+    let again = Piece {group: 0, first: 0, end: 3, retry: 1}
+    let batches: Vec<Vec<GroupAttempt>> = [
+        [to_group_attempt(again, 0, 2, 1, WarmAttempt {retry:1, status:.Passed})],
+        [to_group_attempt(first, 0, 0, 0, WarmAttempt {retry:0, status:.Failed}),
+         to_group_attempt(first, 1, 0, 0, WarmAttempt {retry:0, status:.TimedOut}),
+         to_group_attempt(first, 2, 0, 0, WarmAttempt {retry:0, interrupted:true})]
+    ]
+    let report = group_report(plan, move batches, 2, 3)
+    assert report.flaky == 1 && report.failed == 1
+    let group = report.groups[0]
+    assert group[0].outcome == "flaky"
+    assert group[0].attempts[0].attempt.retry == 0
+    assert group[1].outcome == "unexpected"
+    assert group[2].outcome == "interrupted"
+    assert group[3].outcome == "didNotRun"
+    assert report.groups[3][0].outcome == "skipped"
+}
+
+test "group manifests reject unknown projects, invalid retry counts and programs" {
+    let plan = sample_plan()
+    assert valid_group_plan(plan)
+    plan.groups[0].project = 2
+    assert !valid_group_plan(plan)
+    plan.groups[0].project = 0
+    plan.groups[0].tests[1].retries = 100
+    assert !valid_group_plan(plan)
+    plan.groups[0].tests[1].retries = 2
+    plan.groups[0].path = "/usr/bin/true"
+    assert !valid_group_plan(plan)
+}
+
+test "deadline frames survive fragmented and coalesced reads" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("!100\n!4")
+    assert consume_deadlines(mut bytes, 5000000, 0) == .Some(355000000)
+    assert bytes.to_str()? == "!4"
+    bytes.push_str("00\n!0\n{}\n")
+    assert consume_deadlines(mut bytes, 5000000, 0) == .Some(20000000000)
+    assert bytes.to_str()? == "{}\n"
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("!abc\n")
+    assert consume_deadlines(mut bad, 0, 0).is_none()
+}
+
+test "cooperative timeout allows cleanup and a worker failure preserves passed cases" {
+    let reply = HostReply {title:"a", retry:0, ok:false, stdout:"", stderr:"late", status:.Some("timedOut")}
+    let result = decode_host_reply(move reply, "a", 0)
+    assert result.status is .TimedOut && !result.timed_out && !result.ok
+    let first = Piece {group: 0, first: 0, end: 4}
+    let passed = WarmAttempt {retry:0, status:.Passed, ok:true, worker_error:true}
+    let report = group_report(sample_plan(), [[to_group_attempt(first, 0, 0, 0, move passed)]], 1, 1)
+    assert report.worker_errors == 1 && report.failed == 0
+    assert report.groups[0][0].outcome == "expected"
+}
+
+test "group locks are shared across projects and released when a host switches files" {
+    let plan = sample_plan()
+    plan.groups[0].locks = ["a", "b"]
+    plan.groups[1].locks = ["b"]
+    plan.groups[2].locks = ["a"]
+    let q = new_dispatch(plan)
+    let .Some(first) = claim(mut q) else { assert false; return }
+    assert claim(mut q).is_none()
+    let .Some(second) = same_host(mut q, plan, first) else { assert false; return }
+    assert second.group == 1
+    let .Some(third) = claim(mut q) else { assert false; return }
+    assert third.group == 2 && q.busy == 2
+    release_piece(mut q, second)
+    release_piece(mut q, third)
+    assert q.running.is_empty()
+}
+
+test "an exclusive group waits for unrelated work and a reused host cannot bypass it" {
+    let plan = sample_plan()
+    plan.groups[1].locks = ["-exclusive-"]
+    let q = new_dispatch(plan)
+    let .Some(first) = claim(mut q) else { assert false; return }
+    let .Some(other) = claim(mut q) else { assert false; return }
+    assert same_host(mut q, plan, first).is_none()
+    release_piece(mut q, first)
+    assert claim(mut q).is_none()
+    release_piece(mut q, other)
+    let .Some(exclusive) = claim(mut q) else { assert false; return }
+    assert exclusive.group == 1
+    q.pending.push(first)
+    assert claim(mut q).is_none()
+}

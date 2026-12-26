@@ -1,11 +1,12 @@
 import { STATUS_CODES } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
-import { headerList, matchesURL, isURLPattern } from './network.js';
+import { types } from 'node:util';
+import { compileURLGlob, headerList, matchesURL, isURLPattern } from './network.js';
 
 function samePattern(a, b) {
   if (a === b) return true;
-  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  if (types.isRegExp(a) && types.isRegExp(b)) return a.source === b.source && a.flags === b.flags;
   return false;
 }
 
@@ -18,34 +19,53 @@ export function installRoutes(owner) {
   }
   owner.route = async (pattern, handler, {times = Infinity} = {}) => {
     if (owner.isClosed()) throw Error('Target page, context or browser has been closed');
-    if (typeof handler !== 'function' || !(typeof pattern === 'string' || typeof pattern === 'function' || pattern instanceof RegExp || isURLPattern(pattern)))
+    if (typeof handler !== 'function' || !(typeof pattern === 'string' || typeof pattern === 'function' || types.isRegExp(pattern) || isURLPattern(pattern)))
       throw TypeError('Expected a URL pattern and a route callback');
     if (times !== Infinity && (!Number.isInteger(times) || times < 1)) throw RangeError('Expected positive times');
     const base = (owner._context ?? owner)._baseURL;
-    const matcher = base && typeof pattern === 'string' && !pattern.startsWith('*') ? new URL(pattern,base).href : pattern;
-    const rule = {pattern, matcher, handler, times, active:new Set(), expire() {
+    const matcher = typeof pattern === 'string' ? compileURLGlob(pattern,base) : pattern;
+    const rule = {pattern, matcher, handler, times, active:new Map(), expire() {
       owner._routes = owner._routes.filter(r => r !== rule);
       return update();
     }};
     owner._routes.push(rule);
     await update();
   };
-  owner.unroute = async (pattern, handler) => {
-    owner._routes = owner._routes.filter(rule => {
-      if (!samePattern(rule.pattern,pattern) || (handler && rule.handler !== handler)) return true;
-      rule.times = 0;
-      return false;
-    });
-    await update();
-  };
-  owner.unrouteAll = async ({behavior = 'default'} = {}) => {
-    const removed = owner._routes.splice(0);
+  async function remove(removed, behavior) {
+    const pending = new Set();
     for (const rule of removed) {
       rule.times = 0;
       rule.ignoreErrors = behavior === 'ignoreErrors';
+      for (const [resumed, state] of rule.active) {
+        if (behavior === 'wait') {
+          pending.add(resumed);
+          continue;
+        }
+        const page = state.page;
+        if (page._routes.length || page._context._routes.length) continue;
+        // Chromium keeps Fetch enabled for auth challenges. Release the
+        // paused request before restoring the cache. An ignored handler
+        // must not leave a timer that will fail a later operation either.
+        if (rule.ignoreErrors || (page._driver.engine === 'chromium' && page._context._httpCredentials)) {
+          state.cancel(state.result ?? {action:'continue'});
+          pending.add(resumed);
+        }
+      }
     }
-    if (behavior === 'wait') await Promise.allSettled(removed.flatMap(rule => [...rule.active]));
+    if (pending.size) await Promise.allSettled(pending);
     await update();
+  }
+  owner.unroute = async (pattern, handler) => {
+    const removed = [];
+    owner._routes = owner._routes.filter(rule => {
+      if (!samePattern(rule.pattern,pattern) || (handler && rule.handler !== handler)) return true;
+      removed.push(rule);
+      return false;
+    });
+    await remove(removed, 'default');
+  };
+  owner.unrouteAll = async ({behavior = 'default'} = {}) => {
+    await remove(owner._routes.splice(0), behavior);
   };
 }
 
@@ -132,8 +152,15 @@ async function fulfill({response,status = response?.status(),json,body,contentTy
 const codes = ['Aborted','AccessDenied','AddressUnreachable','BlockedByClient','BlockedByResponse','ConnectionAborted',
   'ConnectionClosed','ConnectionFailed','ConnectionRefused','ConnectionReset','InternetDisconnected','NameNotResolved','TimedOut','Failed'];
 
-export async function resolveRoute(rules, event, page, resumed) {
-  if (!page || event.url.endsWith('/favicon.ico') || /^(data|about):/.test(event.url)) return {action:'continue'};
+export async function resolveRoute(rules, event, page, resumed, state) {
+  if (!page || /^(data|about):/.test(event.url)) return {action:'continue'};
+  // Favicons have no public request or route. When interception is active,
+  // keep this otherwise invisible request from reaching the server.
+  if (event.url.endsWith('/favicon.ico')) {
+    if (!rules.length) return {action:'continue'};
+    const reason = {chromium:'Aborted', firefox:'aborted', webkit:'Cancellation'};
+    return {action:'abort', reason:reason[page._driver.engine]};
+  }
   const request = page._routeRequest(event);
   const engine = page._driver.engine;
   if (event.redirect || request.redirectedFrom()) {
@@ -153,6 +180,7 @@ export async function resolveRoute(rules, event, page, resumed) {
   }
   const changes = {};
   for (const match of rules.slice().reverse()) {
+    if (page._closing) return {action:'abort'};
     if (!match.times || !matchesURL(match.matcher,request.url())) continue;
     // Disabling interception in WebKit releases pending requests. Reserve
     // this invocation now, but keep interception enabled until it resumes.
@@ -165,6 +193,9 @@ export async function resolveRoute(rules, event, page, resumed) {
     function set(value) {
       check();
       handled = true;
+      // A handler can continue the request and then await page.close()
+      // before it returns. Preserve an already selected terminal action.
+      if (value.action !== 'fallback') state.result = value;
       decision.resolve(value);
       // A route retained by the caller may block the renderer (sync XHR).
       // Do not let the next evaluation overtake its native continuation.
@@ -196,13 +227,15 @@ export async function resolveRoute(rules, event, page, resumed) {
         return done;
       },
     };
-    const task = Promise.resolve(match.handler(route,request));
-    match.active.add(task);
-    try { await task; }
+    // Disabling interception releases pending requests in the browser. The
+    // callback may return before the driver has sent its deferred decision.
+    match.active.set(resumed, state);
+    resumed.then(() => match.active.delete(resumed));
+    try { await match.handler(route,request); }
     catch (error) {
       if (!match.ignoreErrors) throw error;
       if (!handled) set({action:'fallback'});
-    } finally { returned = true; match.active.delete(task); }
+    } finally { returned = true; }
     const result = await decision.promise;
     if (result.action !== 'fallback') return result;
   }

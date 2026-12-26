@@ -1,5 +1,7 @@
-import { readFile } from 'node:fs/promises';
-import { TimeoutError } from './errors.js';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, extname } from 'node:path';
+import { MULTIPART_MIME_TYPES as MIME_TYPES } from './api.js';
+import { takeScreenshot } from './screenshot-steps.js';
 
 const SCREENSHOT_KEYS = new Set([
   'path', 'type', 'quality', 'fullPage', 'clip', 'omitBackground',
@@ -38,6 +40,13 @@ function isSimplePngPath(options) {
     /\.png$/i.test(options.path);
 }
 
+// Playwright's own tests pause between the preparation and the image.
+function splitTestHook(options) {
+  if (typeof options?.__testHookBeforeScreenshot !== 'function') return { rest: options };
+  const { __testHookBeforeScreenshot: beforeCapture, ...rest } = options;
+  return { rest, beforeCapture };
+}
+
 function normalizeScreenshotOptions(page, options, isLocator) {
   checkPlainObject(options, 'screenshot options');
   checkAllowedKeys(options, SCREENSHOT_KEYS, 'screenshot');
@@ -71,7 +80,9 @@ function normalizeScreenshotOptions(page, options, isLocator) {
   if (payload.timeout !== undefined && (!Number.isFinite(payload.timeout) || payload.timeout < 0))
     throw new TypeError('Expected non-negative finite screenshot.timeout');
   if (payload.type === undefined && payload.path !== undefined && !/\.(png|jpe?g|webp)$/i.test(payload.path))
-    throw new Error(`path: unsupported screenshot file extension in ${payload.path}`);
+    throw new Error(`path: unsupported mime type "${MIME_TYPES[extname(payload.path).toLowerCase()] ?? 'application/octet-stream'}", unsupported screenshot file extension in ${payload.path}`);
+  if (payload.quality !== undefined && (payload.type ?? (/\.(jpe?g|webp)$/i.test(payload.path ?? '') ? '' : 'png')) === 'png')
+    throw new Error('options.quality is unsupported for the png screenshots');
   return payload;
 }
 
@@ -85,14 +96,14 @@ function normalizePdfOptions(options) {
   return payload;
 }
 
-function normalizeViewportSize(viewportSize) {
-  checkPlainObject(viewportSize, 'viewportSize');
-  checkAllowedKeys(viewportSize, new Set(['width', 'height']), 'setViewportSize');
+export function normalizeViewportSize(viewportSize, name = 'viewportSize') {
+  checkPlainObject(viewportSize, name);
+  checkAllowedKeys(viewportSize, new Set(['width', 'height']), name);
   const { width, height } = viewportSize;
   if (!Number.isInteger(width) || width < 1)
-    throw new TypeError('Expected viewportSize.width to be a positive integer');
+    throw new TypeError(`Expected ${name}.width to be a positive integer`);
   if (!Number.isInteger(height) || height < 1)
-    throw new TypeError('Expected viewportSize.height to be a positive integer');
+    throw new TypeError(`Expected ${name}.height to be a positive integer`);
   return { width, height };
 }
 
@@ -120,37 +131,60 @@ function normalizeMediaOptions(options) {
   return patch;
 }
 
-export function installCapture(page, request) {
+export function contextMediaOptions({colorScheme, reducedMotion, contrast, forcedColors}) {
+  return normalizeMediaOptions({colorScheme, reducedMotion, contrast, forcedColors});
+}
+
+export function installCapture(page, request, viewport = null, media = {}) {
   if (!page || (typeof page !== 'object' && typeof page !== 'function'))
     throw new TypeError('Expected page object');
   if (typeof request !== 'function')
     throw new TypeError('Expected bound request function');
 
-  viewportState.set(page, null);
-  mediaState.set(page, defaultMediaState());
+  viewportState.set(page, viewport);
+  mediaState.set(page, {...defaultMediaState(), ...media});
+
+  const timeoutOf = options => options.timeout ?? page._timeout ?? page._context?._timeout ?? 30000;
+  const capture = async (options, payload, selector, beforeCapture) => {
+    const format = payload.type ?? (payload.path && extname(payload.path).slice(1).toLowerCase());
+    const webp = process.platform === 'darwin' && page._driver?.engine === 'webkit' && format === 'webp';
+    const {path, quality} = payload;
+    if (webp) {
+      if (quality !== undefined && !Number.isInteger(quality))
+        throw TypeError('Expected options.quality to be an integer between 0 and 100');
+      if (quality < 0 || quality > 100)
+        throw RangeError('Expected options.quality to be between 0 and 100 (inclusive), got ' + quality);
+      payload = {...payload, type:'png', path:undefined, quality:undefined};
+    }
+    const image = Buffer.from(await takeScreenshot(page, {
+      request, selector, value: JSON.stringify(payload), timeout: timeoutOf(options), beforeCapture,
+    }), 'base64');
+    if (!webp) return image;
+    // macOS WebKit has no WebP encoder. Never write a PNG under a WebP name.
+    const {encodeWebP} = await import('./webp.js');
+    const encoded = await encodeWebP(image, quality);
+    if (path) {
+      await mkdir(dirname(path), {recursive:true});
+      await writeFile(path, encoded);
+    }
+    return encoded;
+  };
 
   page.screenshot = async function screenshot(options = {}) {
     if (isSimplePngPath(options)) {
-      await request('screenshot', '', options.path);
-      return readFile(options.path);
+      const { path } = options;
+      await takeScreenshot(page, { request, first: ['screenshot', '', path], value: JSON.stringify({ path }), timeout: timeoutOf({}) });
+      return readFile(path);
     }
-    const payload = normalizeScreenshotOptions(page, options, false);
-    const base64 = await request('capture.screenshot', '', JSON.stringify(payload));
-    return Buffer.from(base64, 'base64');
+    const { rest, beforeCapture } = splitTestHook(options);
+    return capture(rest, normalizeScreenshotOptions(page, rest, false), '', beforeCapture);
   };
 
   page._locatorScreenshot = async function _locatorScreenshot(selector, options = {}) {
     if (typeof selector !== 'string' || !selector.length)
       throw new TypeError('Expected non-empty selector string');
-    const payload = normalizeScreenshotOptions(page, options, true);
-    try {
-      const base64 = await request('capture.screenshot', selector, JSON.stringify(payload));
-      return Buffer.from(base64, 'base64');
-    } catch (error) {
-      if (/^capture\.screenshot: Timeout \d+ms exceeded waiting for /.test(error.message))
-        throw new TimeoutError(error.message);
-      throw error;
-    }
+    const { rest, beforeCapture } = splitTestHook(options);
+    return capture(rest, normalizeScreenshotOptions(page, rest, true), selector, beforeCapture);
   };
 
   page.pdf = async function pdf(options = {}) {

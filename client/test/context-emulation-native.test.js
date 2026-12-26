@@ -17,6 +17,25 @@ const readSettings = () => ({
 for (const name of ['chromium', 'firefox', 'webkit']) {
   const options = { skip: !process.env[name.toUpperCase()], timeout: 45000 };
 
+  test(name + ' context media is inherited by pages and survives partial page overrides', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    await assert.rejects(browser.newContext({colorScheme:'sepia'}), /colorScheme/);
+    const events = [];
+    browser.on('context', context => events.push(context));
+    const context = await browser.newContext({colorScheme:'dark', reducedMotion:'reduce'});
+    assert.deepEqual(events, [context]);
+    const read = () => [
+      matchMedia('(prefers-color-scheme: dark)').matches,
+      matchMedia('(prefers-reduced-motion: reduce)').matches,
+    ];
+    const first = await context.newPage();
+    await first.emulateMedia({colorScheme:'light'});
+    assert.deepEqual(await first.evaluate(read), [false, true]);
+    const second = await context.newPage();
+    assert.deepEqual(await second.evaluate(read), [true, true]);
+  });
+
   test(name + ' applies locale, timezone and user agent in isolated browser contexts', options, async t => {
     const requests = new Map();
     const server = createServer((req, res) => {
@@ -114,13 +133,13 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         error => postMessage({ error: String(error) }),
       );
     `);
-    // Chromium workers inherit the renderer's Intl settings and UA.
+    // The worker must inherit the configured locale in both Intl and navigator.
     // Firefox applies the override to the worker navigator and keeps its
     // default User-Agent header on worker fetches.
-    checkSettings(workerSettings, expectedA, name === 'chromium' ? defaults.language : expectedA.locale);
+    checkSettings(workerSettings, expectedA);
     checkHeaders('/worker', {
       userAgent: name === 'firefox' ? defaultHeaders['user-agent'] : expectedA.userAgent,
-      locale: name === 'chromium' ? defaultHeaders['accept-language']?.split(',')[0] : expectedA.locale,
+      locale: expectedA.locale,
     });
 
     await a1.goto(crossOrigin + '/cross');

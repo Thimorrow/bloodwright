@@ -1,0 +1,103 @@
+namespace runner
+
+const DEFAULT_LAST_RUN: str = "test-results/.last-run.json"
+const LAST_RUN_FORMAT: str = "blood-last-run-v1"
+
+@derive(Eq, Hash, std.Json)
+priv struct TestIdentity {
+    path: str,
+    browser: str,
+    title: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LastRun {
+    format: str,
+    failed_tests: Vec<TestIdentity>,
+}
+
+priv enum LastRunFile {
+    Missing,
+    Unusable(str),
+    Ready(LastRun),
+}
+
+priv fn test_identity(path: str, browser: str, title: str) -> TestIdentity needs { std.sys.Fs } {
+    TestIdentity {
+        path: std.sys.Fs.resolve(path) ?? std.path.normalize(path),
+        browser: browser.clone(),
+        title: title.clone(),
+    }
+}
+
+priv fn read_last_run(path: str) -> LastRunFile needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if !(info.kind is .File) { return .Unusable("expected a regular file") }
+        let state = std.json.decode<LastRun>(std.sys.Fs.read_text(path)?)?
+        if state.format != LAST_RUN_FORMAT { return .Unusable("unrecognized Blood last-run format") }
+        .Ready(move state)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .Missing } else { .Unusable(kind.message()) }
+        }
+        std.json.Bad { .. } | std.Malformed { .. } => .Unusable("unrecognized Blood last-run format"),
+    }
+}
+
+priv fn load_last_failed(path: str) -> Option<Set<TestIdentity>> needs { std.sys.Fs, std.sys.Stdio } {
+    match read_last_run(path) {
+        .Missing => .None,
+        .Unusable(reason) => {
+            std.sys.Stdio.eprintln("Ignoring last-run file '$path': $reason")
+            .None
+        }
+        .Ready(state) => {
+            let failed = Set.new<TestIdentity>()
+            for entry in move state.failed_tests { let _ = failed.insert(move entry) }
+            .Some(move failed)
+        }
+    }
+}
+
+priv fn filter_last_failed(move jobs: Vec<Job>, failures: Option<Set<TestIdentity>>) -> Vec<Job> needs { std.sys.Fs } {
+    let .Some(failed) = failures else { return move jobs }
+    let selected: Vec<Job> = []
+    for job in move jobs {
+        if job is .Run { path, title, browser, .. } {
+            if failed.is_empty() || !failed.contains(test_identity(path, browser, title)) { continue }
+        }
+        selected.push(move job)
+    }
+    selected
+}
+
+priv fn save_last_run(path: str, report: Report, include_flaky: bool) -> Option<str> needs { std.sys.Fs } {
+    let failed = Set.new<TestIdentity>()
+    let ran_test = false
+    for spec in report.specs {
+        // Discovery errors have a synthetic title but no browser or executable test identity.
+        if spec.browser.is_empty() && !spec.title.is_empty() { continue }
+        ran_test = true
+        if spec.outcome is .Unexpected || (include_flaky && spec.outcome is .Flaky) {
+            let _ = failed.insert(test_identity(spec.path, spec.browser, spec.title))
+        }
+    }
+    if !ran_test { return .None }
+    if read_last_run(path) is .Unusable(reason) { return .Some(reason) }
+    let failed_tests: Vec<TestIdentity> = []
+    for entry in failed.items_view() {
+        failed_tests.push(TestIdentity { path: entry.path.clone(), browser: entry.browser.clone(), title: entry.title.clone() })
+    }
+    let state = LastRun { format: LAST_RUN_FORMAT, failed_tests }
+    try {
+        if std.path.parent_view(path) is .Some(dir) && !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all("$dir")?
+        }
+        std.sys.Fs.write_atomic(path, std.json.encode(state))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message()),
+    }
+}

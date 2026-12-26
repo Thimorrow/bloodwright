@@ -1,14 +1,14 @@
 namespace playwright
 
 @derive(Copy)
-priv struct ClipRect {
+struct ClipRect {
     x: f64
     y: f64
     width: f64
     height: f64
 }
 
-priv struct ScreenshotOptions {
+struct ScreenshotOptions {
     path: str
     format: str
     quality: Option<u64>
@@ -53,259 +53,10 @@ priv struct MediaOptions {
 }
 
 @derive(Copy)
-priv struct ViewportSize {
+struct ViewportSize {
     width: u64
     height: u64
 }
-
-@derive(Copy)
-priv struct ElementMeasure {
-    rect: ClipRect
-    scroll_x: f64
-    scroll_y: f64
-    viewport_width: f64
-    viewport_height: f64
-}
-
-priv const CAPTURE_PREPARE_JS: str = r#"async function(cfg) {
-    if (window.__pwCleanupScreenshot) {
-        try { window.__pwCleanupScreenshot() } catch {}
-    }
-    if (cfg.syncAnimations && document.head) {
-        const s = document.createElement('style')
-        s.textContent = 'body {}'
-        document.head.appendChild(s)
-        document.documentElement.getBoundingClientRect()
-        s.remove()
-    }
-    const needCleanup = !!(cfg.style || cfg.hideCaret || cfg.disableAnimations)
-    if (needCleanup) {
-        const collectRoots = (root, roots = []) => {
-            roots.push(root)
-            const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
-            while (walker.nextNode()) {
-                const node = walker.currentNode
-                if (node.shadowRoot) collectRoots(node.shadowRoot, roots)
-                if (node.localName === 'iframe' || node.localName === 'frame') {
-                    const child = node.contentDocument
-                    if (child?.documentElement) collectRoots(child, roots)
-                }
-            }
-            return roots
-        }
-        const roots = collectRoots(document)
-        const cleanups = []
-        window.__pwCleanupScreenshot = () => {
-            for (let i = cleanups.length - 1; i >= 0; i--) {
-                try { cleanups[i]() } catch {}
-            }
-            delete window.__pwCleanupScreenshot
-        }
-        if (cfg.style) {
-            for (const root of roots) {
-                const tag = (root.ownerDocument || root).createElement('style')
-                tag.textContent = cfg.style
-                const container = root.documentElement || root
-                container.append(tag)
-                cleanups.push(() => tag.remove())
-            }
-        }
-        if (cfg.hideCaret) {
-            const saved = new Map()
-            for (const root of roots) {
-                root.querySelectorAll('input,textarea,[contenteditable]').forEach(el => {
-                    saved.set(el, {
-                        value: el.style.getPropertyValue('caret-color'),
-                        priority: el.style.getPropertyPriority('caret-color')
-                    })
-                    el.style.setProperty('caret-color', 'transparent', 'important')
-                })
-            }
-            cleanups.push(() => {
-                for (const [el, prev] of saved) {
-                    if (prev.value) el.style.setProperty('caret-color', prev.value, prev.priority)
-                    else el.style.removeProperty('caret-color')
-                }
-            })
-        }
-        if (cfg.disableAnimations) {
-            const resume = new Set()
-            const handle = root => {
-                const view = (root.ownerDocument || root).defaultView
-                for (const anim of root.getAnimations()) {
-                    if (!anim.effect || anim.playbackRate === 0 || resume.has(anim)) continue
-                    if (view?.ScrollTimeline && anim.timeline instanceof view.ScrollTimeline) continue
-                    const endTime = anim.effect.getComputedTiming().endTime
-                    if (Number.isFinite(endTime)) {
-                        try { anim.finish() } catch {}
-                    } else {
-                        try { anim.cancel(); resume.add(anim) } catch {}
-                    }
-                }
-            }
-            for (const root of roots) {
-                const fn = handle.bind(null, root)
-                fn()
-                root.addEventListener('transitionrun', fn)
-                root.addEventListener('animationstart', fn)
-                cleanups.push(() => {
-                    root.removeEventListener('transitionrun', fn)
-                    root.removeEventListener('animationstart', fn)
-                })
-            }
-            cleanups.push(() => {
-                for (const anim of resume) {
-                    try { anim.play() } catch {}
-                }
-            })
-        }
-    }
-    try { await document.fonts.ready } catch {}
-    return 'ok'
-}"#
-
-priv const CAPTURE_MASK_JS: str = r#"function(select, selectors, color, fullPage) {
-    if (window.__pwCleanupMask) {
-        try { window.__pwCleanupMask() } catch {}
-    }
-    if (!selectors.length) return 'ok'
-    // Resolve everything before inserting overlays. A later selector may fail
-    // or match a node that was added by an earlier mask.
-    const targets = new Set(selectors.flatMap(sel => select(sel)))
-    const overlays = []
-    window.__pwCleanupMask = () => {
-        for (const div of overlays) div.remove()
-        delete window.__pwCleanupMask
-    }
-    const isFixed = el => {
-        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
-            if (getComputedStyle(cur).position === 'fixed') return true
-        }
-        return false
-    }
-    for (const el of targets) {
-        const rect = el.getBoundingClientRect()
-        if (rect.width <= 0 || rect.height <= 0) continue
-        // Paint inside the target's frame so its scroll, transform and
-        // clipping apply to the mask in exactly the same way as the target.
-        const doc = el.ownerDocument
-        const div = doc.createElement('div')
-        const useFixed = doc !== document || !fullPage || isFixed(el)
-        const style = div.style
-        style.setProperty('all', 'initial', 'important')
-        style.setProperty('position', useFixed ? 'fixed' : 'absolute', 'important')
-        style.setProperty('left', (rect.left + (useFixed ? 0 : window.scrollX)) + 'px', 'important')
-        style.setProperty('top', (rect.top + (useFixed ? 0 : window.scrollY)) + 'px', 'important')
-        style.setProperty('width', rect.width + 'px', 'important')
-        style.setProperty('height', rect.height + 'px', 'important')
-        style.setProperty('background-color', color || '#F0F', 'important')
-        style.setProperty('pointer-events', 'none', 'important')
-        style.setProperty('z-index', '2147483647', 'important')
-        overlays.push(div)
-        doc.documentElement.appendChild(div)
-    }
-    return 'ok'
-}"#
-
-priv const CAPTURE_WAIT_ELEMENT_JS: str = r#"async function(probe, selector, timeoutMs) {
-    const { select, frameVisible } = probe
-    const end = performance.now() + timeoutMs
-    // Protocol clips are relative to the top page. Include each frame's
-    // content origin in both the stability check and the final crop.
-    const pageRect = el => {
-        const { x, y, width, height } = el.getBoundingClientRect()
-        const rect = { x, y, width, height }
-        let view = el.ownerDocument.defaultView
-        while (view && view !== window) {
-            const frame = view.frameElement
-            if (!frame) throw Error('Element is not attached to the DOM')
-            const bounds = frame.getBoundingClientRect()
-            const css = frame.ownerDocument.defaultView.getComputedStyle(frame)
-            rect.x += bounds.x + frame.clientLeft + parseFloat(css.paddingLeft)
-            rect.y += bounds.y + frame.clientTop + parseFloat(css.paddingTop)
-            view = frame.ownerDocument.defaultView
-        }
-        return rect
-    }
-    const inspect = () => {
-        const matches = select(selector)
-        if (matches.length > 1)
-            throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
-        if (!matches.length) return { reason: 'missing' }
-        const el = matches[0]
-        if (!frameVisible(el) || getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-        const r = pageRect(el)
-        if (r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
-        return { el, r }
-    }
-    const checkStable = async candidate => {
-        let prev = candidate.r
-        for (let i = 0; i < 2; i++) {
-            await new Promise(resolve => {
-                const left = Math.max(0, end - performance.now())
-                if (left === 0) return resolve()
-                let done = false
-                const finish = () => { if (!done) { done = true; resolve() } }
-                const raf = requestAnimationFrame(() => { clearTimeout(t); finish() })
-                const t = setTimeout(() => { cancelAnimationFrame(raf); finish() }, left)
-            })
-            if (performance.now() >= end) return { reason: 'element is not stable' }
-            const matches = select(selector)
-            if (matches.length > 1)
-                throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
-            if (!matches.length || matches[0] !== candidate.el || !candidate.el.isConnected)
-                return { reason: 'replaced' }
-            if (!frameVisible(candidate.el) || getComputedStyle(candidate.el).visibility !== 'visible')
-                return { reason: 'hidden' }
-            const now = pageRect(candidate.el)
-            if (now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
-            if (prev.x !== now.x || prev.y !== now.y || prev.width !== now.width || prev.height !== now.height)
-                return { reason: 'element is not stable' }
-            prev = now
-        }
-        return {
-            ok: true,
-            x: prev.x, y: prev.y, width: prev.width, height: prev.height,
-            scrollX: window.scrollX || 0, scrollY: window.scrollY || 0,
-            viewportWidth: window.innerWidth, viewportHeight: window.innerHeight
-        }
-    }
-    let lastReason = 'missing'
-    while (true) {
-        const res = inspect()
-        if (res.el) {
-            const stable = await checkStable(res)
-            if (stable.ok) return JSON.stringify(stable)
-            lastReason = stable.reason
-        } else {
-            lastReason = res.reason
-        }
-        const left = end - performance.now()
-        if (left <= 0) {
-            const reason = lastReason === 'empty box' || lastReason === 'hidden' ? 'element is not visible' : lastReason
-            return JSON.stringify({ timeout: reason })
-        }
-        await new Promise(resolve => {
-            let wake
-            const mo = new MutationObserver(() => wake())
-            mo.observe(document, { subtree: true, childList: true, characterData: true, attributes: true })
-            const t = setTimeout(() => { mo.disconnect(); resolve() }, Math.min(25, left))
-            wake = () => { clearTimeout(t); mo.disconnect(); resolve() }
-        })
-    }
-}"#
-
-priv const CAPTURE_CLEANUP_JS: str = r#"(function(){
-    if (window.__pwCleanupMask) { try { window.__pwCleanupMask() } catch {} }
-    if (window.__pwCleanupScreenshot) { try { window.__pwCleanupScreenshot() } catch {} }
-    return 'ok'
-})()"#
-
-priv const CAPTURE_MASK_CLEANUP_JS: str = r#"(function(){
-    if (window.__pwCleanupMask) { try { window.__pwCleanupMask() } catch {} }
-    return 'ok'
-})()"#
 
 priv fn check_allowed_keys(raw: str, allowed: Vec<str>, label: str) fails { std.json.Bad, BrowserError } {
     let c = std.json.Cursor.new(raw)
@@ -383,12 +134,12 @@ priv fn parse_clip(c: std.json.Cursor) -> ClipRect fails { std.json.Bad, Browser
     let y = req_strict_f64(c, "y", "clip")?
     let width = req_strict_f64(c, "width", "clip")?
     let height = req_strict_f64(c, "height", "clip")?
-    if width <= 0.0 { fail BrowserError { message: "Expected clip.width to be greater than 0" } }
-    if height <= 0.0 { fail BrowserError { message: "Expected clip.height to be greater than 0" } }
+    if width <= 0.0 { fail BrowserError { message: "Expected options.clip.width to be greater than 0" } }
+    if height <= 0.0 { fail BrowserError { message: "Expected options.clip.height to be greater than 0" } }
     ClipRect { x, y, width, height }
 }
 
-priv fn parse_screenshot_options(raw_input: str, is_locator: bool, engine: str) -> ScreenshotOptions
+fn parse_screenshot_options(raw_input: str, is_locator: bool, engine: str) -> ScreenshotOptions
     fails { std.json.Bad, BrowserError } {
     let raw = parse_json_object_raw(raw_input, "screenshot")?
     check_allowed_keys(raw, [
@@ -414,8 +165,11 @@ priv fn parse_screenshot_options(raw_input: str, is_locator: bool, engine: str) 
             fail BrowserError { message: "Expected options.quality to be an integer between 0 and 100" }
         }
         let qv = qf.as_f64()?
-        if !std.f64.is_finite(qv) || std.f64.floor(qv) != qv || qv < 0.0 || qv > 100.0 {
+        if !std.f64.is_finite(qv) || std.f64.floor(qv) != qv {
             fail BrowserError { message: "Expected options.quality to be an integer between 0 and 100" }
+        }
+        if qv < 0.0 || qv > 100.0 {
+            fail BrowserError { message: "Expected options.quality to be between 0 and 100 (inclusive), got ${std.json.encode(qv)}" }
         }
         quality = .Some(qv.to_u64())
     } else if format == "jpeg" {
@@ -473,7 +227,7 @@ priv fn parse_screenshot_options(raw_input: str, is_locator: bool, engine: str) 
     }
 }
 
-priv fn enclosing_int_rect(r: ClipRect) -> ClipRect {
+fn enclosing_int_rect(r: ClipRect) -> ClipRect {
     let x = std.f64.floor(r.x)
     let y = std.f64.floor(r.y)
     let right = std.f64.ceil(r.x + r.width)
@@ -487,7 +241,7 @@ priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     v
 }
 
-priv fn trim_clip(clip: ClipRect, max_w: f64, max_h: f64) -> ClipRect fails { BrowserError } {
+fn trim_clip(clip: ClipRect, max_w: f64, max_h: f64) -> ClipRect fails { BrowserError } {
     let x1 = clamp_f64(clip.x, 0.0, max_w)
     let y1 = clamp_f64(clip.y, 0.0, max_h)
     let x2 = clamp_f64(clip.x + clip.width, 0.0, max_w)
@@ -500,57 +254,14 @@ priv fn trim_clip(clip: ClipRect, max_w: f64, max_h: f64) -> ClipRect fails { Br
     ClipRect { x: x1, y: y1, width: w, height: h }
 }
 
-priv fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent)?
     }
     std.sys.Fs.write(path, bytes)?
 }
 
-priv fn Page.eval_async(mut p: Page, js_fn: str) -> str needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = p.probe()?
-    p.invoke(id, js_fn)?
-}
-
-priv fn Page.send_webkit_proxy(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.id += 1
-    let expected = p.id
-    let request = "{\"id\":$expected,\"method\":\"$method\",\"params\":$params,\"pageProxyId\":\"${p.session}\"}\0"
-    p.process.write_all(request)?
-    let deadline = std.sys.Clock.now() + 10000000000
-    loop {
-        let raw = p.receive(deadline)?
-        let msg = std.json.Cursor.new(raw)
-        if msg.u64_or("id", 0)? != expected { continue }
-        if msg.opt_field("error")? is .Some(err) {
-            fail BrowserError { message: "$method: ${err.str_or("message", "Browser error")?}" }
-        }
-        let .Some(result) = msg.opt_field("result")? else { return "{}" }
-        return std.text.from_utf8_slice(result.raw()?)?
-    }
-}
-
-priv fn Page.cleanup_capture_dom(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
-    try {
-        let _ = p.eval_string(CAPTURE_CLEANUP_JS)?
-    } catch {
-        BrowserError { message } => std.sys.Stdio.eprintln("capture DOM cleanup failed: $message"),
-        _ => std.sys.Stdio.eprintln("capture DOM cleanup failed")
-    }
-}
-
-priv fn Page.cleanup_capture_mask(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
-    try {
-        let _ = p.eval_string(CAPTURE_MASK_CLEANUP_JS)?
-    } catch {
-        BrowserError { message } => std.sys.Stdio.eprintln("capture mask cleanup failed: $message"),
-        _ => std.sys.Stdio.eprintln("capture mask cleanup failed")
-    }
-}
-
-priv fn Page.set_capture_background(mut p: Page, transparent: bool) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.set_capture_background(mut p: Page, transparent: bool) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = if transparent { r#"{"color":{"r":0,"g":0,"b":0,"a":0}}"# } else { "{}" }
     if p.engine == "chromium" {
@@ -560,55 +271,12 @@ priv fn Page.set_capture_background(mut p: Page, transparent: bool) needs { std.
     }
 }
 
-priv fn Page.restore_background_quiet(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+fn Page.restore_background_quiet(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
     try {
         p.set_capture_background(false)?
     } catch {
         BrowserError { message } => std.sys.Stdio.eprintln("capture background restore failed: $message"),
         _ => std.sys.Stdio.eprintln("capture background restore failed")
-    }
-}
-
-priv fn Page.measure_viewport(mut p: Page) -> (f64, f64, f64, f64) needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let json = p.eval_string("JSON.stringify({w:window.innerWidth,h:window.innerHeight,sx:window.scrollX||0,sy:window.scrollY||0})")?
-    let c = std.json.Cursor.new(json)
-    (c.field("w")?.as_f64()?, c.field("h")?.as_f64()?, c.field("sx")?.as_f64()?, c.field("sy")?.as_f64()?)
-}
-
-priv fn Page.measure_full_page(mut p: Page) -> (f64, f64) needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let js = r#"JSON.stringify((()=>{const b=document.body,d=document.documentElement;if(!d)return{w:0,h:0};return{w:Math.max(b?.scrollWidth??0,d.scrollWidth,b?.offsetWidth??0,d.offsetWidth,b?.clientWidth??0,d.clientWidth),h:Math.max(b?.scrollHeight??0,d.scrollHeight,b?.offsetHeight??0,d.offsetHeight,b?.clientHeight??0,d.clientHeight)}})())"#
-    let json = p.eval_string(js)?
-    let c = std.json.Cursor.new(json)
-    let w = c.field("w")?.as_f64()?
-    let h = c.field("h")?.as_f64()?
-    if w <= 0.0 || h <= 0.0 {
-        fail BrowserError { message: "Page has empty document dimensions" }
-    }
-    (w, h)
-}
-
-priv fn Page.wait_element_rect(mut p: Page, selector: str, timeout_ms: u64) -> ElementMeasure
-    needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let fn_src = "async function(){return ($CAPTURE_WAIT_ELEMENT_JS)(this,${std.json.encode(selector)},$timeout_ms)}"
-    let json = p.eval_async(fn_src)?
-    let c = std.json.Cursor.new(json)
-    if c.opt_field("timeout")? is .Some(reason) {
-        fail BrowserError { message: "Timeout ${timeout_ms}ms exceeded waiting for $selector: ${reason.as_str()?}" }
-    }
-    ElementMeasure {
-        rect: ClipRect {
-            x: c.field("x")?.as_f64()?,
-            y: c.field("y")?.as_f64()?,
-            width: c.field("width")?.as_f64()?,
-            height: c.field("height")?.as_f64()?,
-        },
-        scroll_x: c.field("scrollX")?.as_f64()?,
-        scroll_y: c.field("scrollY")?.as_f64()?,
-        viewport_width: c.field("viewportWidth")?.as_f64()?,
-        viewport_height: c.field("viewportHeight")?.as_f64()?,
     }
 }
 
@@ -624,9 +292,11 @@ priv fn extract_data_url_payload(data_url: str) -> str fails { BrowserError } {
     }
 }
 
-priv fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, rect: ClipRect, is_doc_rect: bool, fits_viewport: bool, scroll_x: f64, scroll_y: f64) -> str
+fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, area: CaptureArea, scroll_x: f64, scroll_y: f64) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let rect = area.rect
+    let is_doc_rect = area.of_document
     let quality_field = if opts.quality is .Some(q) { ",\"quality\":$q" } else { "" }
     let omit_dpr = opts.scale == "css"
     if p.engine == "chromium" {
@@ -648,6 +318,8 @@ priv fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, rect: ClipRe
             if content_w > 0.0 && css_w > 0.0 {
                 dpr = content_w / css_w
             }
+            // Layout metrics do not include an emulated pixel density.
+            if p.emulated_scale(p.session) is .Some(scale) { dpr = scale }
         }
         let doc_x = if is_doc_rect { rect.x } else { vp_x + rect.x }
         let doc_y = if is_doc_rect { rect.y } else { vp_y + rect.y }
@@ -655,10 +327,10 @@ priv fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, rect: ClipRe
         let clip_h = if is_doc_rect { rect.height } else { std.f64.ceil(rect.height / vp_scale) }
         let clip_scale = if is_doc_rect { 1.0 } else { vp_scale }
         if omit_dpr && dpr > 0.0 { clip_scale = clip_scale / dpr }
-        let capture_beyond = !fits_viewport
+        let capture_beyond = !area.fits
         let clip_json = "{\"x\":${std.json.encode(doc_x)},\"y\":${std.json.encode(doc_y)},\"width\":${std.json.encode(clip_w)},\"height\":${std.json.encode(clip_h)},\"scale\":${std.json.encode(clip_scale)}}"
         let params = "{\"format\":${std.json.encode(opts.format)}$quality_field,\"clip\":$clip_json,\"captureBeyondViewport\":$capture_beyond}"
-        let reply = p.call("Page.captureScreenshot", params)?
+        let reply = p.capture_call(params)?
         return std.json.Cursor.new(reply).field("data")?.as_str()?
     }
     if p.engine == "firefox" {
@@ -674,91 +346,6 @@ priv fn Page.protocol_capture(mut p: Page, opts: ScreenshotOptions, rect: ClipRe
     let reply = p.send_engine("Page.snapshotRect", params)?
     let data_url = std.json.Cursor.new(reply).field("dataURL")?.as_str()?
     extract_data_url_payload(data_url)?
-}
-
-priv fn Page.capture_screenshot(mut p: Page, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let is_locator = !selector.is_empty()
-    let opts = parse_screenshot_options(value, is_locator, p.engine)?
-    let hide_caret = opts.caret != "initial"
-    let disable_animations = opts.animations == "disabled"
-    let sync_animations = p.engine == "webkit"
-    let cfg = "{\"style\":${std.json.encode(opts.style)},\"hideCaret\":$hide_caret,\"disableAnimations\":$disable_animations,\"syncAnimations\":$sync_animations}"
-    let data = try {
-        let _ = p.eval_async("async function(){return ($CAPTURE_PREPARE_JS)($cfg)}")?
-        let rect = ClipRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
-        let is_doc_rect = false
-        let fits_viewport = true
-        let scroll_x: f64 = 0.0
-        let scroll_y: f64 = 0.0
-        if is_locator {
-            let m = p.wait_element_rect(selector, opts.timeout_ms)?
-            scroll_x = m.scroll_x
-            scroll_y = m.scroll_y
-            fits_viewport = m.rect.width <= m.viewport_width && m.rect.height <= m.viewport_height
-            rect = enclosing_int_rect(ClipRect {
-                x: m.rect.x + m.scroll_x,
-                y: m.rect.y + m.scroll_y,
-                width: m.rect.width,
-                height: m.rect.height,
-            })
-            is_doc_rect = true
-        } else {
-            let (vp_w, vp_h, sx, sy) = p.measure_viewport()?
-            scroll_x = sx
-            scroll_y = sy
-            if opts.full_page {
-                let (fp_w, fp_h) = p.measure_full_page()?
-                fits_viewport = fp_w <= vp_w && fp_h <= vp_h
-                let full_rect = ClipRect { x: 0.0, y: 0.0, width: fp_w, height: fp_h }
-                rect = if opts.clip is .Some(cl) { trim_clip(cl, fp_w, fp_h)? } else { full_rect }
-                is_doc_rect = true
-            } else {
-                let vp_rect = ClipRect { x: 0.0, y: 0.0, width: vp_w, height: vp_h }
-                rect = if opts.clip is .Some(cl) { trim_clip(cl, vp_w, vp_h)? } else { vp_rect }
-                is_doc_rect = false
-            }
-        }
-        let set_bg = opts.omit_background && opts.format != "jpeg"
-        if set_bg { p.set_capture_background(true)? }
-        let mask_applied = false
-        if !opts.mask.is_empty() {
-            let mask_full = is_locator || opts.full_page
-            let mask_js = "function(){return ($CAPTURE_MASK_JS)(this.select,${std.json.encode(opts.mask)},${std.json.encode(opts.mask_color)},$mask_full)}"
-            let _ = try {
-                p.eval_async(mask_js)?
-            } catch {
-                e => {
-                    if set_bg { p.restore_background_quiet() }
-                    fail e
-                }
-            }
-            mask_applied = true
-        }
-        let captured = try {
-            p.protocol_capture(opts, rect, is_doc_rect, fits_viewport, scroll_x, scroll_y)?
-        } catch {
-            e => {
-                if mask_applied { p.cleanup_capture_mask() }
-                if set_bg { p.restore_background_quiet() }
-                fail e
-            }
-        }
-        if mask_applied { p.cleanup_capture_mask() }
-        if set_bg { p.restore_background_quiet() }
-        captured
-    } catch {
-        e => {
-            p.cleanup_capture_dom()
-            fail e
-        }
-    }
-    p.cleanup_capture_dom()
-    if !opts.path.is_empty() {
-        write_output(opts.path, std.enc.base64_decode_vec(data, .Standard)?)?
-    }
-    data
 }
 
 priv fn paper_format_inches(format: str) -> (f64, f64) fails { BrowserError } {
@@ -911,14 +498,17 @@ priv fn Page.capture_pdf(mut p: Page, value: str) -> str
 priv fn parse_viewport_size(raw_input: str) -> ViewportSize fails { std.json.Bad, BrowserError } {
     let raw = parse_json_object_raw(raw_input, "setViewportSize")?
     check_allowed_keys(raw, ["width", "height"], "setViewportSize")?
-    let c = std.json.Cursor.new(raw)
-    let w = req_strict_f64(c, "width", "setViewportSize")?
-    let h = req_strict_f64(c, "height", "setViewportSize")?
+    viewport_size(std.json.Cursor.new(raw), "setViewportSize")?
+}
+
+fn viewport_size(c: std.json.Cursor, label: str) -> ViewportSize fails { std.json.Bad, BrowserError } {
+    let w = req_strict_f64(c, "width", label)?
+    let h = req_strict_f64(c, "height", label)?
     if w < 1.0 || std.f64.floor(w) != w {
-        fail BrowserError { message: "Expected setViewportSize.width to be a positive integer" }
+        fail BrowserError { message: "Expected $label.width to be a positive integer" }
     }
     if h < 1.0 || std.f64.floor(h) != h {
-        fail BrowserError { message: "Expected setViewportSize.height to be a positive integer" }
+        fail BrowserError { message: "Expected $label.height to be a positive integer" }
     }
     ViewportSize { width: w.to_u64(), height: h.to_u64() }
 }
@@ -926,21 +516,7 @@ priv fn parse_viewport_size(raw_input: str) -> ViewportSize fails { std.json.Bad
 priv fn Page.capture_set_viewport(mut p: Page, value: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let vp = parse_viewport_size(value)?
-    let w = vp.width
-    let h = vp.height
-    if p.engine == "chromium" {
-        let params = "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":1,\"mobile\":false,\"screenWidth\":$w,\"screenHeight\":$h}"
-        let _ = p.call("Emulation.setDeviceMetricsOverride", params)?
-        return
-    }
-    if p.engine == "firefox" {
-        let params = "{\"viewportSize\":{\"width\":$w,\"height\":$h},\"screenSize\":{\"width\":$w,\"height\":$h},\"isMobile\":false}"
-        let _ = p.send_engine("Page.setViewportSize", params)?
-        return
-    }
-    let _ = p.send_webkit_proxy("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"fixedLayout\":false,\"deviceScaleFactor\":1}")?
-    let _ = p.send_engine("Page.setScreenSizeOverride", "{\"width\":$w,\"height\":$h}")?
+    p.resize_page(parse_viewport_size(value)?)?
 }
 
 priv fn parse_media_options(raw_input: str) -> MediaOptions fails { std.json.Bad, BrowserError } {
@@ -960,18 +536,47 @@ priv fn opt_str_field_json(key: str, val: Option<str>) -> str {
     if val is .Some(v) { ",\"$key\":${std.json.encode(v)}" } else { "" }
 }
 
+priv fn chromium_media(opts: MediaOptions) -> WebKitCommand {
+    let media = opts.media ?? ""
+    let cs = opts.color_scheme ?? ""
+    let rm = opts.reduced_motion ?? ""
+    let fc = opts.forced_colors ?? ""
+    let ct = opts.contrast ?? ""
+    let features = "[{\"name\":\"prefers-color-scheme\",\"value\":${std.json.encode(cs)}},{\"name\":\"prefers-reduced-motion\",\"value\":${std.json.encode(rm)}},{\"name\":\"forced-colors\",\"value\":${std.json.encode(fc)}},{\"name\":\"prefers-contrast\",\"value\":${std.json.encode(ct)}}]"
+    WebKitCommand { method: "Emulation.setEmulatedMedia", params: "{\"media\":${std.json.encode(media)},\"features\":$features}" }
+}
+
+// Context defaults apply to new tabs, including popups created before the
+// client gets a page event. Firefox installs them once on the context.
+fn context_media(engine: str, context: str, raw: str) -> Vec<WebKitCommand> fails { std.json.Bad, BrowserError } {
+    if raw.is_empty() { return [] }
+    let opts = parse_media_options(raw)?
+    if engine == "chromium" { return [chromium_media(opts)] }
+    if engine == "webkit" { return webkit_media(opts) }
+    let id = std.json.encode(context)
+    let commands: Vec<WebKitCommand> = []
+    if opts.color_scheme is .Some(value) {
+        commands.push(WebKitCommand { method: "Browser.setColorScheme", params: "{\"browserContextId\":$id,\"colorScheme\":${std.json.encode(value)}}" })
+    }
+    if opts.reduced_motion is .Some(value) {
+        commands.push(WebKitCommand { method: "Browser.setReducedMotion", params: "{\"browserContextId\":$id,\"reducedMotion\":${std.json.encode(value)}}" })
+    }
+    if opts.contrast is .Some(value) {
+        commands.push(WebKitCommand { method: "Browser.setContrast", params: "{\"browserContextId\":$id,\"contrast\":${std.json.encode(value)}}" })
+    }
+    if opts.forced_colors is .Some(value) {
+        commands.push(WebKitCommand { method: "Browser.setForcedColors", params: "{\"browserContextId\":$id,\"forcedColors\":${std.json.encode(value)}}" })
+    }
+    commands
+}
+
 priv fn Page.capture_emulate_media(mut p: Page, value: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let opts = parse_media_options(value)?
     if p.engine == "chromium" {
-        let media = opts.media ?? ""
-        let cs = opts.color_scheme ?? ""
-        let rm = opts.reduced_motion ?? ""
-        let fc = opts.forced_colors ?? ""
-        let ct = opts.contrast ?? ""
-        let features = "[{\"name\":\"prefers-color-scheme\",\"value\":${std.json.encode(cs)}},{\"name\":\"prefers-reduced-motion\",\"value\":${std.json.encode(rm)}},{\"name\":\"forced-colors\",\"value\":${std.json.encode(fc)}},{\"name\":\"prefers-contrast\",\"value\":${std.json.encode(ct)}}]"
-        let _ = p.call("Emulation.setEmulatedMedia", "{\"media\":${std.json.encode(media)},\"features\":$features}")?
+        let setting = chromium_media(opts)
+        let _ = p.call(setting.method, setting.params)?
         return
     }
     if p.engine == "firefox" {
@@ -1009,12 +614,17 @@ priv fn webkit_media(opts: MediaOptions) -> Vec<WebKitCommand> {
     settings
 }
 
+// WebKit reports OS metadata through Playwright.getInfo. Keep the Safari
+// version in sync with the pinned WebKit desktop profile.
+const WEBKIT_VERSION: str = "27.2"
+
 fn Page.webkit_page_settings(p: Page, session: str) -> Vec<WebKitCommand> {
-    let settings = p.webkit_settings.get_cloned(session) ?? webkit_media(MediaOptions {
+    let settings = p.webkit_settings.get_cloned(session) ?? p.default_page_media(session)
+    if settings.is_empty() { settings = webkit_media(MediaOptions {
         media: .None, color_scheme: .None, reduced_motion: .None, forced_colors: .None, contrast: .None
-    })
+    }) }
     // Use the desktop Safari profile shipped with the pinned WebKit build.
-    settings.push(WebKitCommand { method: "Page.overrideUserAgent", params: r#"{"value":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"}"# })
+    settings.push(WebKitCommand { method: "Page.overrideUserAgent", params: "{\"value\":${std.json.encode(WEBKIT_USER_AGENT)}}" })
     settings.push(WebKitCommand { method: "Page.setTouchEmulationEnabled", params: "{\"enabled\":${p.page_has_touch(session)}}" })
     settings
 }
@@ -1025,7 +635,7 @@ pub fn Page.capture_command(mut p: Page, method: str, selector: str, value: str)
     if p.session.is_empty() {
         fail BrowserError { message: "No active page" }
     }
-    if method == "capture.screenshot" { return p.capture_screenshot(selector, value)? }
+    if method.starts_with("capture.screenshot") { return p.screenshot_step(method, selector, value)? }
     if method == "capture.pdf" { return p.capture_pdf(value)? }
     if method == "capture.setViewportSize" { p.capture_set_viewport(value)?; return "" }
     if method == "capture.emulateMedia" { p.capture_emulate_media(value)?; return "" }

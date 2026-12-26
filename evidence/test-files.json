@@ -1,0 +1,2919 @@
+{
+  "reference": "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd",
+  "totalFiles": 549,
+  "note": "Audit of separate suite runs. Six unexpected results in four files in the browser matrix. Follow-up results are separate and do not replace first attempts. This is not a successful --all-suites report.",
+  "counts": {
+    "listed": 549,
+    "listedTests": 9610,
+    "executedFiles": 279,
+    "verifiedFiles": 275,
+    "failedFiles": 4,
+    "passedInSeparateFollowUp": 4,
+    "listedWithoutCompleteRun": 270
+  },
+  "suites": {
+    "extended": {
+      "files": 190,
+      "projects": [
+        "chromium",
+        "firefox",
+        "webkit"
+      ],
+      "passed": 10372,
+      "skipped": 174,
+      "timedOut": 4,
+      "expectedFailure": 17,
+      "failed": 2,
+      "followUp": {
+        "files": 4,
+        "projects": [
+          "chromium",
+          "firefox",
+          "webkit"
+        ],
+        "passed": 467,
+        "skipped": 10
+      }
+    },
+    "runner-suite": {
+      "files": 58,
+      "projects": [
+        "chromium"
+      ],
+      "passed": 564
+    },
+    "mcp-suite": {
+      "files": 9,
+      "projects": [
+        "chromium"
+      ],
+      "passed": 58
+    },
+    "cli-suite": {
+      "files": 18,
+      "projects": [
+        "chromium"
+      ],
+      "passed": 122
+    },
+    "chromium-suite": {
+      "files": 4,
+      "projects": [
+        "chromium"
+      ],
+      "passed": 40
+    }
+  },
+  "files": {
+    "android/android.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "android/browser.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "android/device.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "android/launch-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "android/webview.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "electron/electron-app.spec.ts": {
+      "discovery": "listed",
+      "cases": 32
+    },
+    "electron/electron-packaged.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "electron/electron-tracing.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "electron/electron-webcontentsview.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "electron/electron-window.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "extension/cli.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "extension/client-lifecycle.spec.ts": {
+      "discovery": "listed",
+      "cases": 18
+    },
+    "extension/extension.spec.ts": {
+      "discovery": "listed",
+      "cases": 29
+    },
+    "extension/protocol.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "extension/scheme-detach.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "extension/tab-dragging.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "extension/tab-grouping.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "extension/tab-management.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "image_tools/fixtures.spec.ts": {
+      "discovery": "listed",
+      "cases": 21
+    },
+    "image_tools/unit.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "installation/bundle-licenses.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "installation/bundle-size.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "installation/bundle-with-esbuild.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/concurrent-download.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/connect-to-selenium.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/driver-should-work.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "installation/fixture-scripts/docker.spec.js": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "installation/fixture-scripts/failing.spec.js": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/fixture-scripts/plugin.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/fixture-scripts/sample.spec.js": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/npm-installs-local-packages.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/npx-global.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "installation/playwright-cdn.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "installation/playwright-cli-install-should-work.spec.ts": {
+      "discovery": "listed",
+      "cases": 14
+    },
+    "installation/playwright-cli.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/playwright-electron-should-work.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "installation/playwright-packages-install-behavior.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "installation/playwright-should-work-with-relative-browsers-path.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/playwright-should-work-with-relative-home-path.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/playwright-test-package-managers.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "installation/playwright-test-plugin.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "installation/screencast.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/skip-browser-download.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/typescript-types.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "installation/validate-dependencies.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/beforeunload.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "library/browser-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "library/browser.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "library/browsercontext-add-cookies.spec.ts": {
+      "discovery": "listed",
+      "cases": 23,
+      "suite": "extended",
+      "passed": 69
+    },
+    "library/browsercontext-add-init-script.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 36
+    },
+    "library/browsercontext-base-url.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/browsercontext-basic.spec.ts": {
+      "discovery": "listed",
+      "cases": 32
+    },
+    "library/browsercontext-clearcookies.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "extended",
+      "passed": 28,
+      "skipped": 2
+    },
+    "library/browsercontext-cookies-third-party.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "library/browsercontext-cookies.spec.ts": {
+      "discovery": "listed",
+      "cases": 19,
+      "suite": "extended",
+      "passed": 56,
+      "skipped": 1
+    },
+    "library/browsercontext-credentials.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "library/browsercontext-csp.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "library/browsercontext-device.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 14,
+      "skipped": 10
+    },
+    "library/browsercontext-dsf.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "library/browsercontext-events.spec.ts": {
+      "discovery": "listed",
+      "cases": 19,
+      "suite": "extended",
+      "passed": 54,
+      "skipped": 3
+    },
+    "library/browsercontext-expose-function.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 20,
+      "skipped": 1
+    },
+    "library/browsercontext-fetch-algorithms.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 45
+    },
+    "library/browsercontext-fetch-happy-eyeballs.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "library/browsercontext-fetch.spec.ts": {
+      "discovery": "listed",
+      "cases": 128,
+      "suite": "extended",
+      "passed": 382,
+      "skipped": 2
+    },
+    "library/browsercontext-har.spec.ts": {
+      "discovery": "listed",
+      "cases": 34
+    },
+    "library/browsercontext-locale.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 42
+    },
+    "library/browsercontext-network-event.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 22,
+      "skipped": 2
+    },
+    "library/browsercontext-page-event.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "library/browsercontext-pages.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 33,
+      "skipped": 3
+    },
+    "library/browsercontext-proxy.spec.ts": {
+      "discovery": "listed",
+      "cases": 28
+    },
+    "library/browsercontext-reuse.spec.ts": {
+      "discovery": "listed",
+      "cases": 22
+    },
+    "library/browsercontext-route.spec.ts": {
+      "discovery": "listed",
+      "cases": 21,
+      "suite": "extended",
+      "passed": 63
+    },
+    "library/browsercontext-service-worker-policy.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 22,
+      "skipped": 2
+    },
+    "library/browsercontext-set-extra-http-headers.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "library/browsercontext-storage-state.spec.ts": {
+      "discovery": "listed",
+      "cases": 24,
+      "suite": "extended",
+      "passed": 71,
+      "skipped": 1
+    },
+    "library/browsercontext-strict.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "library/browsercontext-timezone-id.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 18
+    },
+    "library/browsercontext-user-agent.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 19,
+      "skipped": 2
+    },
+    "library/browsercontext-viewport-mobile.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 32,
+      "skipped": 16
+    },
+    "library/browsercontext-viewport.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 47,
+      "skipped": 4
+    },
+    "library/browsercontext-webauthn.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/browsers-path.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/browsertype-basic.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "library/browsertype-connect.spec.ts": {
+      "discovery": "listed",
+      "cases": 117
+    },
+    "library/browsertype-launch-selenium.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "library/browsertype-launch-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "library/browsertype-launch.spec.ts": {
+      "discovery": "listed",
+      "cases": 14
+    },
+    "library/capabilities.spec.ts": {
+      "discovery": "listed",
+      "cases": 29
+    },
+    "library/channels.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "library/chromium/bfcache.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/chromium/chromium.spec.ts": {
+      "discovery": "listed",
+      "cases": 33
+    },
+    "library/chromium/connect-over-cdp.spec.ts": {
+      "discovery": "listed",
+      "cases": 42
+    },
+    "library/chromium/css-coverage.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "chromium-suite",
+      "passed": 10
+    },
+    "library/chromium/disable-web-security.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/chromium/extensions.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "library/chromium/js-coverage.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "chromium-suite",
+      "passed": 7
+    },
+    "library/chromium/launcher.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "library/chromium/oopif.spec.ts": {
+      "discovery": "listed",
+      "cases": 30
+    },
+    "library/chromium/session.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "chromium-suite",
+      "passed": 16
+    },
+    "library/chromium/tracing.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "chromium-suite",
+      "passed": 7
+    },
+    "library/client-certificates.spec.ts": {
+      "discovery": "listed",
+      "cases": 42
+    },
+    "library/component-parser.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "library/coverage.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "library/css-parser.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/debug-controller.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "library/debugger.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "library/defaultbrowsercontext-1.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "library/defaultbrowsercontext-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 31
+    },
+    "library/download.spec.ts": {
+      "discovery": "listed",
+      "cases": 38,
+      "suite": "extended",
+      "passed": 110,
+      "skipped": 4
+    },
+    "library/downloads-path.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "library/emulation-coop.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "library/emulation-focus.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 38,
+      "skipped": 1
+    },
+    "library/events/add-listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "library/events/check-listener-leaks.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "runner-suite",
+      "passed": 3
+    },
+    "library/events/events-list.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/listener-count.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/listener-errors.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "library/events/listeners-side-effects.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "runner-suite",
+      "passed": 9
+    },
+    "library/events/max-listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/method-names.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/modify-in-emit.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "runner-suite",
+      "passed": 2
+    },
+    "library/events/num-args.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/once.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "runner-suite",
+      "passed": 2
+    },
+    "library/events/prepend.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "runner-suite",
+      "passed": 2
+    },
+    "library/events/remove-all-listeners-wait.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "library/events/remove-all-listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "runner-suite",
+      "passed": 6
+    },
+    "library/events/remove-listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "runner-suite",
+      "passed": 10
+    },
+    "library/events/set-max-listeners-side-effects.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/special-event-names.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/events/subclass.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "runner-suite",
+      "passed": 2
+    },
+    "library/events/symbols.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "library/favicon.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "skipped": 2,
+      "passed": 1
+    },
+    "library/fetch-proxy.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "library/firefox/launcher.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "library/geolocation.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "library/global-fetch-cookie.spec.ts": {
+      "discovery": "listed",
+      "cases": 35,
+      "suite": "extended",
+      "passed": 105
+    },
+    "library/global-fetch.spec.ts": {
+      "discovery": "listed",
+      "cases": 77,
+      "suite": "extended",
+      "passed": 231
+    },
+    "library/har-websocket.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "library/har.spec.ts": {
+      "discovery": "listed",
+      "cases": 69
+    },
+    "library/headful.spec.ts": {
+      "discovery": "listed",
+      "cases": 16
+    },
+    "library/heap.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "library/hit-target.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 66
+    },
+    "library/ignorehttpserrors.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 20,
+      "skipped": 1
+    },
+    "library/inspector/cli-codegen-1.spec.ts": {
+      "discovery": "listed",
+      "cases": 38
+    },
+    "library/inspector/cli-codegen-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 22
+    },
+    "library/inspector/cli-codegen-3.spec.ts": {
+      "discovery": "listed",
+      "cases": 35
+    },
+    "library/inspector/cli-codegen-aria.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "library/inspector/cli-codegen-csharp.spec.ts": {
+      "discovery": "listed",
+      "cases": 22
+    },
+    "library/inspector/cli-codegen-java.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "library/inspector/cli-codegen-javascript.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 17,
+      "skipped": 4
+    },
+    "library/inspector/cli-codegen-pick-locator.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "library/inspector/cli-codegen-pytest.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "library/inspector/cli-codegen-python-async.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/inspector/cli-codegen-python.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/inspector/cli-codegen-test.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/inspector/console-api.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "extended",
+      "passed": 30
+    },
+    "library/inspector/pause.spec.ts": {
+      "discovery": "listed",
+      "cases": 29
+    },
+    "library/inspector/recorder-api.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "library/inspector/title.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "library/launcher.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "library/locator-dispatchevent-touch.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 3
+    },
+    "library/locator-generator.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "library/locator-highlight.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "library/locator-parser.spec.ts": {
+      "discovery": "listed",
+      "cases": 37
+    },
+    "library/logger.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/modernizr.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/multiclient.spec.ts": {
+      "discovery": "listed",
+      "cases": 20
+    },
+    "library/network-timeout.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "library/page-clock.frozen.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/page-clock.spec.ts": {
+      "discovery": "listed",
+      "cases": 55,
+      "suite": "extended",
+      "passed": 165
+    },
+    "library/page-close.spec.ts": {
+      "discovery": "listed",
+      "cases": 18,
+      "suite": "extended",
+      "passed": 54
+    },
+    "library/page-event-crash.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "library/pdf.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 2,
+      "skipped": 4
+    },
+    "library/permissions.spec.ts": {
+      "discovery": "listed",
+      "cases": 23
+    },
+    "library/playwright-client.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/popup.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 46,
+      "skipped": 2
+    },
+    "library/proxy-pattern.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/proxy.spec.ts": {
+      "discovery": "listed",
+      "cases": 24
+    },
+    "library/resource-timing.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 13,
+      "skipped": 2
+    },
+    "library/role-utils.spec.ts": {
+      "discovery": "listed",
+      "cases": 32
+    },
+    "library/route-web-socket.spec.ts": {
+      "discovery": "listed",
+      "cases": 42,
+      "suite": "extended",
+      "passed": 120,
+      "skipped": 6
+    },
+    "library/screencast-actions.spec.ts": {
+      "discovery": "listed",
+      "cases": 16
+    },
+    "library/screencast-overlay.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "library/screencast.spec.ts": {
+      "discovery": "listed",
+      "cases": 17
+    },
+    "library/screenshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "library/selector-generator.spec.ts": {
+      "discovery": "listed",
+      "cases": 78
+    },
+    "library/selectors-register.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "library/shared-worker.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 3
+    },
+    "library/signals.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "library/slowmo.spec.ts": {
+      "discovery": "listed",
+      "cases": 39
+    },
+    "library/snapshot-renderer.spec.ts": {
+      "discovery": "listed",
+      "cases": 17
+    },
+    "library/tap.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "library/trace-viewer.spec.ts": {
+      "discovery": "listed",
+      "cases": 123
+    },
+    "library/tracing.spec.ts": {
+      "discovery": "listed",
+      "cases": 44
+    },
+    "library/unit/android-webviews.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/unit/clock.spec.ts": {
+      "discovery": "listed",
+      "cases": 165
+    },
+    "library/unit/code-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "library/unit/codegen.spec.ts": {
+      "discovery": "listed",
+      "cases": 28
+    },
+    "library/unit/http-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "library/unit/json-schema.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "library/unit/sequence.spec.ts": {
+      "discovery": "listed",
+      "cases": 16
+    },
+    "library/unit/serialized-fs.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/unit/timeout-runner.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/unroute-behavior.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "library/video.spec.ts": {
+      "discovery": "listed",
+      "cases": 31
+    },
+    "library/web-socket.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 42,
+      "skipped": 3
+    },
+    "library/webmcp-disabled.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "library/webmcp.spec.ts": {
+      "discovery": "listed",
+      "cases": 14
+    },
+    "mcp/annotate.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "mcp/autowait.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "mcp-suite",
+      "passed": 1
+    },
+    "mcp/capabilities.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/cdp.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "mcp/cli-cdp.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "mcp/cli-config.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "mcp/cli-cookies.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "cli-suite",
+      "passed": 5
+    },
+    "mcp/cli-core.spec.ts": {
+      "discovery": "listed",
+      "cases": 39
+    },
+    "mcp/cli-devtools.spec.ts": {
+      "discovery": "listed",
+      "cases": 31
+    },
+    "mcp/cli-drag.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "cli-suite",
+      "passed": 2
+    },
+    "mcp/cli-emulation.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "cli-suite",
+      "passed": 1
+    },
+    "mcp/cli-endpoint.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/cli-find.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "cli-suite",
+      "passed": 8
+    },
+    "mcp/cli-help.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "cli-suite",
+      "passed": 6
+    },
+    "mcp/cli-isolated.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "cli-suite",
+      "passed": 3
+    },
+    "mcp/cli-json.spec.ts": {
+      "discovery": "listed",
+      "cases": 25,
+      "suite": "cli-suite",
+      "passed": 25
+    },
+    "mcp/cli-keyboard.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "cli-suite",
+      "passed": 2
+    },
+    "mcp/cli-killall.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/cli-misc.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "mcp/cli-mouse.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "cli-suite",
+      "passed": 3
+    },
+    "mcp/cli-navigation.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "cli-suite",
+      "passed": 11
+    },
+    "mcp/cli-network-offline.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "cli-suite",
+      "passed": 1
+    },
+    "mcp/cli-parsing.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "cli-suite",
+      "passed": 10
+    },
+    "mcp/cli-persistent.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "cli-suite",
+      "passed": 1
+    },
+    "mcp/cli-route.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "cli-suite",
+      "passed": 14
+    },
+    "mcp/cli-run-code.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "cli-suite",
+      "passed": 6
+    },
+    "mcp/cli-save-as.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "cli-suite",
+      "passed": 10
+    },
+    "mcp/cli-session.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "mcp/cli-storage.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "cli-suite",
+      "passed": 4
+    },
+    "mcp/cli-test.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "mcp/cli-webmcp.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "mcp/cli-webstorage.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "cli-suite",
+      "passed": 10
+    },
+    "mcp/click.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "mcp-suite",
+      "passed": 6
+    },
+    "mcp/clipboard.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/codegen.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "mcp/config-resolve.spec.ts": {
+      "discovery": "listed",
+      "cases": 85
+    },
+    "mcp/config.ini.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "mcp/config.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "mcp/console.spec.ts": {
+      "discovery": "listed",
+      "cases": 17
+    },
+    "mcp/cookies.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "mcp/core.spec.ts": {
+      "discovery": "listed",
+      "cases": 16
+    },
+    "mcp/crash.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/dashboard.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "mcp/device.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/devtools.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/dialogs.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "mcp/emulation.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "mcp-suite",
+      "passed": 2
+    },
+    "mcp/evaluate.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "mcp/file-paths.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/files.spec.ts": {
+      "discovery": "listed",
+      "cases": 14
+    },
+    "mcp/find.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "mcp-suite",
+      "passed": 13
+    },
+    "mcp/form.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/generator.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "mcp/headed.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/http.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "mcp/idle-timeout.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/iframes.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/init-agents.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "mcp/init-page.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/init-script.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/launch.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "mcp/library.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/mcp-server-bind.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/mouse.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "mcp-suite",
+      "passed": 5
+    },
+    "mcp/network-offline.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "mcp-suite",
+      "passed": 4
+    },
+    "mcp/network.spec.ts": {
+      "discovery": "listed",
+      "cases": 14
+    },
+    "mcp/output-max-size.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/pdf.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/planner.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "mcp/profile-lock.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/recorder.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "mcp/remote-endpoint.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "mcp/request-blocking.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "mcp/roots.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "mcp/route.spec.ts": {
+      "discovery": "listed",
+      "cases": 18
+    },
+    "mcp/run-code.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "mcp/screenshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 18
+    },
+    "mcp/secrets.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/seed-default-project.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "mcp/semver.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/session-log.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/snapshot-mode.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/sse.spec.ts": {
+      "discovery": "listed",
+      "cases": 7
+    },
+    "mcp/storage.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "mcp/tabs.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "mcp/test-debug.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "mcp/test-list.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/test-run.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/test-setup.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/timeouts.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "mcp/trace-cli.spec.ts": {
+      "discovery": "listed",
+      "cases": 25
+    },
+    "mcp/tracing.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "mcp/type.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "mcp/unicode-serialization.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "mcp/validation.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "mcp-suite",
+      "passed": 2
+    },
+    "mcp/verify.spec.ts": {
+      "discovery": "listed",
+      "cases": 18,
+      "suite": "mcp-suite",
+      "passed": 18
+    },
+    "mcp/video.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "mcp/wait.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "mcp-suite",
+      "passed": 7
+    },
+    "mcp/webdriver.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "mcp/webmcp-dynamic.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "mcp/webmcp.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "mcp/webstorage.spec.ts": {
+      "discovery": "listed",
+      "cases": 15
+    },
+    "page/elementhandle-bounding-box.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "page/elementhandle-click.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "page/elementhandle-content-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/elementhandle-convenience.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 45
+    },
+    "page/elementhandle-eval-on-selector.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 18
+    },
+    "page/elementhandle-misc.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "extended",
+      "passed": 30
+    },
+    "page/elementhandle-owner-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "page/elementhandle-press.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 14,
+      "expectedFailure": 1
+    },
+    "page/elementhandle-query-selector.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 20,
+      "skipped": 1
+    },
+    "page/elementhandle-screenshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 19,
+      "suite": "extended",
+      "passed": 57
+    },
+    "page/elementhandle-scroll-into-view.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "extended",
+      "passed": 30
+    },
+    "page/elementhandle-select-text.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/elementhandle-type.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 14,
+      "expectedFailure": 1
+    },
+    "page/elementhandle-wait-for-element-state.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 36
+    },
+    "page/eval-on-selector-all.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "page/eval-on-selector.spec.ts": {
+      "discovery": "listed",
+      "cases": 26,
+      "suite": "extended",
+      "passed": 78
+    },
+    "page/expect-boolean.spec.ts": {
+      "discovery": "listed",
+      "cases": 86,
+      "suite": "extended",
+      "passed": 258
+    },
+    "page/expect-builtins.spec.ts": {
+      "discovery": "listed",
+      "cases": 278,
+      "suite": "extended",
+      "passed": 834
+    },
+    "page/expect-matcher-result.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/expect-misc.spec.ts": {
+      "discovery": "listed",
+      "cases": 63,
+      "suite": "extended",
+      "passed": 189
+    },
+    "page/expect-timeout.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 45
+    },
+    "page/expect-to-have-accessible.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 45
+    },
+    "page/expect-to-have-text.spec.ts": {
+      "discovery": "listed",
+      "cases": 29,
+      "suite": "extended",
+      "passed": 87
+    },
+    "page/expect-to-have-value.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/expect-with-snapshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 42
+    },
+    "page/firefox-network-response.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "skipped": 10,
+      "passed": 5
+    },
+    "page/frame-evaluate.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 39
+    },
+    "page/frame-frame-element.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 18
+    },
+    "page/frame-goto.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 11,
+      "skipped": 1
+    },
+    "page/frame-hierarchy.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 38,
+      "skipped": 1
+    },
+    "page/interception.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 40,
+      "skipped": 2
+    },
+    "page/jshandle-as-element.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "page/jshandle-evaluate.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "page/jshandle-json-value.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/jshandle-properties.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "page/jshandle-to-string.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 17,
+      "skipped": 1
+    },
+    "page/locator-any-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 51,
+      "suite": "extended",
+      "passed": 153
+    },
+    "page/locator-click.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/locator-convenience.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 66
+    },
+    "page/locator-element-handle.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/locator-evaluate.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/locator-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 25,
+      "suite": "extended",
+      "passed": 74,
+      "skipped": 1
+    },
+    "page/locator-highlight.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 3
+    },
+    "page/locator-is-visible.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/locator-list.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 3
+    },
+    "page/locator-misc-1.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 39
+    },
+    "page/locator-misc-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 51
+    },
+    "page/locator-query.spec.ts": {
+      "discovery": "listed",
+      "cases": 26,
+      "suite": "extended",
+      "passed": 78
+    },
+    "page/locator-wait-for-function.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/matchers.misc.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "page/network-post-data.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 14,
+      "expectedFailure": 4
+    },
+    "page/page-add-init-script-callback.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 36
+    },
+    "page/page-add-init-script.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/page-add-locator-handler.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 42
+    },
+    "page/page-add-script-tag.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 35,
+      "skipped": 1
+    },
+    "page/page-add-style-tag.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "page/page-aria-snapshot-ai.spec.ts": {
+      "discovery": "listed",
+      "cases": 47,
+      "suite": "extended",
+      "passed": 141
+    },
+    "page/page-aria-snapshot-json.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/page-aria-snapshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 47,
+      "suite": "extended",
+      "passed": 141
+    },
+    "page/page-autowaiting-basic.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 36
+    },
+    "page/page-autowaiting-no-hang.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/page-basic.spec.ts": {
+      "discovery": "listed",
+      "cases": 20,
+      "suite": "extended",
+      "passed": 60
+    },
+    "page/page-cache-storage.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 2,
+      "expectedFailure": 1
+    },
+    "page/page-check.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 51
+    },
+    "page/page-click-during-navigation.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 3
+    },
+    "page/page-click-react.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/page-click-scroll.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 35,
+      "skipped": 1
+    },
+    "page/page-click-timeout-1.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/page-click-timeout-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 6
+    },
+    "page/page-click-timeout-3.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "page/page-click-timeout-4.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/page-click.spec.ts": {
+      "discovery": "listed",
+      "cases": 93,
+      "suite": "extended",
+      "passed": 277,
+      "skipped": 1,
+      "timedOut": 1,
+      "followUp": {
+        "suite": "rc-four",
+        "cases": 93,
+        "passed": 278,
+        "skipped": 1
+      }
+    },
+    "page/page-dialog.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 39
+    },
+    "page/page-dispatchevent.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 51
+    },
+    "page/page-drag.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 57,
+      "skipped": 8,
+      "failed": 1,
+      "followUp": {
+        "suite": "rc-four",
+        "cases": 22,
+        "passed": 58,
+        "skipped": 8
+      }
+    },
+    "page/page-drop.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "page/page-emulate-media.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "extended",
+      "passed": 36
+    },
+    "page/page-evaluate-callback.spec.ts": {
+      "discovery": "listed",
+      "cases": 23,
+      "suite": "extended",
+      "passed": 69
+    },
+    "page/page-evaluate-handle.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/page-evaluate-no-stall.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/page-evaluate.spec.ts": {
+      "discovery": "listed",
+      "cases": 101,
+      "suite": "extended",
+      "passed": 299,
+      "skipped": 4
+    },
+    "page/page-event-console.spec.ts": {
+      "discovery": "listed",
+      "cases": 20,
+      "suite": "extended",
+      "passed": 59,
+      "skipped": 1
+    },
+    "page/page-event-load.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 4,
+      "skipped": 2
+    },
+    "page/page-event-network.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "page/page-event-pageerror.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 41,
+      "expectedFailure": 1
+    },
+    "page/page-event-popup.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 41,
+      "skipped": 1
+    },
+    "page/page-event-request.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 49,
+      "skipped": 2
+    },
+    "page/page-expose-function.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 65,
+      "failed": 1,
+      "followUp": {
+        "suite": "rc-four",
+        "cases": 22,
+        "passed": 66
+      }
+    },
+    "page/page-filechooser.spec.ts": {
+      "discovery": "listed",
+      "cases": 28,
+      "suite": "extended",
+      "passed": 82,
+      "skipped": 2
+    },
+    "page/page-fill.spec.ts": {
+      "discovery": "listed",
+      "cases": 41,
+      "suite": "extended",
+      "passed": 117,
+      "skipped": 6
+    },
+    "page/page-focus.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "extended",
+      "passed": 33,
+      "skipped": 6
+    },
+    "page/page-goto.spec.ts": {
+      "discovery": "listed",
+      "cases": 73,
+      "suite": "extended",
+      "passed": 216,
+      "expectedFailure": 1,
+      "skipped": 2
+    },
+    "page/page-history.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "page/page-keyboard.spec.ts": {
+      "discovery": "listed",
+      "cases": 53,
+      "suite": "extended",
+      "passed": 155,
+      "skipped": 4
+    },
+    "page/page-leaks.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "page/page-listeners.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "extended",
+      "passed": 9
+    },
+    "page/page-localstorage.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "extended",
+      "passed": 27
+    },
+    "page/page-mouse.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "page/page-navigation.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "extended",
+      "passed": 12
+    },
+    "page/page-network-idle.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 42
+    },
+    "page/page-network-request.spec.ts": {
+      "discovery": "listed",
+      "cases": 30,
+      "suite": "extended",
+      "passed": 84,
+      "skipped": 5,
+      "expectedFailure": 1
+    },
+    "page/page-network-response.spec.ts": {
+      "discovery": "listed",
+      "cases": 29,
+      "suite": "extended",
+      "passed": 80,
+      "expectedFailure": 2,
+      "skipped": 5
+    },
+    "page/page-network-sizes.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 42,
+      "skipped": 3
+    },
+    "page/page-request-continue.spec.ts": {
+      "discovery": "listed",
+      "cases": 39,
+      "suite": "extended",
+      "passed": 116,
+      "expectedFailure": 1
+    },
+    "page/page-request-fallback.spec.ts": {
+      "discovery": "listed",
+      "cases": 14,
+      "suite": "extended",
+      "passed": 42
+    },
+    "page/page-request-fulfill.spec.ts": {
+      "discovery": "listed",
+      "cases": 24,
+      "suite": "extended",
+      "passed": 70,
+      "expectedFailure": 1,
+      "skipped": 1
+    },
+    "page/page-request-gc.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "extended",
+      "passed": 4,
+      "skipped": 2
+    },
+    "page/page-request-intercept.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 42,
+      "skipped": 3
+    },
+    "page/page-route.spec.ts": {
+      "discovery": "listed",
+      "cases": 60,
+      "suite": "extended",
+      "passed": 174,
+      "skipped": 5,
+      "expectedFailure": 1
+    },
+    "page/page-screenshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 71,
+      "suite": "extended",
+      "passed": 208,
+      "skipped": 3,
+      "expectedFailure": 2
+    },
+    "page/page-select-option.spec.ts": {
+      "discovery": "listed",
+      "cases": 34,
+      "suite": "extended",
+      "passed": 102
+    },
+    "page/page-set-content.spec.ts": {
+      "discovery": "listed",
+      "cases": 18,
+      "suite": "extended",
+      "passed": 52,
+      "skipped": 2
+    },
+    "page/page-set-extra-http-headers.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "extended",
+      "passed": 15
+    },
+    "page/page-set-input-files.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 62,
+      "timedOut": 3,
+      "skipped": 1,
+      "followUp": {
+        "suite": "rc-four",
+        "cases": 22,
+        "passed": 65,
+        "skipped": 1
+      }
+    },
+    "page/page-strict.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "extended",
+      "passed": 30
+    },
+    "page/page-transition.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "extended",
+      "passed": 2,
+      "skipped": 1
+    },
+    "page/page-wait-for-function.spec.ts": {
+      "discovery": "listed",
+      "cases": 26,
+      "suite": "extended",
+      "passed": 78
+    },
+    "page/page-wait-for-load-state.spec.ts": {
+      "discovery": "listed",
+      "cases": 18,
+      "suite": "extended",
+      "passed": 54
+    },
+    "page/page-wait-for-navigation.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 44,
+      "skipped": 1
+    },
+    "page/page-wait-for-request.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "page/page-wait-for-response.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "extended",
+      "passed": 24
+    },
+    "page/page-wait-for-selector-1.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 51
+    },
+    "page/page-wait-for-selector-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 33,
+      "suite": "extended",
+      "passed": 99
+    },
+    "page/page-wait-for-url.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "extended",
+      "passed": 33
+    },
+    "page/queryselector.spec.ts": {
+      "discovery": "listed",
+      "cases": 17,
+      "suite": "extended",
+      "passed": 51
+    },
+    "page/retarget.spec.ts": {
+      "discovery": "listed",
+      "cases": 15,
+      "suite": "extended",
+      "passed": 45
+    },
+    "page/selectors-css.spec.ts": {
+      "discovery": "listed",
+      "cases": 27,
+      "suite": "extended",
+      "passed": 81
+    },
+    "page/selectors-frame.spec.ts": {
+      "discovery": "listed",
+      "cases": 35,
+      "suite": "extended",
+      "passed": 105
+    },
+    "page/selectors-get-by.spec.ts": {
+      "discovery": "listed",
+      "cases": 27,
+      "suite": "extended",
+      "passed": 81
+    },
+    "page/selectors-misc.spec.ts": {
+      "discovery": "listed",
+      "cases": 21,
+      "suite": "extended",
+      "passed": 63
+    },
+    "page/selectors-register.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "extended",
+      "passed": 18
+    },
+    "page/selectors-role.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "extended",
+      "passed": 48
+    },
+    "page/selectors-text.spec.ts": {
+      "discovery": "listed",
+      "cases": 22,
+      "suite": "extended",
+      "passed": 66
+    },
+    "page/to-match-aria-snapshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 36,
+      "suite": "extended",
+      "passed": 108
+    },
+    "page/wheel.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "extended",
+      "passed": 21
+    },
+    "page/workers.spec.ts": {
+      "discovery": "listed",
+      "cases": 26,
+      "suite": "extended",
+      "passed": 72,
+      "skipped": 6
+    },
+    "playwright-test/access-data.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "playwright-test/aria-snapshot-file.spec.ts": {
+      "discovery": "listed",
+      "cases": 22
+    },
+    "playwright-test/babel.spec.ts": {
+      "discovery": "listed",
+      "cases": 18
+    },
+    "playwright-test/basic.spec.ts": {
+      "discovery": "listed",
+      "cases": 28,
+      "suite": "runner-suite",
+      "passed": 28
+    },
+    "playwright-test/cache.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "playwright-test/command-line-filter.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "runner-suite",
+      "passed": 10
+    },
+    "playwright-test/config.spec.ts": {
+      "discovery": "listed",
+      "cases": 41
+    },
+    "playwright-test/coverage.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "playwright-test/decorators.spec.ts": {
+      "discovery": "listed",
+      "cases": 1,
+      "suite": "runner-suite",
+      "passed": 1
+    },
+    "playwright-test/deps.spec.ts": {
+      "discovery": "listed",
+      "cases": 27,
+      "suite": "runner-suite",
+      "passed": 27
+    },
+    "playwright-test/esm.spec.ts": {
+      "discovery": "listed",
+      "cases": 31
+    },
+    "playwright-test/exit-code.spec.ts": {
+      "discovery": "listed",
+      "cases": 18
+    },
+    "playwright-test/expect-configure.spec.ts": {
+      "discovery": "listed",
+      "cases": 10,
+      "suite": "runner-suite",
+      "passed": 10
+    },
+    "playwright-test/expect-poll.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "runner-suite",
+      "passed": 16
+    },
+    "playwright-test/expect-soft.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "playwright-test/expect-to-pass.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "runner-suite",
+      "passed": 16
+    },
+    "playwright-test/expect.spec.ts": {
+      "discovery": "listed",
+      "cases": 45
+    },
+    "playwright-test/fit-to-width.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "playwright-test/fixture-errors.spec.ts": {
+      "discovery": "listed",
+      "cases": 36,
+      "suite": "runner-suite",
+      "passed": 36
+    },
+    "playwright-test/fixtures.spec.ts": {
+      "discovery": "listed",
+      "cases": 33,
+      "suite": "runner-suite",
+      "passed": 33
+    },
+    "playwright-test/gitignore.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "runner-suite",
+      "passed": 8
+    },
+    "playwright-test/global-setup.spec.ts": {
+      "discovery": "listed",
+      "cases": 17
+    },
+    "playwright-test/golden.spec.ts": {
+      "discovery": "listed",
+      "cases": 59
+    },
+    "playwright-test/hooks.spec.ts": {
+      "discovery": "listed",
+      "cases": 34,
+      "suite": "runner-suite",
+      "passed": 34
+    },
+    "playwright-test/list-mode.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "runner-suite",
+      "passed": 8
+    },
+    "playwright-test/loader.spec.ts": {
+      "discovery": "listed",
+      "cases": 62
+    },
+    "playwright-test/match-grep.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "runner-suite",
+      "passed": 8
+    },
+    "playwright-test/max-failures.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "runner-suite",
+      "passed": 8
+    },
+    "playwright-test/only-changed.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/override-timeout.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "runner-suite",
+      "passed": 3
+    },
+    "playwright-test/playwright.artifacts.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "playwright-test/playwright.config.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "playwright-test/playwright.connect.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "playwright-test/playwright.fetch.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "playwright-test/playwright.reuse.browser.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "playwright-test/playwright.reuse.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "playwright-test/playwright.spec.ts": {
+      "discovery": "listed",
+      "cases": 41
+    },
+    "playwright-test/playwright.trace.spec.ts": {
+      "discovery": "listed",
+      "cases": 58
+    },
+    "playwright-test/playwright.unhandled.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "playwright-test/repeat-each.spec.ts": {
+      "discovery": "listed",
+      "cases": 2,
+      "suite": "runner-suite",
+      "passed": 2
+    },
+    "playwright-test/reporter-attachment.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "runner-suite",
+      "passed": 16
+    },
+    "playwright-test/reporter-base.spec.ts": {
+      "discovery": "listed",
+      "cases": 50
+    },
+    "playwright-test/reporter-blob.spec.ts": {
+      "discovery": "listed",
+      "cases": 47
+    },
+    "playwright-test/reporter-dot.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/reporter-github.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/reporter-html.spec.ts": {
+      "discovery": "listed",
+      "cases": 216
+    },
+    "playwright-test/reporter-json.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "runner-suite",
+      "passed": 16
+    },
+    "playwright-test/reporter-junit.spec.ts": {
+      "discovery": "listed",
+      "cases": 62
+    },
+    "playwright-test/reporter-line.spec.ts": {
+      "discovery": "listed",
+      "cases": 24
+    },
+    "playwright-test/reporter-list.spec.ts": {
+      "discovery": "listed",
+      "cases": 32
+    },
+    "playwright-test/reporter-onend.spec.ts": {
+      "discovery": "listed",
+      "cases": 3,
+      "suite": "runner-suite",
+      "passed": 3
+    },
+    "playwright-test/reporter-only-failures.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "playwright-test/reporter-perfetto.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/reporter-preprocess.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "playwright-test/reporter.spec.ts": {
+      "discovery": "listed",
+      "cases": 41
+    },
+    "playwright-test/resolver.spec.ts": {
+      "discovery": "listed",
+      "cases": 34
+    },
+    "playwright-test/retry.spec.ts": {
+      "discovery": "listed",
+      "cases": 20,
+      "suite": "runner-suite",
+      "passed": 20
+    },
+    "playwright-test/runner.spec.ts": {
+      "discovery": "listed",
+      "cases": 32
+    },
+    "playwright-test/shard.spec.ts": {
+      "discovery": "listed",
+      "cases": 19,
+      "suite": "runner-suite",
+      "passed": 19
+    },
+    "playwright-test/shuffle.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "playwright-test/snapshot-path-template.spec.ts": {
+      "discovery": "listed",
+      "cases": 4
+    },
+    "playwright-test/stdio.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "runner-suite",
+      "passed": 6
+    },
+    "playwright-test/test-extend.spec.ts": {
+      "discovery": "listed",
+      "cases": 7,
+      "suite": "runner-suite",
+      "passed": 7
+    },
+    "playwright-test/test-grep.spec.ts": {
+      "discovery": "listed",
+      "cases": 5,
+      "suite": "runner-suite",
+      "passed": 5
+    },
+    "playwright-test/test-ignore.spec.ts": {
+      "discovery": "listed",
+      "cases": 18,
+      "suite": "runner-suite",
+      "passed": 18
+    },
+    "playwright-test/test-info.spec.ts": {
+      "discovery": "listed",
+      "cases": 4,
+      "suite": "runner-suite",
+      "passed": 4
+    },
+    "playwright-test/test-list.spec.ts": {
+      "discovery": "listed",
+      "cases": 11,
+      "suite": "runner-suite",
+      "passed": 11
+    },
+    "playwright-test/test-locks.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "runner-suite",
+      "passed": 12
+    },
+    "playwright-test/test-modifiers.spec.ts": {
+      "discovery": "listed",
+      "cases": 26,
+      "suite": "runner-suite",
+      "passed": 26
+    },
+    "playwright-test/test-output-dir.spec.ts": {
+      "discovery": "listed",
+      "cases": 16,
+      "suite": "runner-suite",
+      "passed": 16
+    },
+    "playwright-test/test-parallel.spec.ts": {
+      "discovery": "listed",
+      "cases": 9,
+      "suite": "runner-suite",
+      "passed": 9
+    },
+    "playwright-test/test-serial.spec.ts": {
+      "discovery": "listed",
+      "cases": 12,
+      "suite": "runner-suite",
+      "passed": 12
+    },
+    "playwright-test/test-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 17
+    },
+    "playwright-test/test-step.spec.ts": {
+      "discovery": "listed",
+      "cases": 46
+    },
+    "playwright-test/test-tag.spec.ts": {
+      "discovery": "listed",
+      "cases": 8,
+      "suite": "runner-suite",
+      "passed": 8
+    },
+    "playwright-test/test-use.spec.ts": {
+      "discovery": "listed",
+      "cases": 6,
+      "suite": "runner-suite",
+      "passed": 6
+    },
+    "playwright-test/timeout.spec.ts": {
+      "discovery": "listed",
+      "cases": 24,
+      "suite": "runner-suite",
+      "passed": 24
+    },
+    "playwright-test/to-have-screenshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 73
+    },
+    "playwright-test/types-2.spec.ts": {
+      "discovery": "listed",
+      "cases": 8
+    },
+    "playwright-test/types.spec.ts": {
+      "discovery": "listed",
+      "cases": 2
+    },
+    "playwright-test/ui-mode-metadata.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "playwright-test/ui-mode-test-annotations.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "playwright-test/ui-mode-test-attachments.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "playwright-test/ui-mode-test-filters.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/ui-mode-test-network-tab.spec.ts": {
+      "discovery": "listed",
+      "cases": 13
+    },
+    "playwright-test/ui-mode-test-output.spec.ts": {
+      "discovery": "listed",
+      "cases": 9
+    },
+    "playwright-test/ui-mode-test-progress.spec.ts": {
+      "discovery": "listed",
+      "cases": 6
+    },
+    "playwright-test/ui-mode-test-run.spec.ts": {
+      "discovery": "listed",
+      "cases": 19
+    },
+    "playwright-test/ui-mode-test-screencast.spec.ts": {
+      "discovery": "listed",
+      "cases": 1
+    },
+    "playwright-test/ui-mode-test-setup.spec.ts": {
+      "discovery": "listed",
+      "cases": 11
+    },
+    "playwright-test/ui-mode-test-shortcut.spec.ts": {
+      "discovery": "listed",
+      "cases": 3
+    },
+    "playwright-test/ui-mode-test-source.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "playwright-test/ui-mode-test-tree.spec.ts": {
+      "discovery": "listed",
+      "cases": 12
+    },
+    "playwright-test/ui-mode-test-update.spec.ts": {
+      "discovery": "listed",
+      "cases": 5
+    },
+    "playwright-test/ui-mode-test-watch.spec.ts": {
+      "discovery": "listed",
+      "cases": 10
+    },
+    "playwright-test/ui-mode-trace.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "playwright-test/update-aria-snapshot.spec.ts": {
+      "discovery": "listed",
+      "cases": 16
+    },
+    "playwright-test/watch.spec.ts": {
+      "discovery": "listed",
+      "cases": 27
+    },
+    "playwright-test/web-server.spec.ts": {
+      "discovery": "listed",
+      "cases": 40
+    },
+    "playwright-test/worker-index.spec.ts": {
+      "discovery": "listed",
+      "cases": 13,
+      "suite": "runner-suite",
+      "passed": 13
+    },
+    "stress/browsers.spec.ts": {
+      "discovery": "listed",
+      "cases": 100
+    },
+    "stress/contexts.spec.ts": {
+      "discovery": "listed",
+      "cases": 1000
+    }
+  }
+}

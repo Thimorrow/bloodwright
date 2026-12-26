@@ -6,6 +6,11 @@ export interface NameValue {
   value: string;
 }
 
+export interface RemoteAddr {
+  ipAddress: string;
+  port: number;
+}
+
 export interface Cookie {
   name: string;
   value: string;
@@ -25,9 +30,51 @@ export interface StorageState {
   }>;
 }
 
+export interface CookieInput extends Partial<Omit<Cookie, 'name' | 'value'>> {
+  name: string;
+  value: string;
+  /** Either url, or both domain and path. */
+  url?: string;
+}
+
+export interface CookieFilter {
+  name?: string | RegExp;
+  domain?: string | RegExp;
+  path?: string | RegExp;
+}
+
 export interface HTTPCredentials {
   username: string;
   password: string;
+  /** Use the credentials for this origin only. */
+  origin?: string;
+  /**
+   * 'always' sends the header with each matching request. 'unauthorized' waits
+   * for a 401 response with a Basic challenge (the default).
+   */
+  send?: 'always' | 'unauthorized';
+}
+
+export interface SecurityDetails {
+  issuer?: string;
+  protocol?: string;
+  subjectName?: string;
+  /** Unix time in seconds. */
+  validFrom?: number;
+  validTo?: number;
+}
+
+/** Milliseconds relative to startTime. -1 means that the step did not happen. */
+export interface ResourceTiming {
+  startTime: number;
+  domainLookupStart: number;
+  domainLookupEnd: number;
+  connectStart: number;
+  secureConnectionStart: number;
+  connectEnd: number;
+  requestStart: number;
+  responseStart: number;
+  responseEnd: number;
 }
 
 export interface MultipartFilePayload {
@@ -60,8 +107,8 @@ export interface APIRequestContextOptions {
   failOnStatusCode?: boolean;
   ignoreHTTPSErrors?: boolean;
   userAgent?: string;
-  httpCredentials?: HTTPCredentials;
-  storageState?: string | StorageState;
+  httpCredentials?: HTTPCredentials | HTTPCredentials[];
+  storageState?: string | Partial<StorageState>;
   /** Override the standalone Blood API binary path (defaults to BLOOD_API_DRIVER or ../api/api). */
   driverPath?: string;
 }
@@ -94,6 +141,11 @@ export declare class APIResponse {
   ok(): boolean;
   headers(): Record<string, string>;
   headersArray(): NameValue[];
+  serverAddr(): Promise<RemoteAddr | null>;
+  /** Timing of the final hop after redirects. */
+  timing(): ResourceTiming;
+  /** Null for plain HTTP. */
+  securityDetails(): Promise<SecurityDetails | null>;
   body(): Promise<Buffer>;
   text(): Promise<string>;
   json(): Promise<any>;
@@ -110,12 +162,16 @@ export declare class APIRequestContext {
   patch(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;
   delete(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;
   head(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;
-  storageState(options?: { path?: string }): Promise<StorageState>;
-  /** Integration hook for future BrowserContext cookie sharing. */
+  storageState(options?: { path?: string; indexedDB?: boolean; opfs?: boolean }): Promise<StorageState>;
+  cookies(urls?: string | string[]): Promise<Cookie[]>;
+  addCookies(cookies: CookieInput[]): Promise<void>;
+  clearCookies(options?: CookieFilter): Promise<void>;
+  /** Aborts requests in flight. */
+  /** Legacy alias. */
   _addCookies(cookies: Array<Partial<Cookie> & Pick<Cookie, 'name' | 'value' | 'domain'>>): Promise<void>;
-  /** Integration hook for future BrowserContext cookie sharing. */
+  /** Legacy alias. */
   _clearCookies(): Promise<void>;
-  dispose(): Promise<void>;
+  dispose(options?: { reason?: string }): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
 

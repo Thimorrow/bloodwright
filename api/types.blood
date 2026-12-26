@@ -4,6 +4,7 @@ namespace api
 pub struct ApiError {
     pub message: str,
     pub code: str = "error",
+    pub body_preview_base64: str = "",
 }
 
 priv fn api_code_err(code: str, message: str) -> ApiError {
@@ -54,6 +55,35 @@ priv struct StoredCookie {
     order: u64,
 }
 
+@derive(std.Json)
+pub struct HttpCredentials {
+    pub username: str = "",
+    pub password: str = "",
+    pub origin: str = "",
+    // "always", "unauthorized", or empty for the first origin of a request.
+    pub send: str = "",
+}
+
+// Milliseconds since the start of the final hop. -1 means not applicable.
+@derive(std.Json)
+pub struct Timing {
+    pub startTime: f64 = 0.0,
+    pub domainLookupStart: f64 = 0.0,
+    pub domainLookupEnd: f64 = 0.0,
+    pub connectStart: f64 = 0.0,
+    pub secureConnectionStart: f64 = -1.0,
+    pub connectEnd: f64 = 0.0,
+    pub requestStart: f64 = 0.0,
+    pub responseStart: f64 = 0.0,
+    pub responseEnd: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct TlsInfo {
+    pub protocol: str = "",
+    pub certificates: str = "",
+}
+
 priv struct ApiContext {
     base_url: str,
     extra_headers: Vec<NameValue>,
@@ -63,6 +93,13 @@ priv struct ApiContext {
     ignore_https_errors: bool,
     cookies: Vec<StoredCookie>,
     next_cookie_order: u64,
+    http_credentials: Vec<HttpCredentials> = [],
+}
+
+@derive(std.Json)
+priv struct RemoteAddr {
+    ipAddress: str,
+    port: u16,
 }
 
 priv struct HttpResponse {
@@ -71,6 +108,9 @@ priv struct HttpResponse {
     status_text: str,
     headers: Vec<NameValue>,
     body: Vec<u8>,
+    server_addr: Option<RemoteAddr> = .None,
+    timing: Timing = Timing {},
+    tls: Option<TlsInfo> = .None,
 }
 
 priv struct ParsedHead {
@@ -89,6 +129,7 @@ priv struct ContextOptionsJson {
     failOnStatusCode: bool = false,
     ignoreHTTPSErrors: bool = false,
     storageState: Option<StorageState> = .None,
+    httpCredentials: Vec<HttpCredentials> = [],
 }
 
 @derive(std.Json)
@@ -105,6 +146,8 @@ priv struct FetchOptionsJson {
     failOnStatusCode: Option<bool> = .None,
     ignoreHTTPSErrors: Option<bool> = .None,
     maxRetries: u64 = 0,
+    // Ask the client to resolve hostnames instead of using DNS.
+    lookup: bool = false,
 }
 
 @derive(std.Json)
@@ -114,6 +157,9 @@ priv struct ResponseJson {
     statusText: str,
     headers: Vec<NameValue>,
     bodyBase64: str,
+    serverAddr: Option<RemoteAddr> = .None,
+    timing: Timing = Timing {},
+    tls: Option<TlsInfo> = .None,
 }
 
 @derive(std.Json)

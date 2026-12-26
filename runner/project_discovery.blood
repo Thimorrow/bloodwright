@@ -1,0 +1,67 @@
+namespace runner
+
+// Trusted generated projects can share one discovery process. Node imports
+// a shared helper once, while each file has an independent test registry.
+@derive(std.Json)
+priv struct ModuleCatalog {
+    path: str
+    titles: Vec<str>
+    error: str
+}
+
+priv fn valid_catalog(paths: Vec<str>, results: Vec<ModuleCatalog>) -> bool {
+    if results.len() != paths.len() { return false }
+    for i in 0..paths.len() {
+        let item = results[i]
+        if item.path != paths[i] || (!item.error.is_empty() && !item.titles.is_empty()) { return false }
+    }
+    true
+}
+
+priv fn discover_project(options: Options) -> u8
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths = options.specs
+    if paths.is_empty() { return 2 }
+    for path in paths {
+        if !is_js_spec(path) { return 2 }
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "project-list", "", "", "0"]
+    for i in 1..paths.len() { cmd.args.push(paths[i].clone()) }
+    std.sys.timeout(mut cmd, 20000000000)
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != .Code(0) {
+        std.sys.Stdio.eprintln("Project discovery failed: ${output.stderr}")
+        return 2
+    }
+    let files = std.json.decode<Vec<ModuleCatalog>>(output.stdout) ?? []
+    if !valid_catalog(paths, files) {
+        std.sys.Stdio.eprintln("Invalid project discovery response")
+        return 2
+    }
+    let jobs: Vec<Job> = []
+    let count: u64 = 0
+    for file in move files {
+        if !file.error.is_empty() {
+            jobs.push(.DiscoveryError {path:move file.path, error:move file.error})
+            continue
+        }
+        for title in move file.titles {
+            jobs.push(.Run {path:file.path.clone(), title:move title, browser:options.browser.clone(), locks:[]})
+            count += 1
+        }
+    }
+    list_jobs(move jobs, options, .None, count)?
+}
+
+test "project discovery rejects missing files, switched identities and ambiguous results" {
+    let files: Vec<ModuleCatalog> = [
+        ModuleCatalog {path:"one.ts", titles:["a"], error:""},
+        ModuleCatalog {path:"two.ts", titles:[], error:"module failed"}
+    ]
+    assert valid_catalog(["one.ts", "two.ts"], files)
+    assert !valid_catalog(["one.ts"], files)
+    assert !valid_catalog(["two.ts","one.ts"], files)
+    files[1].titles.push("partial")
+    assert !valid_catalog(["one.ts","two.ts"], files)
+}

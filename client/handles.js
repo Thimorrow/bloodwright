@@ -284,13 +284,25 @@ export function parseResult(wire) {
   return decodeValue(wire, new Map());
 }
 
-function toThrownError(wire) {
+export function toThrownError(wire) {
   const value = parseResult(wire);
-  if (value instanceof Error) return value;
+  if (value instanceof Error) {
+    // Native promise rejections (e.g. WebKit fetch) may have no page
+    // stack. Preserve the exception type in the diagnostic in that case.
+    if (wire.e.s === undefined && value.name !== 'Error' && !value.message.startsWith(value.name + ':'))
+      value.message = value.toString();
+    return value;
+  }
   const err = new Error(value === undefined ? 'undefined' : String(value));
   err.value = value;
   return err;
 }
+
+// Errors that page code produced, and lookups that found no element before
+// any page code ran. The messages alone cannot tell these cases apart.
+const pageErrors = new WeakSet(), noMatch = new WeakSet();
+export const isPageError = error => pageErrors.has(error);
+export const isNoMatch = error => noMatch.has(error);
 
 function parseEnvelope(raw) {
   const envelope = JSON.parse(raw);
@@ -298,7 +310,9 @@ function parseEnvelope(raw) {
     throw new Error('Invalid handle response from Blood driver');
   }
   if (!envelope.ok) {
-    throw toThrownError(envelope.error);
+    const error = toThrownError(envelope.error);
+    (envelope.missing ? noMatch : pageErrors).add(error);
+    throw error;
   }
   return envelope;
 }
@@ -330,7 +344,7 @@ export function checkEvaluationOptions(count, options) {
     throw Error('Too many arguments. If you need to pass more than 1 argument to the function wrap them in an object.');
 }
 
-function encodeFunctionOrExpression(pageFunction, allowString) {
+export function encodeFunctionOrExpression(pageFunction, allowString) {
   if (typeof pageFunction === 'function') {
     return { fn: pageFunction.toString(), isExpr: false };
   }
@@ -377,6 +391,15 @@ export class JSHandle {
       preview: typeof descriptor.preview === 'string' ? descriptor.preview : 'JSHandle@object',
       disposed: false,
     };
+    // Track actual remote handle ownership when an upstream fixture enables
+    // leak checking. The production client does not retain these handles.
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && globalThis.leakedJSHandles instanceof Map) {
+      this.worldNameForTest = () => 'main';
+      this.preview = () => this.toString();
+      const allocated = new Error('JSHandle allocated');
+      Error.captureStackTrace(allocated, JSHandle);
+      globalThis.leakedJSHandles.set(this, allocated);
+    }
   }
 
   asElement() {
@@ -386,6 +409,8 @@ export class JSHandle {
   toString() {
     return this[kHandleState].preview;
   }
+
+  _frame() { return this[kHandleState].frame; }
 
   async evaluate(pageFunction, ...args) {
     assertAlive(this);
@@ -442,6 +467,7 @@ export class JSHandle {
     const state = this[kHandleState];
     if (state.disposed) return;
     state.disposed = true;
+    if (this.worldNameForTest) globalThis.leakedJSHandles?.delete(this);
     if (isPageClosed(this[kPage])) return;
     try {
       await this[kRequest]('handle.dispose', '', JSON.stringify({ id: state.id }));
@@ -490,6 +516,13 @@ async function waitForHandleState(handle, state, options = {}) {
   }
 }
 
+async function frameIsVisible(frame) {
+  if (!frame?.parentFrame()) return true;
+  const owner = await frame.frameElement();
+  try { return await owner.isVisible(); }
+  finally { await owner.dispose(); }
+}
+
 export class ElementHandle extends JSHandle {
   async dispatchEvent(type, init = {}) {
     assertAlive(this);
@@ -524,7 +557,7 @@ export class ElementHandle extends JSHandle {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const payload = { id: this[kHandleState].id };
     const env = parseEnvelope(await this[kRequest]('handle.querySelector', selector, JSON.stringify(payload)));
-    return wrapHandle(this[kPage], this[kRequest], env.handle);
+    return wrapHandle(this[kPage], await this[kPage]._handleRequest(env, this[kRequest]), env.handle);
   }
 
   async $$(selector) {
@@ -532,7 +565,8 @@ export class ElementHandle extends JSHandle {
     if (typeof selector !== 'string') throw new TypeError('Expected string selector');
     const payload = { id: this[kHandleState].id };
     const env = parseEnvelope(await this[kRequest]('handle.querySelectorAll', selector, JSON.stringify(payload)));
-    return env.handles.map(desc => wrapHandle(this[kPage], this[kRequest], desc));
+    const request = await this[kPage]._handleRequest(env, this[kRequest]);
+    return env.handles.map(desc => wrapHandle(this[kPage], request, desc));
   }
 
   async $eval(selector, pageFunction, arg) {
@@ -580,9 +614,26 @@ export class ElementHandle extends JSHandle {
   isDisabled() { return this.#read('isDisabled'); }
   isEditable() { return this.#read('isEditable'); }
   isEnabled() { return this.#read('isEnabled'); }
-  isHidden() { return this.#read('isHidden'); }
-  isVisible() { return this.#read('isVisible'); }
-  boundingBox() { return this.#read('boundingBox'); }
+  async isHidden() { return !await this.isVisible(); }
+  isVisible() { return this._visible(false); }
+  async _visible(waiting) {
+    if (!await this.#read('isVisible', waiting)) return false;
+    return frameIsVisible(this[kHandleState].frame);
+  }
+  async boundingBox() {
+    const box = await this.#read('boundingBox');
+    if (!box) return null;
+    for (let frame = this[kHandleState].frame; frame?.parentFrame(); frame = frame.parentFrame()) {
+      const owner = await frame.frameElement();
+      try {
+        const origin = await owner.#read('boundingBox', true);
+        if (!origin) return null;
+        box.x += origin.x;
+        box.y += origin.y;
+      } finally { await owner.dispose(); }
+    }
+    return box;
+  }
 
   async waitForElementState(state, options = {}) {
     assertAlive(this);
@@ -625,9 +676,21 @@ export class ElementHandle extends JSHandle {
 
 // Page actions operate in the top-level probe. Borrow a same-origin node
 // there for the duration of the action and always release the borrowed handle.
+const remoteActions = new Set(['press','type','fill','focus','click','dblclick','hover','check','uncheck','setChecked','selectText']);
+export function frameChain(frame) {
+  const chain = [];
+  for (; frame.parentFrame(); frame = frame.parentFrame()) chain.unshift(frame._id);
+  return chain;
+}
 async function elementAction(handle, method, args) {
   assertAlive(handle);
   const page = handle[kPage];
+  const {id, frame} = handle[kHandleState];
+  if (frame?._remote && remoteActions.has(method)) {
+    // No node can be borrowed across origins. Act in its own document.
+    if (frame.isDetached()) throw Error('Frame was detached');
+    return page[method]('internal:frames=' + JSON.stringify({chain:frameChain(frame), selector:'handle:' + id}), ...args);
+  }
   const borrowed = handle[kHandleState].frame && await page.evaluateHandle(node => node, handle);
   try {
     return await page[method]('handle:' + (borrowed || handle)[kHandleState].id,...args);
@@ -651,6 +714,25 @@ export function installHandles(page, request) {
     throw new TypeError('installHandles(page, request) requires a page and bound request function');
   }
 
+  // A document cannot see the elements embedding it across origins. Name the
+  // whole chain when their visibility matters for the result.
+  function owners(frame, method, value) {
+    if (!frame._remote || !(method === 'handle.waitForElementState' || method.startsWith('handle.read.is') ||
+        (method === 'handle.elementRead' && /^is(Visible|Hidden)$/.test(JSON.parse(value).op)))) return undefined;
+    return frameChain(frame);
+  }
+
+  // The driver names the frame if a selector continued beyond the document
+  // that received the command. Its handles only work in that frame.
+  async function requestFor(env, outer) {
+    if (!env.frame) return outer;
+    if (!page._networkFrames.has(env.frame)) await page._refreshDocument();
+    const frame = page._networkFrames.get(env.frame);
+    if (!frame) throw Error('Frame was detached');
+    return frameRequest(frame);
+  }
+  page._handleRequest = requestFor;
+
   function frameRequest(frame) {
     if (!frame.parentFrame()) return request;
     const send = async (method, selector, value) => {
@@ -659,7 +741,7 @@ export function installHandles(page, request) {
         throw Error('Frame was detached');
       }
       try {
-        return await request('handle.inFrame',JSON.stringify({frame:frame._id,method,selector}),value);
+        return await request('handle.inFrame',JSON.stringify({frame:frame._id,method,selector,chain:owners(frame,method,value)}),value);
       } catch (error) {
         // Detachment may have happened while the command waited in the queue.
         if (frame.isDetached()) {
@@ -673,6 +755,21 @@ export function installHandles(page, request) {
     };
     send.frame = frame;
     return send;
+  }
+
+  async function queryHandles(selector, all, payload) {
+    const method = all ? 'handle.elementHandles' : 'handle.elementHandle';
+    const env = parseEnvelope(await request(method, selector, JSON.stringify(payload)));
+    let send = request;
+    if (env.frame) {
+      // The driver resolved an opaque iframe. Only its document registry can
+      // service subsequent operations on the returned handles.
+      if (page._framesDirty || !page.frames().some(f => f._id === env.frame)) await page._refreshDocument();
+      const frame = page.frames().find(f => f._id === env.frame);
+      if (!frame) throw Error('Frame was detached');
+      send = frameRequest(frame);
+    }
+    return all ? env.handles.map(desc => wrapHandle(page, send, desc)) : wrapHandle(page, send, env.handle);
   }
 
   let nextWait = 0;
@@ -726,8 +823,10 @@ export function installHandles(page, request) {
       const arg = serializeArgument({element, init}, page, frame);
       await run(frameRequest(owner), 'handle.dispatchEvent', '', {type, arg});
     },
-    _frameRead(frame, method, selector, arg = '') {
-      return frameRequest(frame)('handle.read.' + method, selector, arg);
+    async _frameRead(frame, method, selector, arg = '') {
+      const result = await frameRequest(frame)('handle.read.' + method, selector, arg);
+      if (method === 'isVisible' && result === 'true') return String(await frameIsVisible(frame));
+      return result;
     },
     _frameContent(frame, includeShadow) {
       return frameRequest(frame)('handle.documentContent', '', String(!!includeShadow));
@@ -742,7 +841,8 @@ export function installHandles(page, request) {
       const send = frameRequest(frame);
       const method = all ? 'handle.elementHandles' : 'handle.elementHandle';
       const env = parseEnvelope(await send(method,selector,JSON.stringify({strict,timeout:0,nullable:true})));
-      return all ? env.handles.map(desc => wrapHandle(page,send,desc)) : wrapHandle(page,send,env.handle);
+      const owner = await requestFor(env, send);
+      return all ? env.handles.map(desc => wrapHandle(page,owner,desc)) : wrapHandle(page,owner,env.handle);
     },
     async _frameEvalOnSelector(frame, selector, all, pageFunction, arg) {
       if (typeof selector !== 'string') throw TypeError('Expected string selector');
@@ -794,14 +894,12 @@ export function installHandles(page, request) {
     async $(selector, {strict = false} = {}) {
       if (typeof selector !== 'string') throw new TypeError('selector: expected string, got ' + typeof selector);
       if (strict) return strictQuery(page, selector);
-      const env = parseEnvelope(await request('handle.elementHandle', selector, JSON.stringify({ strict: false, timeout: 0 })));
-      return wrapHandle(page, request, env.handle);
+      return queryHandles(selector, false, {strict:false, timeout:0});
     },
 
     async $$(selector) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
-      const env = parseEnvelope(await request('handle.elementHandles', selector, '{}'));
-      return env.handles.map(desc => wrapHandle(page, request, desc));
+      return queryHandles(selector, true, {});
     },
 
     async $eval(selector, pageFunction, arg) {
@@ -845,21 +943,18 @@ export function installHandles(page, request) {
       const timeout = validateTimeout(options?.timeout, 3000);
       const payload = { fn, arg: options?.exposeFunctions ? await evaluationArgument(page, arg) : serializeArgument(arg, page), strict: true, timeout };
       const env = await run(request, 'handle.locatorEvaluateHandle', selector, payload);
-      return wrapHandle(page, request, env.handle);
+      return wrapHandle(page, await requestFor(env, request), env.handle);
     },
 
     async _locatorElementHandle(selector, options) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const timeout = validateTimeout(options?.timeout, 3000);
-      const payload = { strict: true, timeout };
-      const env = parseEnvelope(await request('handle.elementHandle', selector, JSON.stringify(payload)));
-      return wrapHandle(page, request, env.handle);
+      return queryHandles(selector, false, {strict:true, timeout});
     },
 
     async _locatorElementHandles(selector) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
-      const env = parseEnvelope(await request('handle.elementHandles', selector, '{}'));
-      return env.handles.map(desc => wrapHandle(page, request, desc));
+      return queryHandles(selector, true, {});
     },
 
     async _releaseAllHandles() {

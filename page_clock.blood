@@ -1,0 +1,135 @@
+namespace playwright
+
+fn Page.clock_source(p: Page, session: str) -> str {
+    if p.tabs.get_view(session) is .Some(tab) { return p.clock_sources.get_cloned(tab.context) ?? "" }
+    ""
+}
+
+// A new WebKit renderer gets desktop orientation semantics before page scripts.
+const WEBKIT_DESKTOP_INIT: str = "delete window.orientation;"
+
+fn Page.webkit_bootstrap(p: Page, session: str, scripts: Vec<str>) -> str {
+    let clock = p.clock_source(session)
+    let other = std.text.join(scripts, "\n;\n")
+    if !p.page_is_mobile(session) { other = "$WEBKIT_DESKTOP_INIT\n$other" }
+    if clock.is_empty() { return other }
+    "$clock\n;\n$other"
+}
+
+fn Page.install_chromium_clock(mut p: Page, source: str, immediate: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = p.register_script(source, immediate)?
+    let old = p.clock_ids.get_cloned(p.session)
+    p.clock_ids.insert(p.session.clone(), id)
+    if old is .Some(identifier) { p.unregister_script(identifier)? }
+    if p.chromium_scripts.get_cloned(p.session) is .Some(scripts) {
+        let updated: Vec<ChromiumScript> = []
+        for script in scripts {
+            p.unregister_script(script.id)?
+            let current = p.register_script(script.source, false)?
+            updated.push(ChromiumScript { token: script.token.clone(), id: current, source: script.source.clone() })
+        }
+        p.chromium_scripts.insert(p.session.clone(), updated)
+    }
+}
+
+fn Page.attach_popup_clock(mut p: Page, session: str) fails { std.sys.IoError } {
+    let source = p.clock_source(session)
+    if source.is_empty() { return }
+    p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(source, true))?
+    p.clock_pending.insert(p.id, session.clone())
+}
+
+fn Page.record_clock_script(mut p: Page, id: u64, reply: std.json.Cursor) fails { std.json.Bad } {
+    if p.clock_pending.remove(id) is .Some(session) && p.tabs.contains(session) {
+        if reply.opt_field("result")? is .Some(result) {
+            p.clock_ids.insert(session, result.field("identifier")?.as_str()?)
+        }
+    }
+}
+
+fn Page.update_context_clock(mut p: Page, context: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    if p.frozen { fail BrowserError { message: "Cannot install a page clock with native virtual time active" } }
+    let data = std.json.Cursor.new(payload)
+    let source = data.field("source")?.as_str()?
+    let expression = data.field("expression")?.as_str()?
+    let home = p.session.clone()
+    defer { p.session = if p.tabs.contains(home) { home.clone() } else { "" } }
+    p.clock_sources.insert(context.clone(), source.clone())
+
+    // Update future documents before executing callbacks in live documents.
+    let sessions: Vec<str> = []
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context { sessions.push(key.clone()) }
+    }
+    if p.engine == "firefox" {
+        let _ = p.send_engine("Browser.setInitScripts", "{\"browserContextId\":${std.json.encode(context)},\"scripts\":[{\"script\":${std.json.encode(source)}}]}")?
+    } else {
+        for session in sessions.view_of() {
+            if !p.tabs.contains(session) { continue }
+            p.session = session.clone()
+            try {
+                if p.engine == "chromium" { p.install_chromium_clock(source, false)? }
+                else { p.install_init_scripts(p.scripts.get_cloned(session) ?? [])? }
+            } catch {
+                BrowserError { message } => { if p.tabs.contains(session) { fail BrowserError { message } } },
+                _ => ?
+            }
+        }
+    }
+
+    let first = ""
+    for session in sessions.view_of() {
+        if !p.tabs.contains(session) { continue }
+        p.session = session.clone()
+        let error = p.apply_clock(expression)?
+        if first.is_empty() { first = error }
+    }
+    first
+}
+
+priv fn Page.apply_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let main = p.main_frame_id()?
+    let prefix = "${p.session} "
+    let child_worlds: Vec<str> = []
+    for key in p.worlds.keys_view() {
+        if key.starts_with(prefix) && key != "$prefix$main" {
+            if p.worlds.get_cloned(key) is .Some(world) { child_worlds.push(world) }
+        }
+    }
+    defer { p.world = "" }
+    let first = p.eval_clock(expression)?
+    for world in child_worlds.view_of() {
+        if p.session.is_empty() { break }
+        p.world = world.clone()
+        let error = p.eval_clock(expression)?
+        if first.is_empty() { first = error }
+    }
+    first
+}
+
+priv fn Page.eval_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    try {
+        if p.engine == "webkit" {
+            let id = p.remote_object("({})")?
+            defer p.release_remote(id)?
+            return p.invoke(id, "function(){return $expression}")?
+        }
+        let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
+        let reply = p.call("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}$world}")?
+        remote_result(reply)?.field("value")?.as_str()?
+    } catch {
+        BrowserError { message } => {
+            // New documents get the registered snapshot even when a live
+            // document disappears while its timers are being advanced.
+            if context_gone(message) || message.contains("Inspected target navigated or closed") ||
+                message == "Target page, context or browser has been closed" { "" }
+            else { message }
+        },
+        _ => ?
+    }
+}

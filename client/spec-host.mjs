@@ -1,60 +1,121 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { inspect } from 'node:util';
+import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
 import { resolve as resolvePath, dirname, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
+  declaredLocks,
   listTitles,
+  finishDiscovery,
+  resetRegistry,
   SkipSignal,
   runWithTestContext,
   getEffectivePool,
   getScopePool,
   getDeclaredSkip,
-  getDeclaredFail,
   getSerialScopes,
   buildTestInfo,
+  markSlow,
   buildUpstreamFixtures,
 } from './test.js';
 import { withSelectorScope } from './locators.js';
 import { withSoftAssertions } from './expect.js';
-import { FixtureRunner } from './fixtures.js';
+import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
+import { CallbackClock, captureWorkerErrors, runCallback } from './test-clock.js';
 import * as engines from './index.js';
+import { fixtureBrowsers } from './driver.js';
 
 // Already active in this process. Do not let the relative path leak into user processes.
 delete process.env.NODE_COMPILE_CACHE;
+delete process.env.BLOOD_SUITE_PLAN;
 
 const EXIT_SKIPPED = 77;
 const EXIT_EXPECTED_FAILURE = 78;
 const EXIT_UNEXPECTED_PASS = 79;
+const EXIT_WORKER_ERROR = 80;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
-const specFile = path ? resolvePath(path) : '';
+let specFile = path ? resolvePath(path) : '';
+const inlineSuite = process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
+  specFile.includes('/.reference/playwright/tests/playwright-test/');
+const inline = process.env.BLOOD_INLINE_PROJECT
+  ? (await import('../tools/reference-inline.mjs')).installInlineHost(specFile)
+  : undefined;
 // Upstream CommonJS specs also use these when checking the user's stack frame.
 if (process.env.BLOOD_UPSTREAM_REFERENCE && specFile) {
   globalThis.__filename = specFile;
   globalThis.__dirname = dirname(specFile);
+  globalThis.require = createRequire(specFile);
 }
+
+// The upstream event suite uses require.resolve to load this same emitter in
+// a separate Node process. Keep its CommonJS resolver local to that host.
+const specURL = pathToFileURL(specFile).href;
+const eventSuite = process.env.BLOOD_UPSTREAM_URL && specURL.includes('/.reference/playwright/tests/library/events/');
+const pageListeners = process.env.BLOOD_UPSTREAM_URL && specURL.endsWith('/.reference/playwright/tests/page/page-listeners.spec.ts');
+if ((action === 'list' && process.permission && specURL.includes('/.reference/playwright/tests/')) || eventSuite || (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/library/')))
+  globalThis.require = createRequire(specFile);
 
 // Resolve the standard import only inside this child. Never change the user's
 // project, node_modules tree, or the upstream reference process.
 registerHooks({
   resolve(specifier, context, next) {
+    if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(specFile).href)
+      return {url:new URL('../tools/reference-inline.mjs', import.meta.url).href,shortCircuit:true};
     if (process.env.BLOOD_UPSTREAM_URL && context.parentURL?.includes('/.reference/playwright/tests/')) {
-      if ((specifier === '../config/browserTest' || specifier === './pageTest') && context.parentURL === pathToFileURL(path).href)
+      // Only a permission-locked list command may inspect the original
+      // Electron fixture's exports. No device or browser is launched here.
+      if (action === 'list' && process.permission && specifier === 'playwright' &&
+          context.parentURL.endsWith('/tests/electron/electronTest.ts'))
+        return {url:new URL('../bench/node_modules/playwright-core/index.mjs',import.meta.url).href,shortCircuit:true};
+      if (action === 'list' && process.permission && specifier === '@playwright/test' &&
+          (context.parentURL.includes('/tests/config/') || context.parentURL.endsWith('/tests/mcp/fixtures.ts')))
+        return {url:new URL('../tools/reference-base.mjs', import.meta.url).href,shortCircuit:true};
+      if (specifier === './fixtures' && !process.permission && context.parentURL === pathToFileURL(specFile).href &&
+          context.parentURL.includes('/.reference/playwright/tests/mcp/') && process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+        return {url:new URL('../tools/reference-mcp.mjs',import.meta.url).href,shortCircuit:true};
+      if (eventSuite && specifier === './utils')
+        return {url:new URL('./utils.ts',context.parentURL).href,shortCircuit:true};
+      if ((eventSuite && specifier === '../../../packages/playwright-core/lib/coreBundle') ||
+          (pageListeners && specifier === '../../packages/playwright-core/lib/coreBundle'))
+        return {url:new URL('../tools/reference-events.mjs',import.meta.url).href,shortCircuit:true};
+      // Match the resolved path, including imports from nested suites.
+      const source = specifier.startsWith('.') ? new URL(specifier, context.parentURL).pathname : '';
+      if (context.parentURL.includes('/tests/library/inspector/')) {
+        if (['../../config/browserTest','../../config/baseTest','../../../packages/playwright-core/lib/coreBundle'].includes(specifier))
+          return {url:new URL('../tools/reference-inspector.mjs',import.meta.url).href,shortCircuit:true};
+        if (['./inspectorTest','./pause-helper'].includes(specifier))
+          return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      }
+      const config = source.match(/\/tests\/config\/(browserTest|testserver|utils|errors|comparator)$/)?.[1];
+      if (config === 'browserTest' || source.endsWith('/tests/page/pageTest'))
         return {url:new URL('../tools/reference-test.mjs',import.meta.url).href,shortCircuit:true};
+      if (config === 'testserver')
+        return {url:new URL('../tools/reference-server.mjs',import.meta.url).href,shortCircuit:true};
+      if (config)
+        return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === 'pngjs')
+        return {url:new URL('../tools/reference-png.mjs',import.meta.url).href,shortCircuit:true};
+      // The CLI family keeps its own fixture file. Only its MCP base is replaced.
+      if (specifier === './cli-fixtures' && context.parentURL.includes('/tests/mcp/'))
+        return {url:new URL('./cli-fixtures.ts',context.parentURL).href,shortCircuit:true};
+      if (source.endsWith('/tests/config/commonFixtures'))
+        return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
+      if (/\/tests\/mcp\/cli-[\w-]+(?:\.spec)?\.ts$/.test(context.parentURL)) {
+        if (specifier === './fixtures' || specifier === '../../packages/playwright-core')
+          return {url:new URL('../tools/reference-cli.mjs',import.meta.url).href,shortCircuit:true};
+      }
       if (specifier === 'formidable')
         return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
-      if (specifier === '../config/utils' || specifier === '../config/errors')
-        return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       if (specifier === 'ws')
         return {url:new URL('../tools/reference-ws.mjs',import.meta.url).href,shortCircuit:true};
-      if (specifier === '../../packages/playwright-core/lib/coreBundle' || specifier === '../../packages/playwright-core/lib/utilsBundle') {
+      if (/\/packages\/playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source)) {
         const name = specifier.split('/').pop();
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
       }
@@ -65,17 +126,37 @@ registerHooks({
       return { url: new URL('./index.js', import.meta.url).href, shortCircuit: true };
     return next(specifier, context);
   },
+  load(url, context, next) {
+    // Node only strips types. This one upstream fixture also uses decorators.
+    if (process.env.BLOOD_UPSTREAM_URL && url.endsWith('/.reference/playwright/tests/library/inspector/inspectorTest.ts')) {
+      const ts = createRequire(new URL('../bench/package.json', import.meta.url))('typescript');
+      const {outputText} = ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
+        compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.ESNext},
+      });
+      return {format:'module', source:outputText, shortCircuit:true};
+    }
+    return next(url, context);
+  },
 });
 
 async function loadSpec() {
   // Loading .cts through the ESM translator gives it a require function
   // which bypasses synchronous resolution hooks in Node 25.
-  if (specFile.endsWith('.cts')) createRequire(import.meta.url)(specFile);
-  else await import(pathToFileURL(specFile).href);
+  if (specFile.endsWith('.cts') || (inline && !/\.m[jt]s$/.test(specFile))) {
+    // The ESM-to-CJS translator bypasses module hooks in nested require().
+    // Synchronous loading still supports ES modules without top-level await.
+    try { createRequire(import.meta.url)(specFile); }
+    catch (error) {
+      if (error.code !== 'ERR_REQUIRE_ASYNC_MODULE') throw error;
+      await import(pathToFileURL(specFile).href);
+    }
+  } else await import(pathToFileURL(specFile).href);
+  await finishDiscovery();
 }
 
 function formatErrors(errors) {
   if (!errors.length) return '';
+  if (inline) return inline.formatErrors(errors);
   if (errors.length === 1) return inspect(errors[0], { depth: 4 }).slice(0, 65536);
   return inspect(new AggregateError(errors, 'Multiple errors'), { depth: 4 }).slice(0, 65536);
 }
@@ -88,6 +169,7 @@ class WorkerSession {
     this.fixtureRunner = new FixtureRunner();
     this.activeScopes = [];
     this.skippedScopes = new Map();
+    this.workerModifiers = new Map();
     this.failedSerialScopes = new Set();
 
     this.fixtureRunner.setExternal('browserName', engineName);
@@ -108,12 +190,43 @@ class WorkerSession {
     if (!this.browserLaunchPromise) {
       const launcher = engines[this.engineName];
       if (!launcher) throw new Error(`Unknown browser engine: ${this.engineName}`);
-      this.browserLaunchPromise = launcher.launch().then(browser => {
+      this.browserLaunchPromise = (async () => {
+        if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+          this.proxy = await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
+        const browser = await launcher.launch(this.proxy ? {_referenceProxyPort:this.proxy.port} : {});
+        try { await this.proxy?.verify(browser); }
+        catch (error) {
+          await browser.close().catch(() => {});
+          throw error;
+        }
         this.browser = browser;
         return browser;
-      });
+      })();
     }
     return this.browserLaunchPromise;
+  }
+
+  async allHook(kind, hook, pool, info, errors) {
+    // All-hooks get a short, independent fixture scope. Never attach a
+    // normal per-test page or context to an entire suite.
+    const invoke = () => runWithTestContext({info, steps:[]}, async () => {
+      try {
+        for (const name of hook.deps) {
+          if (name === 'page' || name === 'context')
+            throw Error('"' + kind + '" hook cannot depend on test-scoped fixture "' + name + '"');
+        }
+        await this.fixtureRunner.setupTestAuto(pool, info, true);
+        const {args} = await this.fixtureRunner.resolveArguments(pool, hook.deps, {hookName:kind, info});
+        await runCallback(info, kind, () => hook.fn(args, info), hook.location);
+      } catch (error) {
+        if (error instanceof SkipSignal) return true;
+        errors.push(error);
+      } finally {
+        errors.push(...await this.fixtureRunner.teardownScope('test', info));
+      }
+      return false;
+    });
+    return info._clock ? info._clock.isolated(kind, hook.location, invoke) : invoke();
   }
 
   async closeActiveScopes(targetCount, info, teardownErrors) {
@@ -128,36 +241,27 @@ class WorkerSession {
       project: { name: this.engineName, use: {} },
       config: {},
       workerIndex: Number(process.env.TEST_WORKER_INDEX || 0),
-      parallelIndex: 0,
+      parallelIndex: Number(process.env.TEST_PARALLEL_INDEX || 0),
       repeatEachIndex: 0,
       attach(name, options = {}) { this.attachments.push({ name, ...options }); },
     };
     while (this.activeScopes.length > targetCount) {
       const scope = this.activeScopes.pop();
       this.skippedScopes.delete(scope.id);
+      this.workerModifiers.delete(scope.id);
       const scopesUpTo = [...this.activeScopes, scope];
       for (const hook of scope.afterAll) {
-        const hookPool = getScopePool(hook.pool, scopesUpTo);
-        try {
-          const hookArgs = await this.fixtureRunner.resolveFor(hookPool, hook.deps, {
-            scope: 'worker',
-            hookName: 'afterAll',
-            info: hookInfo,
-          });
-          await runWithTestContext({ info: hookInfo, steps: [] }, () => hook.fn(hookArgs, hookInfo));
-        } catch (error) {
-          if (!(error instanceof SkipSignal)) {
-            teardownErrors.push(error);
-          }
-        }
+        const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+        await this.allHook('afterAll', hook, hookPool, hookInfo, teardownErrors);
       }
     }
   }
 
-  async shutdown(info = undefined) {
+  async shutdown(info = this.lastInfo) {
     const errors = [];
     await this.closeActiveScopes(0, info, errors);
     errors.push(...await this.fixtureRunner.teardownScope('worker'));
+    if (info?._clock) errors.push(...info._clock.lateErrors.splice(0));
     if (this.browser) {
       try {
         await this.browser.close();
@@ -166,6 +270,15 @@ class WorkerSession {
       }
       this.browser = null;
       this.browserLaunchPromise = null;
+    }
+    // The pinned browserType fixture allows launching independent browsers.
+    // A worker must release those processes even if the spec never closed them.
+    for (const browser of [...(fixtureBrowsers ?? [])]) {
+      try { await browser.close(); } catch (error) { errors.push(error); }
+    }
+    if (this.proxy) {
+      try { await this.proxy.close(); } catch (error) { errors.push(error); }
+      this.proxy = undefined;
     }
     if (this.servers) {
       try { await this.servers.stop(); } catch (e) { errors.push(e); }
@@ -180,33 +293,50 @@ class WorkerSession {
     return withSelectorScope(() => this.runCase(...args));
   }
 
-  async runCase(testTitle, testRetry, { singleRun = false } = {}) {
+  async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow } = {}) {
     const entry = registry.get(testTitle);
     if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
 
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite) {
       if (!this.servers) {
         this.servers = await (await import('../tools/reference-server.mjs')).createServers();
         this.fixtureRunner.setExternal('server',this.servers.server);
         this.fixtureRunner.setExternal('httpsServer',this.servers.httpsServer);
+        this.fixtureRunner.setExternal('playwright',(await import('../tools/reference-playwright.mjs')).playwright);
       }
       this.servers.reset();
     }
-    const pool = getEffectivePool(entry);
+    const pool = getEffectivePool(entry, inline?.use);
     const info = buildTestInfo(entry, {
       title: testTitle,
       retry: testRetry,
       file: specFile,
       browserName: this.engineName,
     });
+    if (notifySlow) info._notifySlow = notifySlow;
+    inline?.configure(info, entry);
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
+      // The pinned suite compares JPEG and WebP decoded pixels. Different
+      // platform encoders can legitimately emit different file bytes.
+      info._referenceImageComparator = type => createRequire(import.meta.url)(
+        '../bench/node_modules/playwright-core/lib/coreBundle.js').utils.getComparator(type);
+    }
+    if (inline) {
+      Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline.debug)});
+      this.lastInfo = info;
+    }
     // Allocate on first use. Each worker and retry owns a unique directory.
     // Only the conformance harness produces disposable, temporary files.
     let output;
     Object.defineProperty(info, 'outputDir', {get: () => info.outputPath()});
     info.outputPath = (...segments) => {
       if (!output) {
-        if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
-          output = mkdtempSync(resolvePath(tmpdir(), 'blood-reference-'));
+        if (inline) {
+          output = inline.outputPath(info);
+        } else if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+          // A child started here sees the actual path via process.cwd()
+          // even when tmpdir() uses a symlink, such as /var on macOS.
+          output = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-reference-'));
           (this.outputDirs ??= []).push(output);
         } else {
           const root = resolvePath('test-results');
@@ -216,20 +346,17 @@ class WorkerSession {
         }
       }
       const file = resolvePath(output, ...segments);
-      if (file !== output && !file.startsWith(output + sep)) throw Error('Path must be inside the test output directory');
-      return file;
+      if (file !== output && !file.startsWith(output + sep))
+        throw Error('The outputPath is not allowed outside of the parent directory. Please fix the defined path.\noutputPath: ' + segments.join(sep));
+      return info._localFile ? info._localFile(file) : file;
     };
-    if (getDeclaredFail(entry)) {
-      info.annotations.push({ type: 'fail' });
+    if (info.annotations.some(a => a.type === 'slow')) {
+      markSlow(info);
     }
 
     // Declared skip / fixme / static skip modifier: do not launch browser or run hooks.
     const declaredSkip = getDeclaredSkip(entry);
     if (declaredSkip) {
-      const annotation = declaredSkip.description !== undefined
-        ? { type: declaredSkip.kind, description: declaredSkip.description }
-        : { type: declaredSkip.kind };
-      info.annotations.push(annotation);
       info.expectedStatus = 'skipped';
       info.status = 'skipped';
       info.duration = Date.now() - info._startedAt;
@@ -257,6 +384,7 @@ class WorkerSession {
 
     const setupErrors = [];
     const teardownErrors = [];
+    let blocked = 0;
     let bodyError = null;
     let skipped = false;
     let ranBeforeEachOrBody = false;
@@ -280,37 +408,30 @@ class WorkerSession {
       teardownErrors.push(...await this.fixtureRunner.teardownScope('worker'));
     }
 
-    // Check if an active ancestor scope was already skipped by its beforeAll.
-    for (let i = 0; i < common; i++) {
-      const skipInfo = this.skippedScopes.get(entry.scopes[i].id);
-      if (skipInfo) {
-        const annotation = skipInfo.description !== undefined
-          ? { type: skipInfo.kind, description: skipInfo.description }
-          : { type: skipInfo.kind };
-        info.annotations.push(annotation);
+    const isWorkerModifier = mod => mod.deps.every(name => pool.get(name)?.scope === 'worker');
+    const applyModifier = annotation => {
+      info.annotations.push({...annotation});
+      if (annotation.type === 'skip' || annotation.type === 'fixme') {
         info.expectedStatus = 'skipped';
-        info.status = 'skipped';
         skipped = true;
-        break;
-      }
-    }
-
-    // Apply static non-skip modifiers (fail, slow).
-    if (!skipped && teardownErrors.length === 0) {
-      for (const scope of entry.scopes) {
-        for (const mod of scope.modifiers) {
-          if (typeof mod.condition === 'function') continue;
-          if (!mod.condition) continue;
-          if (mod.type === 'fail') {
-            info.annotations.push(mod.description !== undefined ? { type: 'fail', description: mod.description } : { type: 'fail' });
-            info.expectedStatus = 'failed';
-          } else if (mod.type === 'slow' && !info._slow) {
-            info._slow = true;
-            info.timeout = info.timeout * 3;
-            info.annotations.push(mod.description !== undefined ? { type: 'slow', description: mod.description } : { type: 'slow' });
-          }
-        }
-      }
+      } else if (annotation.type === 'fail') info.expectedStatus = 'failed';
+      else if (annotation.type === 'slow') markSlow(info);
+    };
+    const evaluateModifier = async (mod, scope) => {
+      inline?.pendingModifier(mod);
+      try {
+        const args = (await this.fixtureRunner.resolveArguments(pool, mod.deps, {scope, info})).args;
+        if (!await runCallback(info, mod.type, () => mod.condition(args), mod.location)) return;
+        const {condition, deps, ...annotation} = mod;
+        return annotation;
+      } finally { inline?.pendingModifier(); }
+    };
+    // A worker-only condition runs once before beforeAll. A beforeAll skip
+    // and its original location are inherited by subsequent tests.
+    for (let i = 0; i < common && !skipped; ++i) {
+      const id = entry.scopes[i].id;
+      for (const annotation of this.workerModifiers.get(id) ?? []) applyModifier(annotation);
+      if (this.skippedScopes.has(id)) applyModifier(this.skippedScopes.get(id));
     }
 
     const runCtx = { info, steps: [] };
@@ -330,68 +451,57 @@ class WorkerSession {
             const scope = entry.scopes[i];
             this.activeScopes.push(scope);
             const scopesUpTo = entry.scopes.slice(0, i + 1);
-            for (const hook of scope.beforeAll) {
-              const hookPool = getScopePool(hook.pool, scopesUpTo);
-              let hookArgs;
+            const inherited = [];
+            this.workerModifiers.set(scope.id, inherited);
+            for (const mod of scope.modifiers) {
+              if (typeof mod.condition !== 'function' || !isWorkerModifier(mod)) continue;
               try {
-                hookArgs = await this.fixtureRunner.resolveFor(hookPool, hook.deps, {
-                  scope: 'worker',
-                  hookName: 'beforeAll',
-                  info,
-                });
-              } catch (error) {
-                setupErrors.push(error);
-                break;
-              }
-              try {
-                await hook.fn(hookArgs, info);
+                const evaluate = () => evaluateModifier(mod, 'worker');
+                const annotation = info._clock ? await info._clock.isolated(mod.type, mod.location, evaluate) : await evaluate();
+                if (annotation) {
+                  inherited.push(annotation);
+                  applyModifier(annotation);
+                }
               } catch (error) {
                 if (error instanceof SkipSignal) {
-                  this.skippedScopes.set(scope.id, { kind: error.kind, description: error.description });
+                  this.skippedScopes.set(scope.id, info.annotations.at(-1));
                   skipped = true;
-                  break;
-                }
-                setupErrors.push(error);
+                } else setupErrors.push(error);
+              }
+              if (skipped || setupErrors.length) break;
+            }
+            if (skipped) break;
+            for (const hook of scope.beforeAll) {
+              const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+              const from = info.annotations.length;
+              if (await this.allHook('beforeAll', hook, hookPool, info, setupErrors)) {
+                this.skippedScopes.set(scope.id, info.annotations.at(-1));
+                skipped = true;
                 break;
               }
+              inherited.push(...info.annotations.slice(from));
             }
+            if (setupErrors.length) blocked = i + 1;
             if (skipped || setupErrors.length > 0) break;
           }
         }
 
-        // Evaluate function-based describe modifiers (e.g. test.skip(({ browserName }) => ...)).
-        if (!skipped && setupErrors.length === 0 && teardownErrors.length === 0) {
+        // A test fixture may change per attempt, so evaluate its conditions
+        // afresh before any beforeEach hook.
+        if (!skipped && !setupErrors.length && !teardownErrors.length) {
           for (const scope of entry.scopes) {
             for (const mod of scope.modifiers) {
-              if (typeof mod.condition !== 'function') continue;
-              let matched;
+              if (typeof mod.condition !== 'function' || isWorkerModifier(mod)) continue;
               try {
-                const modArgs = await this.fixtureRunner.resolveFor(pool, mod.deps || [], {
-                  scope: 'test',
-                  info,
-                });
-                matched = Boolean(await mod.condition(modArgs));
+                const annotation = await evaluateModifier(mod, 'test');
+                if (annotation) applyModifier(annotation);
               } catch (error) {
-                setupErrors.push(error);
-                break;
+                if (error instanceof SkipSignal) skipped = true;
+                else setupErrors.push(error);
               }
-              if (!matched) continue;
-              const annotation = mod.description !== undefined
-                ? { type: mod.type, description: mod.description }
-                : { type: mod.type };
-              info.annotations.push(annotation);
-              if (mod.type === 'skip' || mod.type === 'fixme') {
-                info.expectedStatus = 'skipped';
-                skipped = true;
-                break;
-              } else if (mod.type === 'fail') {
-                info.expectedStatus = 'failed';
-              } else if (mod.type === 'slow' && !info._slow) {
-                info._slow = true;
-                info.timeout = info.timeout * 3;
-              }
+              if (skipped || setupErrors.length) break;
             }
-            if (skipped || setupErrors.length > 0) break;
+            if (skipped || setupErrors.length) break;
           }
         }
 
@@ -400,7 +510,8 @@ class WorkerSession {
           try {
             await this.fixtureRunner.setupTestAuto(pool, info);
           } catch (error) {
-            setupErrors.push(error);
+            if (error instanceof SkipSignal) skipped = true;
+            else setupErrors.push(error);
           }
         }
 
@@ -414,49 +525,53 @@ class WorkerSession {
                 const scope = entry.scopes[i];
                 const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.beforeEach) {
-                  const hookPool = getScopePool(hook.pool, scopesUpTo);
+                  if (info._clock?.exhausted()) return;
+                  const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
                   let hookArgs;
                   try {
-                    hookArgs = await this.fixtureRunner.resolveFor(hookPool, hook.deps, {
+                    hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
                       scope: 'test',
                       hookName: 'beforeEach',
                       info,
-                    });
+                    })).args;
                   } catch (error) {
-                    setupErrors.push(error);
+                    if (error instanceof SkipSignal) skipped = true;
+                    else setupErrors.push(error);
                     return;
                   }
                   try {
-                    await hook.fn(hookArgs, info);
+                    await runCallback(info, 'beforeEach', () => hook.fn(hookArgs, info), hook.location);
                   } catch (error) {
                     if (error instanceof SkipSignal) {
                       skipped = true;
                       return;
                     }
                     setupErrors.push(error);
-                    return;
+                    if (!info._clock) return;
                   }
                 }
               }
 
+              if (setupErrors.length) return;
               let testArgs;
               try {
-                testArgs = await this.fixtureRunner.resolveFor(pool, entry.deps, {
+                testArgs = (await this.fixtureRunner.resolveArguments(pool, entry.deps, {
                   scope: 'test',
                   info,
-                });
+                })).args;
               } catch (error) {
-                setupErrors.push(error);
+                if (error instanceof SkipSignal) skipped = true;
+                else setupErrors.push(error);
                 return;
               }
 
               try {
-                await entry.callback(testArgs, info);
+                await runCallback(info, 'test', () => entry.callback(testArgs, info));
               } catch (error) {
                 if (error instanceof SkipSignal) {
                   skipped = true;
                 } else {
-                  bodyError = error;
+                  bodyError = error || Error(String(error));
                 }
               }
             });
@@ -467,17 +582,27 @@ class WorkerSession {
           if (softFailure) {
             if (setupErrors.length > 0) {
               setupErrors.push(softFailure);
-            } else if (!skipped) {
+            } else {
+              // A hard error or a late skip must not erase earlier soft failures.
+              skipped = false;
               if (bodyError) {
-                info.errors.push(softFailure);
-              } else {
-                bodyError = softFailure;
-              }
+                info.errors.push(bodyError);
+                bodyError = new AggregateError(info.errors, 'Multiple assertion failures');
+              } else bodyError = softFailure;
             }
           }
         }
       });
     } finally {
+      // Teardown sees the real body status and gets a fresh test budget.
+      if (info._clock) {
+        info.duration = info._clock.duration;
+        info.error ??= setupErrors[0] ?? bodyError ?? teardownErrors[0];
+        if (info.error && !info.errors.length) info.errors.push(info.error);
+        if (info.status !== 'timedOut')
+          info.status = info.error ? 'failed' : skipped ? 'skipped' : 'passed';
+        info._clock.startCleanup();
+      }
       // Run afterEach hooks in inner-to-outer scope order, FIFO within each scope.
       if (ranBeforeEachOrBody) {
         try {
@@ -487,17 +612,23 @@ class WorkerSession {
                 const scope = entry.scopes[i];
                 const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.afterEach) {
-                  const hookPool = getScopePool(hook.pool, scopesUpTo);
+                  if (info._clock?.exhausted()) return;
+                  const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
                   try {
-                    const hookArgs = await this.fixtureRunner.resolveFor(hookPool, hook.deps, {
+                    const hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
                       scope: 'test',
                       hookName: 'afterEach',
                       info,
-                    });
-                    await hook.fn(hookArgs, info);
+                    })).args;
+                    await runCallback(info, 'afterEach', () => hook.fn(hookArgs, info), hook.location);
                   } catch (error) {
                     if (!(error instanceof SkipSignal)) {
                       teardownErrors.push(error);
+                      if (info._clock) {
+                        info.error ??= error;
+                        info.errors.push(error);
+                        if (info.status !== 'timedOut') info.status = 'failed';
+                      }
                     }
                   }
                 }
@@ -510,7 +641,7 @@ class WorkerSession {
       }
 
       // Tear down test-scoped fixtures in reverse dependency order.
-      teardownErrors.push(...await this.fixtureRunner.teardownScope('test'));
+      teardownErrors.push(...await this.fixtureRunner.teardownScope('test', info));
 
       // Close any leftover contexts created manually on the shared browser.
       if (this.browser && this.browser.isConnected()) {
@@ -527,10 +658,32 @@ class WorkerSession {
       // so teardown failures affect the single-run exit code.
       if (singleRun) {
         teardownErrors.push(...await this.shutdown(info));
+      } else if (nextTitle !== undefined) {
+        // With a known group boundary, attach afterAll errors to the last
+        // test of this suite rather than to the following unrelated test.
+        const retiring = setupErrors.length || teardownErrors.length || info._clock?.retire || info.status === 'timedOut' ||
+          Boolean(bodyError) !== (info.expectedStatus === 'failed');
+        const nextScopes = retiring ? [] : registry.get(nextTitle)?.scopes ?? [];
+        let keep = 0;
+        while (keep < this.activeScopes.length && this.activeScopes[keep] === nextScopes[keep]) ++keep;
+        await this.closeActiveScopes(keep, info, teardownErrors);
       }
     }
 
-    info.duration = Date.now() - info._startedAt;
+    info.duration = info._clock?.duration ?? Date.now() - info._startedAt;
+    if (info._clock) teardownErrors.push(...info._clock.lateErrors.splice(0));
+    const unhandled = info._clock?.unhandledError;
+    if (unhandled && info.expectedStatus === 'failed') {
+      // A detached promise can reject during an asynchronous teardown.
+      // Only move that exact error. Independent fixture failures still fail.
+      const index = teardownErrors.indexOf(unhandled);
+      if (index >= 0) teardownErrors.splice(index, 1);
+      bodyError ??= unhandled;
+    }
+    if (info.status === 'timedOut') {
+      const errors = [...setupErrors, ...(bodyError ? [bodyError] : []), ...teardownErrors];
+      return {ok:false, status:'timedOut', errors, blocked};
+    }
 
     // Genuine setup or teardown failures can never be hidden by skip or expected failure.
     if (setupErrors.length > 0 || teardownErrors.length > 0) {
@@ -540,12 +693,12 @@ class WorkerSession {
         ...teardownErrors,
       ];
       info.status = 'failed';
-      info.errors = [...allErrors, ...info.errors];
+      info.errors = [...new Set([...allErrors, ...info.errors])];
       info.error = allErrors[0];
       for (const serialScope of getSerialScopes(entry)) {
         this.failedSerialScopes.add(serialScope.id);
       }
-      return { ok: false, errors: allErrors };
+      return { ok: false, errors: allErrors, blocked };
     }
 
     if (skipped) {
@@ -556,8 +709,8 @@ class WorkerSession {
     if (info.expectedStatus === 'failed') {
       if (bodyError) {
         info.status = 'failed';
-        info.errors = [bodyError, ...info.errors];
-        info.error = bodyError;
+        if (!info.errors.length) info.errors = [bodyError];
+        info.error = info.errors[0];
         return { ok: true, status: 'expectedFailure', errors: [bodyError] };
       }
       const unexpectedPass = new Error(`Expected test "${testTitle}" to fail, but it passed`);
@@ -572,8 +725,8 @@ class WorkerSession {
 
     if (bodyError) {
       info.status = 'failed';
-      info.errors = [bodyError, ...info.errors];
-      info.error = bodyError;
+      if (!info.errors.length) info.errors = [bodyError];
+      info.error = info.errors[0];
       for (const serialScope of getSerialScopes(entry)) {
         this.failedSerialScopes.add(serialScope.id);
       }
@@ -590,16 +743,18 @@ class WorkerSession {
 async function serve() {
   const write = process.stdout.write.bind(process.stdout);
   const logs = new AsyncLocalStorage();
+  let activeOutput;
   for (const stream of ['stdout', 'stderr']) {
     const original = process[stream].write.bind(process[stream]);
     process[stream].write = (chunk, encoding, callback) => {
-      const current = logs.getStore();
-      if (!current) {
+      const current = isWorkerTeardown() ? activeOutput : logs.getStore();
+      if (inline && (!current || current === activeOutput)) inline.log(stream, chunk, encoding, !!current);
+      if (!current && !inline) {
         return stream === 'stderr'
           ? original(chunk, encoding, callback)
           : process.stderr.write(chunk, encoding, callback);
       }
-      if (current[stream].length < 262144) {
+      if (!inline && current && current[stream].length < 262144) {
         current[stream] += String(chunk).slice(0, 262144 - current[stream].length);
       }
       const done = typeof encoding === 'function' ? encoding : callback;
@@ -608,31 +763,75 @@ async function serve() {
     };
   }
   await loadSpec();
+  // A grouped worker may visit multiple files with compatible fixtures.
+  // Cache their registries separately, just like their Node module instances.
+  const modules = new Map();
+  async function switchModule(file) {
+    if (!inline || !file || file === specFile) return;
+    inline.selectFile(file);
+    modules.set(specFile, new Map(registry));
+    resetRegistry();
+    specFile = file;
+    if (modules.has(file)) {
+      for (const [title, entry] of modules.get(file)) registry.set(title, entry);
+    } else await loadSpec();
+  }
   const session = new WorkerSession(engine);
+  let closing = false;
+  const workerErrors = [];
+  const stopCapture = inline && captureWorkerErrors(workerErrors);
+  if (inline) session.progress = ms => { if (!closing) write('!' + ms + '\n'); };
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of inputs) {
-      const { title: testTitle, retry: testRetry } = JSON.parse(line);
+      const { title: testTitle, retry: testRetry, file, next } = JSON.parse(line);
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
+      activeOutput = output;
       try {
-        const result = await logs.run(output, () => session.invoke(testTitle, testRetry));
+        await switchModule(file);
+        // A late callback from a previous test must not extend the next attempt.
+        const notifySlow = inline ? undefined : () => {
+          if (activeOutput === output) write('!');
+        };
+        const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow}));
+        if (result.blocked) output.blocked = result.blocked;
+        if (inline) {
+          if (session.lastInfo?._clock?.retire) output.retire = true;
+          output.stderr += inline.record(undefined, result.ok, result.errors);
+          if (!result.ok) output.retry_limit = inline.retryLimit(result.errors);
+        }
         if (session.browser && !session.browser.isConnected()) {
           throw new Error('A reused test closed the shared browser');
         }
         output.ok = result.ok;
         if (result.status) output.status = result.status;
-        if (result.errors.length > 0) {
+        if (!inline && result.errors.length > 0) {
           output.stderr += formatErrors(result.errors);
         }
       } catch (err) {
         output.ok = false;
         output.stderr += inspect(err, { depth: 4 }).slice(0, 65536);
       }
+      if (!inline) activeOutput = undefined;
       write(JSON.stringify(output) + '\n');
-      if (!output.ok) break;
+      if (!output.ok || output.retire) break;
     }
   } finally {
-    const shutdownErrors = await session.shutdown();
+    closing = true;
+    const tail = { stdout: '', stderr: '' };
+    activeOutput = inline ? tail : undefined;
+    const shutdownErrors = inline ? await logs.run(tail, () => session.shutdown()) : await session.shutdown();
+    if (inline) {
+      await new Promise(resolve => setImmediate(resolve));
+      stopCapture();
+      shutdownErrors.push(...workerErrors);
+      if (shutdownErrors.length) tail.workerErrors = shutdownErrors.map(error => formatErrors([error]));
+      inline.record(tail);
+      // Finish the protocol before retiring the isolated process. Pending
+      // timers belonging to an aborted test must not delay the next host.
+      await new Promise(resolve => write('', resolve));
+      process.exit(shutdownErrors.length ? EXIT_WORKER_ERROR : process.exitCode ?? 0);
+    }
     if (shutdownErrors.length > 0) {
       process.stderr.write(formatErrors(shutdownErrors) + '\n');
       process.exitCode = 1;
@@ -640,13 +839,45 @@ async function serve() {
   }
 }
 
-if (action === 'serve') {
+async function listProject() {
+  const write = process.stdout.write.bind(process.stdout);
+  for (const stream of ['stdout', 'stderr']) {
+    process[stream].write = (chunk, encoding, callback) => {
+      inline.log(stream, chunk, encoding);
+      const done = typeof encoding === 'function' ? encoding : callback;
+      if (done) queueMicrotask(done);
+      return true;
+    };
+  }
+  const results = [];
+  for (const path of [specFile, ...process.argv.slice(7)]) {
+    resetRegistry();
+    inline.selectFile(path);
+    specFile = path;
+    try {
+      await loadSpec();
+      results.push({path, titles:inline.titles(registry), error:''});
+    } catch (error) {
+      results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
+    }
+  }
+  write(JSON.stringify(results));
+}
+
+if (action === 'project-list' && inline) {
+  await listProject();
+} else if (action === 'serve') {
   await serve();
 } else {
-  if (action === 'list') console.log = console.error;
+  if (action === 'list') console.log = inline ? (...args) => inline.log('stdout', format(...args) + '\n') : console.error;
   await loadSpec();
   if (action === 'list') {
-    process.stdout.write(JSON.stringify(listTitles()));
+    let titles = inline ? inline.titles(registry) : listTitles();
+    if (!inline && process.argv[7] === 'catalog' && titles.some(title => {
+      const entry = registry.get(title);
+      return entry.locks.length || entry.scopes.some(scope => scope.locks.length);
+    })) titles = titles.map(title => ({title, locks:declaredLocks(registry.get(title))}));
+    process.stdout.write(JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
     let result;

@@ -1,0 +1,594 @@
+namespace playwright
+
+// A screenshot is a series of short driver commands. A command that has to wait
+// for a font, an element or a navigation answers "~reason". The client owns the
+// deadline and repeats the step, so other commands can run in the meantime. The
+// preparation stays on the page between steps and is undone at the end.
+
+// Upper bound for one step while an element is still moving.
+priv const ELEMENT_STEP_MS: u64 = 500
+priv const CAPTURE_TIMEOUT: u64 = 10000000000
+priv const CAPTURE_GRACE: u64 = 250000000
+priv const CAPTURE_LOST: str = "The page navigated during the capture"
+
+priv struct CapturePage {
+    opaque: u64
+    settle: bool
+    fonts: bool
+    empty: bool
+    width: f64
+    height: f64
+    scroll_x: f64
+    scroll_y: f64
+    full_width: f64
+    full_height: f64
+    dpr: f64
+}
+
+@derive(Copy)
+struct CaptureArea {
+    rect: ClipRect
+    of_document: bool
+    fits: bool
+}
+
+priv struct FrameMask {
+    path: Vec<str>
+    selectors: Vec<str>
+}
+
+// All results are assembled without JSON.stringify or Array, since these
+// scripts share their globals with the page and it may have replaced them.
+priv const PREPARE: str = r#"(function(cfg) {
+    const xhtml = 'http://www.w3.org/1999/xhtml'
+    const root = document.documentElement
+    if (cfg.syncAnimations && document.head) {
+        const sync = document.createElement('style')
+        sync.textContent = 'body {}'
+        document.head.appendChild(sync)
+        root.getBoundingClientRect()
+        sync.remove()
+    }
+    let settle = false, opaque = 0
+    if (root && !(cfg.resume && window.__pwCleanupScreenshot)) {
+        try { window.__pwCleanupMask?.() } catch {}
+        try { window.__pwCleanupScreenshot?.() } catch {}
+        const roots = []
+        const collect = root => {
+            roots.push(root)
+            const walker = (root.ownerDocument || root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+            while (walker.nextNode()) {
+                const node = walker.currentNode
+                if (node.shadowRoot) collect(node.shadowRoot)
+                if (node.localName !== 'iframe' && node.localName !== 'frame') continue
+                const child = node.contentDocument
+                if (child?.documentElement) collect(child)
+                else if (!child && node.contentWindow) ++opaque
+            }
+        }
+        collect(document)
+        // Firefox shows the drawing of a canvas one frame later.
+        if (cfg.settleCanvas) settle = roots.some(root => root.querySelector('canvas'))
+        const cleanups = []
+        window.__pwCleanupScreenshot = () => {
+            for (let i = cleanups.length - 1; i >= 0; i--) {
+                try { cleanups[i]() } catch {}
+            }
+            delete window.__pwCleanupScreenshot
+        }
+        window.__pwCleanupScreenshot.opaque = opaque
+        if (cfg.style) {
+            for (const root of roots) {
+                const tag = (root.ownerDocument || root).createElementNS(xhtml, 'style')
+                tag.textContent = cfg.style
+                ;(root.documentElement || root).append(tag)
+                cleanups.push(() => tag.remove())
+            }
+        }
+        if (cfg.hideCaret) {
+            const saved = new Map()
+            for (const root of roots) {
+                root.querySelectorAll('input,textarea,[contenteditable]').forEach(el => {
+                    if (!el.style) return
+                    saved.set(el, {
+                        value: el.style.getPropertyValue('caret-color'),
+                        priority: el.style.getPropertyPriority('caret-color')
+                    })
+                    el.style.setProperty('caret-color', 'transparent', 'important')
+                })
+            }
+            cleanups.push(() => {
+                for (const [el, prev] of saved) {
+                    if (prev.value) el.style.setProperty('caret-color', prev.value, prev.priority)
+                    else el.style.removeProperty('caret-color')
+                }
+            })
+        }
+        if (cfg.disableAnimations) {
+            const resume = new Set()
+            const handle = root => {
+                const view = (root.ownerDocument || root).defaultView
+                for (const anim of root.getAnimations()) {
+                    if (!anim.effect || anim.playbackRate === 0 || resume.has(anim)) continue
+                    if (view?.ScrollTimeline && anim.timeline instanceof view.ScrollTimeline) continue
+                    const endTime = anim.effect.getComputedTiming().endTime
+                    try {
+                        if (Number.isFinite(endTime)) anim.finish()
+                        else { anim.cancel(); resume.add(anim) }
+                        settle = true
+                    } catch {}
+                }
+            }
+            for (const root of roots) {
+                const fn = handle.bind(null, root)
+                fn()
+                root.addEventListener('transitionrun', fn)
+                root.addEventListener('animationstart', fn)
+                cleanups.push(() => {
+                    root.removeEventListener('transitionrun', fn)
+                    root.removeEventListener('animationstart', fn)
+                })
+            }
+            cleanups.push(() => {
+                for (const anim of resume) {
+                    try { anim.play() } catch {}
+                }
+            })
+        }
+    }
+    // Layout starts pending font loads, so request it before reading the status.
+    root?.getBoundingClientRect()
+    const body = document.body
+    const size = side => root ? Math.max(body?.['scroll' + side] ?? 0, root['scroll' + side] ?? 0,
+        body?.['offset' + side] ?? 0, root['offset' + side] ?? 0,
+        body?.['client' + side] ?? 0, root['client' + side] ?? 0) : 0
+    return '{"opaque":' + opaque + ',"settle":' + settle + ',"empty":' + !root +
+        ',"fonts":' + (document.fonts?.status !== 'loading') +
+        ',"width":' + innerWidth + ',"height":' + innerHeight + ',"dpr":' + devicePixelRatio +
+        ',"scrollX":' + scrollX + ',"scrollY":' + scrollY +
+        ',"fullWidth":' + size('Width') + ',"fullHeight":' + size('Height') + '}'
+})"#
+
+// Transition and animation events are dispatched with the next frame. Their
+// listeners can change the layout. A hidden page may not produce any frame.
+priv const SETTLE: str = r#"function() {
+    return new Promise(resolve => {
+        const timer = setTimeout(() => resolve('ok'), 200)
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve('ok') }))
+    })
+}"#
+
+priv const CLEANUP: str = r#"(function() {
+    const opaque = window.__pwCleanupScreenshot?.opaque ?? 0
+    try { window.__pwCleanupMask?.() } catch {}
+    try { window.__pwCleanupScreenshot?.() } catch {}
+    return '' + opaque
+})()"#
+
+priv const OPAQUE_OWNERS: str = r#"(function() {
+    const owners = []
+    const visit = root => {
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) visit(el.shadowRoot)
+            if (el.localName !== 'iframe' && el.localName !== 'frame') continue
+            if (el.contentDocument) visit(el.contentDocument)
+            else if (el.contentWindow) owners.push(el)
+        }
+    }
+    visit(document)
+    return {owners}
+})()"#
+
+// Follow a mask selector up to the first frame that this world cannot read.
+priv const MASK_OWNER: str = r#"function(selector) {
+    const {dom} = this
+    this.maskOwner = undefined
+    if (!selector.includes('internal:control=enter-frame')) return ''
+    const {parts, capture} = dom.parseSelector(selector)
+    let doc = document, start = 0
+    for (const [i, part] of parts.entries()) {
+        if (part.name !== 'internal:control' || part.body !== 'enter-frame') continue
+        if (capture !== undefined || i === start) return ''
+        const owner = dom.querySelector({parts:parts.slice(start, i)}, doc, true)
+        if (!owner?.contentWindow) return ''
+        doc = owner.contentDocument
+        start = i + 1
+        if (doc) continue
+        this.maskOwner = owner
+        return parts.slice(start).map(p => p.name + '=' + p.source).join(' >> ')
+    }
+    return ''
+}"#
+
+priv const MASK: str = r#"function(select, selectors, color, fullPage) {
+    // Resolve everything before inserting overlays. A later selector may fail
+    // or match a node that was added by an earlier mask.
+    const targets = new Set(selectors.flatMap(sel => select(sel)))
+    const overlays = []
+    window.__pwCleanupMask = () => {
+        for (const div of overlays) div.remove()
+        delete window.__pwCleanupMask
+    }
+    const isFixed = el => {
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            if (getComputedStyle(cur).position === 'fixed') return true
+        }
+        return false
+    }
+    for (const el of targets) {
+        const rect = el.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) continue
+        // Paint inside the target's frame so its scroll, transform and
+        // clipping apply to the mask in exactly the same way as the target.
+        const doc = el.ownerDocument
+        const div = doc.createElementNS('http://www.w3.org/1999/xhtml', 'div')
+        const useFixed = doc !== document || !fullPage || isFixed(el)
+        const style = div.style
+        style.setProperty('all', 'initial', 'important')
+        style.setProperty('position', useFixed ? 'fixed' : 'absolute', 'important')
+        style.setProperty('left', (rect.left + (useFixed ? 0 : window.scrollX)) + 'px', 'important')
+        style.setProperty('top', (rect.top + (useFixed ? 0 : window.scrollY)) + 'px', 'important')
+        style.setProperty('width', rect.width + 'px', 'important')
+        style.setProperty('height', rect.height + 'px', 'important')
+        style.setProperty('background-color', color || '#F0F', 'important')
+        style.setProperty('pointer-events', 'none', 'important')
+        style.setProperty('z-index', '2147483647', 'important')
+        overlays.push(div)
+        doc.documentElement.appendChild(div)
+    }
+    return 'ok'
+}"#
+
+priv const ELEMENT_AREA: str = r#"async function(probe, selector, timeoutMs) {
+    const { select, frameVisible } = probe
+    const end = performance.now() + timeoutMs
+    // Protocol clips are relative to the top page. Include each frame's
+    // content origin in both the stability check and the final crop.
+    const pageRect = el => {
+        const { x, y, width, height } = el.getBoundingClientRect()
+        const rect = { x, y, width, height }
+        let view = el.ownerDocument.defaultView
+        while (view && view !== window) {
+            const frame = view.frameElement
+            if (!frame) throw Error('Element is not attached to the DOM')
+            const bounds = frame.getBoundingClientRect()
+            const css = frame.ownerDocument.defaultView.getComputedStyle(frame)
+            rect.x += bounds.x + frame.clientLeft + parseFloat(css.paddingLeft)
+            rect.y += bounds.y + frame.clientTop + parseFloat(css.paddingTop)
+            view = frame.ownerDocument.defaultView
+        }
+        return rect
+    }
+    const inspect = () => {
+        const matches = select(selector)
+        if (matches.length > 1)
+            throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
+        if (!matches.length) return { reason: 'missing' }
+        const el = matches[0]
+        if (!frameVisible(el) || getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+        const r = pageRect(el)
+        if (r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
+        return { el, r }
+    }
+    const checkStable = async candidate => {
+        let prev = candidate.r
+        for (let i = 0; i < 2; i++) {
+            // Timers may fire early. Only a new frame counts as a sample.
+            const sampled = await new Promise(resolve => {
+                const raf = requestAnimationFrame(() => { clearTimeout(timer); resolve(true) })
+                const timer = setTimeout(() => { cancelAnimationFrame(raf); resolve(false) },
+                    Math.max(0, end - performance.now()))
+            })
+            if (!sampled) return { reason: 'expired' }
+            const matches = select(selector)
+            if (matches.length > 1)
+                throw Error('strict mode violation: ' + selector + ' resolved to ' + matches.length + ' elements')
+            if (!matches.length || matches[0] !== candidate.el || !candidate.el.isConnected)
+                return { reason: 'replaced' }
+            if (!frameVisible(candidate.el) || getComputedStyle(candidate.el).visibility !== 'visible')
+                return { reason: 'hidden' }
+            const now = pageRect(candidate.el)
+            if (now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
+            if (prev.x !== now.x || prev.y !== now.y || prev.width !== now.width || prev.height !== now.height)
+                return { reason: 'element is not stable' }
+            prev = now
+        }
+        return { ok: true, rect: prev }
+    }
+    // Only a moving element is worth holding the driver for. Report the other
+    // states at once, so that queued commands can resolve them.
+    while (true) {
+        const res = inspect()
+        const state = res.el ? await checkStable(res) : res
+        if (state.ok) {
+            const {x, y, width, height} = state.rect
+            return '{"x":' + (x + scrollX) + ',"y":' + (y + scrollY) + ',"width":' + width + ',"height":' + height + '}'
+        }
+        if (state.reason === 'expired') return 'element is not stable'
+        if (state.reason !== 'element is not stable' || performance.now() >= end)
+            return state.reason === 'hidden' || state.reason === 'empty box' ? 'element is not visible' : state.reason
+    }
+}"#
+
+fn capture_side_error(engine: str, area: ClipRect, scale: f64) -> str {
+    // The Cairo surfaces of the Linux and Windows builds have this hard limit.
+    // Firefox checks it on its own, WebKit would return an empty image.
+    if engine != "webkit" || std.os.macos() { return "" }
+    if std.f64.ceil(area.width * scale) <= 32767.0 && std.f64.ceil(area.height * scale) <= 32767.0 { return "" }
+    "Cannot take screenshot larger than 32767 pixels on any dimension"
+}
+
+// The document was replaced. Its preparation is gone along with it.
+priv fn capture_interrupted(message: str) -> bool {
+    message == CAPTURE_LOST || context_gone(message) || message.contains("Inspected target navigated or closed") ||
+    message.contains("Not attached to an active page")
+}
+
+priv fn Page.forget_capture_world(mut p: Page) {
+    let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+}
+
+// Chromium drops the reply when a navigation commits during the capture. Allow
+// a short time for an image that is already on its way, then give up on it.
+fn Page.capture_call(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let active = p.session.clone()
+    let request = "{\"id\":$expected,\"method\":\"Page.captureScreenshot\",\"params\":$params,\"sessionId\":${std.json.encode(active)}}\0"
+    p.process.write_all(request)?
+    let deadline = std.sys.Clock.now() + CAPTURE_TIMEOUT
+    let navigated = false
+    loop {
+        let frame = try { p.receive(deadline)? } catch {
+            e => {
+                let _ = p.quiet.insert(expected)
+                if navigated && std.sys.Clock.now() >= deadline { fail BrowserError { message: CAPTURE_LOST } }
+                fail e
+            }
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            if msg.opt_field("error")? is .Some(err) {
+                fail BrowserError { message: "Page.captureScreenshot: ${err.field("message")?.as_str()?}" }
+            }
+            return std.text.from_utf8_slice(msg.field("result")?.raw()?)?
+        }
+        p.observe(msg)?
+        if active != p.session {
+            let _ = p.quiet.insert(expected)
+            fail BrowserError { message: "Target page, context or browser has been closed" }
+        }
+        if navigated || msg.str_or("method", "")? != "Page.frameNavigated" || msg.str_or("sessionId", "")? != active { continue }
+        if msg.field("params")?.field("frame")?.opt_str("parentId")?.is_none() {
+            navigated = true
+            deadline = std.sys.Clock.now() + CAPTURE_GRACE
+        }
+    }
+}
+
+// Unlike eval_string this also works inside the world of an entered frame.
+priv fn Page.capture_eval(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
+    let reply = p.call("Runtime.evaluate", "{\"returnByValue\":true,\"expression\":${std.json.encode(expression)}$world}")?
+    remote_result(reply)?.field("value")?.as_str()?
+}
+
+// Repeat an expression in every frame that its parent cannot reach by script.
+// A frame may navigate or disappear at any time, which must not fail the image.
+priv fn Page.capture_opaque_frames(mut p: Page, main: str, expression: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let found = p.remote_object(OPAQUE_OWNERS)?
+    defer p.release_remote(found)?
+    let count = std.num.parse_u64(p.invoke(found, "function(){return '' + this.owners.length}")?) ?? 0
+    let home = p.session.clone()
+    let world = p.world.clone()
+    let scope = p.scope.clone()
+    for i in 0..count {
+        let problem = try {
+            let reply = p.invoke_reference(found, "function(){return this.owners[$i]}")?
+            let owner = remote_result(reply)?.field("objectId")?.as_str()?
+            let frame = p.node_frame(owner, main, true)?
+            p.release_remote(owner)?
+            if !frame.is_empty() {
+                p.enter_handle_frame(frame)?
+                let nested = std.json.Cursor.new(p.capture_eval(expression)?)
+                let more = if nested.kind()? == .Object { nested.u64_or("opaque", 0)? } else { nested.as_u64()? }
+                if more > 0 { p.capture_opaque_frames(frame, expression)? }
+            }
+            ""
+        } catch {
+            BrowserError { message } => message,
+            e => {
+                p.session = home.clone()
+                p.world = world.clone()
+                p.scope = scope.clone()
+                fail e
+            }
+        }
+        p.session = home.clone()
+        p.world = world.clone()
+        p.scope = scope.clone()
+        if !problem.is_empty() && !capture_interrupted(problem) { std.sys.Stdio.eprintln("capture skipped a frame: $problem") }
+    }
+}
+
+priv fn Page.prepare_capture(mut p: Page, opts: ScreenshotOptions, resume: bool) -> CapturePage needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let hide_caret = opts.caret != "initial"
+    let disable_animations = opts.animations == "disabled"
+    let sync_animations = p.engine == "webkit"
+    let settle_canvas = p.engine == "firefox"
+    let cfg = "\"style\":${std.json.encode(opts.style)},\"hideCaret\":$hide_caret,\"disableAnimations\":$disable_animations,\"syncAnimations\":$sync_animations,\"settleCanvas\":$settle_canvas"
+    let c = std.json.Cursor.new(p.capture_eval("$PREPARE({$cfg,\"resume\":$resume})")?)
+    let page = CapturePage {
+        opaque: c.field("opaque")?.as_u64()?,
+        settle: c.field("settle")?.as_bool()?,
+        fonts: c.field("fonts")?.as_bool()?,
+        empty: c.field("empty")?.as_bool()?,
+        width: c.field("width")?.as_f64()?,
+        height: c.field("height")?.as_f64()?,
+        scroll_x: c.field("scrollX")?.as_f64()?,
+        scroll_y: c.field("scrollY")?.as_f64()?,
+        full_width: c.field("fullWidth")?.as_f64()?,
+        full_height: c.field("fullHeight")?.as_f64()?,
+        dpr: c.field("dpr")?.as_f64()?,
+    }
+    if page.opaque > 0 { p.capture_opaque_frames(p.main_frame_id()?, "$PREPARE({$cfg,\"resume\":false})")? }
+    if !page.settle { return page }
+    let id = p.remote_object("({})")?
+    let _ = p.invoke(id, SETTLE)?
+    p.release_remote(id)?
+    p.prepare_capture(opts, true)?
+}
+
+priv fn Page.mask_frame(mut p: Page, selectors: Vec<str>, color: str, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let probe = p.probe()?
+    let _ = p.invoke(probe, "function(){return ($MASK)(this.select,${std.json.encode(selectors)},${std.json.encode(color)},$full)}")?
+}
+
+// Each selector ends in one execution world. Enter it through its owner
+// element, since a cross-origin frame has no other identity in the selector.
+priv fn Page.apply_masks(mut p: Page, opts: ScreenshotOptions, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let home = p.session.clone()
+    let frames: Vec<FrameMask> = [FrameMask { path: [], selectors: [] }]
+    for mask in opts.mask {
+        let path: Vec<str> = []
+        let selector = mask.clone()
+        defer { p.session = home.clone(); p.world = ""; p.scope = "" }
+        let parent = p.main_frame_id()?
+        let attached = true
+        loop {
+            let probe = p.probe()?
+            let tail = p.invoke(probe, "function(){return ($MASK_OWNER).call(this,${std.json.encode(selector)})}")?
+            if tail.is_empty() { break }
+            let owner = remote_result(p.invoke_reference(probe, "function(){return this.maskOwner}")?)?.field("objectId")?.as_str()?
+            let frame = p.node_frame(owner, parent, true)?
+            p.release_remote(owner)?
+            attached = !frame.is_empty()
+            if !attached { break }
+            p.enter_handle_frame(frame)?
+            parent = frame
+            path.push(parent.clone())
+            selector = tail
+        }
+        if !attached { continue }
+        let known = false
+        for frame in mut frames {
+            if frame.path == path {
+                frame.selectors.push(selector.clone())
+                known = true
+            }
+        }
+        if !known { frames.push(FrameMask { path, selectors: [selector] }) }
+    }
+    for frame in frames {
+        if frame.selectors.is_empty() { continue }
+        defer { p.session = home.clone(); p.world = ""; p.scope = "" }
+        for id in frame.path { p.enter_handle_frame(id)? }
+        p.mask_frame(frame.selectors, opts.mask_color, full && frame.path.is_empty())?
+    }
+}
+
+priv fn Page.finish_capture(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        if p.capture_eval(CLEANUP)? != "0" { p.capture_opaque_frames(p.main_frame_id()?, CLEANUP)? }
+    } catch {
+        BrowserError { message } => {
+            if !capture_interrupted(message) { std.sys.Stdio.eprintln("capture DOM cleanup failed: $message") }
+        },
+        _ => std.sys.Stdio.eprintln("capture DOM cleanup failed")
+    }
+}
+
+priv fn Page.capture_image(mut p: Page, opts: ScreenshotOptions, page: CapturePage, area: CaptureArea) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let too_large = capture_side_error(p.engine, area.rect, if opts.scale == "css" { 1.0 } else { page.dpr })
+    if !too_large.is_empty() { fail BrowserError { message: too_large } }
+    let transparent = opts.omit_background && opts.format != "jpeg"
+    if transparent { p.set_capture_background(true)? }
+    let image = try {
+        if !opts.mask.is_empty() { p.apply_masks(opts, area.of_document)? }
+        p.protocol_capture(opts, area, page.scroll_x, page.scroll_y)?
+    } catch {
+        e => {
+            if transparent { p.restore_background_quiet() }
+            fail e
+        }
+    }
+    if transparent { p.restore_background_quiet() }
+    image
+}
+
+// Returns the image, or "~reason" when the client should try again.
+priv fn Page.try_capture(mut p: Page, method: str, selector: str, opts: ScreenshotOptions) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let page = p.prepare_capture(opts, method != "capture.screenshot")?
+    if page.empty { return "~waiting for the document" }
+    if !page.fonts { return "~waiting for fonts to load..." }
+    let window = ClipRect { x: 0.0, y: 0.0, width: page.width, height: page.height }
+    let area = CaptureArea { rect: window, of_document: false, fits: true }
+    if !selector.is_empty() {
+        let probe = p.probe()?
+        let state = p.invoke(probe, "async function(){return ($ELEMENT_AREA)(this,${std.json.encode(selector)},$ELEMENT_STEP_MS)}")?
+        if !state.starts_with("{") { return "~waiting for $selector: $state" }
+        let c = std.json.Cursor.new(state)
+        let rect = ClipRect {
+            x: c.field("x")?.as_f64()?, y: c.field("y")?.as_f64()?,
+            width: c.field("width")?.as_f64()?, height: c.field("height")?.as_f64()?,
+        }
+        let fits = rect.width <= page.width && rect.height <= page.height
+        area = CaptureArea { rect: enclosing_int_rect(rect), of_document: true, fits }
+    } else if opts.full_page {
+        if page.full_width <= 0.0 || page.full_height <= 0.0 { fail BrowserError { message: "Page has empty document dimensions" } }
+        let full = ClipRect { x: 0.0, y: 0.0, width: page.full_width, height: page.full_height }
+        let rect = if opts.clip is .Some(clip) { trim_clip(clip, full.width, full.height)? } else { full }
+        area = CaptureArea { rect, of_document: true, fits: full.width <= page.width && full.height <= page.height }
+    } else if opts.clip is .Some(clip) {
+        area = CaptureArea { rect: trim_clip(clip, page.width, page.height)?, of_document: false, fits: true }
+    }
+    if method == "capture.screenshot.prepare" { return "" }
+    p.capture_image(opts, page, area)?
+}
+
+// capture.screenshot starts over, .wait continues after a "~reason", .prepare
+// stops right before the image is taken and .cancel restores the page.
+fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let steps: Vec<str> = ["capture.screenshot", "capture.screenshot.wait", "capture.screenshot.prepare", "capture.screenshot.cancel"]
+    if !steps.contains(method) { fail BrowserError { message: "Unsupported capture method $method" } }
+    if method == "capture.screenshot.cancel" { p.finish_capture(); return "" }
+    let opts = parse_screenshot_options(value, !selector.is_empty(), p.engine)?
+    let home = p.session.clone()
+    let image = try {
+        p.try_capture(method, selector, opts)?
+    } catch {
+        BrowserError { message } => {
+            p.world = ""
+            p.scope = ""
+            if capture_interrupted(message) && p.session == home {
+                p.forget_capture_world()
+                return "~waiting for the navigation to finish"
+            }
+            p.finish_capture()
+            fail BrowserError { message }
+        },
+        e => {
+            p.finish_capture()
+            fail e
+        }
+    }
+    if image.is_empty() || image.starts_with("~") { return image }
+    p.finish_capture()
+    if !opts.path.is_empty() {
+        write_output(opts.path, std.enc.base64_decode_vec(image, .Standard)?)?
+    }
+    image
+}

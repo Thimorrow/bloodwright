@@ -36,13 +36,20 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await Promise.all([transfer.dispose(), foreign.dispose()]);
     const detached = [];
     page.on('framedetached', frame => detached.push(frame));
+    const waiting = child.waitForSelector('strong');
     await page.evaluate(() => document.querySelector('iframe').remove());
     assert.deepEqual(detached, [sibling]);
     assert.equal(page.frames()[1], parent);
     assert.equal(page.frames()[2], child);
+    await child.evaluate(() => document.body.innerHTML = '<strong>result</strong>');
+    const match = await waiting;
+    assert.equal(await match.ownerFrame(), child);
+    await match.dispose();
+    const detachedWait = assert.rejects(child.waitForSelector('missing'), /Frame was detached/);
     assert.equal(await child.evaluate(value => value.answer, object), 42);
     assert.equal(await element.contentFrame(), child);
     await element.evaluate(node => node.remove());
+    await detachedWait;
     await assert.rejects(child.frameElement(), /Frame has been detached/);
     assert.equal(await element.contentFrame(), null);
     assert.equal(await element.ownerFrame(), parent);
@@ -80,6 +87,33 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.equal(await child.isDisabled('input[disabled]'), true);
     assert.equal(await child.isEnabled('input:checked'), true);
     assert.equal(await child.isEditable('input[disabled]'), false);
+    await page.evaluate(() => {
+      document.querySelector('iframe').style.cssText =
+        'position:absolute;left:40px;top:50px;border:3px solid;padding:2px';
+    });
+    await parent.evaluate(() => {
+      document.querySelector('iframe').style.cssText =
+        'position:absolute;left:20px;top:10px;border:2px solid';
+    });
+    await child.evaluate(() => {
+      document.querySelector('p').style.cssText =
+        'position:absolute;left:6px;top:7px;margin:0;width:50px;height:20px';
+    });
+    const paragraph = page.frameLocator('iframe').frameLocator('iframe').locator('p');
+    const handle = await child.waitForSelector('p');
+    const expected = {x:73, y:74, width:50, height:20};
+    assert.deepEqual(await handle.boundingBox(), expected);
+    assert.deepEqual(await paragraph.boundingBox(), expected);
+    assert.deepEqual(await page.boundingBox(paragraph._selector), expected);
+    await page.evaluate(() => document.querySelector('iframe').style.visibility = 'hidden');
+    await paragraph.waitFor({state:'hidden'});
+    assert.equal(await handle.isVisible(), false);
+    assert.equal(await child.isVisible('p'), false);
+    assert.equal(await paragraph.isVisible(), false);
+    await page.evaluate(() => document.querySelector('iframe').style.visibility = 'visible');
+    await paragraph.waitFor();
+    assert.equal(await paragraph.isVisible(), true);
+    await handle.dispose();
     await child.evaluate(() => {
       const host = document.createElement('div');
       host.attachShadow({mode:'open'}).innerHTML = '<strong>nested</strong>';

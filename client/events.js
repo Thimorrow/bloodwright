@@ -1,34 +1,32 @@
 import { Download } from './downloads.js';
-import { EventEmitter } from 'node:events';
+import { ClientEventEmitter } from './event-emitter.js';
 import { inspect } from 'node:util';
 import { TimeoutError } from './errors.js';
 import { matchesURL } from './network.js';
 import { remoteValue } from './handles.js';
 import { installWebSockets } from './websockets.js';
+import { installWorkers } from './workers.js';
 
 export function installEvents(target, change = () => {}, watchFailure) {
-  const events = new EventEmitter();
+  const events = new ClientEventEmitter();
   events.setMaxListeners(0);
   target._emit = events.emit.bind(events);
   target.listenerCount = events.listenerCount.bind(events);
   target.listeners = events.listeners.bind(events);
   target._eventNames = () => events.eventNames();
-  // Listener removal can wait for work which was already dispatched.
   // Keep the original callback visible to listeners(), off() and listenerCount().
-  const running = new Set();
   for (const method of ['on','once','addListener','prependListener','prependOnceListener']) {
     target[method] = (name, listener) => {
       if (typeof listener !== 'function') throw TypeError('Expected an event listener');
+      let fired = false;
       function dispatch(...args) {
-        if (method === 'once' || method === 'prependOnceListener') events.off(name, dispatch);
-        const result = listener.apply(target, args);
-        if (!result?.then) return;
-        const entry = {name, promise:Promise.resolve(result), handled:false};
-        running.add(entry);
-        entry.promise.then(() => running.delete(entry), error => {
-          running.delete(entry);
-          if (!entry.handled) throw error;
-        });
+        if (method === 'once' || method === 'prependOnceListener') {
+          // An earlier listener can re-enter emit before our turn.
+          if (fired) return;
+          fired = true;
+          events.off(name, dispatch);
+        }
+        return listener.apply(target, args);
       }
       dispatch.listener = listener;
       events[method.startsWith('prepend') ? 'prependListener' : 'on'](name, dispatch);
@@ -41,24 +39,11 @@ export function installEvents(target, change = () => {}, watchFailure) {
     change(name);
     return target;
   };
-  target.removeAllListeners = async (name, {behavior = 'default'} = {}) => {
-    if (!['default', 'wait', 'ignoreErrors'].includes(behavior)) throw TypeError('Invalid listener removal behavior');
-    for (const key of name === undefined ? events.eventNames() : [name]) {
-      events.removeAllListeners(key);
-      change(key);
-    }
-    if (behavior === 'default') return;
-    const pending = [];
-    for (const entry of running) {
-      if (name !== undefined && entry.name !== name) continue;
-      entry.handled = true;
-      pending.push(entry.promise);
-    }
-    if (behavior === 'wait') {
-      const results = await Promise.allSettled(pending);
-      const rejected = results.find(item => item.status === 'rejected');
-      if (rejected) throw rejected.reason;
-    }
+  target.removeAllListeners = async (name, options) => {
+    const keys = name === undefined ? events.eventNames() : [name];
+    const pending = events.removeAllListeners(name, options);
+    for (const key of keys) change(key);
+    await pending;
   };
   function wait(name, opts, label, api) {
     if (typeof opts === 'function') opts = {predicate:opts};
@@ -74,6 +59,7 @@ export function installEvents(target, change = () => {}, watchFailure) {
         opts.signal?.removeEventListener('abort', aborted);
         target.off(name, receive);
         events.off('close', closed);
+        events.off('crash', crashed);
         unwatch?.();
         done(value);
       }
@@ -85,6 +71,7 @@ export function installEvents(target, change = () => {}, watchFailure) {
         } catch (e) { settle(reject,e); }
       }
       function closed() { settle(reject, Error('Target page, context or browser has been closed')); }
+      function crashed() { settle(reject, Error('Page crashed')); }
       function aborted() { settle(reject, Object.assign(Error('Operation aborted',{cause:opts.signal.reason}),{name:'AbortError'})); }
       if (opts.signal?.aborted) return aborted();
       opts.signal?.addEventListener('abort', aborted, {once:true});
@@ -93,6 +80,10 @@ export function installEvents(target, change = () => {}, watchFailure) {
         unwatch = watchFailure(name, message => settle(reject, Error(message)));
         if (doneWaiting) return;
       } else if (name !== 'close') events.on('close', closed);
+      if (target._context && name !== 'close' && name !== 'crash') {
+        if (target._crashed) return crashed();
+        events.on('crash', crashed);
+      }
       target.on(name, receive);
     });
   }
@@ -181,8 +172,9 @@ function parsePageError(data) {
 
 class ConsoleMessage {
   #args;
-  constructor(page, {type,args = [],text,location,time}) {
+  constructor(page, {type,args = [],text,location,time,worker = null}) {
     this._page = page;
+    this._worker = worker;
     this._type = type === 'warn' ? 'warning' : type;
     this._remote = args.map(remote => ({remote,preview:previewRemote(remote,page._driver.engine)}));
     this._text = args.length ? this._remote.map(a => a.preview).join(' ') : text || '';
@@ -191,27 +183,33 @@ class ConsoleMessage {
     this._location = {url,line:lineNumber,column:columnNumber,lineNumber,columnNumber};
   }
   page() { return this._page; }
+  worker() { return this._worker; }
   type() { return this._type; }
   text() { return this._text; }
-  args() { return this.#args ??= this._remote.map(a => this._page._remoteHandle(a.remote,a.preview)); }
+  args() {
+    // Remote object IDs belong to the worker inspector, not the page.
+    return this.#args ??= this._remote.map(a =>
+      (this._worker ?? this._page)._remoteHandle(a.remote, a.preview));
+  }
   location() { return {...this._location}; }
   timestamp() { return this._time; }
   [inspect.custom]() { return this._text; }
 }
 
-const localEvents = new Set(['crash','disconnected']);
+const localEvents = new Set(['disconnected','error']);
 export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
   const sockets = installWebSockets(page, installEvents);
-  const watched = () => !page.isClosed() && !page._closing && (page._context._watchTargets || page._hasBindings() || sockets.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
+  const workers = installWorkers(page, request, installEvents);
+  const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._pendingPage || page._context._watchTargets || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;
     pumping = true;
     try {
       while (watched()) {
-        await request('events','','');
-        if (watched()) await new Promise(resolve => setTimeout(resolve, 12));
+        const pending = await page._driver.backgroundEvents(() => request('events','',''));
+        if (pending !== 'more' && watched()) await new Promise(resolve => setTimeout(resolve, 12));
       }
     } catch (err) {
       if (!page.isClosed() && !page._closing) page._eventFailure = err;
@@ -256,6 +254,7 @@ export function installPageEvents(page, request) {
     const message = new ConsoleMessage(page,entry);
     messages.add(message);
     broadcast('console',message);
+    entry.worker?._emit('console', message);
   }
   function addError(err) {
     errors.add(err);
@@ -265,35 +264,46 @@ export function installPageEvents(page, request) {
     const location = match ? {url:match[1], line:+match[2]-1, column:+match[3]-1} : {url:'', line:0, column:0};
     page._context._emit('weberror',{page:() => page,error:() => err,location:() => location});
   }
-  let last;
-  function repeat({count,timestamp}) {
+  // WebKit counts repeats independently in each inspector session.
+  const lastMessages = new WeakMap();
+  function repeat({count,timestamp}, owner = page) {
+    const last = lastMessages.get(owner);
     if (!last) return;
     for (; last.count < count; last.count++) addMessage({...last.entry,time:timestamp ? timestamp * 1000 : undefined});
   }
   // WebKit reports uncaught errors as console messages and merges repeated ones.
-  function webkitMessage({type,level,text,parameters,url,line,column,source,stackTrace,timestamp}) {
-    last = undefined;
-    if (level === 'error' && source === 'javascript') {
+  function webkitMessage({type,level,text,parameters,url,line,column,source,stackTrace,timestamp}, worker) {
+    const owner = worker ?? page;
+    if (!worker && level === 'error' && source === 'javascript') {
+      lastMessages.delete(owner);
       const frames = stackTrace?.callFrames.map(f => '    at ' + (f.functionName || 'unknown') + ' (' + f.url + ':' + f.lineNumber + ':' + f.columnNumber + ')');
       return addError(pageError(text, frames ? [text,...frames].join('\n') : ''));
     }
-    last = {count:0,entry:{
+    const entry = {
       type:type === 'log' ? level : type === 'timing' ? 'timeEnd' : type || '',
-      args:parameters,text,location:{url,lineNumber:(line || 1) - 1,columnNumber:(column || 1) - 1},
-    }};
-    repeat({count:1,timestamp});
+      args:parameters,text,worker,location:{url,lineNumber:(line || 1) - 1,columnNumber:(column || 1) - 1},
+    };
+    lastMessages.set(owner, {count:0,entry});
+    repeat({count:1,timestamp}, owner);
   }
+  page._routeCancellations = new Set();
   page._beginClose = () => {
     page._closing = true;
+    for (const cancel of page._routeCancellations) cancel();
     page._dialog?._close();
   };
-  page._closed = () => {
-    page._beginClose();
+  function releaseDocument() {
+    workers.close();
     sockets.close();
-    page._context._forgetBindings(page);
     page._networkClosed();
     page._clearDocumentCallbacks();
     page._remotes.clear();
+    page._closeSessions();
+  }
+  page._closed = () => {
+    page._beginClose();
+    if (!page._crashed) releaseDocument();
+    page._context._forgetBindings(page);
     page._emit('close', page);
     page._context._emit('pageclose', page);
   };
@@ -302,7 +312,9 @@ export function installPageEvents(page, request) {
       // A script URL can show a dialog before a popup commits its first
       // document. The context can already answer it, but it has no page yet.
       const owner = page._opener && !page._generation ? null : page;
+      for (const frame of page.frames()) frame._interruptReads('Open JavaScript dialog prevents evaluation');
       const dialog = page._dialog = new Dialog(owner, signal, reply);
+      page._context._onDialogOpened?.(page);
       const shouldWait = page.listenerCount('dialog') || page._context.listenerCount('dialog');
       dialog._timer = setTimeout(() => dialog._close(), 30000);
       try { broadcast('dialog',dialog); }
@@ -324,23 +336,49 @@ export function installPageEvents(page, request) {
       return;
     }
     const {name,data} = signal;
+    if (name === 'crash') {
+      // A crashed renderer cannot deliver pending requests. Its tab still
+      // exists and stays in the context until it is explicitly closed.
+      if (page._crashed) return;
+      page._crashed = true;
+      for (const cancel of page._routeCancellations) cancel();
+      for (const frame of page.frames()) frame._interruptReads('Page crashed');
+      releaseDocument();
+      page._emit('crash', page);
+      return;
+    }
+    if (page._crashed && name !== 'pageclosed') return;
+    if (name === 'worker') return workers.created(signal.worker, data.url);
+    if (name === 'workerclosed') return workers.removed(signal.worker);
+    const worker = signal.worker && workers.get(signal.worker);
+    if (signal.worker && !worker) return;
+    if (name === 'pageready') {
+      if (!page._generation && data.url) page.mainFrame()._url = data.url;
+      page._publish?.();
+      return;
+    }
     if (name === 'pageclosed') {
+      if (!page._closing) page._publish?.();
       if (!page._closing && page._context._pages.delete(page)) {
         page._driver.routes.delete(page._id);
         page._driver.pages.delete(page._id);
         page._closed();
-        if (page._context._owned && !page._opener) page._context.close().catch(() => {});
+        if (page._context._owned && !page._opener && !page._popup) page._context.close().catch(() => {});
       }
       return;
     }
     if (name === 'childnavigation') {
       const details = data.frame || data;
       const frame = page._networkFrames.get(details.id ?? details.frameId);
+      if (!frame) page._framesDirty = true;
       if (frame) {
         frame._commits++;
+        frame._pendingDocument = undefined;
+        frame._interruptReads();
         if (details.name) frame._name = details.name;
         frame._url = details.url + (details.urlFragment || '');
         page._emitFrame('framenavigated', frame);
+        page._restoreHighlights(frame);
       }
       return;
     }
@@ -353,6 +391,11 @@ export function installPageEvents(page, request) {
     if (name === 'download' || name === 'downloadstart') {
       const request = page._downloadStarted(data.url);
       if (request) page._downloadRequest = request;
+      // Firefox starts a navigation for an <a download> blob but sends
+      // neither a network request nor a commit for that navigation.
+      if (page._driver.engine === 'firefox' && page._pendingNavigation &&
+          !page._pendingNavigation.request && /^(blob|data):/.test(data.url))
+        page._pendingNavigation = undefined;
       if (name === 'downloadstart') return;
       // A popup whose first navigation becomes an attachment has no committed
       // document. The initiating page receives its download.
@@ -368,25 +411,61 @@ export function installPageEvents(page, request) {
       page._dialog = undefined;
       if (dialog) broadcast(name,dialog);
     } else if (name === 'binding') {
-      page._bindingDispatch = page._takeBindingCalls(data);
+      if (page._pendingPage) (page._earlyBindings ??= []).push(data);
+      else page._bindingDispatch = page._takeBindingCalls(data);
     } else if (name === 'console') {
-      if (data.message) webkitMessage(data.message);
+      if (!worker && (data.type === 'debug' || data.message?.level === 'debug')) {
+        const token = data.message?.text ?? data.args?.[0]?.value;
+        // A marker may arrive after its caller timed out. Consume only a
+        // token from this driver, never a site message with a similar name.
+        if (page._driver.isContentMarker(token)) {
+          page._contentMarkers?.get(token)?.();
+          page._contentMarkers?.delete(token);
+          return;
+        }
+      }
+      if (data.message) webkitMessage(data.message, worker);
       // Chromium replays messages of removed contexts when Runtime is enabled.
-      else if (data.executionContextId !== 0)
-        addMessage({type:data.type,args:data.args,location:data.location ?? data.stackTrace?.callFrames[0],time:data.timestamp});
+      else if (worker || data.executionContextId !== 0)
+        addMessage({type:data.type,args:data.args,location:data.location ?? data.stackTrace?.callFrames[0],time:data.timestamp,worker});
     } else if (name === 'consolerepeat') {
-      repeat(data);
+      repeat(data, worker);
     } else if (name === 'log') {
       const {level,text,source,url,lineNumber,timestamp} = data.entry;
       if (source !== 'worker') addMessage({type:level,text,location:{url,lineNumber},time:timestamp});
     } else if (name === 'pageerror') {
       addError(parsePageError(data));
+    } else if (name === 'navigationpending') {
+      const frame = page.mainFrame();
+      frame._interruptReads();
+      // WebKit can cancel the old provisional request before the new one
+      // has a URL. Keep the two policy decisions separate until commit.
+      page._pendingNavigation = {navigationId:data.navigationId, replaces:frame._pendingDocument?._loader};
+    } else if (name === 'provisional') {
+      if (page._pendingNavigation) page._pendingNavigation.provisional = true;
+    } else if (name === 'navigationcancelled') {
+      // WebKit cancels the policy check in the old process when the new
+      // process takes over. The provisional load still has to commit.
+      if (!page._pendingNavigation?.provisional) page._pendingNavigation = undefined;
     } else if (name === 'navigationaborted') {
+      const pending = page._pendingNavigation;
+      if (!data.loaderId || data.loaderId !== pending?.replaces) {
+        // Firefox can announce the new request and navigation on either
+        // side of the previous abort. Retire only the matching state.
+        const frame = page.mainFrame();
+        const matches = id => !data.navigationId || !id || data.navigationId === id;
+        if (matches(frame._pendingDocument?._loader)) frame._pendingDocument = undefined;
+        if (matches(pending?.navigationId)) page._pendingNavigation = undefined;
+      }
       page._navigationAborted = data;
+      page._publish?.();
     } else if (name === 'navigation' || name === 'samedocument') {
+      page._pendingNavigation = undefined;
       const {url, urlFragment = ''} = data.frame || data;
       page._navigations++;
       if (name === 'navigation') {
+        page.mainFrame()._pendingDocument = undefined;
+        page.mainFrame()._interruptReads();
         page._generation++;
         page._clearDocumentCallbacks();
         sockets.close();
@@ -400,10 +479,15 @@ export function installPageEvents(page, request) {
       if (url) {
         page.mainFrame()._url = url + urlFragment;
         page._emitFrame('framenavigated',page.mainFrame());
+        if (url !== ':' && page._driver.engine !== 'firefox') page._publish?.();
       }
     } else if (name === 'load' || name.toLowerCase() === 'domcontentloaded') {
       page._loadStates.add(name.toLowerCase());
-      if (name === 'load') page._context._emit('pageload',page);
+      if (name === 'load') {
+        page._updateExecutionContexts(signal.contexts);
+        page._restoreHighlights(page.mainFrame());
+        page._context._emit('pageload',page);
+      }
       page._emit(name.toLowerCase(),page);
     }
   };

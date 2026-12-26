@@ -1,0 +1,84 @@
+namespace playwright
+
+// A navigation can be stalled before headers, or script can wait indefinitely
+// for a page event. Keep the browser pipe available to other commands. Only
+// the tab that issued the operation can fetch or discard its reply.
+struct PageTask {
+    page: str
+    kind: str
+    reply: str = ""
+}
+
+fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_session: Option<str> = .None) -> str
+    fails { std.sys.IoError, BrowserError } {
+    let id = p.id + 1
+    if p.engine == "webkit" {
+        p.send_target(p.session, p.document()?.target, WebKitCommand { method: method.clone(), params: params.clone() })?
+    } else if frame_session is .Some(source) {
+        // Only the destination changes. The owning tab still controls
+        // cancellation and collects the result from its child renderer.
+        p.send_quietly(source, method, params)?
+    } else {
+        p.send_quietly(p.session, method, params)?
+    }
+    p.page_tasks.insert(id, PageTask { page: p.session.clone(), kind: kind.clone() })
+    "pending:$id"
+}
+
+fn Page.task_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json.Bad, std.Malformed } {
+    let id = msg.u64_or("id", 0)?
+    if id == 0 { return false }
+    let .Some(task) = p.page_tasks.get_cloned(id) else { return false }
+    task.reply = std.text.from_utf8_slice(msg.raw()?)?
+    p.page_tasks.insert(id, task)
+    true
+}
+
+fn Page.forget_tasks(mut p: Page, page: str) {
+    let closing: Vec<u64> = []
+    for id in p.page_tasks.keys_view() {
+        if p.page_tasks.get_view(id) is .Some(task) && task.page == page { closing.push(id) }
+    }
+    for id in closing { let _ = p.page_tasks.remove(id) }
+}
+
+fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some(id) = (try std.num.parse_u64(token)).ok() else { fail BrowserError { message: "Invalid page operation" } }
+    let .Some(task) = p.page_tasks.get_view(id) else { fail BrowserError { message: "Unknown page operation" } }
+    if task.page != page { fail BrowserError { message: "Operation belongs to another page" } }
+    if discard { let _ = p.page_tasks.remove(id); return "" }
+    if task.reply.is_empty() { let _ = p.pump()? }
+    let .Some(current) = p.page_tasks.get_view(id) else { fail BrowserError { message: "Target page, context or browser has been closed" } }
+    if current.reply.is_empty() { return "pending:$id" }
+    let .Some(done) = p.page_tasks.remove(id) else { fail BrowserError { message: "Unknown page operation" } }
+    let response = std.json.Cursor.new(done.reply)
+    if response.opt_field("error")? is .Some(error) {
+        fail BrowserError { message: error.str_or("message", "Browser operation failed")? }
+    }
+    let result = std.text.from_utf8_slice(response.field("result")?.raw()?)?
+    if done.kind == "navigate" { return "navigation:${navigation_loader(p.engine, result)?}" }
+    let remote = remote_result(result)?
+    if done.kind == "content" { return "content" }
+    if remote.opt_field("value")? is .Some(value) { return std.text.from_utf8_slice(value.raw()?)? }
+    ""
+}
+
+// Read an existing world without implicitly attaching a frame or waiting for
+// the next document. A stale context must never select the new main world.
+fn Page.raw_evaluate(mut p: Page, frame: str, expression: str) -> str
+    fails { BrowserError, std.sys.IoError } {
+    let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
+    let key = "${p.session} $target"
+    let source: Option<str> = .None
+    if !p.worlds.contains(key) && p.isolated.get_cloned(key) is .Some(session) {
+        key = "$session $target"
+        source = .Some(session)
+    }
+    let .Some(world) = p.worlds.get_cloned(key) else {
+        fail BrowserError { message: "Frame does not yet have a main execution context" }
+    }
+    let field = if p.engine == "firefox" { "executionContextId" } else { "contextId" }
+    p.start_task("evaluate", "Runtime.evaluate", "{\"$field\":$world,\"expression\":${std.json.encode(expression)},\"returnByValue\":true}", source)?
+}

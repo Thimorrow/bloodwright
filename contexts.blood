@@ -1,20 +1,19 @@
 namespace playwright
 
-struct Tab { context: str, target: str, context_routes: bool = false }
+struct Tab {
+    context: str
+    target: str
+    context_routes: bool = false
+    crashed: bool = false
+    initial_tree: u64 = 0
+    preloads: Vec<Preload> = []
+}
 
 fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
     let context = p.new_context()?
-    try {
-        if options.bool_or("hasTouch", false)? { p.enable_touch(context)? }
-        p.configure_context_emulation(context, ContextEmulation {
-            locale: options.str_or("locale", "")?,
-            timezone: options.str_or("timezoneId", "")?,
-            user_agent: options.str_or("userAgent", "")?,
-        })?
-        p.setup_downloads(context, options)?
-    } catch {
+    try { p.configure_driver_context(context, options)? } catch {
         e => {
             p.close_context(context)?
             p.downloads.close_context(context)?
@@ -23,6 +22,25 @@ fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs
     }
     context
 }
+
+fn Page.configure_driver_context(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if options.bool_or("hasTouch", false)? { p.enable_touch(context)? }
+    p.configure_context_emulation(context, ContextEmulation {
+        locale: options.str_or("locale", "")?,
+        media: context_media(p.engine, context, options.str_or("mediaOptions", "")?)?,
+        timezone: options.str_or("timezoneId", "")?,
+        user_agent: options.str_or("userAgent", "")?,
+        viewport: context_size(options, "viewport")?,
+        screen: context_size(options, "screen")?,
+        scale: context_scale(options)?,
+        mobile: options.bool_or("isMobile", false)?,
+    })?
+    // A connected client can leave the browser's own download handling alone.
+    if !options.bool_or("noDefaults", false)? { p.setup_downloads(context, options)? }
+}
+
+const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"},{"type":"service_worker"},{"exclude":true}]}"#
 
 // A new renderer takes over 20 ms to start. Once a client has asked for a second
 // context, prepare the next empty one while the current page is in use.
@@ -74,7 +92,7 @@ pub fn Page.new_context(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio
         return p.spare.context.clone()
     }
     if p.interactive && p.engine == "chromium" && p.contexts.is_empty() && p.created == 0 {
-        p.send_quietly("", "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"}, {"exclude":true}]}"#)?
+        p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
     }
     let reply = if p.engine != "chromium" { p.other_context()? } else { p.call("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)? }
     let id = std.json.Cursor.new(reply).field("browserContextId")?.as_str()?
@@ -102,8 +120,9 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     let target = ready.target.clone()
     let session = ready.session.clone()
     if session.is_empty() {
-        let reply = p.call("Target.createTarget", "{\"url\":\"about:blank\"$ctx}")?
-        target = std.json.Cursor.new(reply).field("targetId")?.as_str()?
+        p.creating = context.clone()
+        defer { p.creating = "" }
+        target = p.create_target("{\"url\":\"about:blank\"$ctx}")?
         let attached = p.call("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
         session = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
     }
@@ -111,25 +130,38 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     p.session = session.clone()
     p.loaded.clear()
     let _ = p.call(if ready.session.is_empty() { "Page.enable" } else { "Page.bringToFront" }, "{}")?
-    if p.page_has_touch(session) {
-        let _ = p.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
-    }
-    if p.interactive && p.needs_frame_settings(session) { p.watch_frame_targets(session)? }
-    p.initialize_page_emulation(context)?
-    p.apply_initial_offline(context, session)?
-    if p.interactive {
-        let _ = p.call("Runtime.enable", "{}")?
-        let _ = p.call("Network.enable", "{}")?
-        p.send_quietly(session, "Log.enable", "{}")?
-    }
-    p.apply_storage_overrides(context, session)?
-    p.tracing.on_page_open(context, session)
-    let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    p.initialize_page(context, session)?
     p.created += 1
-    if p.interactive && p.created > 1 && !context.is_empty() && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
+    // Other clients of a shared browser would see the prepared page.
+    if p.interactive && p.created > 1 && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
         p.spare_send("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
     }
     p.session.clone()
+}
+
+// Apply the context's settings to the selected Chromium page. Page is enabled.
+fn Page.initialize_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.page_has_touch(session) {
+        let _ = p.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+    }
+    p.initialize_page_emulation(context)?
+    p.apply_initial_offline(context, session)?
+    p.apply_http_auth(context, session, false)?
+    if p.interactive {
+        if p.created == 0 { p.detect_worker_readiness()? }
+        p.watch_page_targets(session)?
+        let _ = p.call("Runtime.enable", "{}")?
+        let _ = p.call("Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
+        let _ = p.call("Network.enable", "{}")?
+        p.send_quietly(session, "Log.enable", "{}")?
+        p.send_quietly(session, "Inspector.enable", "{}")?
+    }
+    p.apply_storage_overrides(context, session)?
+    let clock = p.clock_source(session)
+    if !clock.is_empty() { p.install_chromium_clock(clock, true)? }
+    p.tracing.on_page_open(context, session)
+    let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
 }
 
 fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {
@@ -142,11 +174,14 @@ fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { Browser
 
 pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let _ = p.validate_tab(context, session)?
+    let tab = p.validate_tab(context, session)?
     if p.session == session { return }
     if p.frozen { fail BrowserError { message: "Cannot switch targets with virtual time active" } }
     p.session = session.clone()
     p.loaded.clear()
+    // A crashed tab still owns a target. It can be closed but cannot be
+    // focused and will not produce a new execution context.
+    if tab.crashed { return }
     if p.engine != "chromium" { p.await_document()? }
     let _ = p.call("Page.bringToFront", "{}")?
 }
@@ -166,6 +201,7 @@ fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.
         }
         return
     }
+    p.remove_page_workers(session)?
     p.forget_tab(session)
     if p.interactive {
         std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"pageclosed\",\"page\":${std.json.encode(session)},\"data\":{}}\n")?
@@ -173,15 +209,21 @@ fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.
 }
 
 priv fn Page.forget_tab(mut p: Page, session: str) {
+    p.forget_inspector(session)
+    p.forget_tasks(session)
     let _ = p.docs.remove(session)
+    let _ = p.page_sizes.remove(session)
+    let _ = p.popup_sizes.remove(session)
     let _ = p.webkit_settings.remove(session)
-    let _ = p.webkit_headers.remove(session)
+    let _ = p.page_headers.remove(session)
     let _ = p.routing.remove(session)
     let _ = p.file_choosers.remove(session)
     let _ = p.tabs.remove(session)
     let _ = p.helpers.remove(session)
     let _ = p.inputs.remove(session)
     let _ = p.scripts.remove(session)
+    let _ = p.chromium_scripts.remove(session)
+    let _ = p.clock_ids.remove(session)
     let _ = p.custom_engines.remove(session)
     let _ = p.bound.remove(session)
     p.forget_worlds(session)
@@ -194,12 +236,18 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
 
 priv fn Page.forget_worlds(mut p: Page, session: str) {
     let stale: Vec<str> = []
+    for key in p.route_types.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
+    for key in p.auth_requests.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.paused_routes.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.worlds.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
+    for key in p.utility_worlds.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.isolated.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in stale {
+        let _ = p.route_types.remove(key)
+        if p.auth_requests.remove(key) is .Some(attempt) { let _ = p.auth_attempts.remove(attempt) }
         let _ = p.paused_routes.remove(key)
         let _ = p.worlds.remove(key)
+        let _ = p.utility_worlds.remove(key)
         let _ = p.isolated.remove(key)
         let _ = p.helpers.remove(key)
     }
@@ -211,12 +259,14 @@ pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.
     p.select_page(context, session)?
     let _ = p.call("Target.closeTarget", "{\"targetId\":\"${tab.target}\"}")?
     p.tracing.on_page_close(context, session)
+    p.remove_page_workers(session)?
     p.forget_tab(session)
 }
 
 pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    if p.attachment.context == context { fail BrowserError { message: "The default context closes with its browser" } }
     if p.spare.claimed && p.spare.context == context {
         p.settle_spare()?
         p.spare = Spare {}
@@ -224,13 +274,23 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
     p.tracing.on_context_close(context)
     let _ = p.storage_overrides.remove(context)
+    let _ = p.clock_sources.remove(context)
     let _ = p.contexts.remove(context)
+    let _ = p.context_scripts.remove(context)
+    let _ = p.bound.remove("context $context")
+    let _ = p.http_credentials.remove(context)
+    let _ = p.context_headers.remove(context)
     let _ = p.context_emulation.remove(context)
+    let _ = p.script_disabled.remove(context)
     let _ = p.touch_contexts.remove(context)
     let _ = p.offline_states.remove(context)
+    for session in p.context_service_workers(context) { let _ = p.service_workers.remove(session) }
     let closing: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { closing.push(key.clone()) }
     }
-    for key in closing { p.forget_tab(key) }
+    for key in closing {
+        p.remove_page_workers(key)?
+        p.forget_tab(key)
+    }
 }

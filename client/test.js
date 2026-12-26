@@ -1,10 +1,15 @@
+import { getCallSites } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { FixturePool, parseFixtureDependencies } from './fixtures.js';
+import { FixturePool, parseFixtureDependencies, setFixtureSite, checkRegistrationErrors } from './fixtures.js';
 import { request as apiRequest } from './api.js';
+import { saveAttachment, snapshotFile } from './test-artifacts.js';
+import { expect } from './expect.js';
 
-export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
-export { expect } from './expect.js';
+export { chromium, firefox, webkit, selectors, request, errors, devices } from './index.js';
+export { expect };
+export { mergeExpects } from './expect.js';
 
 export async function rafraf(target, count = 1) {
   for (let i = 0; i < count; i++) {
@@ -31,6 +36,7 @@ function createScope(title, parent = null, overrides = {}) {
     timeout: overrides.timeout,
     annotations: overrides.annotations ? [...overrides.annotations] : [],
     tags: overrides.tags ? [...overrides.tags] : [],
+    locks: overrides.locks ?? [],
     modifiers: [],
     useOverrides: [],
     beforeAll: [],
@@ -41,7 +47,20 @@ function createScope(title, parent = null, overrides = {}) {
 }
 
 let rootScope = createScope('');
-let scopes = [rootScope];
+const suiteScope = new AsyncLocalStorage();
+const scopes = () => suiteScope.getStore() ?? [rootScope];
+const pendingSuites = [];
+
+// Nested suites can register further suites while the module is loading.
+// Observe rejections immediately and report them as discovery failures.
+export async function finishDiscovery() {
+  checkRegistrationErrors();
+  while (pendingSuites.length) {
+    const results = await Promise.all(pendingSuites.splice(0));
+    const failed = results.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+}
 export const registry = new Map();
 
 export class SkipSignal extends Error {
@@ -74,7 +93,7 @@ export function getActiveTestContext() {
 export function resetRegistry() {
   registry.clear();
   rootScope = createScope('');
-  scopes = [rootScope];
+  pendingSuites.length = 0;
 }
 
 function normalizeTag(tag) {
@@ -99,11 +118,22 @@ function normalizeAnnotation(annotation) {
   });
 }
 
+function normalizeLocks(input, key) {
+  const locks = input === undefined ? [] : Array.isArray(input) ? input : [input];
+  if (locks.some(lock => typeof lock !== 'string')) throw TypeError(key + ' must be a string or an array of strings');
+  return [...locks];
+}
+
+export function declaredLocks(entry) {
+  return [...new Set([...entry.scopes, entry].flatMap(part => part.locks))];
+}
+
 function normalizeDetails(details) {
-  if (details === undefined || details === null) return { tags: [], annotations: [] };
+  if (details === undefined || details === null) return { tags: [], annotations: [], locks:[] };
   if (typeof details !== 'object') throw new TypeError('Test details must be an object');
   return {
     tags: normalizeTag(details.tag),
+    locks: normalizeLocks(details.lock, 'details.lock'),
     annotations: normalizeAnnotation(details.annotation),
   };
 }
@@ -126,7 +156,7 @@ function parseTestArgs(title, second, third, { allowMissingCallback = false } = 
     callback = () => {};
   }
   if (typeof callback !== 'function') {
-    const fullTitle = [...scopes.map(s => s.title), title].filter(Boolean).join(' › ');
+    const fullTitle = [...scopes().map(s => s.title), title].filter(Boolean).join(' › ');
     throw new Error('Empty, invalid or duplicate test: ' + fullTitle);
   }
   return { title, ...normalizeDetails(details), callback };
@@ -155,6 +185,8 @@ function parseDescribeArgs(args) {
 }
 
 function parseHookArgs(first, second, hookName) {
+  if (process.env.BLOOD_INLINE_CONFIG)
+    throw Error('Playwright Test did not expect test.' + hookName + '() to be called here');
   let title = '';
   let fn;
   if (typeof first === 'string') {
@@ -167,14 +199,26 @@ function parseHookArgs(first, second, hookName) {
     throw new TypeError(`${hookName} hook callback must be a function`);
   }
   const deps = parseFixtureDependencies(fn, { allowPlaceholder: true });
-  return { title, fn, deps };
+  return { title, fn, deps, location:process.env.BLOOD_INLINE_PROJECT ? modifierLocation() : undefined };
+}
+
+function modifierDescription(args) {
+  return args.length === 1 && typeof args[0] === 'string' ? args[0] :
+    args[1] !== undefined ? String(args[1]) : undefined;
+}
+
+function modifierAnnotation(type, description, location) {
+  return {type, ...(description !== undefined ? {description} : {}), ...(location ? {location} : {})};
 }
 
 function applyRuntimeModifier(kind, args, info) {
-  const condition = args.length === 0 ? true : Boolean(args[0]);
-  const description = args.length >= 2 && args[1] !== undefined ? String(args[1]) : undefined;
-  if (!condition) return;
-  const annotation = description !== undefined ? { type: kind, description } : { type: kind };
+  if (typeof args[0] === 'function')
+    throw Error('test.' + kind + '() with a function can only be called inside describe block');
+  if (typeof args[1] === 'function' || typeof args[2] === 'function')
+    throw Error('It looks like you are calling test.' + kind + '() inside the test and pass a callback. Pass a condition and optional description instead.');
+  if (args.length && !args[0]) return;
+  const description = modifierDescription(args);
+  const annotation = modifierAnnotation(kind, description, process.env.BLOOD_INLINE_PROJECT && modifierLocation());
   info.annotations.push(annotation);
   if (kind === 'skip' || kind === 'fixme') {
     info.expectedStatus = 'skipped';
@@ -182,19 +226,26 @@ function applyRuntimeModifier(kind, args, info) {
   }
   if (kind === 'fail') {
     info.expectedStatus = 'failed';
-  } else if (kind === 'slow' && !info._slow) {
-    info._slow = true;
-    info.timeout = info.timeout * 3;
+  } else if (kind === 'slow') {
+    markSlow(info);
   }
 }
 
-export function createBaseFixturePool() {
+export function markSlow(info) {
+  if (info._slow) return;
+  info._slow = true;
+  info.timeout *= 3;
+  info._notifySlow?.();
+}
+
+export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {
   const defs = {
     browser: { scope: 'worker', external: true },
     browserName: { scope: 'worker', external: true },
-    contextOptions: { fn: ({}, use) => use({}) },
+    contextOptions: { configurable: true, fn: ({}, use) => use({}) },
     actionTimeout: { isOption: true, value: undefined },
     navigationTimeout: { isOption: true, value: undefined },
+    ...(process.env.BLOOD_INLINE_PROJECT ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
       fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent }, use) => {
@@ -208,14 +259,18 @@ export function createBaseFixturePool() {
       scope: 'test',
       fn: async ({
         browser, contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
-        javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, locale, timezoneId,
-        userAgent, actionTimeout, navigationTimeout,
+        javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
+        userAgent, viewport, screen, deviceScaleFactor, isMobile, actionTimeout, navigationTimeout,
+        colorScheme, reducedMotion, contrast, forcedColors,
       }, use) => {
         const context = await browser.newContext({
           ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
-          javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, locale, timezoneId, userAgent,
+          javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId, userAgent,
+          viewport, screen, deviceScaleFactor, isMobile,
+          colorScheme, reducedMotion, contrast, forcedColors,
         });
         try {
+          await configureReferenceClock(context);
           if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
           if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
           await use(context);
@@ -235,19 +290,21 @@ export function createBaseFixturePool() {
   // A named test.use option overrides its contextOptions counterpart, even
   // when its value is false. Resolve through the pool to honor nested scopes.
   for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
-    'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','locale','timezoneId','userAgent']) {
-    defs[option] = {fn: ({contextOptions}, use) => use(contextOptions[option])};
+    'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
+    'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors']) {
+    defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option])};
   }
-  if (process.env.BLOOD_UPSTREAM_URL) {
+  if (reference) {
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
-    for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit']) defs[key] = {scope:'worker',external:true};
+    for (const key of ['httpsServer','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
     defs.contextFactory = {scope:'test',fn:async ({browser},use) => {
       const owned = new Set();
       try {
         await use(async options => {
           const context = await browser.newContext(options);
           owned.add(context);
+          await configureReferenceClock(context);
           return context;
         });
       } finally { for (const context of owned) await context.close(); }
@@ -257,6 +314,7 @@ export function createBaseFixturePool() {
     defs.browserMajorVersion = {scope:'worker',external:true};
     defs.playwright = { scope: 'worker', external: true };
     defs.trace = { scope: 'worker', external: true };
+    defs.video = { scope: 'worker', external: true };
     defs.isAndroid = { scope: 'worker', external: true };
     defs.isElectron = { scope: 'worker', external: true };
     defs.isMac = { scope: 'worker', external: true };
@@ -286,12 +344,13 @@ export function buildUpstreamFixtures(engine) {
     // Keep raw value when URL parsing fails.
   }
   return {
+    video: 'off',
     toImpl: object => object,
     asset: name => decodeURIComponent(new URL('../.reference/playwright/tests/assets/' + name,import.meta.url).pathname),
     browserVersion, browserMajorVersion: parseInt(browserVersion || '0'),
     get macVersion() { return process.platform === 'darwin' ? parseInt(execFileSync('/usr/bin/sw_vers',['-productVersion'],{encoding:'utf8'})) : 0; },
     defaultSameSiteCookieValue: engine === 'chromium' || (engine === 'webkit' && process.platform === 'linux') ? 'Lax' : 'None',
-    channel: undefined, electronMajorVersion: undefined,
+    channel: undefined, electronMajorVersion: undefined, loopback: undefined,
     isBidi: false, isWebView: false, isMobile: false, isAndroidWebView: false,
     isChromium: engine === 'chromium', isWebKit: engine === 'webkit', isFirefox: engine === 'firefox',
     isBrowserTest: true,
@@ -317,30 +376,65 @@ export function buildUpstreamFixtures(engine) {
   };
 }
 
-function createTestType(pool) {
+// The upstream clock suites select the initial state in their context fixture.
+async function configureReferenceClock(context) {
+  if (!process.env.BLOOD_UPSTREAM_URL) return;
+  const mode = process.env.PW_CLOCK;
+  if (mode !== 'frozen' && mode !== 'realtime') return;
+  await context.clock.install({time:0});
+  if (mode === 'frozen') await context.clock.pauseAt(1000);
+}
+
+// Capture registration sites only during inline reference discovery.
+function modifierLocation() {
+  const site = getCallSites().find(frame => frame.scriptName !== import.meta.url);
+  if (!site) return;
+  const file = site.scriptName.startsWith('file:') ? fileURLToPath(site.scriptName) : site.scriptName;
+  return {file, line:site.lineNumber, column:site.columnNumber};
+}
+
+function registrationSite() {
+  const site = getCallSites().find(frame => frame.scriptName !== import.meta.url);
+  return site && { line: site.lineNumber, column: site.columnNumber };
+}
+
+const extensions = new WeakMap();
+
+function createTestType(pool, groups = []) {
   function registerTest(title, second, third, flags = {}) {
+    if (process.env.BLOOD_INLINE_PROJECT && scopes().some(scope => scope.definitionFinished))
+      throw Error('Playwright Test did not expect test() to be called here.\n' +
+        'You are calling test() from an async test.describe() block. Only sync ones are supported.');
     const parsed = parseTestArgs(title, second, third, {
       allowMissingCallback: Boolean(flags.skip || flags.fixme),
     });
-    const fullTitle = [...scopes.map(s => s.title), parsed.title].filter(Boolean).join(' › ');
+    const fullTitle = [...scopes().map(s => s.title), parsed.title].filter(Boolean).join(' › ');
     if (registry.has(fullTitle)) {
       throw new Error('Empty, invalid or duplicate test: ' + fullTitle);
     }
-    const deps = parseFixtureDependencies(parsed.callback, { allowPlaceholder: true });
+    let deps;
+    try { deps = parseFixtureDependencies(parsed.callback, { allowPlaceholder: true }); }
+    catch (error) {
+      try { checkRegistrationErrors(); }
+      catch (fixtures) { throw new Error(error.stack + '\n' + fixtures.message); }
+      throw error;
+    }
     const entry = {
       title: parsed.title,
       fullTitle,
       callback: parsed.callback,
       deps,
-      scopes: [...scopes],
+      scopes: [...scopes()],
       pool,
       only: Boolean(flags.only),
       skip: Boolean(flags.skip),
       fixme: Boolean(flags.fixme),
       fail: Boolean(flags.fail),
       tags: parsed.tags,
+      locks: parsed.locks,
       annotations: parsed.annotations,
     };
+    if (process.env.BLOOD_INLINE_PROJECT) entry.location = registrationSite();
     registry.set(fullTitle, entry);
   }
 
@@ -349,6 +443,9 @@ function createTestType(pool) {
   }
 
   testFn._pool = pool;
+  extensions.set(testFn, groups);
+  // Resolve lazily: snapshot matchers also import the active test context.
+  Object.defineProperty(testFn, 'expect', { get: () => expect });
 
   testFn.only = (title, second, third) => {
     registerTest(title, second, third, { only: true });
@@ -361,29 +458,22 @@ function createTestType(pool) {
         applyRuntimeModifier(kind, args, ctx.info);
         return;
       }
-      if (kind !== 'slow' && typeof args[0] === 'string') {
+      // The standalone host also accepts pending skip/fixme titles without
+      // a body. In a Playwright project a lone string describes a modifier.
+      const placeholder = !process.env.BLOOD_INLINE_PROJECT && (kind === 'skip' || kind === 'fixme');
+      if (kind !== 'slow' && typeof args[0] === 'string' &&
+          (placeholder || typeof args[1] === 'function' || typeof args[2] === 'function')) {
         registerTest(args[0], args[1], args[2], { [kind]: true, ...extraFlags });
         return;
       }
-      const scope = scopes.at(-1);
-      if (args.length === 0) {
-        scope.modifiers.push({ type: kind, condition: true, description: undefined, deps: null });
-      } else if (typeof args[0] === 'function') {
-        const deps = parseFixtureDependencies(args[0], { allowPlaceholder: true });
-        scope.modifiers.push({
-          type: kind,
-          condition: args[0],
-          description: args[1] !== undefined ? String(args[1]) : undefined,
-          deps,
-        });
-      } else {
-        scope.modifiers.push({
-          type: kind,
-          condition: Boolean(args[0]),
-          description: args[1] !== undefined ? String(args[1]) : undefined,
-          deps: null,
-        });
-      }
+      const callback = typeof args[0] === 'function';
+      if (args.length && !args[0]) return;
+      const location = process.env.BLOOD_INLINE_PROJECT ? modifierLocation() : undefined;
+      scopes().at(-1).modifiers.push({
+        ...modifierAnnotation(kind, modifierDescription(args), location),
+        condition: callback ? args[0] : true,
+        deps: callback ? parseFixtureDependencies(args[0], { allowPlaceholder: true }) : null,
+      });
     };
     return fn;
   }
@@ -398,18 +488,28 @@ function createTestType(pool) {
     registerTest(title, second, third, { fail: true, skip: true });
   };
   testFn.slow = defineModifierOrTest('slow');
+  testFn.abort = message => {
+    const active = getActiveTestContext();
+    if (!active) throw Error('test.abort() can only be called inside a test or fixture');
+    active.info.annotations.push(modifierAnnotation('abort', message, process.env.BLOOD_INLINE_PROJECT && modifierLocation()));
+    throw Error('Test aborted' + (message ? ': ' + message : ''));
+  };
 
   function defineDescribe(flags = {}) {
     return (...args) => {
-      const { title, tags, annotations, define } = parseDescribeArgs(args);
-      const parent = scopes.at(-1);
-      const scope = createScope(title, parent, { ...flags, tags, annotations });
-      scopes.push(scope);
-      try {
-        if (define()?.then) throw new Error('Use a synchronous describe callback');
-      } finally {
-        scopes.pop();
-      }
+      const { title, tags, annotations, locks, define } = parseDescribeArgs(args);
+      const parent = scopes().at(-1);
+      if (flags.mode === 'parallel' && scopes().some(scope => scope.mode === 'serial'))
+        throw Error('describe.parallel cannot be nested inside describe.serial');
+      const scope = createScope(title, parent, { ...flags, tags, annotations, locks });
+      if (process.env.BLOOD_INLINE_PROJECT) scope.location = registrationSite();
+      const result = suiteScope.run([...scopes(), scope], define);
+      scope.definitionFinished = true;
+      if (result?.then)
+        pendingSuites.push(Promise.resolve(result).then(
+          () => ({status: 'fulfilled'}),
+          reason => ({status: 'rejected', reason}),
+        ));
     };
   }
 
@@ -432,15 +532,21 @@ function createTestType(pool) {
     if (activeRun.getStore()) {
       throw new Error('test.describe.configure() cannot be called inside a test or hook');
     }
-    const scope = scopes.at(-1);
+    const scope = scopes().at(-1);
+    if (options.lock !== undefined) scope.locks.push(...normalizeLocks(options.lock, 'options.lock'));
     if (options.mode !== undefined) {
       if (!VALID_MODES.has(options.mode)) {
         throw new TypeError(`Invalid describe mode: ${String(options.mode)}`);
       }
+      if (options.mode === 'parallel' && scopes().slice(0, -1).some(parent => parent.mode === 'serial'))
+        throw Error('describe.parallel cannot be nested inside describe.serial');
       scope.mode = options.mode;
     }
     if (options.retries !== undefined) {
-      if (!Number.isInteger(options.retries) || options.retries < 0) {
+      const validCount = n => Number.isInteger(n) && n >= 0;
+      const rules = Array.isArray(options.retries) && options.retries.every(rule =>
+        validCount(rule?.count) && (rule.condition === undefined || rule.condition instanceof RegExp));
+      if (!rules && !validCount(options.retries)) {
         throw new TypeError(`Invalid retries value: ${String(options.retries)}`);
       }
       scope.retries = options.retries;
@@ -457,33 +563,36 @@ function createTestType(pool) {
 
   testFn.use = (options = {}) => {
     if (activeRun.getStore()) {
-      throw new Error('test.use() cannot be called inside a test or hook');
+      throw new Error('Playwright Test did not expect test.use() to be called here. test.use() cannot be called inside a test or hook');
     }
     if (!options || typeof options !== 'object' || Array.isArray(options)) {
       throw new TypeError('test.use() expects an options object');
     }
-    scopes.at(-1).useOverrides.push(options);
+    if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(options, modifierLocation());
+    scopes().at(-1).useOverrides.push(options);
   };
 
   testFn.extend = (fixtures = {}) => {
-    return createTestType(pool.extend(fixtures));
+    if (extensions.has(fixtures)) throw Error('test.extend() accepts fixture definitions. Did you mean to call mergeTests()?');
+    if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(fixtures, modifierLocation());
+    return createTestType(pool.extend(fixtures), [...groups, fixtures]);
   };
 
   testFn.beforeEach = (first, second) => {
     const hook = parseHookArgs(first, second, 'beforeEach');
-    scopes.at(-1).beforeEach.push({ ...hook, pool });
+    scopes().at(-1).beforeEach.push({ ...hook, pool });
   };
   testFn.afterEach = (first, second) => {
     const hook = parseHookArgs(first, second, 'afterEach');
-    scopes.at(-1).afterEach.push({ ...hook, pool });
+    scopes().at(-1).afterEach.push({ ...hook, pool });
   };
   testFn.beforeAll = (first, second) => {
     const hook = parseHookArgs(first, second, 'beforeAll');
-    scopes.at(-1).beforeAll.push({ ...hook, pool });
+    scopes().at(-1).beforeAll.push({ ...hook, pool });
   };
   testFn.afterAll = (first, second) => {
     const hook = parseHookArgs(first, second, 'afterAll');
-    scopes.at(-1).afterAll.push({ ...hook, pool });
+    scopes().at(-1).afterAll.push({ ...hook, pool });
   };
 
   testFn.info = () => {
@@ -500,7 +609,7 @@ function createTestType(pool) {
     if (ctx) {
       ctx.info.setTimeout(timeout);
     } else {
-      scopes.at(-1).timeout = timeout;
+      scopes().at(-1).timeout = timeout;
     }
   };
 
@@ -509,7 +618,13 @@ function createTestType(pool) {
       throw new TypeError('test.step(title, body) expects a string title and function body');
     }
     const ctx = activeRun.getStore();
-    const stepStack = ctx ? ctx.steps : [];
+    const stepStack = ctx?.steps ?? [];
+    const now = performance.now();
+    const record = ctx?.info?._steps && {title};
+    if (record) {
+      const children = ctx.activeStep ? ctx.activeStep.steps ??= [] : ctx.info._steps;
+      children.push(record);
+    }
     const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
     const stepInfo = {
       titlePath,
@@ -520,10 +635,11 @@ function createTestType(pool) {
         if (ctx?.info) return ctx.info.attach(name, attachmentOptions);
       },
     };
-    stepStack.push(title);
     let timer;
     try {
-      const work = Promise.resolve().then(() => body(stepInfo));
+      // Parallel steps must not become one another's parents.
+      const work = Promise.resolve().then(() => ctx ?
+        activeRun.run({...ctx, steps:[...stepStack, title], activeStep:record}, () => body(stepInfo)) : body(stepInfo));
       if (options.timeout && options.timeout > 0) {
         const timeoutPromise = new Promise((_, reject) => {
           timer = setTimeout(() => {
@@ -535,10 +651,11 @@ function createTestType(pool) {
       return await work;
     } catch (error) {
       if (error instanceof StepSkipSignal) return undefined;
+      if (record) record.error = {message:String(error)};
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      stepStack.pop();
+      if (record) record.duration = Math.ceil(performance.now() - now);
     }
   };
   step.skip = async (title, body) => {
@@ -552,8 +669,24 @@ function createTestType(pool) {
   return testFn;
 }
 
+// A fixture package can supply its own server, browser and worker options.
+export const _baseTest = createTestType(FixturePool.createBase());
+// The pinned outer runner supplies page/context, but declares its own server.
+export const _stableTest = createTestType(createBaseFixturePool(false));
 export const test = createTestType(createBaseFixturePool());
 export default test;
+
+export function mergeTests(...tests) {
+  const unique = new Set();
+  for (const candidate of tests) {
+    const groups = extensions.get(candidate);
+    if (!groups) throw Error('mergeTests() expects test functions. Did you mean to call test.extend() with fixtures instead?');
+    for (const group of groups) unique.add(group);
+  }
+  let merged = tests.includes(_baseTest) ? _baseTest : test;
+  for (const group of unique) merged = merged.extend(group);
+  return merged;
+}
 
 export function listTitles() {
   const entries = [...registry.values()];
@@ -564,14 +697,14 @@ export function listTitles() {
   return selected.map(entry => entry.fullTitle);
 }
 
-export function getEffectivePool(entry) {
+export function getEffectivePool(entry, options) {
   const useGroups = entry.scopes.flatMap(scope => scope.useOverrides);
-  return entry.pool.withUses(useGroups);
+  return entry.pool.withOptions(options).withUses(useGroups);
 }
 
-export function getScopePool(hookPool, scopesUpTo) {
+export function getScopePool(hookPool, scopesUpTo, options) {
   const useGroups = scopesUpTo.flatMap(scope => scope.useOverrides);
-  return hookPool.withUses(useGroups);
+  return hookPool.withOptions(options).withUses(useGroups);
 }
 
 export function getDeclaredSkip(entry) {
@@ -592,10 +725,26 @@ export function getDeclaredSkip(entry) {
 }
 
 export function getDeclaredFail(entry) {
-  for (const scope of entry.scopes) {
-    if (scope.fail) return true;
+  return entry.fail || entry.scopes.some(scope => scope.fail ||
+    scope.modifiers.some(mod => mod.type === 'fail' && mod.condition === true));
+}
+
+// Discovery and execution share one ordered list. Never mutate the source
+// annotations: retries and repeat-each must each get a fresh copy.
+export function declaredAnnotations(entry, file) {
+  const annotations = [];
+  for (const part of [...entry.scopes, entry]) {
+    const location = process.env.BLOOD_INLINE_PROJECT && {file, ...(part.location ?? {line:0, column:0})};
+    if (part.mode === 'serial') annotations.push(modifierAnnotation('serial', undefined, location));
+    for (const annotation of part.annotations)
+      annotations.push({...annotation, ...(location ? {location} : {})});
+    for (const type of ['skip', 'fixme', 'fail'])
+      if (part[type]) annotations.push(modifierAnnotation(type, undefined, location));
+    for (const mod of part.modifiers ?? []) {
+      if (mod.condition === true) annotations.push(modifierAnnotation(mod.type, mod.description, mod.location));
+    }
   }
-  return Boolean(entry.fail);
+  return annotations;
 }
 
 export function getScopeTimeout(entry) {
@@ -611,15 +760,8 @@ export function getSerialScopes(entry) {
 }
 
 export function buildTestInfo(entry, { title, retry, file, browserName }) {
-  const annotations = [];
-  const tags = [];
-  for (const scope of entry.scopes) {
-    annotations.push(...scope.annotations.map(a => ({ ...a })));
-    tags.push(...scope.tags);
-  }
-  annotations.push(...entry.annotations.map(a => ({ ...a })));
-  tags.push(...entry.tags);
-
+  const annotations = declaredAnnotations(entry, file);
+  const tags = [...entry.scopes, entry].flatMap(part => part.tags);
   const declaredFail = getDeclaredFail(entry);
   const titlePath = [...entry.scopes.map(s => s.title).filter(Boolean), entry.title];
   const info = {
@@ -630,22 +772,29 @@ export function buildTestInfo(entry, { title, retry, file, browserName }) {
     retry: Number(retry),
     repeatEachIndex: 0,
     workerIndex: Number(process.env.TEST_WORKER_INDEX || 0),
-    parallelIndex: 0,
+    parallelIndex: Number(process.env.TEST_PARALLEL_INDEX || 0),
     project: { name: browserName, use: {} },
     config: {},
     timeout: getScopeTimeout(entry),
     expectedStatus: declaredFail ? 'failed' : 'passed',
-    status: undefined,
+    status: 'passed',
     duration: 0,
     errors: [],
     error: undefined,
     annotations,
     tags,
+    locks: declaredLocks(entry),
     attachments: [],
+    snapshotDir: file + '-snapshots',
+    snapshotSuffix: process.platform,
+    snapshotPath(...segments) {
+      return snapshotFile(this, segments);
+    },
     _slow: false,
     _startedAt: Date.now(),
-    attach(name, options = {}) {
-      this.attachments.push({ name, ...options });
+    _startedMono: performance.now(),
+    async attach(name, options) {
+      this.attachments.push(saveAttachment(this, name, options));
     },
     setTimeout(timeout) {
       this.timeout = timeout;

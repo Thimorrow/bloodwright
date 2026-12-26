@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+caller=$PWD
 cd "$(dirname "$0")"
 . ./tools/engines.sh
 ensure_driver() {
@@ -18,9 +19,34 @@ build_blood() {
 }
 case "${1:-help}" in
     install)
+        if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --reference ]; }; then
+            echo "Usage: ./pw install [--reference]" >&2
+            exit 2
+        fi
         npm ci --prefix bench --no-fund --no-audit --ignore-scripts
+        if [ "$#" -eq 2 ]; then
+            npm ci --prefix tools/reference-deps --ignore-scripts --no-audit --no-fund
+        fi
         PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox webkit ;;
     agent|mcp)
+        # Only the conformance harness may request local artifact creation.
+        unset BLOOD_MCP_REFERENCE BLOOD_MCP_ORIGIN
+        if [ "$#" -gt 2 ]; then
+            if [ "$1" != mcp ] || [ "$#" -ne 4 ] || [ "$3" != --origin ]; then
+                echo "Usage: ./pw mcp ENGINE --origin http://127.0.0.1:PORT" >&2
+                exit 2
+            fi
+            port=${4##*:}
+            case "$4" in
+                "http://127.0.0.1:$port"|"http://localhost:$port"|"https://127.0.0.1:$port"|"https://localhost:$port") ;;
+                *) echo "Use a loopback HTTP(S) origin with an explicit port" >&2; exit 2 ;;
+            esac
+            case "$port" in
+                ''|0*|*[!0-9]*|??????*) echo "Invalid origin port" >&2; exit 2 ;;
+            esac
+            if [ "$port" -gt 65535 ]; then echo "Invalid origin port" >&2; exit 2; fi
+            export BLOOD_MCP_ORIGIN="$4"
+        fi
         case "${2:-chromium}" in
             chromium) : "${CHROMIUM:?Run ./pw install or set CHROMIUM}" ;;
             firefox) : "${FIREFOX:?Run ./pw install or set FIREFOX}" ;;
@@ -31,7 +57,21 @@ case "${1:-help}" in
         if [ "$1" = mcp ]; then BLOOD_AGENT=mcp; else BLOOD_AGENT=1; fi
         export BLOOD_AGENT BLOOD_ENGINE="${2:-chromium}"
         exec ./form-test ;;
+    cli)
+        shift
+        ensure_driver
+        root=$PWD
+        # Sessions and output files belong to the caller's workspace.
+        cd "$caller"
+        exec node "$root/client/cli/main.js" "$@" ;;
     build) build_blood ;;
+    codegen)
+        shift
+        ensure_driver
+        root=$PWD
+        cd "$caller"
+        export BLOOD_DRIVER="${BLOOD_DRIVER:-$root/form-test}"
+        exec node "$root/client/codegen-cli.mjs" "$@" ;;
     bench)
         shift
         case "${1:-}" in
@@ -48,19 +88,27 @@ case "${1:-help}" in
         : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
         : "${FIREFOX:?Run ./pw install or set FIREFOX}"
         : "${WEBKIT:?Run ./pw install or set WEBKIT}"
+        # Runner self-tests must not replace the user's last failure selection.
+        export BLOOD_LAST_FAILED_FILE=.reference/verify-last-run.json
         unset BLOOD_AGENT BLOOD_ENGINE SERIES_MODE BLOOD_DRIVER_MODE BLOOD_FAST_FRAMES BENCH_WARM SCREENSHOT
         build_blood
         ./run.sh check
         (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
         (cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
         node tools/browser-dom.mjs --check
+        node tools/spec-gaps-test.mjs
         python3 tools/test_upstream_inventory.py
+        python3 tools/test_suite_evidence.py
         bench/node_modules/.bin/tsc -p examples
-        node --test --test-concurrency=2 client/test/*.test.js
+        node --test --test-concurrency="${BLOOD_TEST_CONCURRENCY:-2}" client/test/*.test.js
         node tools/runner-test.mjs
         node tools/reuse-test.mjs
         node tools/runner-options-test.mjs
         node tools/runner-project-test.mjs
+        node tools/runner-last-failed-test.mjs
+        node tools/reference-inline-test.mjs
+        node tools/reference-inline-plan-test.mjs
+        node tools/reference-inline-locks-test.mjs
         node tools/tracing-test.mjs
         python3 tools/agent-test.py
         python3 tools/mcp-test.py
@@ -73,6 +121,16 @@ case "${1:-help}" in
         build_blood
         shift
         python3 tools/conformance.py "$@" ;;
+    discovery)
+        shift
+        if [ ! -f tools/reference-deps/node_modules/.package-lock.json ]; then
+            echo "Run ./pw install --reference to install the read-only discovery fixtures" >&2
+            exit 2
+        fi
+        ./pw inventory | python3 tools/suite_discovery.py "$@" ;;
+    gaps)
+        shift
+        ./pw inventory | node tools/spec-gaps.mjs "$@" ;;
     inventory)
         ref=.reference/playwright
         if [ ! -d "$ref/.git" ]; then
@@ -84,6 +142,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install | build | agent [ENGINE] | mcp [ENGINE] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | verify | inventory | conformance" ;;
+        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | verify | inventory | discovery [--suite NAME] | gaps [--json] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

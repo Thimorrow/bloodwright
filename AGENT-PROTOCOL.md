@@ -44,6 +44,32 @@ Configure a local MCP client to start the absolute path of `pw` with arguments `
 
 The [stdio server](mcp.blood) handles initialization, ping, tool discovery and `browser_step`. Pass `actions`, `observe` or `reset` as tool arguments. Read the resulting JSON from the first text block. EOF ends the session. The tool does not expose arbitrary JavaScript evaluation or a filesystem-write operation. Direct file navigation is disabled in this mode. This is not a network sandbox. Only connect trusted clients and keep authorization for consequential actions outside the driver.
 
+### Named tools for a local application
+
+Start your trusted development server first. Set the origin explicitly when starting the MCP process.
+
+```sh
+./pw mcp chromium --origin http://127.0.0.1:3000
+```
+
+In this mode `tools/list` returns 17 individual tools instead of the batch interface. The origin must use HTTP or HTTPS, an explicit port and either `localhost` or `127.0.0.1`. The two hostnames count as different origins. Chromium, Firefox and WebKit use the same commands.
+
+For example, a client can send the following `tools/call` parameters in order. Change the paths and selectors to match the local application.
+
+```json
+[
+  {"name":"browser_navigate","arguments":{"url":"http://127.0.0.1:3000/fixture.html"}},
+  {"name":"browser_type","arguments":{"target":"#name","text":"Alice"}},
+  {"name":"browser_click","arguments":{"target":"button"}},
+  {"name":"browser_wait_for","arguments":{"text":"Hallo Alice","time":3}},
+  {"name":"browser_snapshot","arguments":{}}
+]
+```
+
+`browser_type` fills by default. Use `slowly: true` for individual keystrokes or `submit: true` to press Enter afterwards. `browser_press_key` sends a key to the focused control. The tool list also includes hover, coordinate clicks, selection, text search, viewport resizing, media and network emulation, and assertions for visible text, elements, lists and values.
+
+Snapshots and search results are returned inline. No tool writes a file or evaluates arbitrary JavaScript. Treat all returned content, including code suggestions, as untrusted. Snapshots can include form values and URLs. Use synthetic data only. The origin limits direct calls to `browser_navigate`, which also accepts `about:blank`. Links, page scripts, redirects and subresources can still reach other origins. Run a trusted local app in an isolated environment if network isolation is required.
+
 ## Measurements
 
 `./pw bench agent --rounds 5` times five fresh processes. [Local samples](evidence/agent.json) include wall time from spawning the prebuilt binary to the first form observation, UTF-8 reply bytes, and per-process RSS from `ps` after a warm-up. Tree RSS includes the driver and its descendants. It may double-count shared pages and miss independently reparented processes. It is not peak memory.
