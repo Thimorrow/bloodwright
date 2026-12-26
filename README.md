@@ -29,7 +29,7 @@ Use `./pw mcp chromium` as an MCP stdio server with one `browser_step` tool. For
 
 Pass a test file or a directory. For example, `./pw test --list examples` lists the discovered tests and `./pw test --browser all --workers 2 --reuse-browser examples` runs them.
 
-Use `--workers 1` through `--workers 16` to limit parallel work. Add `--reuse-browser` to share a browser and JS module within each file, engine and worker. Browser contexts are fresh for each test. A failed worker is discarded before retrying. Leave reuse off if tests require fresh JS module state. See [the runner guide](runner/README.md).
+Select multiple engines with `--project chromium --project webkit`. Use `--workers 1` through `--workers 16` to limit parallel work. Add `--reuse-browser` to share a browser and JS module within each file, engine and worker. Browser contexts are fresh for each test. A failed worker is discarded before retrying. Leave reuse off if tests require fresh JS module state. See [the runner guide](runner/README.md).
 
 [The example](examples/guest.spec.ts) imports `test` and `expect` from `@playwright/test`. The test host redirects that import inside the child process. Node runs the TypeScript callbacks. Blood schedules attempts, manages browser processes and speaks the browser protocols. DOM queries run in the page.
 
@@ -60,11 +60,11 @@ Only run trusted tests. Importing a test module executes its top-level code, inc
 | `./run.sh` | Run a local Chromium form using Blood without Node |
 | `./pw verify` | Run tests, type checks, and compare both examples with upstream |
 | `./pw conformance` | Run three unmodified upstream locator spec files using local fixtures |
-| `./pw conformance --extended` | Run 107 complete upstream files per engine, including downloads, WebSockets, context routing, storage, navigation, frames, input and assertions |
+| `./pw conformance --extended` | Run 109 complete upstream files per engine, including downloads, WebSockets, routing, storage, navigation, frames, touch input and assertions |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
-The default conformance run covers [11 cases on each of three engines](evidence/locators.json). The [extended results](evidence/conformance.json) cover 2,074 cases per engine, with skipped cases and expected failures listed separately. Both runs use local fixtures and unchanged upstream test bodies. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
+The default conformance run covers [11 cases on each of three engines](evidence/locators.json). The [extended results](evidence/conformance.json) cover 2,084 cases per engine, with skipped cases and expected failures listed separately. Both runs use local fixtures and unchanged upstream test bodies. The [status file](tools/status.json) marks partial implementations explicitly. Full protocol compatibility, the trace viewer, recorder, and many browser APIs remain open.
 
 ## Performance
 

@@ -636,7 +636,7 @@ async function elementAction(handle, method, args) {
   }
 }
 
-for (const name of ['press','type','fill','focus','click','dblclick','hover','check','uncheck','setChecked',
+for (const name of ['press','type','fill','focus','click','dblclick','tap','hover','check','uncheck','setChecked',
                     'setInputFiles','selectOption','selectText']) {
   ElementHandle.prototype[name] = function(...args) {
     return elementAction(this,name,args);

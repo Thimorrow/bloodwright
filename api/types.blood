@@ -99,6 +99,7 @@ priv struct FetchOptionsJson {
     params: Vec<NameValue> = [],
     bodyBase64: str = "",
     hasBody: bool = false,
+    defaultContentType: str = "",
     timeout: Option<u64> = .None,
     maxRedirects: Option<u64> = .None,
     failOnStatusCode: Option<bool> = .None,

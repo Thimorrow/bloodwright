@@ -1,7 +1,10 @@
+import { File } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { ReadStream } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
+import { basename, extname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -14,15 +17,6 @@ const workers = new Map();
 function hasHeaderCI(headers, targetName) {
   const needle = targetName.toLowerCase();
   return headers.some(h => h.name.toLowerCase() === needle);
-}
-
-function setHeaderCI(headers, name, value) {
-  const needle = name.toLowerCase();
-  for (let i = headers.length - 1; i >= 0; i--) {
-    if (headers[i].name.toLowerCase() === needle)
-      headers.splice(i, 1);
-  }
-  headers.push({ name, value });
 }
 
 function normalizeHeaders(headers) {
@@ -101,67 +95,158 @@ async function normalizeStorageState(storageState) {
   };
 }
 
+const MULTIPART_MIME_TYPES = {
+  '.avif': 'image/avif',
+  '.cjs': 'text/javascript',
+  '.css': 'text/css',
+  '.csv': 'text/csv',
+  '.gif': 'image/gif',
+  '.gz': 'application/gzip',
+  '.htm': 'text/html',
+  '.html': 'text/html',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.js': 'text/javascript',
+  '.json': 'application/json',
+  '.md': 'text/markdown',
+  '.mjs': 'text/javascript',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.tar': 'application/x-tar',
+  '.txt': 'text/plain',
+  '.wav': 'audio/wav',
+  '.webm': 'video/webm',
+  '.webp': 'image/webp',
+  '.xml': 'application/xml',
+  '.zip': 'application/zip',
+};
+
 function escapeMultipartParam(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
+  return value.replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
 }
 
-function encodeMultipart(multipart) {
-  if (!multipart || typeof multipart !== 'object' || Array.isArray(multipart))
-    throw new TypeError('multipart must be a plain object');
-  const boundary = '----PlaywrightBloodBoundary' + randomBytes(16).toString('hex');
+function multipartBuffer(value) {
+  if (value instanceof Uint8Array)
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  if (value instanceof ArrayBuffer)
+    return Buffer.from(value);
+}
+
+async function readMultipartStream(stream, field) {
   const chunks = [];
-  for (const [field, value] of Object.entries(multipart)) {
-    if (value === undefined)
-      continue;
-    const isFile = value !== null && typeof value === 'object' &&
-      ('buffer' in value || value instanceof Uint8Array || value instanceof ArrayBuffer);
-    if (isFile) {
-      let buf;
-      let fileName = 'blob';
-      let mimeType = 'application/octet-stream';
-      if (value instanceof Uint8Array) {
-        buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-      } else if (value instanceof ArrayBuffer) {
-        buf = Buffer.from(value);
-      } else {
-        if (typeof value.name === 'string')
-          fileName = value.name;
-        if (typeof value.mimeType === 'string' && value.mimeType)
-          mimeType = value.mimeType;
-        if (typeof value.buffer === 'string')
-          buf = Buffer.from(value.buffer, 'utf8');
-        else if (value.buffer instanceof Uint8Array)
-          buf = Buffer.from(value.buffer.buffer, value.buffer.byteOffset, value.buffer.byteLength);
-        else if (value.buffer instanceof ArrayBuffer)
-          buf = Buffer.from(value.buffer);
-        else
-          throw new TypeError(`Invalid multipart file buffer for field "${field}"`);
-      }
-      chunks.push(Buffer.from(
-        `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${escapeMultipartParam(field)}"; filename="${escapeMultipartParam(fileName)}"\r\n` +
-        `Content-Type: ${mimeType}\r\n\r\n`,
-        'utf8',
-      ));
-      chunks.push(buf);
-      chunks.push(Buffer.from('\r\n', 'utf8'));
-    } else {
-      chunks.push(Buffer.from(
-        `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${escapeMultipartParam(field)}"\r\n\r\n` +
-        `${String(value)}\r\n`,
-        'utf8',
-      ));
+  try {
+    if (stream.readableEnded)
+      throw new Error('ReadStream has already ended');
+    for await (const chunk of stream) {
+      if (!Buffer.isBuffer(chunk))
+        throw new TypeError('ReadStream must be opened without a text encoding');
+      chunks.push(chunk);
     }
+  } catch (error) {
+    const failure = new Error(`Could not read ${field}: ${error.message}`, { cause: error });
+    if (error.code !== undefined)
+      failure.code = error.code;
+    throw failure;
   }
-  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
-  return {
-    body: Buffer.concat(chunks),
-    contentType: `multipart/form-data; boundary=${boundary}`,
-  };
+  const path = Buffer.isBuffer(stream.path) ? stream.path.toString('utf8') : stream.path;
+  return { name: path ? basename(path) : 'blob', buffer: Buffer.concat(chunks) };
 }
 
-function encodeRequestBody(options, headers) {
+async function multipartFile(value, field, streams) {
+  if (value instanceof File)
+    return { name: value.name, mimeType: value.type, buffer: Buffer.from(await value.arrayBuffer()) };
+  if (value instanceof ReadStream) {
+    if (!streams.has(value))
+      streams.set(value, readMultipartStream(value, field));
+    return streams.get(value);
+  }
+
+  const bytes = multipartBuffer(value);
+  if (bytes)
+    return { name: 'blob', buffer: bytes };
+  if (value && typeof value === 'object' && 'buffer' in value) {
+    const { name = 'blob', mimeType, buffer } = value;
+    if (typeof name !== 'string')
+      throw new TypeError(`${field}.name must be a string`);
+    const fileBytes = typeof buffer === 'string' ? Buffer.from(buffer) : multipartBuffer(buffer);
+    if (!fileBytes)
+      throw new TypeError(`${field}.buffer must be a Buffer, Uint8Array, ArrayBuffer, or string`);
+    return { name, mimeType, buffer: fileBytes };
+  }
+  throw new TypeError(`${field} must be a string, number, boolean, File, fs.ReadStream, binary buffer, or file payload`);
+}
+
+async function encodeMultipart(multipart) {
+  const isFormData = globalThis.FormData && multipart instanceof FormData;
+  if (!isFormData && !isBodyRecord(multipart))
+    throw new TypeError('multipart must be a plain object or FormData');
+  const entries = isFormData ? [...multipart] : Object.entries(multipart);
+  const boundary = '----PlaywrightBloodBoundary' + randomBytes(16).toString('hex');
+  const streams = new Map();
+  try {
+    const parts = await Promise.all(entries.map(async ([name, value]) => {
+      if (value === undefined)
+        return [];
+      const field = `multipart[${JSON.stringify(name)}]`;
+      if (name.includes('\0'))
+        throw new TypeError(`${field} has an invalid field name`);
+      const param = escapeMultipartParam(name.replace(/\r\n|\r|\n/g, '\r\n'));
+      const disposition = `--${boundary}\r\ncontent-disposition: form-data; name="${param}"`;
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+        return [Buffer.from(`${disposition}\r\n\r\n${value}\r\n`)];
+
+      const file = await multipartFile(value, field, streams);
+      if (file.name.includes('\0'))
+        throw new TypeError(`${field} has an invalid filename`);
+      if (file.mimeType !== undefined && (typeof file.mimeType !== 'string' || /[^\t\x20-\x7e]/.test(file.mimeType)))
+        throw new TypeError(`${field} has an invalid MIME type`);
+      const mimeType = file.mimeType || MULTIPART_MIME_TYPES[extname(file.name).toLowerCase()] || 'application/octet-stream';
+      return [
+        Buffer.from(`${disposition}; filename="${escapeMultipartParam(file.name)}"\r\ncontent-type: ${mimeType}\r\n\r\n`),
+        file.buffer,
+        Buffer.from('\r\n'),
+      ];
+    }));
+    return {
+      body: Buffer.concat([...parts.flat(), Buffer.from(`--${boundary}--\r\n`)]),
+      contentType: `multipart/form-data; boundary=${boundary}`,
+    };
+  } catch (error) {
+    for (const stream of streams.keys())
+      stream.destroy();
+    throw error;
+  }
+}
+
+function isBodyRecord(value) {
+  return Object.prototype.toString.call(value) === '[object Object]';
+}
+
+function encodeForm(form) {
+  if (form instanceof URLSearchParams)
+    return form.toString();
+  const params = new URLSearchParams();
+  if (globalThis.FormData && form instanceof FormData) {
+    for (const [name, value] of form) {
+      if (typeof value !== 'string')
+        throw new TypeError(`Expected string for options.form[${JSON.stringify(name)}], found File. Please use options.multipart instead.`);
+      params.append(name, value);
+    }
+  } else if (isBodyRecord(form)) {
+    for (const [name, value] of Object.entries(form)) {
+      if (value !== undefined)
+        params.append(name, String(value));
+    }
+  } else {
+    throw new TypeError('form must be a plain object, URLSearchParams, or FormData');
+  }
+  return params.toString();
+}
+
+async function encodeRequestBody(options, headers) {
   const { data, form, multipart } = options;
   const specified = [data !== undefined, form !== undefined, multipart !== undefined].filter(Boolean).length;
   if (specified > 1)
@@ -170,29 +255,16 @@ function encodeRequestBody(options, headers) {
     return { hasBody: false, bodyBase64: '' };
 
   if (form !== undefined) {
-    let encoded;
-    if (form instanceof URLSearchParams) {
-      encoded = form.toString();
-    } else if (form && typeof form === 'object' && !Array.isArray(form)) {
-      const sp = new URLSearchParams();
-      for (const [k, v] of Object.entries(form)) {
-        if (v !== undefined)
-          sp.append(k, String(v));
-      }
-      encoded = sp.toString();
-    } else {
-      throw new TypeError('form must be a plain object or URLSearchParams');
-    }
-    if (!hasHeaderCI(headers, 'content-type'))
-      headers.push({ name: 'Content-Type', value: 'application/x-www-form-urlencoded' });
-    const buf = Buffer.from(encoded, 'utf8');
-    return { hasBody: true, bodyBase64: buf.toString('base64') };
+    return {
+      hasBody: true,
+      bodyBase64: Buffer.from(encodeForm(form)).toString('base64'),
+      defaultContentType: 'application/x-www-form-urlencoded',
+    };
   }
 
   if (multipart !== undefined) {
-    const { body, contentType } = encodeMultipart(multipart);
-    setHeaderCI(headers, 'Content-Type', contentType);
-    return { hasBody: true, bodyBase64: body.toString('base64') };
+    const { body, contentType } = await encodeMultipart(multipart);
+    return { hasBody: true, bodyBase64: body.toString('base64'), defaultContentType: contentType };
   }
 
   if (data instanceof Buffer) {
@@ -478,19 +550,17 @@ export class APIRequestContext {
 
     const headers = normalizeHeaders(options.headers);
     const params = normalizeParams(options.params);
-    const { hasBody, bodyBase64 } = encodeRequestBody(options, headers);
     const payload = {
       url,
       method,
       headers,
       params,
-      bodyBase64,
-      hasBody,
       timeout: validateNonNegativeInt('timeout', options.timeout),
       maxRedirects: validateNonNegativeInt('maxRedirects', options.maxRedirects),
       failOnStatusCode: options.failOnStatusCode,
       ignoreHTTPSErrors: options.ignoreHTTPSErrors,
       maxRetries: validateNonNegativeInt('maxRetries', options.maxRetries) ?? 0,
+      ...await encodeRequestBody(options, headers),
     };
 
     const result = await this.#worker.run(() => {

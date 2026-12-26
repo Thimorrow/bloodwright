@@ -1,0 +1,100 @@
+namespace playwright
+
+struct ContextEmulation {
+    locale: str = ""
+    timezone: str = ""
+    user_agent: str = ""
+}
+
+fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextEmulation)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = std.json.encode(context)
+    let locale = std.json.encode(options.locale)
+    if p.engine == "firefox" {
+        if !options.locale.is_empty() {
+            let _ = p.send_engine("Browser.setLocaleOverride", "{\"browserContextId\":$id,\"locale\":$locale}")?
+        }
+        if !options.timezone.is_empty() {
+            let _ = p.send_engine("Browser.setTimezoneOverride", "{\"browserContextId\":$id,\"timezoneId\":${std.json.encode(options.timezone)}}")?
+        }
+        if !options.user_agent.is_empty() {
+            let _ = p.send_engine("Browser.setUserAgentOverride", "{\"browserContextId\":$id,\"userAgent\":${std.json.encode(options.user_agent)}}")?
+        }
+        return
+    }
+    if p.engine == "webkit" && !options.locale.is_empty() {
+        let _ = p.send_engine("Playwright.setLanguages", "{\"browserContextId\":$id,\"languages\":[$locale]}")?
+    }
+    if !options.locale.is_empty() || !options.timezone.is_empty() || !options.user_agent.is_empty() {
+        p.context_emulation.insert(context.clone(), options.clone())
+    }
+}
+
+fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
+    let .Some(tab) = p.tabs.get_view(session) else { return [] }
+    let .Some(options) = p.context_emulation.get_view(tab.context) else { return [] }
+    let settings: Vec<WebKitCommand> = []
+    let ua = std.json.encode(options.user_agent)
+    let zone = std.json.encode(options.timezone)
+    if p.engine == "chromium" {
+        if !options.locale.is_empty() || !options.user_agent.is_empty() {
+            let language = if options.locale.is_empty() { "" } else { ",\"acceptLanguage\":${std.json.encode(options.locale)}" }
+            settings.push(WebKitCommand { method: "Emulation.setUserAgentOverride", params: "{\"userAgent\":$ua$language}" })
+        }
+        if !options.locale.is_empty() {
+            settings.push(WebKitCommand { method: "Emulation.setLocaleOverride", params: "{\"locale\":${std.json.encode(options.locale)}}" })
+        }
+        if !options.timezone.is_empty() {
+            settings.push(WebKitCommand { method: "Emulation.setTimezoneOverride", params: "{\"timezoneId\":$zone}" })
+        }
+    } else if p.engine == "webkit" {
+        if !options.user_agent.is_empty() {
+            settings.push(WebKitCommand { method: "Page.overrideUserAgent", params: "{\"value\":$ua}" })
+        }
+        if !options.timezone.is_empty() {
+            settings.push(WebKitCommand { method: "Page.setTimeZone", params: "{\"timeZone\":$zone}" })
+        }
+    }
+    settings
+}
+
+fn Page.initialize_page_emulation(mut p: Page, context: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let session = p.session.clone()
+    try {
+        for setting in p.page_emulation(session) {
+            p.apply_page_emulation(context, setting)?
+        }
+    } catch {
+        e => {
+            try { p.close_page(context, session)? } catch {
+                _ => { std.sys.Stdio.eprintln("Failed to close a page after emulation setup failed") }
+            }
+            fail e
+        }
+    }
+}
+
+priv fn Page.apply_page_emulation(mut p: Page, context: str, setting: WebKitCommand)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    try {
+        let _ = if p.engine == "chromium" { p.call(setting.method, setting.params)? }
+            else { p.send_engine(setting.method, setting.params)? }
+    } catch {
+        BrowserError { message } => {
+            // Chromium applies these two overrides to the renderer shared by
+            // same-context pages. A second attachment can already have them.
+            if message.contains("Another locale override is already in effect") ||
+                message.contains("Timezone override is already in effect") { return }
+            if message.contains("Invalid timezone") || message.contains("Invalid time zone") {
+                let zone = (p.context_emulation.get_cloned(context) ?? ContextEmulation {}).timezone
+                fail BrowserError { message: "Invalid timezone ID: $zone" }
+            }
+            fail BrowserError { message }
+        },
+        _ => ?
+    }
+}

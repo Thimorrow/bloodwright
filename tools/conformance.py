@@ -48,7 +48,7 @@ EXTENDED = {
     'library/browsercontext-storage-state': 24, 'library/geolocation': 9,
     'library/browsercontext-add-init-script': 12, 'library/browsercontext-expose-function': 7,
     'page-navigation': 4, 'page-wait-for-navigation': 15, 'frame-hierarchy': 13,
-    'library/browsercontext-events': 19,
+    'library/browsercontext-events': 19, 'library/tap': 9, 'library/locator-dispatchevent-touch': 1,
 }
 
 

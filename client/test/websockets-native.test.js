@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import bundle from '../../bench/node_modules/playwright-core/lib/utilsBundle.js';
 import * as engines from '../index.js';
 
-async function loopback(t, engine) {
+async function loopback(t, engine, contextOptions) {
   const server = createServer((req, res) => res.writeHead(200, {'content-type':'text/html'}).end('<p>socket test</p>'));
   const peers = new bundle.wsServer({server, path:'/ws'});
   t.after(() => {
@@ -18,7 +18,7 @@ async function loopback(t, engine) {
   const host = '127.0.0.1:' + server.address().port;
   const browser = await engines[engine].launch();
   t.after(() => browser.close());
-  const context = await browser.newContext();
+  const context = await browser.newContext(contextOptions);
   context.setDefaultTimeout(4000);
   const page = await context.newPage();
   await page.goto('http://' + host);
@@ -156,3 +156,17 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.equal(second.isClosed(), true);
   });
 }
+
+test('chromium starts workers on emulated pages without a pending browser call', {
+  skip: !process.env.CHROMIUM, timeout:15000,
+}, async t => {
+  const {page, peers, url} = await loopback(t, 'chromium', {locale:'fr-FR'});
+  const connection = once(peers, 'connection', {signal:AbortSignal.timeout(6000)});
+  await page.evaluate(url => {
+    const source = 'new WebSocket(' + JSON.stringify(url) + ')';
+    window.socketWorker = new Worker(URL.createObjectURL(new Blob([source], {type:'application/javascript'})));
+  }, url);
+  // Do not call into the page again until the connection reaches the server.
+  const [socket] = await connection;
+  assert.equal(socket.readyState, 1);
+});

@@ -836,7 +836,9 @@ priv fn validate_handle_payload(value: str) fails { BrowserError } {
 
 // A handle stays in the registry that created it, including while a promise
 // is pending. Frame IDs come from the browser, never from a selector string.
-priv fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
+// A cross-site renderer may host multiple same-site child frames. Resolve
+// the target session first and the particular execution world inside it second.
+fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = "${p.session} $frame"
     if p.worlds.get_cloned(key) is .Some(world) {
@@ -849,10 +851,13 @@ priv fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, 
             let raw = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
             session = std.json.Cursor.new(raw).field("sessionId")?.as_str()?
             p.isolated.insert(key.clone(), session.clone())
+            p.session = session.clone()
+            let _ = p.call("Runtime.enable", "{}")?
         }
         p.session = session
+        p.world = p.worlds.get_cloned("${p.session} $frame") ?? ""
     } else { fail BrowserError { message: "Frame was detached" } }
-    p.scope = key
+    p.scope = "${p.session} $frame"
 }
 
 priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, content: bool) -> str

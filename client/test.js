@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { FixturePool, parseFixtureDependencies } from './fixtures.js';
+import { request as apiRequest } from './api.js';
 
 export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
 export { expect } from './expect.js';
@@ -191,11 +192,32 @@ export function createBaseFixturePool() {
   const defs = {
     browser: { scope: 'worker', external: true },
     browserName: { scope: 'worker', external: true },
+    contextOptions: { fn: ({}, use) => use({}) },
+    actionTimeout: { isOption: true, value: undefined },
+    navigationTimeout: { isOption: true, value: undefined },
+    request: {
+      scope: 'test',
+      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent }, use) => {
+        // This fixture owns a separate cookie jar and never launches a browser.
+        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, storageState, userAgent});
+        try { await use(request); }
+        finally { await request.dispose(); }
+      },
+    },
     context: {
       scope: 'test',
-      fn: async ({ browser }, use) => {
-        const context = await browser.newContext();
+      fn: async ({
+        browser, contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+        javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, locale, timezoneId,
+        userAgent, actionTimeout, navigationTimeout,
+      }, use) => {
+        const context = await browser.newContext({
+          ...contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors,
+          javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, locale, timezoneId, userAgent,
+        });
         try {
+          if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
+          if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
           await use(context);
         } finally {
           await context.close();
@@ -210,6 +232,12 @@ export function createBaseFixturePool() {
       },
     },
   };
+  // A named test.use option overrides its contextOptions counterpart, even
+  // when its value is false. Resolve through the pool to honor nested scopes.
+  for (const option of ['acceptDownloads','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
+    'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','locale','timezoneId','userAgent']) {
+    defs[option] = {fn: ({contextOptions}, use) => use(contextOptions[option])};
+  }
   if (process.env.BLOOD_UPSTREAM_URL) {
     for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};

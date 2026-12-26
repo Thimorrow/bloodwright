@@ -23,10 +23,29 @@ Jedes Verzeichnis wird an seiner Position in der Argumentliste durch die nach UT
 
 `testInfo.outputPath('seite.png')` liefert einen absoluten Pfad unter `test-results/`. Beim ersten Zugriff entsteht ein eigener Ordner für diesen Versuch. Dieselbe Datei lässt sich in mehreren Workern und bei Wiederholungen unabhängig schreiben. `testInfo.outputDir` bezeichnet den Ordner. Eigene Tests behalten ihre Dateien. Die Microsoft-Vergleichstests verwenden temporäre Ordner, die der Host beim regulären Beenden entfernt.
 
+## Browser und HTTP im Test konfigurieren
+
+`test.use()` setzt Optionen für eine Datei oder eine `describe`-Gruppe. Einzelne Optionen haben Vorrang vor den Werten in `contextOptions`. Die Seiten eines Tests teilen sich den Browserkontext. Die separate Fixture `request` besitzt eigene Cookies und wird am Testende geschlossen. Für gemeinsame Browser-Cookies gibt es `page.request`.
+
+```ts
+import { test, expect } from '@playwright/test';
+
+test.use({ baseURL: 'http://127.0.0.1:8080', locale: 'de-DE', hasTouch: true });
+
+test('Warenkorb öffnen', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Warenkorb' }).tap();
+  await expect(page.getByRole('heading')).toHaveText('Warenkorb');
+});
+```
+
 ## Optionen
 
 - `--browser chromium|firefox|webkit|all` wählt die Browser für JS und TS. Standard ist Chromium.
-- `--workers N` begrenzt die Zahl gleichzeitig laufender Tests auf 1 bis 16. Standard ist 1 (seriell).
+- `--project chromium --project webkit` wählt mehrere der drei eingebauten Browserprojekte. Wiederholte Namen werden nur einmal ausgeführt. Die Auswahl hat Vorrang vor `--browser`. Freie Projektnamen aus einer Konfigurationsdatei sind noch nicht unterstützt.
+- `--pass-with-no-tests` erlaubt eine leere Auswahl. Beim Laden einer fehlerhaften Datei bricht der Runner weiterhin ab.
+- `-x` entspricht `--max-failures 1`.
+- `--workers N` oder `-j N` begrenzt die Zahl gleichzeitig laufender Tests auf 1 bis 16. Standard ist 1 (seriell).
 - `--reuse-browser` teilt einen Browser und ein geladenes JS-Modul pro Datei, Browsertyp und Worker. Jeder Test erhält einen neuen Kontext. Modulvariablen bleiben erhalten. Nach Fehlern und Timeouts startet der nächste Versuch in einem neuen Prozess.
 - `--timeout MS` begrenzt den gesamten Prozess jedes Versuchs inklusive Browserstart. Standard sind 30 000 ms, mit 0 entfällt das Limit. Die Erkennung hat ein separates Limit von 30 Sekunden.
 - `--retries N` erlaubt nach einem Fehler oder einer Zeitüberschreitung bis zu N weitere Versuche.

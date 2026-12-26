@@ -3,7 +3,7 @@ namespace runner
 /// Run explicit programs, JS/TS files and test directories in argument order.
 @derive(cli.Command)
 priv struct Options {
-    @cli.Command(default: "1", help: "Maximum concurrent tests (1 to 16)")
+    @cli.Command(short: "j", default: "1", help: "Maximum concurrent tests (1 to 16)")
     workers: u32,
     @cli.Command(help: "Reuse a JS process and browser per file and worker with fresh contexts")
     reuse_browser: bool,
@@ -17,8 +17,12 @@ priv struct Options {
     json: bool,
     @cli.Command(help: "Return failure if any spec passes only on retry")
     fail_on_flaky_tests: bool,
-    @cli.Command(default: "chromium", help: "Browser for JS/TS specs: chromium, firefox, webkit or all")
+    @cli.Command(default: "chromium", help: "Browser for JS/TS specs when no projects are selected (chromium, firefox, webkit or all)")
     browser: str,
+    @cli.Command(value_name: "NAME", help: "Select a built-in project (chromium, firefox or webkit); may be repeated")
+    project: Vec<str>,
+    @cli.Command(help: "Succeed when no tests are selected")
+    pass_with_no_tests: bool,
     @cli.Command(help: "List selected tests without executing them")
     list: bool,
     @cli.Command(help: "Run only shard N of M (format: N/M, 1-based)")
@@ -27,6 +31,8 @@ priv struct Options {
     repeat_each: u32,
     @cli.Command(default: "0", help: "Stop scheduling new tests after N unexpected failures (0 disables)")
     max_failures: u32,
+    @cli.Command(short: "x", help: "Stop scheduling new tests after the first unexpected failure")
+    fail_fast: bool,
     @cli.Command(help: "Exclude paths or titles containing this text")
     grep_invert: Option<str>,
     @cli.Command(help: "Fail if a JS/TS spec contains a focused .only call")
@@ -404,6 +410,23 @@ priv fn selected(options: Options, path: str, title: str) -> bool {
     true
 }
 
+priv fn built_in_projects() -> Vec<str> {
+    ["chromium", "firefox", "webkit"]
+}
+
+priv fn project_browsers(options: Options) -> Vec<str> {
+    let engines: Vec<str> = []
+    for engine in built_in_projects() {
+        let included = if options.project.is_empty() {
+            options.browser == "all" || options.browser == engine
+        } else {
+            options.project.contains(engine)
+        }
+        if included { engines.push(engine.clone()) }
+    }
+    engines
+}
+
 priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, submit: (move Job) -> ()) {
     for _ in 0..repeat_each.to_u64() {
         submit(.Run { path: path.clone(), title: title.clone(), browser: browser.clone() })
@@ -411,6 +434,7 @@ priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, s
 }
 
 priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process, std.sys.Fs } {
+    let engines = project_browsers(options)
     let seen = Set.new<str>()
     for input in expand_inputs(options.specs) {
         let path = input.path
@@ -458,8 +482,7 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
             submit(.DiscoveryError { path: path.clone(), error: "No test titles returned" })
             continue
         }
-        for engine in ["chromium", "firefox", "webkit"] {
-            if options.browser != "all" && options.browser != engine { continue }
+        for engine in engines {
             for title in titles {
                 if selected(options, path, title) {
                     submit_repeated(options.repeat_each, path, title, engine, submit)
@@ -496,9 +519,13 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
     lanes
 }
 
+priv fn failure_limit(options: Options) -> u64 {
+    if options.fail_fast { 1 } else { options.max_failures.to_u64() }
+}
+
 priv fn run_lane(jobs: Vec<Job>, lane: Lane, options: Options, failures: std.sync.Atomic<u64>) -> Vec<Spec>
     needs { std.sys.Process, std.sys.Clock } {
-    let max_failures = options.max_failures.to_u64()
+    let max_failures = failure_limit(options)
     if max_failures_reached(failures, max_failures) { return [] }
     let initial = jobs[lane.first]
     let .Run { path, browser, .. } = initial else {
@@ -550,7 +577,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options) -> Report
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let stats = Stats {}
     let specs: Vec<Spec> = []
-    let max_failures = options.max_failures.to_u64()
+    let max_failures = failure_limit(options)
     let stopped = false
     if options.reuse_browser {
         let failures = std.sync.Atomic.new<u64>(0)
@@ -598,7 +625,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options) -> Report
         }
     }
     if stopped {
-        std.sys.Stdio.eprintln("Stopping after reaching max-failures (${options.max_failures}).")
+        std.sys.Stdio.eprintln("Stopping after reaching max-failures ($max_failures).")
     }
     Report { stats, specs }
 }
@@ -610,7 +637,7 @@ priv fn run(options: Options) -> Report
         // Keep serial progress visible before discovering the next file.
         let stats = Stats {}
         let specs: Vec<Spec> = []
-        let max_failures = options.max_failures.to_u64()
+        let max_failures = failure_limit(options)
         let stopped = false
         discover(options) { move job =>
             if max_failures > 0 && stats.unexpected >= max_failures {
@@ -622,7 +649,7 @@ priv fn run(options: Options) -> Report
             }
         }
         if stopped {
-            std.sys.Stdio.eprintln("Stopping after reaching max-failures (${options.max_failures}).")
+            std.sys.Stdio.eprintln("Stopping after reaching max-failures ($max_failures).")
         }
         return Report { stats, specs }
     }
@@ -666,15 +693,17 @@ priv fn list_jobs(move jobs: Vec<Job>, options: Options, shard: Option<Shard>, t
     let file_word = if files.len() == 1 { "file" } else { "files" }
     std.sys.Stdio.eprintln("Total: $runnable $test_word in ${files.len()} $file_word")
     if has_error { return 1 }
-    if runnable == 0 {
-        if shard is .Some(s) && total_before_shard > 0 {
-            std.sys.Stdio.eprintln("No tests in shard ${s.index}/${s.total}.")
-            return 0
-        }
-        std.sys.Stdio.eprintln("No tests found.")
-        return 1
+    if runnable == 0 { empty_selection_status(options, shard, total_before_shard) } else { 0 }
+}
+
+priv fn empty_selection_status(options: Options, shard: Option<Shard>, total_before_shard: u64) -> u8
+    needs { std.sys.Stdio } {
+    if shard is .Some(s) && total_before_shard > 0 {
+        std.sys.Stdio.eprintln("No tests in shard ${s.index}/${s.total}.")
+        return 0
     }
-    0
+    std.sys.Stdio.eprintln("No tests found.")
+    if options.pass_with_no_tests { 0 } else { 1 }
 }
 
 priv fn summary_text(stats: Stats) -> str {
@@ -694,10 +723,16 @@ priv fn execute(options: Options) -> u8
         std.sys.Stdio.eprintln("--repeat-each must be at least 1")
         return 2
     }
-    let supported: Vec<str> = ["chromium", "firefox", "webkit", "all"]
-    if !supported.contains(options.browser) {
+    let supported = built_in_projects()
+    if options.browser != "all" && !supported.contains(options.browser) {
         std.sys.Stdio.eprintln("Unknown browser ${options.browser}")
         return 2
+    }
+    for project in options.project {
+        if !supported.contains(project) {
+            std.sys.Stdio.eprintln("Unknown project '$project'. Available projects: ${std.text.join(supported, ", ")}")
+            return 2
+        }
     }
     let shard: Option<Shard> = .None
     if options.shard is .Some(raw) {
@@ -729,12 +764,7 @@ priv fn execute(options: Options) -> u8
         write_junit(junit_path, report)?
     }
     if report.specs.is_empty() {
-        if shard is .Some(s) && total_before_shard > 0 {
-            std.sys.Stdio.eprintln("No tests in shard ${s.index}/${s.total}.")
-            return 0
-        }
-        std.sys.Stdio.eprintln("No tests found.")
-        return 1
+        return empty_selection_status(options, shard, total_before_shard)
     }
     if stats.unexpected > 0 || (options.fail_on_flaky_tests && stats.flaky > 0) { 1 } else { 0 }
 }

@@ -166,6 +166,7 @@ export class Locator extends Queries {
     this._check(target);
     await this._page.dragAndDrop(this._selector, target._selector, {...options, strict:true});
   }
+  tap(options) { return this._page.tap(this._selector, { ...options, strict: true }); }
   clear(options) { return this.fill('', options); }
   async isHidden() { return !await this.isVisible(); }
   async boundingBox(options) {

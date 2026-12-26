@@ -37,9 +37,8 @@ fn DownloadStore.clear(store: DownloadStore) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-fn Page.download_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
     let accept = options.bool_or("acceptDownloads", true)?
     let root = options.str_or("downloadsPath", p.profile.path())?
     std.sys.Fs.make_dir_all(root)?
@@ -49,30 +48,20 @@ fn Page.download_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std
     // Preserve the caller's absolute path spelling (e.g. /var on macOS).
     // All file operations and cleanup use the resolved private directory.
     let public_path = if root.starts_with("/") { std.path.join(root, folder) } else { path.clone() }
-    let context = p.new_context()?
-    try {
-        std.sys.Fs.create_dir_mode(path, 448)?
-        p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept })
-        let ctx = "\"browserContextId\":${std.json.encode(context)}"
-        let dest = std.json.encode(path)
-        if p.engine == "chromium" {
-            let behavior = if accept { "allowAndName" } else { "deny" }
-            let _ = p.call("Browser.setDownloadBehavior", "{$ctx,\"behavior\":\"$behavior\",\"downloadPath\":$dest,\"eventsEnabled\":true}")?
-        } else if p.engine == "firefox" {
-            let behavior = if accept { "saveToDisk" } else { "cancel" }
-            let _ = p.send_engine("Browser.setDownloadOptions", "{$ctx,\"downloadOptions\":{\"behavior\":\"$behavior\",\"downloadsDir\":$dest}}")?
-        } else {
-            let behavior = if accept { "allow" } else { "deny" }
-            let _ = p.send_engine("Playwright.setDownloadBehavior", "{$ctx,\"behavior\":\"$behavior\",\"downloadPath\":$dest}")?
-        }
-    } catch {
-        e => {
-            p.close_context(context)?
-            p.downloads.close_context(context)?
-            fail e
-        }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept })
+    let ctx = "\"browserContextId\":${std.json.encode(context)}"
+    let dest = std.json.encode(path)
+    if p.engine == "chromium" {
+        let behavior = if accept { "allowAndName" } else { "deny" }
+        let _ = p.call("Browser.setDownloadBehavior", "{$ctx,\"behavior\":\"$behavior\",\"downloadPath\":$dest,\"eventsEnabled\":true}")?
+    } else if p.engine == "firefox" {
+        let behavior = if accept { "saveToDisk" } else { "cancel" }
+        let _ = p.send_engine("Browser.setDownloadOptions", "{$ctx,\"downloadOptions\":{\"behavior\":\"$behavior\",\"downloadsDir\":$dest}}")?
+    } else {
+        let behavior = if accept { "allow" } else { "deny" }
+        let _ = p.send_engine("Playwright.setDownloadBehavior", "{$ctx,\"behavior\":\"$behavior\",\"downloadPath\":$dest}")?
     }
-    context
 }
 
 priv fn safe_download_id(id: str) -> bool {

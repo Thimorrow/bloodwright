@@ -30,6 +30,7 @@ export type ClickOptions = PointerOptions & {
   noWaitAfter?: boolean;
   modifiers?: ('Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift')[];
 };
+export type TapOptions = Omit<ClickOptions, 'noWaitAfter'>;
 export type ControlOptions = {timeout?: number; force?: boolean};
 export type { PointerOptions } from './input.js';
 export interface AriaSnapshotOptions {
@@ -70,6 +71,11 @@ export interface BrowserContextOptions {
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string,string>;
   ignoreHTTPSErrors?: boolean;
+  locale?: string;
+  timezoneId?: string;
+  userAgent?: string;
+  hasTouch?: boolean;
+  offline?: boolean;
 }
 
 export interface Browser {
@@ -107,6 +113,7 @@ export interface BrowserContext extends ContextStorageMethods, RouteMethods, Bin
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;
+  setOffline(offline: boolean): Promise<void>;
   on<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
   once<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
   off<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
@@ -417,6 +424,7 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   $eval<R, A = undefined>(selector: string, fn: (node: Element, arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   $$eval<R, A = undefined>(selector: string, fn: (nodes: Element[], arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   dblclick(selector: string): Promise<void>;
+  tap(selector: string, options?: TapOptions & {strict?:boolean}): Promise<void>;
   click(selector: string, options?: ClickOptions): Promise<void>;
   fill(selector: string, value: string, options?: ControlOptions): Promise<void>;
   selectText(selector: string, options?: {timeout?: number}): Promise<void>;
@@ -474,6 +482,7 @@ export interface Locator extends Queries {
   evaluate<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & {timeout?: number}): Promise<R>;
   evaluateAll<R, A = undefined>(fn: (nodes: Element[], arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   dblclick(): Promise<void>;
+  tap(options?: TapOptions): Promise<void>;
   click(options?: ClickOptions): Promise<void>;
   fill(value: string, options?: ControlOptions): Promise<void>;
   selectText(options?: {timeout?: number}): Promise<void>;

@@ -1,5 +1,5 @@
 import type { Buffer } from 'node:buffer';
-import type { Browser, BrowserContext, Page } from './index.js';
+import type { APIRequestContext, Browser, BrowserContext, BrowserContextOptions, Page } from './index.js';
 import type { Fixtures } from './fixtures.js';
 
 export { chromium, firefox, webkit, selectors, request, errors } from './index.js';
@@ -50,7 +50,11 @@ export interface PlaywrightWorkerArgs {
   server?: UpstreamServerInfo;
 }
 
-export interface PlaywrightTestArgs {
+export interface PlaywrightTestArgs extends BrowserContextOptions {
+  contextOptions: BrowserContextOptions;
+  actionTimeout?: number;
+  navigationTimeout?: number;
+  request: APIRequestContext;
   context: BrowserContext;
   page: Page;
 }

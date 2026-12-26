@@ -71,6 +71,16 @@ export function pointerOptions(options, method) {
   return copyPointerOptions({}, options, ['position'], ['trial', 'force']);
 }
 
+export function tapOptions(options) {
+  const payload = pointerOptions(options, 'tap');
+  if (options.strict !== undefined && typeof options.strict !== 'boolean') throw TypeError('strict must be a boolean');
+  const {modifiers} = options;
+  if (modifiers !== undefined && (!Array.isArray(modifiers) ||
+      !Array.from(modifiers).every(key => ['Alt','Control','ControlOrMeta','Meta','Shift'].includes(key))))
+    throw TypeError('Expected an array of keyboard modifiers');
+  return {...payload, strict:options.strict, modifiers};
+}
+
 export function installInput(page, request) {
   const send = async (method, payload) => {
     await request(method, '', JSON.stringify(payload));

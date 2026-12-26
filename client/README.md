@@ -32,6 +32,8 @@ Der Treiberpfad kommt aus `driverPath`, `BLOOD_DRIVER` oder `./form-test`. Für 
 
 ## Maus und Formulare
 
+Mit `browser.newContext({ hasTouch: true })` stehen `page.tap()`, `locator.tap()` und `elementHandle.tap()` für native Berührungen bereit. Der Treiber prüft Sichtbarkeit, Position und Verdeckung. Ein Probelauf mit `trial: true` verhindert die Aktivierung, kann aber Pointer-Ereignisse beim Betreten und Verlassen auslösen. Touch-Eingaben in Frames anderer Herkunft sind noch nicht abgedeckt.
+
 Auf Seiten und Locators unterstützen `click`, `hover`, `check`, `uncheck` und `setChecked` die Optionen `timeout`, `position`, `scroll`, `trial` und `force`. Die Position zählt ab der Innenkante des Rahmens. Mit `scroll: 'none'` bleibt die Scrollposition bei der Zielsuche unverändert. `trial: true` prüft die Aktion ohne Mauseingabe. `force: true` überspringt unter anderem die Prüfung auf verdeckende Elemente. Ein Zielpunkt im sichtbaren Bereich bleibt erforderlich.
 
 Beim Anklicken eines Labels prüft der Treiber den Zustand des zugehörigen Kontrollfelds. Bei bereits passendem Zustand entfällt der Klick. Ein ausgewählter Radio-Button lässt sich nur durch die Wahl eines anderen Felds derselben Gruppe abwählen. `focus` und `blur` unterstützen ein eigenes Zeitlimit.
@@ -123,6 +125,14 @@ await expect(page).toMatchAriaSnapshot(`
 Der ARIA-Vergleich auf einer Seite beginnt bei `body`. Die Vorlagen unterstützen eingerückte Rollenlisten, Text, reguläre Ausdrücke, Zustände und die Modi `contain`, `equal` und `deep-equal`. Der Parser deckt einen Teil von YAML ab. `page.addLocatorHandler(locator, handler, { times, noWaitAfter })` registriert eine Prüfung vor DOM-Assertions. Standardmäßig wartet die Assertion anschließend auf das Ausblenden des Auslösers. `removeLocatorHandler(locator)` entfernt die Registrierung. Bei Eingabeaktionen werden die Handler bisher nicht ausgeführt.
 
 Im Test-Runner vergleicht `toHaveScreenshot('seite.png')` eine einzelne Aufnahme mit `<Spec-Datei>-snapshots/seite-<Browser>.png`. Unterstützt sind gleich große, nicht verschachtelte 8-Bit-RGB- und RGBA-PNGs bis 32 Millionen Pixel. Bei abweichenden Pixeln liegen Aufnahme und Differenzbild im Ausgabeordner des Testversuchs. Der Matcher aktualisiert keine Referenzbilder und unterstützt bisher keine Vergleichsoptionen.
+
+## Verbindungen, Sprache und Zeitzone
+
+`browser.newContext({ offline: true })` startet die Seiten ohne Netzwerk. `await context.setOffline(false)` schaltet die Verbindung wieder ein. Das gilt auch für weitere Tabs und Popups im selben Kontext. Die separate HTTP-Fixture im Runner läuft außerhalb dieses Browser-Netzwerks.
+
+`locale`, `timezoneId` und `userAgent` lassen sich pro Kontext setzen. Das betrifft zum Beispiel die Formatierung von Datum und Zahlen im Dokument. Worker übernehmen nicht in jedem Browser alle Einstellungen. Ein eigener User-Agent allein bildet kein vollständiges Gerät nach.
+
+`form` akzeptiert auch textbasierte `FormData`. Für Dateien und wiederholte Einträge eignet sich `multipart`. Der Client liest Dateien und Node-Dateistreams vor dem Versand in den Speicher. [HTTP-Client](../api/README.md)
 
 ## Speicher und Berechtigungen
 

@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { installEvents, installPageEvents } from './events.js';
 import { waitForSelector } from './selector-wait.js';
 import { checkEvaluationOptions, installHandles, ElementHandle, serializeArgument } from './handles.js';
-import { installInput, pointerOptions } from './input.js';
+import { installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
 import { Queries, Locator, selectors, customEngines } from './locators.js';
@@ -56,18 +56,35 @@ class Browser {
   isConnected() { return !this.#closed; }
 
   async #createContext(owned, options = {}) {
+    if (options.offline !== undefined && typeof options.offline !== 'boolean') throw TypeError('offline must be a boolean');
     const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
     const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
-    const value = this._downloadsPath || options.acceptDownloads !== undefined
-      ? JSON.stringify({downloadsPath:this._downloadsPath, acceptDownloads:options.acceptDownloads}) : '';
+    if (options.hasTouch !== undefined && typeof options.hasTouch !== 'boolean') throw TypeError('hasTouch must be a boolean');
+    const emulation = {};
+    for (const name of ['locale', 'timezoneId', 'userAgent']) {
+      const option = options[name];
+      if (option === undefined) continue;
+      if (typeof option !== 'string') throw new TypeError(`${name} must be a string`);
+      if (option) emulation[name] = option;
+    }
+    if (emulation.locale) Intl.getCanonicalLocales(emulation.locale);
+    if (/[\0\r\n]/.test(emulation.userAgent ?? ''))
+      throw new TypeError('userAgent contains invalid header characters');
+    const settings = { ...emulation, downloadsPath:this._downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch };
+    const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
     const context = new BrowserContext(this, id, owned);
+    // Chromium pauses new child renderers before their first script so the
+    // driver can apply the context's settings. Drain those events even when
+    // the test is waiting exclusively on a local server.
+    context._watchTargets = this._driver.engine === 'chromium' && (options.hasTouch || Object.keys(emulation).length > 0);
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
     context._headers = headers;
     context._scriptsDisabled = options.javaScriptEnabled === false;
     context._baseURL = baseURL;
     try {
       await initializeStorage(context, options, (method, value) => this._driver.send(method, { context: id, value }));
+      if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
       this._contexts.add(context);
       return context;
     } catch (error) {
@@ -128,6 +145,13 @@ class BrowserContext {
       this._headers = next;
     });
   }
+  async setOffline(offline) {
+    if (typeof offline !== 'boolean') throw new TypeError('offline must be a boolean');
+    await this._driver.run(() => {
+      if (this.isClosed()) throw Error('Context is closed');
+      return this._driver.send('setOffline', { context: this._id, value: JSON.stringify(offline) });
+    });
+  }
   isClosed() { return !this._browser._contexts.has(this); }
 
   newPage() {
@@ -156,6 +180,7 @@ class BrowserContext {
   _addPage(id, opener = null) {
     const page = new Page(this, id, opener);
     this._pages.add(page);
+    if (this._watchTargets) page._listen();
     if (opener && this._routes.length) {
       page._routing = {context:true,page:false};
       page._refreshRoutes();
@@ -409,6 +434,27 @@ class Page extends Queries {
   }
   _navigateChild(id, url) { return this.#request('frame.goto', id, url); }
   async dblclick(selector) { await this.#request('dblclick', selector); }
+  async tap(selector, options = {}) {
+    if (typeof selector !== 'string') throw new TypeError('Expected string selector');
+    const payload = tapOptions(options);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
+    const deadline = performance.now() + timeout;
+    let status = 'waiting for page';
+    for (;;) {
+      const result = await this._driver.run(() => {
+        const remaining = deadline - performance.now();
+        if (timeout && remaining <= 0) return status;
+        const slice = timeout ? Math.min(100, Math.ceil(remaining)) : 100;
+        return this.#send('tap', selector, JSON.stringify({ ...payload, slice }));
+      });
+      if (!result) return;
+      if (result !== 'tap point was not ready in time' || status === 'waiting for page') status = result;
+      const remaining = deadline - performance.now();
+      if (timeout && remaining <= 0)
+        throw new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting to tap ' + selector + ': ' + status);
+      await new Promise(resolve => setTimeout(resolve, timeout ? Math.min(15, remaining) : 15));
+    }
+  }
   async #action(method, selector, options, timeout, end, frame) {
     const payload = method === 'focus' || method === 'blur' ? {} : pointerOptions(options, method);
     if (method === 'click' && options.modifiers !== undefined) {

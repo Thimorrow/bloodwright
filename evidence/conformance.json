@@ -1,19 +1,19 @@
 {
   "reference": "4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd",
-  "command": "./pw conformance --extended --workers 3 --report release107b",
+  "command": "./pw conformance --extended --workers 3 --report release109c",
   "platform": "darwin-arm64",
   "date": "2026-12-26",
   "blood": "0.0.23",
   "node": "25.9.0",
   "timeoutMs": 15000,
-  "filesPerEngine": 107,
+  "filesPerEngine": 109,
   "unexpected": 0,
   "flaky": 0,
   "engines": {
     "chromium": {
       "version": "161.0.8219.4",
       "build": "1260",
-      "passed": 2059,
+      "passed": 2069,
       "skipped": [
         "KB-037 should expose keyIdentifier in webkit",
         "EH-069 should work for adopted elements",
@@ -37,7 +37,7 @@
     "firefox": {
       "version": "162.0.1",
       "build": "1589",
-      "passed": 2039,
+      "passed": 2049,
       "skipped": [
         "JH-023 should work with previewable subtypes",
         "EV-048 should throw for too deep reference chain",
@@ -80,7 +80,7 @@
     "webkit": {
       "version": "27.2",
       "build": "2413",
-      "passed": 2043,
+      "passed": 2053,
       "skipped": [
         "AT-008 should include sourceURL when path is provided",
         "EV-049 should throw for too deep reference chain 2",
@@ -143,7 +143,7 @@
     "ER-012",
     "ER-022"
   ],
-  "casesPerEngine": 2074,
+  "casesPerEngine": 2084,
   "fixtures": "Local Blood browser contexts and loopback servers with unmodified upstream specs",
   "browsersPerCase": 3,
   "casesByFile": {
@@ -158,6 +158,8 @@
     "library/browsercontext-storage-state.spec.ts": 24,
     "library/download.spec.ts": 38,
     "library/geolocation.spec.ts": 9,
+    "library/locator-dispatchevent-touch.spec.ts": 1,
+    "library/tap.spec.ts": 9,
     "library/web-socket.spec.ts": 15,
     "page/elementhandle-content-frame.spec.ts": 5,
     "page/elementhandle-convenience.spec.ts": 15,

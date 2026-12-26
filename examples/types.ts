@@ -1,5 +1,5 @@
 // Compile-time checks only. This file is not a test and never runs.
-import { expect, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
+import { test, expect, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
 
 export async function checks(page: Page) {
   const custom = expect.extend({ toBeEven: (n: number) => ({ pass: n % 2 === 0 }) });
@@ -62,4 +62,15 @@ export async function checks(page: Page) {
   const popup: Page = await page.waitForEvent('popup');
   const first: unknown = await (await popup.consoleMessages({ filter: 'all' }))[0].args()[0].jsonValue();
   return [sync, later, doubled, first, message.text(), bytes];
+}
+
+export function fixtureChecks() {
+  test.use({hasTouch:true, locale:'de-DE', timezoneId:'Europe/Berlin', offline:true, navigationTimeout:2000});
+  test('context and api', async ({request, context, page}) => {
+    await context.setOffline(false);
+    await page.locator('button').tap({trial:true});
+    await page.tap('button', {position:{x:1,y:2}});
+    await request.post('/upload', {multipart:new FormData()});
+    await request.post('/file', {multipart:{file:new File(['ok'], 'name.txt')}});
+  });
 }

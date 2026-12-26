@@ -40,6 +40,7 @@ export interface ElementHandle<T extends Node = Element> extends JSHandle<T> {
   focus: Locator['focus'];
   click: Locator['click'];
   dblclick: Locator['dblclick'];
+  tap: Locator['tap'];
   hover: Locator['hover'];
   check: Locator['check'];
   uncheck: Locator['uncheck'];

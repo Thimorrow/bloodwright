@@ -203,7 +203,7 @@ const localEvents = new Set(['crash','disconnected']);
 export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
   const sockets = installWebSockets(page, installEvents);
-  const watched = () => !page.isClosed() && !page._closing && (page._hasBindings() || sockets.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
+  const watched = () => !page.isClosed() && !page._closing && (page._context._watchTargets || page._hasBindings() || sockets.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;

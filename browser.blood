@@ -28,6 +28,9 @@ pub struct Page {
     priv contexts: Set<str>
     priv storage_session: str = ""
     priv storage_overrides: Map<str, Vec<StorageOverride>>
+    priv context_emulation: Map<str, ContextEmulation>
+    priv touch_contexts: Set<str>
+    priv offline_states: Map<str, bool>
     priv webkit_headers: Map<str, str>
     priv navigations: u64 = 0
     priv file_choosers: Set<str>
@@ -101,6 +104,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),
+        context_emulation: Map.new<str, ContextEmulation>(),
+        touch_contexts: Set.new<str>(),
+        offline_states: Map.new<str, bool>(),
         webkit_headers: Map.new<str, str>(), routing: Set.new<str>(), paused_routes: Map.new<str, str>(), file_choosers: Set.new<str>(),
         webkit_settings: Map.new<str, Vec<WebKitCommand>>(),
         quiet: Set.new<u64>(), bound: Set.new<str>(),
@@ -165,7 +171,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return p.detached(msg.field("params")?.str_or("sessionId", "")?)?
     }
     if p.interactive && method == "Target.attachedToTarget" {
-        return p.observe_target(msg.field("params")?)?
+        return p.observe_target(source, msg.field("params")?)?
     }
     p.record_world(source, msg)?
     p.relay(source, msg)?

@@ -25,7 +25,9 @@ fn Page.prepare_target(mut p: Page, session: str, target: str) fails { std.sys.I
     for method in ["Page.enable", "Runtime.enable", "Console.enable", "Network.enable"] {
         p.send_target(session, target, WebKitCommand { method: method.clone() })?
     }
+    if p.context_offline(session) { p.send_target(session, target, webkit_offline_command(true))? }
     for setting in p.webkit_page_settings(session) { p.send_target(session, target, setting)? }
+    for setting in p.page_emulation(session) { p.send_target(session, target, setting)? }
     if p.webkit_headers.get_cloned(session) is .Some(headers) {
         p.send_target(session, target, WebKitCommand { method: "Network.setExtraHTTPHeaders", params: headers })?
     }
@@ -75,19 +77,64 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     true
 }
 
+fn Page.needs_frame_settings(p: Page, session: str) -> bool {
+    let .Some(tab) = p.tabs.get_view(session) else { return false }
+    p.context_emulation.contains(tab.context) || p.page_has_touch(session)
+}
+
+// Subframes can be separate renderer processes. Install settings before
+// their first script, including descendants of a previously attached frame.
+fn Page.watch_frame_targets(mut p: Page, session: str) fails { std.sys.IoError } {
+    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
+}
+
+priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target: str) fails { std.sys.IoError } {
+    let owner = parent.clone()
+    if !p.tabs.contains(parent) {
+        for key in p.isolated.keys_view() {
+            if p.isolated.get_view(key) is .Some(child) && child == parent {
+                owner = key.split(" ")[0].clone()
+                break
+            }
+        }
+    }
+    if p.tabs.contains(owner) {
+        p.isolated.insert("$owner $target", session.clone())
+        p.send_quietly(session, "Runtime.enable", "{}")?
+        for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }
+        if p.page_has_touch(owner) {
+            p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+        }
+        p.watch_frame_targets(session)?
+    }
+    p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
+}
+
 // Observe the initial popup request before the renderer is allowed to run.
 // Explicitly created tabs keep the session used by new_page.
-fn Page.observe_target(mut p: Page, params: std.json.Cursor)
+fn Page.observe_target(mut p: Page, parent: str, params: std.json.Cursor)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     let info = params.field("targetInfo")?
-    if info.str_or("type", "")? != "page" || !params.bool_or("waitingForDebugger", false)? { return }
+    if info.str_or("type", "")? == "iframe" && !parent.is_empty() {
+        return p.prepare_frame_target(parent, params.field("sessionId")?.as_str()?, info.field("targetId")?.as_str()?)?
+    }
+    if !params.bool_or("waitingForDebugger", false)? { return }
+    if info.str_or("type", "")? != "page" {
+        return p.send_quietly(params.field("sessionId")?.as_str()?, "Runtime.runIfWaitingForDebugger", "{}")?
+    }
     let session = params.field("sessionId")?.as_str()?
     let target = info.field("targetId")?.as_str()?
     if p.add_popup(session, info, target)? {
         for domain in ["Network.enable", "Page.enable", "Runtime.enable", "Log.enable"] {
             p.send_quietly(session, domain, "{}")?
         }
+        for setting in p.page_emulation(session) { p.send_quietly(session, setting.method, setting.params)? }
+        if p.needs_frame_settings(session) { p.watch_frame_targets(session)? }
+        p.prepare_chromium_offline(session)?
         p.send_quietly(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+        if p.page_has_touch(session) {
+            p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+        }
     }
     p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
 }
@@ -146,20 +193,7 @@ fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio
         std.json.Cursor.new(p.send_engine("Page.describeNode", "{\"frameId\":$main,$object}")?).str_or("contentFrameId", "")?
     }
     p.release_remote(owner)?
-    let key = "${p.session} $frame"
-    if p.worlds.get_cloned(key) is .Some(world) {
-        p.world = world
-    } else if p.engine == "chromium" {
-        // Site isolation puts this frame in its own process and target.
-        let session = p.isolated.get_cloned(key) ?? ""
-        if session.is_empty() {
-            let reply = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
-            session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
-            p.isolated.insert(key.clone(), session.clone())
-        }
-        p.session = session
-    } else { fail BrowserError { message: "Frame has no execution context" } }
-    p.scope = key
+    p.enter_handle_frame(frame)?
 }
 
 // A frame can run in a separate renderer. Resolve its local action point in

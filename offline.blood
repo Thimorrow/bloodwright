@@ -1,0 +1,91 @@
+namespace playwright
+
+priv fn chromium_offline_params(offline: bool) -> str {
+    "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}"
+}
+
+fn webkit_offline_command(offline: bool) -> WebKitCommand {
+    WebKitCommand { method: "Network.setEmulateOfflineState", params: "{\"offline\":$offline}" }
+}
+
+fn Page.context_offline(p: Page, session: str) -> bool {
+    if p.tabs.get_view(session) is .Some(tab) { return p.offline_states.get_cloned(tab.context) ?? false }
+    false
+}
+
+fn Page.prepare_chromium_offline(mut p: Page, session: str) fails { std.sys.IoError } {
+    if p.context_offline(session) {
+        p.send_quietly(session, "Network.emulateNetworkConditions", chromium_offline_params(true))?
+    }
+}
+
+priv fn Page.apply_page_offline(mut p: Page, session: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let active = p.session.clone()
+    p.session = session.clone()
+    defer { p.session = active }
+    if p.engine == "chromium" {
+        let _ = p.call("Network.emulateNetworkConditions", chromium_offline_params(offline))?
+    } else {
+        let command = webkit_offline_command(offline)
+        let _ = p.send_engine(command.method, command.params)?
+    }
+}
+
+fn Page.apply_initial_offline(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(offline) = p.offline_states.get_cloned(context) else { return }
+    // WebKit retains its network state after a context's last page closes.
+    try { p.apply_page_offline(session, offline)? } catch {
+        e => {
+            try { p.close_page(context, session)? } catch {
+                _ => std.sys.Stdio.eprintln("Could not close the page after offline setup failed")
+            }
+            fail e
+        }
+    }
+}
+
+priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let sessions: Vec<str> = []
+    for session in p.tabs.keys_view() {
+        if p.tabs.get_view(session) is .Some(tab) && tab.context == context { sessions.push(session.clone()) }
+    }
+    for session in sessions {
+        try { p.apply_page_offline(session, offline)? } catch {
+            BrowserError { message } => {
+                // A popup can close itself before the driver updates its target.
+                if message != "Network.emulateNetworkConditions: Session with given id not found."
+                    && message != "Network.setEmulateOfflineState: Cannot find page proxy with provided 'pageProxyId'" {
+                    fail BrowserError { message }
+                }
+            },
+            _ => ?
+        }
+    }
+}
+
+fn Page.set_offline(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+    if p.engine == "firefox" {
+        let override = if offline { "offline" } else { "online" }
+        let _ = p.send_engine("Browser.setOnlineOverride", "{\"browserContextId\":${std.json.encode(context)},\"override\":\"$override\"}")?
+        return
+    }
+    let previous = p.offline_states.get_cloned(context)
+    if offline == (previous ?? false) { return }
+    // Targets attached while the update is in progress inherit the requested state.
+    p.offline_states.insert(context.clone(), offline)
+    try { p.update_offline_pages(context, offline)? } catch {
+        e => {
+            if previous is .Some(old) { p.offline_states.insert(context.clone(), old) }
+            else { let _ = p.offline_states.remove(context) }
+            try { p.update_offline_pages(context, previous ?? false)? } catch {
+                _ => std.sys.Stdio.eprintln("Could not restore the browser context's offline state")
+            }
+            fail e
+        }
+    }
+}

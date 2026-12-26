@@ -71,7 +71,7 @@ priv fn Page.read_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.St
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let main = p.main_frame_id()?
     let groups: Vec<str> = []
-    let url = p.snapshot_frames(main, mut groups)?
+    let url = p.snapshot_frames(main, p.session.clone(), mut groups)?
     let data = "{\"url\":${std.json.encode(url)},\"main\":${std.json.encode(main)},\"groups\":[${std.text.join(groups, ",")}]}"
     std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(data)}}\n")?
     url
@@ -79,7 +79,7 @@ priv fn Page.read_document(mut p: Page) -> str needs { std.sys.Clock, std.sys.St
 
 // Reach descendants beyond a same-origin boundary through the parent's
 // own execution context. Each group uses local indices for its parent links.
-priv fn Page.snapshot_frames(mut p: Page, main: str, mut groups: Vec<str>) -> str
+priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let snapshot = p.remote_object("($FRAME_TREE)()")?
     defer p.release_remote(snapshot)?
@@ -96,18 +96,23 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, mut groups: Vec<str>) -> st
         let id = p.node_frame(owner, main, true)?
         if id.is_empty() { fail BrowserError { message: "Frame owner lost its browsing context" } }
         if info.field("frames")?.index(i)?.bool_or("nested", false)? { nested.push(id.clone()) }
+        if p.session != home && p.worlds.contains("${p.session} $id") {
+            p.isolated.insert("$home $id", p.session.clone())
+        }
         ids.push(id)
     }
     let frames = std.text.from_utf8_slice(info.field("frames")?.raw()?)?
     groups.push("{\"main\":${std.json.encode(main)},\"ids\":${std.json.encode(ids)},\"frames\":$frames}")
     for child in nested {
         let key = "${p.session} $child"
-        if p.worlds.get_cloned(key) is .Some(world) {
-            let previous = p.world.clone()
-            defer { p.world = previous }
-            p.world = world
-            let _ = p.snapshot_frames(child, mut groups)?
-        }
+        if p.engine != "chromium" && !p.worlds.contains(key) { continue }
+        let current = p.session.clone()
+        let world = p.world.clone()
+        let scope = p.scope.clone()
+        defer { p.session = current; p.world = world; p.scope = scope }
+        p.enter_handle_frame(child)?
+        if p.session != home { p.isolated.insert("$home $child", p.session.clone()) }
+        let _ = p.snapshot_frames(child, home, mut groups)?
     }
     url
 }

@@ -2,6 +2,28 @@ namespace playwright
 
 struct Tab { context: str, target: str, context_routes: bool = false }
 
+fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
+    let context = p.new_context()?
+    try {
+        if options.bool_or("hasTouch", false)? { p.enable_touch(context)? }
+        p.configure_context_emulation(context, ContextEmulation {
+            locale: options.str_or("locale", "")?,
+            timezone: options.str_or("timezoneId", "")?,
+            user_agent: options.str_or("userAgent", "")?,
+        })?
+        p.setup_downloads(context, options)?
+    } catch {
+        e => {
+            p.close_context(context)?
+            p.downloads.close_context(context)?
+            fail e
+        }
+    }
+    context
+}
+
 // A new renderer takes over 20 ms to start. Once a client has asked for a second
 // context, prepare the next empty one while the current page is in use.
 struct Spare { context: str = "", target: str = "", session: str = "", waiting: u64 = 0, claimed: bool = false }
@@ -89,6 +111,12 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     p.session = session.clone()
     p.loaded.clear()
     let _ = p.call(if ready.session.is_empty() { "Page.enable" } else { "Page.bringToFront" }, "{}")?
+    if p.page_has_touch(session) {
+        let _ = p.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+    }
+    if p.interactive && p.needs_frame_settings(session) { p.watch_frame_targets(session)? }
+    p.initialize_page_emulation(context)?
+    p.apply_initial_offline(context, session)?
     if p.interactive {
         let _ = p.call("Runtime.enable", "{}")?
         let _ = p.call("Network.enable", "{}")?
@@ -125,7 +153,19 @@ pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys
 
 // A page may close itself while a different page owns the command queue.
 fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !p.tabs.contains(session) { return }
+    if !p.tabs.contains(session) {
+        // A detached Chromium renderer can have supplied worlds for several
+        // nested frames. None of their ids may route to the retired session.
+        if p.engine == "chromium" && !session.is_empty() {
+            let removed: Vec<str> = []
+            for key in p.isolated.keys_view() {
+                if p.isolated.get_view(key) is .Some(target) && target == session { removed.push(key.clone()) }
+            }
+            for key in removed { let _ = p.isolated.remove(key) }
+            p.forget_worlds(session)
+        }
+        return
+    }
     p.forget_tab(session)
     if p.interactive {
         std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"pageclosed\",\"page\":${std.json.encode(session)},\"data\":{}}\n")?
@@ -144,6 +184,15 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.scripts.remove(session)
     let _ = p.custom_engines.remove(session)
     let _ = p.bound.remove(session)
+    p.forget_worlds(session)
+    if p.session == session {
+        p.session = ""
+        p.loaded.clear()
+        p.frozen = false
+    }
+}
+
+priv fn Page.forget_worlds(mut p: Page, session: str) {
     let stale: Vec<str> = []
     for key in p.paused_routes.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
     for key in p.worlds.keys_view() { if key.starts_with("$session ") { stale.push(key.clone()) } }
@@ -153,11 +202,6 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
         let _ = p.worlds.remove(key)
         let _ = p.isolated.remove(key)
         let _ = p.helpers.remove(key)
-    }
-    if p.session == session {
-        p.session = ""
-        p.loaded.clear()
-        p.frozen = false
     }
 }
 
@@ -181,6 +225,9 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     p.tracing.on_context_close(context)
     let _ = p.storage_overrides.remove(context)
     let _ = p.contexts.remove(context)
+    let _ = p.context_emulation.remove(context)
+    let _ = p.touch_contexts.remove(context)
+    let _ = p.offline_states.remove(context)
     let closing: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { closing.push(key.clone()) }

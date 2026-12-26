@@ -35,7 +35,7 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 
 - `verify` führt die Tests für den Treiber, Runner, HTTP-Client, API-Liste und TypeScript-Bindung aus. Es prüft die TypeScript-Typen, das Verhalten bei absichtlichen Fehlern und Wiederholungen sowie dieselben Tests mit Blood und Microsoft Playwright. Das [Importbeispiel](examples/import.spec.ts) prüft Datei-Uploads, getrennte Cookies und einen zweiten Versuch nach einem Serverfehler über einen lokalen HTTP-Server.
 - `conformance` holt bei Bedarf den öffentlichen Referenzstand, prüft die Commit-ID und führt die vollständigen Dateien `locator-list.spec.ts`, `locator-evaluate.spec.ts` und `locator-click.spec.ts` aus. Die Dateien bleiben unverändert. Der lokale Test-Host stellt die Fixtures für `./pageTest` und einen lokalen Asset-Server. Er verwendet nicht die vollständige Microsoft-Testumgebung.
-- `./pw conformance --extended` prüft 107 vollständige Microsoft-Dateien mit insgesamt 2.074 Fällen pro Browser. Dazu gehören Verlauf und Navigation, Frames, Downloads, WebSockets, Routing, Browser-Speicher, Eingaben, ARIA-Snapshots und Assertions. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus. `--browser firefox` wählt einen einzelnen Browser aus.
+- `./pw conformance --extended` prüft 109 vollständige Microsoft-Dateien mit insgesamt 2.084 Fällen pro Browser. Dazu gehören Verlauf und Navigation, Frames, Downloads, WebSockets, Routing, Browser-Speicher, Eingaben, ARIA-Snapshots und Assertions. Die [Ergebnisse](evidence/conformance.json) weisen Auslassungen und erwartete Fehler separat aus. `--browser firefox` wählt einen einzelnen Browser aus.
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 
@@ -44,8 +44,8 @@ Geprüft mit Blood 0.0.23, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 | Bereich | Implementierung |
 | --- | --- |
 | Browserprozesse und Protokolle | [Blood-Pipes und Chromium](browser.blood), [Firefox Juggler und WebKit Inspector](engines.blood) |
-| Isolation | [Kontexte und Tabs](contexts.blood), mehrere Seiten pro Prozess, isolierter Website-Speicher |
-| Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
+| Isolation | [Kontexte und Tabs](contexts.blood), mehrere Seiten pro Prozess, isolierter Website-Speicher, [Offline-Modus](offline.blood), [Sprache, Zeitzone und User-Agent](emulation.blood) |
+| Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Touch](touch.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
 | Netzwerk | [Anfragen und Eingriffe](network.blood) in allen drei Browsern, [Downloads](downloads.blood), [WebSockets](websockets.blood), [Antworten](client/network.js) und [Routen](client/routes.js) |
 | Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, optional mit Browserwiederverwendung |
 | TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-host.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |

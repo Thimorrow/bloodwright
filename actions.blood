@@ -259,7 +259,12 @@ fn remote_result(reply: str) -> std.json.Cursor fails { BrowserError, std.json.B
 
 fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let gesture = if p.engine == "chromium" { ",\"userGesture\":true" } else { ",\"emulateUserGesture\":true" }
+    p.invoke_with_gesture(id, function, true)?
+}
+
+fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let gesture = if p.engine == "webkit" { ",\"emulateUserGesture\":$user_gesture" } else { ",\"userGesture\":$user_gesture" }
     let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true$gesture}"
     let reply = p.call("Runtime.callFunctionOn", params)?
     remote_result(reply)?.field("value")?.as_str()?

@@ -235,6 +235,8 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
             let _ = p.send_engine("Network.enable", "{}")?
         }
         for setting in p.webkit_page_settings(p.session) { let _ = p.send_engine(setting.method, setting.params)? }
+        p.initialize_page_emulation(context)?
+        p.apply_initial_offline(context, p.session.clone())?
         let _ = p.send_engine("Target.resume", "{\"targetId\":\"$target\"}")?
     }
     p.session.clone()
@@ -338,7 +340,8 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
     }
     let fn_text = args.field("functionDeclaration")?.as_str()?
     let wrapped = std.json.encode("handle => ($fn_text).call(handle)")
-    p.send_engine("Runtime.callFunction", "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":$object}],\"returnByValue\":true,\"userGesture\":true}")?
+    let gesture = args.bool_or("userGesture", true)?
+    p.send_engine("Runtime.callFunction", "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":$object}],\"returnByValue\":true,\"userGesture\":$gesture}")?
 }
 
 fn Page.pump(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }

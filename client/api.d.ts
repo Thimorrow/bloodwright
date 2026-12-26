@@ -1,4 +1,5 @@
 import type { Buffer } from 'node:buffer';
+import type { ReadStream } from 'node:fs';
 
 export interface NameValue {
   name: string;
@@ -39,6 +40,8 @@ export type MultipartFieldValue =
   | string
   | number
   | boolean
+  | File
+  | ReadStream
   | Buffer
   | Uint8Array
   | ArrayBuffer
@@ -66,13 +69,15 @@ export interface APIRequestContextOptions {
 export interface APIRequestOptions {
   data?: unknown;
   failOnStatusCode?: boolean;
-  form?: Record<string, string | number | boolean | undefined> | URLSearchParams;
+  /** URL-encoded fields. Use multipart for FormData containing files. */
+  form?: Record<string, string | number | boolean | undefined> | URLSearchParams | FormData;
   headers?: Record<string, string | undefined>;
   ignoreHTTPSErrors?: boolean;
   maxRedirects?: number;
   maxRetries?: number;
   method?: string;
-  multipart?: Record<string, MultipartFieldValue | undefined>;
+  /** Multipart fields and files. FormData preserves repeated names and entry order. */
+  multipart?: Record<string, MultipartFieldValue | undefined> | FormData;
   params?: SearchParamsInput;
   timeout?: number;
 }

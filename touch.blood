@@ -1,0 +1,261 @@
+namespace playwright
+
+fn Page.enable_touch(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "firefox" {
+        let params = "{\"browserContextId\":${std.json.encode(context)},\"hasTouch\":true}"
+        let _ = p.send_engine("Browser.setTouchOverride", params)?
+    }
+    let _ = p.touch_contexts.insert(context.clone())
+}
+
+fn Page.page_has_touch(p: Page, session: str) -> bool {
+    let .Some(tab) = p.tabs.get_view(session) else { return false }
+    p.touch_contexts.contains(tab.context)
+}
+
+// Locate and hit-test in the element's document. The protocol expects top-level
+// viewport coordinates, including when a selector enters a same-origin frame.
+priv const TAP_POINT: str = r#"(async function(selector, options, frozen) {
+    const lookup = () => {
+        const nodes = this.select(selector)
+        return options.strict ? this.strict(selector, nodes) : nodes[0]
+    }
+    const el = lookup()
+    if (!el) return 'element not found'
+    if (options.scroll !== 'none')
+        el.scrollIntoView({block:'center', inline:'center', behavior:'instant'})
+    if (!options.force) {
+        const frameVisible = this.frameVisible(el)
+        const state = await this.dom.checkElementStates(el, ['visible', 'enabled', 'non-inert'], frameVisible)
+        if (state) return state.missingState ? 'element is not ' + state.missingState : 'element detached'
+    }
+    if (!options.force && !frozen) {
+        let timer
+        let state
+        try {
+            state = await Promise.race([
+                this.dom.checkElementStates(el, ['stable'], true),
+                new Promise(resolve => {
+                    timer = setTimeout(() => resolve('slice elapsed'), options.slice)
+                }),
+            ])
+        } finally {
+            clearTimeout(timer)
+        }
+        if (state === 'slice elapsed') return 'tap point was not ready in time'
+        if (state) return state.missingState ? 'element is not ' + state.missingState : 'element detached'
+        const current = await this.dom.checkElementStates(el, ['visible', 'enabled', 'non-inert'], this.frameVisible(el))
+        if (current) return current.missingState ? 'element is not ' + current.missingState : 'element detached'
+    }
+    if (lookup() !== el) return 'element replaced'
+    const view = el.ownerDocument.defaultView
+    const viewport = (x, y, window) =>
+        x >= 0 && y >= 0 && x < window.innerWidth && y < window.innerHeight
+    let x, y
+    if (options.position) {
+        const rect = el.getBoundingClientRect()
+        if (!rect.width || !rect.height) return 'element has no size'
+        x = rect.left + el.clientLeft + options.position.x
+        y = rect.top + el.clientTop + options.position.y
+    } else {
+        for (const rect of el.getClientRects()) {
+            const left = Math.max(0, rect.left), right = Math.min(view.innerWidth, rect.right)
+            const top = Math.max(0, rect.top), bottom = Math.min(view.innerHeight, rect.bottom)
+            if (right <= left || bottom <= top) continue
+            x = (left + right) / 2
+            y = (top + bottom) / 2
+            break
+        }
+    }
+    const target = this.dom.retarget(el, 'button-link')
+    let node = target, owner = view
+    for (;;) {
+        if (!viewport(x, y, owner)) return 'point outside the viewport'
+        if (!options.force && this.dom.expectHitTarget({x,y}, node) !== 'done')
+            return 'element is covered'
+        if (owner === window) break
+        node = owner.frameElement
+        if (!node) return 'detached frame'
+        const rect = node.getBoundingClientRect()
+        x += rect.left + node.clientLeft
+        y += rect.top + node.clientTop
+        owner = node.ownerDocument.defaultView
+    }
+
+    if (!options.force) {
+        // Check the first trusted event again in case layout shifted between
+        // measuring the point and dispatching input. A trial blocks activation
+        // but preserves the engine's pointer-enter and pointer-leave events.
+        const types = ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'touchcancel',
+            'mousedown', 'mouseup', 'click']
+        let hit
+        const intercept = event => {
+            if (!event.isTrusted) return
+            const point = event.touches ? event.touches[0] : event
+            if (hit === undefined && point)
+                hit = this.dom.expectHitTarget({x:point.clientX, y:point.clientY}, target) === 'done'
+            if (options.trial || hit === false) {
+                event.preventDefault()
+                event.stopImmediatePropagation()
+            }
+        }
+        for (const type of types)
+            view.addEventListener(type, intercept, {capture:true, passive:false})
+        this.stopTap = () => {
+            for (const type of types) view.removeEventListener(type, intercept, true)
+            return hit === false ? 'element is covered' : ''
+        }
+    }
+    return JSON.stringify({x,y})
+})"#
+
+priv fn touch_modifier(key: str) -> str {
+    for name in ["Alt", "Control", "Meta", "Shift"] {
+        if key == "${name}Left" || key == "${name}Right" { return name.clone() }
+    }
+    ""
+}
+
+priv fn Page.touch_modifier_keys(p: Page) -> Vec<str> {
+    let keys: Vec<str> = []
+    if p.inputs.get_view(p.session) is .Some(state) {
+        for key in state.pressed_keys {
+            if !touch_modifier(key).is_empty() { keys.push(key.clone()) }
+        }
+    }
+    keys
+}
+
+priv fn Page.set_touch_modifiers(mut p: Page, desired: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let current = p.touch_modifier_keys()
+    for key in current {
+        if !desired.contains(key) { p.keyboard_up(key)? }
+    }
+    for key in desired {
+        if !current.contains(key) { p.keyboard_down(key)? }
+    }
+}
+
+priv fn Page.dispatch_element_tap(mut p: Page, x: f64, y: f64, options: std.json.Cursor)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(modifiers) = options.opt_field("modifiers")? else { return p.touchscreen_tap(x, y)? }
+    let previous = p.touch_modifier_keys()
+    let requested: Vec<str> = []
+    for modifier in modifiers.decode<Vec<str>>()? {
+        let name = resolve_smart_modifier(modifier)
+        if name != "Alt" && name != "Control" && name != "Meta" && name != "Shift" {
+            fail BrowserError { message: "Invalid tap modifier: $modifier" }
+        }
+        if !requested.contains(name) { requested.push(name) }
+    }
+    let desired: Vec<str> = []
+    for name in requested {
+        let held = false
+        for key in previous {
+            if touch_modifier(key) == name { desired.push(key.clone()); held = true }
+        }
+        if !held { desired.push("${name}Left") }
+    }
+    defer p.set_touch_modifiers(previous)?
+    p.set_touch_modifiers(desired)?
+    p.touchscreen_tap(x, y)?
+}
+
+priv const STOP_TAP: str = "function(){const stop=this.stopTap; delete this.stopTap; return stop?.() ?? ''}"
+
+priv fn Page.stop_tap(mut p: Page, id: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    try { p.invoke_with_gesture(id, STOP_TAP, false)? } catch {
+        BrowserError { message } => {
+            if context_gone(message) || message.contains("Inspected target navigated") { return "" }
+            fail BrowserError { message }
+        },
+        _ => ?
+    }
+}
+
+priv fn Page.queue_chromium_tap_cleanup(mut p: Page, id: str) fails { std.sys.IoError } {
+    let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(STOP_TAP)},\"returnByValue\":true}"
+    p.send_quietly(p.session, "Runtime.callFunctionOn", params)?
+}
+
+priv fn Page.stop_chromium_tap(mut p: Page, id: str, navigations: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    // CDP can delay evaluation on the old document during navigation. Keep
+    // the queued cleanup, but only wait for its result while the page is idle.
+    p.queue_chromium_tap_cleanup(id)?
+    let expected = p.id
+    let deadline = std.sys.Clock.now() + 100000000
+    while p.navigations == navigations {
+        let frame = try { p.receive(deadline)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return "",
+            BrowserError { message } => {
+                if message == "Browser response timeout" { return "" }
+                fail BrowserError { message }
+            },
+            _ => ?
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? != expected { p.observe(msg)?; continue }
+        let _ = p.quiet.remove(expected)
+        if msg.opt_field("error")? is .Some(error) {
+            let message = error.str_or("message", "Could not clear tap interceptor")?
+            if context_gone(message) || message.contains("Inspected target navigated") { return "" }
+            fail BrowserError { message }
+        }
+        let reply = std.text.from_utf8_slice(msg.field("result")?.raw()?)?
+        return remote_result(reply)?.field("value")?.as_str()?
+    }
+    ""
+}
+
+priv fn Page.cancel_tap_interceptor(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        if p.engine == "chromium" {
+            p.queue_chromium_tap_cleanup(id)?
+        } else {
+            let _ = p.stop_tap(id)?
+        }
+    } catch {
+        BrowserError { message } => { std.sys.Stdio.eprintln("Tap interceptor cleanup: $message") },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Tap interceptor cleanup: pipe error") },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Tap interceptor cleanup: malformed reply") },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("Tap interceptor cleanup: invalid JSON reply") }
+    }
+}
+
+fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.page_has_touch(p.session) {
+        fail BrowserError { message: "The page does not support tap. Use hasTouch context option to enable touch support." }
+    }
+    let options = std.json.Cursor.new(payload)
+    let slice = options.field("slice")?.as_u64()?
+    let start = std.sys.Clock.now()
+    let id = p.probe()?
+    let function = "function(){return $TAP_POINT.call(this,${std.json.encode(selector)},JSON.parse(${std.json.encode(payload)}),${p.frozen})}"
+    let state = try { p.invoke_with_gesture(id, function, false)? } catch {
+        BrowserError { message } => {
+            if !selector.starts_with("handle:") && context_gone(message) {
+                let _ = p.helpers.remove(p.session)
+                return "document changed before tap"
+            }
+            fail BrowserError { message }
+        },
+        _ => ?
+    }
+    if !state.starts_with("{") { return state }
+    let armed = !options.bool_or("force", false)?
+    defer { if armed { p.cancel_tap_interceptor(id) } }
+    if (std.sys.Clock.now() - start) / 1000000 >= slice { return "tap point was not ready in time" }
+    if !armed && options.bool_or("trial", false)? { return "" }
+    let point = std.json.Cursor.new(state)
+    let before = p.navigations
+    p.dispatch_element_tap(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, options)?
+    if !armed { return "" }
+    armed = false
+    if p.engine == "chromium" { return p.stop_chromium_tap(id, before)? }
+    p.stop_tap(id)?
+}
