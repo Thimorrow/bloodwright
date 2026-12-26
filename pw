@@ -13,9 +13,12 @@ ensure_driver() {
     done
 }
 build_blood() {
+    # The compiler uses one core, so build the three projects side by side.
+    (cd runner && blood build --release) >&2 & runner_build=$!
+    (cd api && blood build --release) >&2 & api_build=$!
     blood build --release -o form-test >&2
-    (cd runner && blood build --release) >&2
-    (cd api && blood build --release) >&2
+    wait "$runner_build"
+    wait "$api_build"
 }
 case "${1:-help}" in
     install)
