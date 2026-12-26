@@ -198,9 +198,12 @@ test('unresponsive and crashed pages do not block a new CDP client', native, asy
   }
   t.after(() => first.close().catch(() => {}));
   const [context] = first.contexts();
-  await (await context.newPage()).goto(url + '/live');
+  const live = await context.newPage();
+  await live.goto(url + '/live');
   const crashed = await context.newPage();
   await crashed.goto(url.replace('127.0.0.1', 'localhost') + '/crash');
+  let crashes = 0;
+  crashed.on('crash', () => crashes++);
   const driver = first._driver;
   const [reported] = await Promise.all([
     crashed.waitForEvent('crash', {timeout:8000}),
@@ -221,6 +224,8 @@ test('unresponsive and crashed pages do not block a new CDP client', native, asy
   assert.deepEqual(late.pages().map(page => page.url()), [url + '/live']);
   const page = await late.waitForEvent('page', {timeout:8000});
   await blocked;
+  assert.equal(await live.title(), 'ready');
+  assert.equal(crashes, 1);
   assert.match(page.url(), /\/busy$/);
   assert.equal(await page.title(), 'ready');
 });

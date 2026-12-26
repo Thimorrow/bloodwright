@@ -309,6 +309,11 @@ priv fn Page.attach_default_context(mut p: Page, options: std.json.Cursor) -> st
     p.attachment.context = context.clone()
     p.configure_driver_context(context, options)?
 
+    // A renderer can disappear before its Inspector session reports the crash.
+    // Ask the browser for page target events on this connection only.
+    if p.attachment.connected {
+        let _ = p.call("Target.setDiscoverTargets", r#"{"discover":true,"filter":[{"type":"page"},{"exclude":true}]}"#)?
+    }
     p.attachment.enumerating = true
     let _ = p.call("Target.setAutoAttach", PAGE_AUTO_ATTACH)?
     // The first window of a persistent profile can open after the pipe.
