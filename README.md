@@ -1,5 +1,8 @@
 # Playwright in Blood
 
+> [!IMPORTANT]
+> **Alpha** · Bloodwright is still under development. It is neither a finished product nor a complete port of Playwright.
+
 An experimental browser driver and test runner written in [Blood](https://github.com/anomalyco/blood) for AI agents and TypeScript test suites. Use one browser across many actions, keep state in isolated contexts, and run tests on Chromium, Firefox, and WebKit.
 
 [![CI](https://github.com/Thimorrow/bloodwright/actions/workflows/ci.yml/badge.svg)](https://github.com/Thimorrow/bloodwright/actions/workflows/ci.yml)

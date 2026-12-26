@@ -1,5 +1,8 @@
 # Playwright in Blood
 
+> [!IMPORTANT]
+> **Alpha** · Bloodwright ist noch in Entwicklung. Es ist weder ein fertiges Produkt noch ein vollständiger Port von Playwright.
+
 Ein eigenständiger, noch unvollständiger Port von [Microsoft Playwright 1.66.1](https://github.com/microsoft/playwright/tree/4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd). Der Blood-Treiber startet Chromium, Firefox und WebKit, sendet native Eingaben und verwaltet Browserkontexte und Seiten. Der Blood-Runner führt einzelne Tests aus und entscheidet über Filter, Zeitlimits, Wiederholungen und Ergebnisstatus.
 
 Der Quellcode steht unter der [Apache-2.0-Lizenz](LICENSE). Beachte auch die [Hinweise zu übernommenem Code](THIRD_PARTY.md).
