@@ -1,5 +1,6 @@
 // Default contexts of browsers which these tests start themselves. Every port is
 // a free loopback port and every profile is a new temporary directory.
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
@@ -281,17 +282,27 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await unnamed.close();
   });
 
-  test(name + ' leaves no driver files or process behind when a persistent launch fails', options, async () => {
-    const before = readdirSync(root).filter(entry => entry.includes('blood-browser'));
-    const profile = join(root, name + '-failed');
-    await assert.rejects(engines[name].launchPersistentContext(profile, {timezoneId:'Not/AZone', timeout:15000}));
-    await assert.rejects(engines[name].launchPersistentContext(profile, {executablePath:'/usr/bin/false', timeout:15000}));
-    await eventually(() => readdirSync(root).filter(entry => entry.includes('blood-browser')).length === before.length);
+  test(name + ' leaves no driver files or process behind when a persistent launch fails', options, async t => {
+    // Browsers of other processes share the system's temporary directory.
+    const own = mkdtempSync(join(root, 'failed-launch-'));
+    const previous = process.env.TMPDIR;
+    process.env.TMPDIR = own;
+    t.after(() => {
+      if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+      rmSync(own, {recursive:true, force:true, maxRetries:5});
+    });
+    const files = () => readdirSync(own).filter(entry => entry.includes('blood-browser'));
+    const profile = join(own, name);
+    await assert.rejects(engines[name].launchPersistentContext(profile, {timezoneId:'Not/AZone'}), /Invalid timezone/);
+    await assert.rejects(engines[name].launchPersistentContext(profile, {executablePath:'/usr/bin/false'}));
+    await eventually(() => files().length === 0);
     assert.equal(execFileSync('/bin/ps', ['-axo', 'args'], {encoding:'utf8', maxBuffer:1 << 26}).includes(profile), false);
     // The profile is usable again after both failures.
     const context = await engines[name].launchPersistentContext(profile);
+    assert.equal(files().length, 1);
     assert.equal(await context.pages()[0].evaluate(() => 1 + 1), 2);
     await context.close();
+    await eventually(() => files().length === 0);
   });
 }
 

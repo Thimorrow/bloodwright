@@ -432,12 +432,15 @@ export class Driver {
   async close({abort = false} = {}) {
     // Include time waiting for an unanswered request ahead of closeBrowser.
     const timeout = new Error('Blood driver shutdown timed out');
-    const timer = setTimeout(() => this.#fail(timeout), 5000);
+    let timer = setTimeout(() => this.#fail(timeout), 5000);
     try {
       await this.run(async () => {
         if (this.#failure)
           return;
         await this.send('closeBrowser', {value:abort ? 'abort' : ''});
+        // The driver waits 8 seconds for the browser, then removes its files. Killing it earlier leaves them behind.
+        clearTimeout(timer);
+        timer = setTimeout(() => this.#fail(timeout), 15000);
         this.#child.stdin.end();
         if (await this.#exited !== 0)
           throw this.#failure;
