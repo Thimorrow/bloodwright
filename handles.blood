@@ -653,7 +653,10 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                 if (method === 'handle.evaluate' || method === 'handle.evaluateHandle') {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
-                    const result = await evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    let result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
+                    // An idle Firefox worker runs promise reactions only after
+                    // about five seconds. Do not await synchronous results.
+                    if (result && typeof result.then === 'function') result = await result
                     if (method === 'handle.evaluateHandle') return JSON.stringify({ ok: true, handle: register(result) })
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
@@ -667,7 +670,8 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
                     const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
-                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    let result = hasArg ? fn(target, arg) : fn(target)
+                    if (result && typeof result.then === 'function') result = await result
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
                 if (method === 'handle.callHandle') {
@@ -675,7 +679,8 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     const hasArg = HOP.call(payload, 'arg')
                     const arg = hasArg ? decode(payload.arg) : undefined
                     const fn = payload.isExpr ? () => (0,eval)(payload.fn) : compileFunction(payload.fn)
-                    const result = await (hasArg ? fn(target, arg) : fn(target))
+                    let result = hasArg ? fn(target, arg) : fn(target)
+                    if (result && typeof result.then === 'function') result = await result
                     return JSON.stringify({ ok: true, handle: register(result) })
                 }
                 if (method === 'handle.locatorEvaluate' || method === 'handle.locatorEvaluateHandle') {
