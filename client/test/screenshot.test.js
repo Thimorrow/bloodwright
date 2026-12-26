@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { installCapture } from '../capture.js';
 import * as engines from '../index.js';
 import { takeScreenshot } from '../screenshot-steps.js';
-import { anonymousSnapshotName } from '../snapshot-name.js';
+import { snapshotTarget } from '../snapshot-name.js';
 
 const { TimeoutError } = engines.errors;
 
@@ -69,15 +69,25 @@ test('screenshot options are rejected before the driver is used', async () => {
 });
 
 test('snapshots without a name are numbered per test', () => {
-  const info = { titlePath: ['file.spec.ts', 'group', 'takes a/b shot'] };
-  assert.equal(anonymousSnapshotName(info), 'file-spec-ts-group-takes-a-b-shot-1.png');
-  assert.equal(anonymousSnapshotName(info), 'file-spec-ts-group-takes-a-b-shot-2.png');
-  assert.equal(anonymousSnapshotName({ ...info }), 'file-spec-ts-group-takes-a-b-shot-1.png');
+  const name = info => snapshotTarget(info).parts[0];
+  const info = { titlePath: ['group', 'takes a/b shot'], file:'/tests/ui/file.spec.ts' };
+  assert.equal(name(info), 'group-takes-a-b-shot-1.png');
+  assert.equal(name(info), 'group-takes-a-b-shot-2.png');
+  // Configured projects list the spec file first. It is already the folder.
+  assert.equal(name({ ...info, project:{testDir:'/tests'}, titlePath:['ui/file.spec.ts', ...info.titlePath] }), 'group-takes-a-b-shot-1.png');
   const long = { titlePath: ['x'.repeat(80), 'y'.repeat(80)] };
-  const name = anonymousSnapshotName(long);
-  assert.match(name, /^x+-[0-9a-f]{5}-y+-1\.png$/);
-  assert.equal(name.length, 104);
-  assert.notEqual(anonymousSnapshotName(long), name);
+  const first = name(long);
+  assert.match(first, /^x+-[0-9a-f]{5}-y+-1\.png$/);
+  assert.equal(first.length, 104);
+  assert.notEqual(name(long), first);
+});
+
+test('snapshot names are safe file names and repeated artifacts are numbered', () => {
+  const info = { titlePath: ['shot'] };
+  assert.deepEqual(snapshotTarget(info, '../a b.txt'), {parts:['-a-b.txt'], label:'-a-b.txt'});
+  assert.deepEqual(snapshotTarget(info, ['a b', 'c.txt']), {parts:['a b', 'c.txt'], label:'a b/c.txt'});
+  assert.deepEqual(snapshotTarget(info, ['a b', 'c.txt']), {parts:['a b', 'c.txt'], label:'a b/c-1.txt'});
+  assert.deepEqual(snapshotTarget(info, 'tree.aria.yml').parts, ['tree.aria.yml']);
 });
 
 async function pixels(buffer) {

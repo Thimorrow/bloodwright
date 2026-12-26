@@ -291,8 +291,9 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
             }
             let passed = result.ok
             let skip_retry = result.status is .Skipped
+            let max_retries = std.num.min(result.retry_limit ?? retries.to_u64(), retries.to_u64())
             cases[at].attempts.push(move result)
-            if passed || skip_retry || retry >= retries.to_u64() {
+            if passed || skip_retry || retry >= max_retries {
                 if !passed && !skip_retry {
                     let _ = failures.fetch_add(1, .AcqRel)
                 }

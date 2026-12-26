@@ -68,6 +68,19 @@ export default defineConfig({
 
 `use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
 
+### Snapshots
+
+```sh
+./pw test                              # fehlende Vorlagen schreiben, Test schlägt fehl
+./pw test -u                           # fehlende und abweichende Vorlagen schreiben
+./pw test --update-snapshots=none      # nichts schreiben, etwa in der CI
+./pw test --ignore-snapshots           # Vergleiche überspringen
+```
+
+Weitere Modi sind `all`, `changed` und `missing`. `changed` ist der Wert von `-u` ohne Angabe. `missing` schreibt nur fehlende Vorlagen und lässt den Test bestehen. In der Konfiguration stehen dafür `updateSnapshots` und `ignoreSnapshots`. Die Kommandozeile hat Vorrang. `.not` schreibt nie eine Vorlage.
+
+`snapshotDir` ändert den Ordner und `snapshotPathTemplate` den ganzen Pfad, zum Beispiel `{testDir}/bilder/{testFilePath}/{arg}{-projectName}{ext}`. Relative Pfade beginnen im Konfigurationsordner. Verfügbar sind `testDir`, `snapshotDir`, `snapshotSuffix`, `testFileDir`, `testFileName`, `testFileBaseName`, `testFilePath`, `testName`, `projectName`, `platform`, `arg` und `ext`. `expect.toHaveScreenshot` kann mit `pathTemplate` und `stylePath` davon abweichen. Eine [Prüfung mit Chromium](../tools/runner-snapshots-test.mjs) deckt Anlegen, Aktualisieren, Wiederholungen und Pfadvorlagen ab.
+
 Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seiten. Sie endet vor dem Schließen des Kontexts. Manuell erzeugte oder vorzeitig geschlossene Kontexte und hart beendete Worker können Aufzeichnungen verlieren. Die ZIP-Datei enthält Treiberaktionen, Netzwerkereignisse und je nach Optionen Bildschirmbilder. Vollständige DOM-Zeitreisen, eingebettete Quellen und automatische Videoaufnahmen fehlen. Bilder, URLs, Logs und Anhänge können vertrauliche Daten enthalten. Bewahre die Berichte lokal auf.
 
 `--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie vereinfachte Terminalberichte über `list`, `line`, `dot`, `failures` und `null`.

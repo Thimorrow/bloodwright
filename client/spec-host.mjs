@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
 import { resolve as resolvePath, dirname, sep, relative } from 'node:path';
+import { attemptDirectory } from './test-artifacts.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
@@ -42,6 +43,7 @@ const EXIT_SKIPPED = 77;
 const EXIT_EXPECTED_FAILURE = 78;
 const EXIT_UNEXPECTED_PASS = 79;
 const EXIT_WORKER_ERROR = 80;
+const EXIT_NO_RETRY = 81;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
 let specFile = path ? resolvePath(path) : '';
@@ -396,6 +398,7 @@ class WorkerSession {
       file: specFile,
       browserName: this.engineName,
     });
+    this.attemptInfo = info;
     if (notifySlow) info._notifySlow = notifySlow;
     if (project) {
       info.project = project;
@@ -436,6 +439,11 @@ class WorkerSession {
           // even when tmpdir() uses a symlink, such as /var on macOS.
           output = mkdtempSync(resolvePath(realpathSync(tmpdir()), 'blood-reference-'));
           (this.outputDirs ??= []).push(output);
+          // golden.spec.ts asserts the directory names of its upstream project.
+          if (specURL.endsWith('/tests/playwright-test/golden.spec.ts')) {
+            output = attemptDirectory(info, {testDir:dirname(specFile), outputDir:resolvePath(output, 'test-results'), id:'playwright-test'}, specFile);
+            mkdirSync(output, {recursive:true});
+          }
         } else {
           const root = project?.outputDir ?? resolvePath('test-results');
           mkdirSync(root, {recursive:true});
@@ -921,7 +929,7 @@ async function serve() {
           if (session.lastInfo?._clock?.retire) output.retire = true;
           output.stderr += inline.record(undefined, result.ok, result.errors);
           if (!result.ok) output.retry_limit = inline.retryLimit(result.errors);
-        }
+        } else if (!result.ok && session.attemptInfo?._hasNonRetriableError) output.retry_limit = 0;
         if (session.browser && !session.browser.isConnected()) {
           throw new Error('A reused test closed the shared browser');
         }
@@ -1039,7 +1047,7 @@ if (action === 'project-list' && (inline || project)) {
     } else if (result.status === 'unexpectedPass') {
       process.exitCode = EXIT_UNEXPECTED_PASS;
     } else if (!result.ok) {
-      process.exitCode = 1;
+      process.exitCode = session.attemptInfo?._hasNonRetriableError ? EXIT_NO_RETRY : 1;
     }
   }
 }

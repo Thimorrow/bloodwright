@@ -48,16 +48,17 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       await expect(page).toHaveScreenshot('view.png');
       const image = await page.screenshot();
       expect(image).toMatchSnapshot('view.png');
-      assert.throws(() => expect(image).not.toMatchSnapshot('view.png'), /identical/);
-      assert.throws(() => expect(image).toMatchSnapshot('../view.png'), /filename/);
-      assert.throws(() => expect(image).toMatchSnapshot('absent.png'), /ENOENT/);
+      assert.throws(() => expect(image).not.toMatchSnapshot('view.png'), /should be different/);
+      assert.throws(() => expect(image).toMatchSnapshot(['..', 'view.png']), /filename/);
+      assert.throws(() => expect(image).toMatchSnapshot('absent.png'), /doesn't exist/);
       await page.setContent('<style>body { background: black }</style>');
       const changed = await page.screenshot();
-      assert.throws(() => expect(changed).toMatchSnapshot('view.png'), /pixels are different/);
+      assert.throws(() => expect(changed).toMatchSnapshot('view.png'), /pixels .* are different/);
       expect(changed).not.toMatchSnapshot('view.png');
       const error = await expect(page).toHaveScreenshot('view.png').catch(e => e);
       assert.equal(dirname(error.matcherResult.diff), root);
-      assert.equal(info.attachments.length, 3);
+      // One missing file and two comparisons with three files each.
+      assert.equal(info.attachments.length, 7);
       assert.match(error.message, /pixels .* are different/);
       assert.equal((await readFile(error.matcherResult.diff)).toString('ascii', 1, 4), 'PNG');
     });

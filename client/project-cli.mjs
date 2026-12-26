@@ -7,14 +7,21 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
-import { projectPlan, selectProjects, workers } from './project-plan.mjs';
+import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
 import { reporters } from './project-report.mjs';
 import { collectResults } from './project-results.mjs';
 import { fileHash } from './test-artifacts.js';
 import { projectFiles } from './project-files.mjs';
 
-const [caller, ...args] = process.argv.slice(2);
+const [caller, ...argv] = process.argv.slice(2);
+// The mode after -u is optional, which parseArgs cannot express.
+const args = [];
+for (let i = 0; i < argv.length; ++i) {
+  const update = argv[i] === '-u' || argv[i] === '--update-snapshots';
+  if (update) args.push('--update-snapshots=' + (updateModes.includes(argv[i + 1]) ? argv[++i] : 'changed'));
+  else args.push(argv[i]);
+}
 const cwd = realpathSync(caller);
 const root = resolve(import.meta.dirname, '..');
 const runner = process.env.BLOOD_RUNNER || resolve(root, 'runner/runner');
@@ -22,7 +29,23 @@ const exists = path => statSync(path, { throwIfNoEntry: false });
 const configAt = dir => ['ts','js','mts','mjs','cts','cjs'].map(ext => join(dir, 'playwright.config.' + ext))
   .find(path => exists(path)?.isFile());
 
+const snapshotOptions = {'update-snapshots':{type:'string'}, 'ignore-snapshots':{type:'boolean'}};
+
+function updateMode(value) {
+  if (!updateModes.includes(value)) throw Error('Invalid snapshot update mode: ' + value + '. Expected ' + updateModes.join(', '));
+  return value;
+}
+
+// Without a config the runner hands its environment to the test hosts.
 function run(argv, env = process.env) {
+  const {tokens, values} = parseArgs({args:argv, options:snapshotOptions, allowPositionals:true, strict:false, tokens:true});
+  const used = new Set(tokens.filter(token => Object.hasOwn(snapshotOptions, token.name ?? '')).map(token => token.index));
+  argv = argv.filter((_, i) => !used.has(i));
+  env = {...env};
+  // The pinned upstream checkout must stay unchanged.
+  if (env.BLOOD_UPSTREAM_REFERENCE !== '1')
+    env.BLOOD_UPDATE_SNAPSHOTS = updateMode(values['update-snapshots'] ?? env.BLOOD_UPDATE_SNAPSHOTS ?? 'default');
+  if (values['ignore-snapshots']) env.BLOOD_IGNORE_SNAPSHOTS = '1';
   const result = spawnSync(runner, argv, { env, stdio:'inherit' });
   if (result.error) throw result.error;
   if (result.signal) throw Error('Runner terminated by ' + result.signal);
@@ -57,7 +80,7 @@ async function main() {
   const options = {
     config: { type: 'string', short: 'c' }, tsconfig: { type: 'string' },
     'add-reporter':{type:'string',multiple:true}, 'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
-    project: { type: 'string', multiple: true }, browser: { type: 'string' },
+    project: { type: 'string', multiple: true }, browser: { type: 'string' }, ...snapshotOptions,
     workers: { type: 'string', short: 'j' }, 'fail-fast': { type: 'boolean', short: 'x' },
     ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','grep-invert','shard']
       .map(key => [key, {type:'string'}])),
@@ -82,6 +105,9 @@ Playwright projects
   --add-reporter NAME      Append a reporter to the configured set
   --output DIR             Base directory for test artifacts
   --trace MODE             Override use.trace
+  -u, --update-snapshots [MODE]
+                           Write baselines: changed (default), all, missing or none
+  --ignore-snapshots       Skip snapshot comparisons
   --global-timeout MS      Limit the run including server startup
   --fully-parallel         Allow multiple workers within a file
   --isolate-tests          Start a separate process for each attempt`);
@@ -134,7 +160,8 @@ Playwright projects
     for (const limit of [globalTimeout, maxFailures])
       if (!Number.isSafeInteger(limit) || limit < 0 || limit > 2147483647) throw Error('Invalid timeout or failure limit');
     const full = {
-      ...config, projects, globalTimeout, maxFailures, configFile, rootDir:resolve(dir, config.testDir ?? '.'),
+      ...config, updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
+      projects, globalTimeout, maxFailures, configFile, rootDir:resolve(dir, config.testDir ?? '.'),
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
@@ -274,7 +301,7 @@ function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, r
   writeFileSync(manifest, JSON.stringify({
     ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     config:{configFile, rootDir:full.rootDir, workers:full.workers, globalTimeout:full.globalTimeout,
-      maxFailures:full.maxFailures, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
+      maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
     use:{baseURL:process.env.PLAYWRIGHT_TEST_BASE_URL, ...project.use},
     tsconfig:tsconfig ?? (full.tsconfig && resolve(dir, full.tsconfig)),

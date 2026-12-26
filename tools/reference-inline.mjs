@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
 import { executePhase, normalizedRetries, retriesFor, shuffleSeed, workerPoolKey } from './reference-inline-run.mjs';
 import { projectFiles } from '../client/project-files.mjs';
+import { snapshotSettings, updateModes } from '../client/project-plan.mjs';
 import { loadProjectModule, projectResolver } from '../client/project-resolver.mjs';
 import { fixtureProblems } from '../client/fixture-validation.js';
 import { testId } from '../client/project-results.mjs';
@@ -75,6 +76,24 @@ export function parseTestRunnerOutput(rawOutput) {
     summary[status === 'did not run' ? 'didNotRun' : status] += Number(total);
   const outputLines = output.split('\n').filter(line => line.startsWith('%%')).map(line => line.slice(2).trim());
   return {...summary, output, rawOutput, outputLines};
+}
+
+// The specs only use these to create their input images.
+const image = () => require(join(bench, 'playwright-core/lib/utilsBundle')).PNG;
+export function createImage(width, height, r = 0, g = 0, b = 0, a = 255) {
+  const PNG = image(), png = new PNG({width, height});
+  for (let i = 0; i < width * height; ++i) png.data.set([r, g, b, a], i * 4);
+  return PNG.sync.write(png);
+}
+export const createWhiteImage = (width, height) => createImage(width, height, 255, 255, 255);
+export function createWebpImage(...args) {
+  const {width, height, data} = image().sync.read(createImage(...args));
+  return require(join(bench, 'playwright-core/lib/coreBundle.js')).utils.encodeWebp({width, height, data}, {lossless:true});
+}
+export function paintBlackPixels(buffer, count) {
+  const PNG = image(), png = PNG.sync.read(buffer);
+  for (let i = 0; i < count; ++i) png.data.fill(0, i * 4, i * 4 + 3);
+  return PNG.sync.write(png);
 }
 
 export const countTimes = (text, part) => part ? text.split(part).length - 1 : 0;
@@ -342,8 +361,11 @@ export function installInlineHost(file) {
         current.beforeTestError = true;
         throw Error('Playwright detected inconsistent test.use() options. Move worker options to the test file.');
       }
-      info.config = {workers: project.workers};
-      info.project = { ...info.project, name, timeout, testDir, outputDir, expect: project.expect, use: project.use };
+      info.config = {workers: project.workers, updateSnapshots:project.updateSnapshots};
+      const {configDir, snapshotDir, snapshotPathTemplate, ignoreSnapshots} = project;
+      info.project = { ...info.project, name, timeout, testDir, outputDir, expect: project.expect, use: project.use,
+        configDir, snapshotDir, snapshotPathTemplate, ignoreSnapshots };
+      info.snapshotDir = resolve(snapshotDir, relative(testDir, file) + '-snapshots');
       info.repeatEachIndex = repeatEachIndex;
       Object.defineProperty(info, '_localFile', {value:path => local(dir, resolve(project.cwd ?? dir, path))});
       Object.defineProperty(info, '_steps', {value:[]});
@@ -741,14 +763,30 @@ function addTest(suites, item, project, outcome, attempts) {
   return results;
 }
 
+// Show the files of one snapshot comparison together.
+function groupAttachments(attachments) {
+  const groups = new Map(), result = [];
+  for (const attachment of attachments ?? []) {
+    const match = attachment.path && /^(.*)-(expected|actual|diff|previous)(\.[^.]+)?$/.exec(attachment.name);
+    if (!match) { result.push(attachment); continue; }
+    const [, name, kind] = match;
+    if (!groups.has(name)) result.push(groups.set(name, {...attachment, name}).get(name));
+    groups.get(name)[kind] = attachment.path;
+  }
+  return result;
+}
+
 function formatAttachments(dir, attachments) {
   const lines = [];
-  for (const [i, attachment] of (attachments ?? []).entries()) {
+  for (const [i, attachment] of groupAttachments(attachments).entries()) {
     const {name, contentType, path, body} = attachment;
     if (name.startsWith('_')) continue;
     const title = '    attachment #' + (i + 1) + ': ' + name + ' (' + contentType + ') ';
     lines.push(title.padEnd(100, '─'));
-    if (path) {
+    if (attachment.actual) {
+      for (const [label, kind] of [['Expected: ','expected'], ['Received: ','actual'], ['Previous: ','previous'], ['Diff:     ','diff']])
+        if (attachment[kind]) lines.push('    ' + label + relative(dir, attachment[kind]));
+    } else if (path) {
       const file = relative(dir, path);
       lines.push('    ' + file);
       if (name === 'trace') {
@@ -802,7 +840,8 @@ function cleanOutputs(dir, phases) {
 async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv, cwd, reportEnv) {
   const start = performance.now(), startTime = new Date().toISOString();
   checkKeys(params, ['add-reporter','forbid-only', 'tsconfig', 'workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
-    'pass-with-no-tests', 'fail-on-flaky-tests', 'test-list', 'test-list-invert', 'max-failures', 'shard', 'fully-parallel', 'shuffle', '-x', 'project', 'no-deps']);
+    'pass-with-no-tests', 'fail-on-flaky-tests', 'test-list', 'test-list-invert', 'max-failures', 'shard', 'fully-parallel', 'shuffle', '-x', 'project', 'no-deps',
+    'update-snapshots', 'ignore-snapshots']);
   // The upstream inline fixture passes --workers=2 unless explicitly overridden.
   const workers = integer(params.workers ?? 2, 1, 16);
   const seed = shuffleSeed(params.shuffle);
@@ -826,9 +865,12 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const filtered = (format, options) => onlyFailures(format, options, reportEnv.filter, params.list);
   const defaultReporter = !config.reporter && !params.reporter && !params.list;
   const allowed = ['name', 'timeout', 'repeatEach', 'retries', 'testDir', 'outputDir', 'grep', 'grepInvert', 'tag', 'expect', 'use', 'metadata',
-    'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default'];
+    'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default',
+    'snapshotDir', 'snapshotPathTemplate', 'ignoreSnapshots'];
   checkKeys(config, [...allowed, 'tsconfig', 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet', 'reportSlowTests',
-    'globalTimeout', 'globalSetup', 'globalTeardown']);
+    'globalTimeout', 'globalSetup', 'globalTeardown', 'updateSnapshots']);
+  const updateSnapshots = params['update-snapshots'] === true ? 'changed' : params['update-snapshots'] ?? config.updateSnapshots ?? 'default';
+  if (!updateModes.includes(updateSnapshots)) throw Error('Invalid snapshot update mode: ' + updateSnapshots);
   const globalTimeout = params.debug || params.list ? 0 : integer(config.globalTimeout ?? 0, 0, 2147483647);
   const deadline = globalTimeout ? start + globalTimeout : Infinity;
   const filter = filters(dir, params, additionalArgs);
@@ -864,7 +906,9 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       timeout: integer(params.timeout ?? options.timeout ?? 30000, 0, 30000),
       repeatEach: integer(params['repeat-each'] ?? options.repeatEach ?? 1, 1, 20),
       retries: normalizedRetries(params.retries === undefined ? options.retries ?? 0 : integer(params.retries, 0, 10)),
-      grep: options.grep, grepInvert: options.grepInvert, expect: options.expect,
+      grep: options.grep, grepInvert: options.grepInvert, updateSnapshots,
+      ...snapshotSettings(options, configDir, params),
+      snapshotDir: local(dir, resolve(configDir, options.snapshotDir ?? options.testDir ?? '.')),
       configFile: tsconfig ? undefined : configPath ?? modulePath(join(cwd, 'playwright.config')),
       tsconfig: tsconfig ?? (config.tsconfig && local(dir, resolve(configDir, config.tsconfig))),
       use: { ...config.use, ...override.use },

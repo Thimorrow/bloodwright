@@ -39,6 +39,14 @@ def reference(work, files, deps, output):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / 'tests' / name, dest)
     (work / 'tests/playwright-test/stable-test-runner/node_modules').symlink_to(modules)
+    if SPECS['golden'] in files:
+        for folder in ('playwright-test/assets', 'image_tools/fixtures'):
+            shutil.copytree(ROOT / 'tests' / folder, work / 'tests' / folder)
+        # runTSC resolves tsc and the Node types from the enclosing project.
+        (modules / 'typescript').symlink_to(BENCH / 'typescript')
+        (modules / '@types').symlink_to(BENCH / '@types')
+        (modules / '.bin').mkdir()
+        (modules / '.bin/tsc').symlink_to(BENCH / 'typescript/bin/tsc')
     # The upstream child fixture clears NODE_OPTIONS. Keep Chromium sandboxed
     # in the small number of synthetic blank-page children too.
     guard = work / 'sandbox.cjs'
@@ -57,10 +65,30 @@ require('node:module').syncBuiltinESMExports();
     wrapper.chmod(0o700)
     env = dict(PATH=str(work)+os.pathsep+os.environ['PATH'], HOME=str(work), FORCE_COLOR='1',
                PLAYWRIGHT_BROWSERS_PATH=str(BROWSERS))
-    config = {'testDir':'./tests', 'workers':1, 'retries':0, 'timeout':15000,
-              'reporter':[['json', {'outputFile':str(output)}]], 'projects':[{'name':'chromium'}]}
+    # golden.spec.ts asserts output paths that contain its upstream project name.
+    folder = project = 'playwright-test' if SPECS['golden'] in files else None
+    config = {'testDir':'./tests/' + (folder or ''), 'workers':1, 'retries':0, 'timeout':15000,
+              'reporter':[['json', {'outputFile':str(output)}]], 'projects':[{'name':project or 'chromium'}]}
     (work / 'playwright.config.cjs').write_text('module.exports = ' + json.dumps(config))
-    return subprocess.run([wrapper, BENCH / '@playwright/test/cli.js', 'test'], cwd=work, env=env, timeout=600).returncode
+    code = subprocess.run([wrapper, BENCH / '@playwright/test/cli.js', 'test'], cwd=work, env=env, timeout=600).returncode
+    if folder and output.exists():
+        report = json.loads(output.read_text())
+        for suite in report['suites']:
+            catalog_names(suite, folder)
+        output.write_text(json.dumps(report))
+    return code
+
+
+def catalog_names(suite, folder):
+    if suite['title'] == suite['file']:
+        suite['title'] = folder + '/' + suite['title']
+    for item in (suite, *suite['specs']):
+        item['file'] = folder + '/' + item['file']
+    for spec in suite['specs']:
+        for test in spec['tests']:
+            test['projectName'] = 'chromium'
+    for child in suite.get('suites', []):
+        catalog_names(child, folder)
 
 
 def inputs(files, deps):

@@ -648,13 +648,15 @@ function createExpect(defaults = {}, custom = {}) {
   function chain(actual, message, opts, origin) {
     const isNot = Boolean(opts.isNot);
     const fail = err => {
+      // A new baseline fails the test but does not interrupt it.
+      const soft = opts.soft || err?._soft;
       if (message && err instanceof Error && !err.message.startsWith(message)) {
         const original = err;
         err = new Error(message + '\n\n' + original.message);
         if (original.matcherResult) err.matcherResult = original.matcherResult;
         if (original.stack) err.stack = err.toString() + original.stack.slice(original.toString().length);
       }
-      const bucket = opts.soft && softErrors.getStore();
+      const bucket = soft && softErrors.getStore();
       if (!bucket) throw err;
       const steps = getActiveTestContext()?.steps;
       if (steps?.length && bucket.info?._steps && Object.isExtensible(err))

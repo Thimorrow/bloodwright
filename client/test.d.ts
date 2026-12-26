@@ -284,10 +284,15 @@ export interface PlaywrightTestProject<Options = {}> {
     timeout?: number;
     toPass?: {timeout?: number; intervals?: number[]};
     toHaveScreenshot?: Pick<ScreenshotOptions,'animations' | 'caret' | 'scale' | 'omitBackground' | 'timeout'> &
-      {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number};
+      {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number; stylePath?: string | string[]; pathTemplate?: string};
+    toMatchSnapshot?: {threshold?: number; maxDiffPixels?: number; maxDiffPixelRatio?: number};
   };
   fullyParallel?: boolean;
   snapshotDir?: string;
+  /** Location of baselines, relative to the config, such as '{testDir}/shots/{testFilePath}/{arg}{ext}'. */
+  snapshotPathTemplate?: string;
+  /** Skip all snapshot comparisons. */
+  ignoreSnapshots?: boolean;
   timeout?: number;
   retries?: number;
   repeatEach?: number;
@@ -310,6 +315,8 @@ export interface PlaywrightTestConfig<Options = {}> extends PlaywrightTestProjec
   globalSetup?: string | string[];
   globalTeardown?: string | string[];
   globalTimeout?: number;
+  /** When to write baselines. The default writes missing files and fails the test. */
+  updateSnapshots?: 'all' | 'changed' | 'missing' | 'none' | 'default';
   quiet?: boolean;
   shard?: {current: number; total: number};
   reporter?: string | ([string] | [string, unknown])[];

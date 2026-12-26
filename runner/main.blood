@@ -397,7 +397,10 @@ priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, st
     for retry in 0..(options.retries.to_u64() + 1) {
         let result = attempt(spec, retry, options.timeout)
         let status = result.status
+        // A JS host reports 81 if a retry would hide the failure, such as a new snapshot.
+        let final = !spec.browser.is_empty() && result.exit_code == .Some(81)
         spec.attempts.push(move result)
+        if final { break }
         match status {
             .Passed | .ExpectedFailure => {
                 spec.outcome = if retry == 0 { .Expected } else { .Flaky }

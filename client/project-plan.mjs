@@ -10,6 +10,21 @@ export function workers(value = 1) {
   return count;
 }
 
+export const updateModes = ['all', 'changed', 'missing', 'none', 'default'];
+
+export function snapshotSettings(options, dir, values) {
+  const template = options.snapshotPathTemplate;
+  if (template !== undefined && typeof template !== 'string') throw Error('Expected a string for snapshotPathTemplate');
+  const expect = {...options.expect};
+  const {stylePath} = expect.toHaveScreenshot ?? {};
+  if (stylePath) expect.toHaveScreenshot = {...expect.toHaveScreenshot, stylePath:[stylePath].flat().map(path => resolve(dir, path))};
+  return {
+    expect, configDir:dir, snapshotPathTemplate:template,
+    snapshotDir:resolve(dir, options.snapshotDir ?? options.testDir ?? '.'),
+    ignoreSnapshots:values['ignore-snapshots'] ?? options.ignoreSnapshots ?? false,
+  };
+}
+
 export function projectPlan(config, dir, values) {
   if (config.shard !== undefined && config.shard !== null) {
     const {current, total} = config.shard;
@@ -28,9 +43,8 @@ export function projectPlan(config, dir, values) {
     ids.add(id);
     if (server?.port && use.baseURL === undefined) use.baseURL = 'http://localhost:' + server.port;
     const project = {
-      name, id, expect:options.expect ?? {}, testDir:resolve(dir, options.testDir ?? '.'),
+      name, id, ...snapshotSettings(options, dir, values), testDir:resolve(dir, options.testDir ?? '.'),
       outputDir:values.output ? resolve(process.cwd(), values.output) : resolve(dir, options.outputDir ?? 'test-results'),
-      snapshotDir:resolve(dir, options.snapshotDir ?? options.testDir ?? '.'),
       dependencies:override.dependencies ?? [], teardown:override.teardown,
       webServer:server ? [server].flat() : [], use, metadata:options.metadata ?? {},
       timeout:Number(values.timeout ?? options.timeout ?? 30000),

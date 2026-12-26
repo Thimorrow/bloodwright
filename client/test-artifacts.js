@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync } from 'node:fs';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import { extname, join, parse, relative, resolve, sep } from 'node:path';
+import { sanitize, sanitizeName, snapshotExtension, testName } from './snapshot-name.js';
 
 const mime = {
   '.txt':'text/plain', '.log':'text/plain', '.md':'text/markdown', '.csv':'text/csv',
@@ -32,18 +33,45 @@ export function attemptDirectory(info, project, file) {
   return join(project.outputDir, name);
 }
 
+export function snapshotTemplate({project}, kind) {
+  return kind === 'screenshot' && project?.expect?.toHaveScreenshot?.pathTemplate || project?.snapshotPathTemplate;
+}
+
+// An optional character before a token, as in {-projectName}, is a separator.
+// It disappears with an empty project name, suffix or extension.
+function expandTemplate(template, info, arg, ext) {
+  const {project} = info;
+  const file = relative(project.testDir, info.file);
+  const {dir, base, name} = parse(file);
+  const optional = {projectName:sanitize(project.name), snapshotSuffix:info.snapshotSuffix, ext};
+  const values = {...optional, testDir:project.testDir, snapshotDir:project.snapshotDir, testFileDir:dir,
+    platform:process.platform, testName:testName(info), testFileBaseName:name, testFileName:base, testFilePath:file, arg};
+  const token = new RegExp('\\{(.)?(' + Object.keys(values).join('|') + ')\\}', 'g');
+  return resolve(project.configDir, template.replace(token, (_, lead = '', key) =>
+    Object.hasOwn(optional, key) && !values[key] ? '' : lead + values[key]));
+}
+
 export function snapshotFile(info, args) {
   const options = typeof args.at(-1) === 'object' ? args.pop() : {};
   const kind = options?.kind ?? 'snapshot';
   if (!['snapshot', 'screenshot', 'aria'].includes(kind))
     throw Error('testInfo.snapshotPath: unknown kind "' + kind + '"');
   if (!args.length || args.some(part => typeof part !== 'string')) throw TypeError('Expected a snapshot name');
-  const file = join(...args);
-  const ext = extname(file);
-  const suffix = kind === 'aria' ? [] : [info.project?.name, info.snapshotSuffix].filter(Boolean).map(fileLabel);
-  const root = resolve(info.snapshotDir ?? info.file + '-snapshots');
-  const path = resolve(root, [file.slice(0, file.length - ext.length), ...suffix].join('-') + ext);
-  if (!path.startsWith(root + sep)) throw Error('Snapshot path must be inside the snapshot directory');
+  const file = args.length === 1 ? sanitizeName(args[0]) : join(...args);
+  const ext = snapshotExtension(file);
+  const stem = file.slice(0, file.length - ext.length);
+  const outside = () => Error('Snapshot path must be inside the snapshot directory');
+  const template = snapshotTemplate(info, kind);
+  let path;
+  if (template) {
+    if (stem === '..' || stem.startsWith('..' + sep)) throw outside();
+    path = expandTemplate(template, info, stem, ext);
+  } else {
+    const suffix = kind === 'aria' ? [] : [info.project?.name, info.snapshotSuffix].filter(Boolean).map(fileLabel);
+    const root = resolve(info.snapshotDir ?? info.file + '-snapshots');
+    path = resolve(root, [stem, ...suffix].join('-') + ext);
+    if (!path.startsWith(root + sep)) throw outside();
+  }
   return info._localFile ? info._localFile(path) : path;
 }
 

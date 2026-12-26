@@ -69,7 +69,8 @@ python3 tools/parity_reporters.py --suite dot --deps "$REPORT_DEPS" \
 ```
 
 Weitere Dateigruppen sind `line`, `list`, `junit`, `base`, `custom`, `failures`,
-`fixtures` und `fixture-errors`.
+`fixtures`, `fixture-errors` und `golden`. Für `golden` verwendet die Referenz
+den Projektnamen `playwright-test`, weil die Tests ihn in Ausgabepfaden erwarten.
 Ein Unterschied beendet den Vergleich mit einem Fehlercode. Der Bericht
 enthält auch die fehlschlagenden Fälle. Die Gruppe `failures` enthält alle acht
 Fälle aus `reporter-only-failures.spec.ts`. Die Original-Fixture verwendet

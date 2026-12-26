@@ -525,7 +525,7 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
         if cmd.args[4] == "list" {
             return std.sys.Output {
                 status: .Code(0),
-                stdout: r#"["ok","skip","xfail","upass"]"#,
+                stdout: r#"["ok","skip","xfail","upass","final"]"#,
                 stderr: ""
             }
         }
@@ -534,6 +534,7 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
         let code: u8 = if title == "skip" { 77 }
             else if title == "xfail" { 78 }
             else if title == "upass" { 79 }
+            else if title == "final" { 81 }
             else { 0 }
         std.sys.Output {
             status: .Code(code),
@@ -544,21 +545,21 @@ priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
     ..
 }
 
-test "host exit codes 77, 78, 79 map to skipped, expectedFailure and unexpectedPass" {
+test "host exit codes map to skipped, expectedFailure, unexpectedPass and no retry" {
     provide { std.sys.Process.Test, std.sys.MemFs, OutcomeHost, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let opts = cli.parse<Options>(["--retries=1", "--json", "outcomes.spec.ts"])?
         assert execute(opts)? == 1
         let raw_json = std.sys.Stdio.Capture.stdout_text()?
         let report = std.json.decode<Report>(raw_json)?
         assert report.stats.expected == 2
-        assert report.stats.unexpected == 1
+        assert report.stats.unexpected == 2
         assert report.stats.flaky == 0
         assert report.stats.skipped == .Some(1)
         assert raw_json.contains("\"skipped\":1")
         let err_text = std.sys.Stdio.Capture.stderr_text()?
         assert err_text.contains("SKIP outcomes.spec.ts [chromium] skip")
         assert err_text.contains("XFAIL outcomes.spec.ts [chromium] xfail")
-        assert err_text.contains("2 passed, 1 failed, 0 flaky, 1 skipped")
+        assert err_text.contains("2 passed, 2 failed, 0 flaky, 1 skipped")
 
         // skip: not retried, stdio retained
         assert report.specs[1].outcome is .Skipped
@@ -583,6 +584,10 @@ test "host exit codes 77, 78, 79 map to skipped, expectedFailure and unexpectedP
         assert report.specs[3].attempts[1].exit_code == .Some(79)
         assert report.specs[3].attempts[1].error == "expected to fail, but passed"
         assert report.specs[3].attempts[1].stdout == "out:upass:1\n"
+
+        // A new snapshot fails once, although retries remain.
+        assert report.specs[4].outcome is .Unexpected
+        assert report.specs[4].attempts.len() == 1
 
         // Zero skipped omits "skipped" key from JSON stats.
         std.sys.Stdio.Capture.clear_stdout()
