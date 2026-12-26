@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commands, parseArgv } from '../cli/commands.js';
-import { errorText, terminalSafe } from '../cli/response.js';
+import { errorText, Response, terminalSafe } from '../cli/response.js';
 import { parseLocator } from '../cli/targets.js';
 
 const main = fileURLToPath(new URL('../cli/main.js', import.meta.url));
@@ -44,6 +44,39 @@ test('CLI output removes terminal control sequences and driver frames', () => {
   assert.equal(terminalSafe('a\x1b]0;title\x07\x1b[31mb\x9bc', false), 'abc');
   assert.equal(terminalSafe('"\x9b"', true), '"\\u009b"');
   assert.equal(errorText(Error('check: Error: Not a checkbox\n    at run (<anonymous>:1:1)')), 'Error: Not a checkbox');
+});
+
+test('CLI exports stay private under a permissive umask, including overwrites', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pwb-cli-export-'));
+  const umask = process.umask(0);
+  const mode = async file => (await stat(file)).mode & 0o777;
+  try {
+    const outputDir = join(cwd, 'exports', 'nested');
+    const response = new Response({outputDir}, {cwd});
+    const options = {title:'Storage state', prefix:'storage-state', ext:'json'};
+    const state = JSON.stringify({cookies:[], origins:[]});
+    const saved = await response.save(state, options);
+    assert.match(saved.name, /^exports\/nested\/storage-state-.*\.json$/);
+    assert.equal(await readFile(join(cwd, saved.name), 'utf8'), state);
+    assert.equal(await mode(join(cwd, saved.name)), 0o600);
+    assert.equal(await mode(outputDir), 0o700);
+    assert.equal(await mode(join(cwd, 'exports')), 0o700);
+
+    const shared = join(cwd, 'shared');
+    const file = join(shared, 'state.json');
+    await mkdir(shared, {mode:0o755});
+    await writeFile(file, '{}');
+    await chmod(file, 0o644);
+    assert.deepEqual(await response.save(state, {...options, filename:'shared/state.json'}), {
+      name:'shared/state.json', link:'- [Storage state](shared/state.json)',
+    });
+    assert.equal(await readFile(file, 'utf8'), state);
+    assert.equal(await mode(file), 0o600);
+    assert.equal(await mode(shared), 0o755);
+  } finally {
+    process.umask(umask);
+    await rm(cwd, {recursive:true, force:true});
+  }
 });
 
 test('CLI session survives between processes and cleans up', async t => {

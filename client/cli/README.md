@@ -23,7 +23,15 @@ To supply a separate test profile, use `--profile=PATH` or `browser.userDataDir`
 
 `kill-all` closes registered sessions through their private sockets. It leaves unresponsive or unregistered processes alone.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:37a53a7608d94ba4f3cefb08c1681bb853ef4920250dacecd5727e982399b59f -->
+
 The daemon reads `~/.playwright/cli.config.json`, then `.playwright/cli.config.json` or `--config`. It supports `browser.browserName`, `browser.contextOptions`, `browser.launchOptions.executablePath`, `outputDir` and `timeouts`. Context options are limited to those of the [client](../README.md).
+
+Saved snapshots, screenshots, PDFs, and storage states are readable and writable only by the owner. The CLI creates missing output directories with owner-only access and keeps existing directory permissions. Saving over an existing filename replaces that entry, including a symbolic link at that path.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `eval` runs JavaScript in the page. `run-code` runs trusted code in the daemon with your user's permissions. Never pass text from a web page to either command. Snapshots, traces and saved storage states can contain credentials.
 
