@@ -50,12 +50,13 @@ export function signalGroup(child, signal) {
   }
 }
 
-// macOS reports EPERM, not ESRCH, for a group whose members all await reaping.
+// macOS reports EPERM, not ESRCH, for a group whose members all await reaping (Z)
+// or are still exiting (E).
 // A live process owned by another user must still surface as an error.
 function exited(group) {
   const { status, stdout } = spawnSync('/bin/ps', ['-axo','pgid=,stat='], {encoding:'utf8',timeout:2000});
   return status === 0 && stdout.trim().split('\n').map(row => row.trim().split(/\s+/))
-    .every(([id, state]) => Number(id) !== group || state.startsWith('Z'));
+    .every(([id, state]) => Number(id) !== group || /^Z|E/.test(state));
 }
 
 // Blood puts worker processes in separate POSIX process groups. Freeze the

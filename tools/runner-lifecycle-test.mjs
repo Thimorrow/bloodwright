@@ -17,6 +17,18 @@ assert.doesNotThrow(() => signalGroup(leader, 'SIGKILL'));
 await once(leader, 'exit');
 assert.equal(signalGroup(leader, 0), false);
 
+// Releasing its memory keeps an exiting process around for a moment. macOS
+// answers EPERM during that time as well.
+for (let i = 0; i < 12; i++) {
+  const exiting = spawn(process.execPath, ['-e', 'Buffer.alloc(2e8, 1); console.log(1); setInterval(() => {}, 1000)'],
+    {detached:true, stdio:['ignore','pipe','ignore']});
+  const closed = once(exiting, 'close');
+  await once(exiting.stdout, 'data');
+  signalGroup(exiting, 'SIGTERM');
+  assert.doesNotThrow(() => { while (signalGroup(exiting, 0)); });
+  await closed;
+}
+
 const dir = mkdtempSync(join(tmpdir(), 'blood lifecycle #'));
 const read = file => readFileSync(join(dir, file), 'utf8');
 function write(file, source) {
