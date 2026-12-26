@@ -1,6 +1,5 @@
 // Default contexts of browsers which these tests start themselves. Every port is
 // a free loopback port and every profile is a new temporary directory.
-import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
