@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   linux:
-    # Heaven accepts private repositories and same-repository jobs only.
+    # Keep public repositories, fork PRs, Dependabot and Copilot on GitHub runners.
     runs-on: >-
       ${{ github.repository_owner == 'Thimorrow'
           && github.repository_id == '1511826894'
@@ -19,7 +19,7 @@ jobs:
           && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
           && github.actor != 'dependabot[bot]'
           && !startsWith(github.actor, 'copilot')
-          && 'heaven-medium' || 'ubuntu-24.04' }}
+          && 'instabox-medium' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
