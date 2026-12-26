@@ -7,6 +7,15 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { signalGroup } from '../client/project-server.mjs';
+
+// Block the event loop so Node cannot reap the exited leader. macOS answers
+// EPERM for that group, which used to hide the actual web server error.
+const leader = spawn('exit 0', {shell:true, detached:true, stdio:'ignore'});
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+assert.doesNotThrow(() => signalGroup(leader, 'SIGKILL'));
+await once(leader, 'exit');
+assert.equal(signalGroup(leader, 0), false);
 
 const dir = mkdtempSync(join(tmpdir(), 'blood lifecycle #'));
 const read = file => readFileSync(join(dir, file), 'utf8');

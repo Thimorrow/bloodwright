@@ -45,9 +45,17 @@ export function signalGroup(child, signal) {
   if (!child.pid) return false;
   try { process.kill(-child.pid, signal); return true; }
   catch (error) {
-    if (error.code !== 'ESRCH') throw error;
-    return false;
+    if (error.code === 'ESRCH' || error.code === 'EPERM' && exited(child.pid)) return false;
+    throw error;
   }
+}
+
+// macOS reports EPERM, not ESRCH, for a group whose members all await reaping.
+// A live process owned by another user must still surface as an error.
+function exited(group) {
+  const { status, stdout } = spawnSync('/bin/ps', ['-axo','pgid=,stat='], {encoding:'utf8',timeout:2000});
+  return status === 0 && stdout.trim().split('\n').map(row => row.trim().split(/\s+/))
+    .every(([id, state]) => Number(id) !== group || state.startsWith('Z'));
 }
 
 // Blood puts worker processes in separate POSIX process groups. Freeze the
