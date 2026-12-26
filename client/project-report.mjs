@@ -185,16 +185,48 @@ export async function reporters(setting, config, values) {
   let model;
   // The other terminal formats list results as they arrive and explain them once at the end.
   const summary = setting && !values.json && !values.list && !names.has('null') && !names.has('failures');
-  const live = names.has('failures') && !values.json && !values.list && !values['isolate-tests'];
+  const lines = names.has('list') || names.has('line');
+  const live = setting && (names.has('failures') || names.has('dot') || lines) && !values.json && !values.list && !values['isolate-tests'];
   const seen = new Set();
+  let printed = 0, midline = false, erasable = false;
+  function write(text) {
+    process.stderr.write(text);
+    midline = !text.endsWith('\n');
+    erasable = false;
+  }
+  // One line or character per attempt. Returns whether that replaces the failures report.
+  function printAttempt(title, projectId, {status, expectedStatus = 'passed', retry = 0, duration}) {
+    const passed = status === expectedStatus;
+    if (names.has('dot')) {
+      // shortcut: ignores retries set for a single describe block, resolve them per test if the marks matter there
+      const again = retry < config.projects.find(project => project.id === projectId).retries;
+      write(status === 'skipped' ? '°' : passed ? retry ? '±' : '·' : again ? '×' : status === 'timedOut' ? 'T' : 'F');
+    }
+    if (lines) {
+      const {isTTY, columns} = process.stderr;
+      if (midline) write('\n');
+      if (retry) title += ' (retry #' + retry + ')';
+      ++printed;
+      if (names.has('list')) {
+        const time = duration < 1000 ? Math.round(duration) + 'ms' : (duration / 1000).toFixed(1) + 's';
+        write(status === 'skipped' ? '  -  ' + printed + ' ' + title + '\n' :
+          '  ' + (passed ? '✓' : '✘') + '  ' + printed + ' ' + title + ' (' + time + ')\n');
+      } else {
+        const text = '[' + printed + '] ' + title;
+        write(isTTY ? (erasable ? '\x1b[1A\x1b[2K' : '') + text.slice(0, columns) + '\n' : text + '\n');
+        erasable = true;
+      }
+    }
+    return !names.has('failures');
+  }
   return {
     live,
     reportsErrors:summary || names.has('failures') && !values.json && !values.list,
     follow(file) {
       writeFileSync(file, '', {mode:0o600});
       const options = entries.find(([name]) => name === 'failures')?.[1];
-      return followAttempts(file, text => process.stderr.write(text),
-        flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), seen);
+      return followAttempts(file, write, flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), seen,
+        printAttempt);
     },
     needsCatalog:custom.length > 0,
     async begin(specs) {
@@ -208,16 +240,22 @@ export async function reporters(setting, config, values) {
       for (const spec of specs) {
         if (model) await emitTest(custom, model.tests.get(key(spec)), spec);
         if (values.json || (!setting && !values.list)) continue;
-        if (!values.quiet && !config.quiet && !names.has('null') && !names.has('failures')) {
-          for (const attempt of spec.attempts ?? []) {
-            if (attempt.stdout) process.stderr.write(attempt.stdout);
-            if (attempt.stderr && !attempt.error) process.stderr.write(attempt.stderr);
-          }
+        if (values.list) {
+          if (names.has('list')) process.stdout.write('[' + (spec.project || spec.browser) + '] ' + spec.path + ' › ' + spec.title + '\n');
+          continue;
         }
-        const label = '[' + (spec.project || spec.browser) + '] ' + spec.path + ' › ' + spec.title;
-        if (values.list && names.has('list')) process.stdout.write(label + '\n');
-        else if (names.has('list') || names.has('line')) console.error(spec.outcome ?? '', label);
-        if (names.has('dot')) process.stderr.write(({expected:'.', skipped:'-', flaky:'±', unexpected:'F'})[spec.outcome] ?? '.');
+        const {file, line, column} = location(spec);
+        const project = projectFor(config, spec);
+        const label = (project.name ? '[' + project.name + '] › ' : '') + relative(project.testDir, file) + ':' + line + ':' + column + ' › ' + spec.title;
+        // Attempts that ended without a live event, such as those of a crashed worker or a skipped project.
+        for (const attempt of spec.attempts?.length ? spec.attempts : [{status:'skipped'}]) {
+          if (seen.has(spec.id + ':' + attempt.retry)) continue;
+          if (!values.quiet && !config.quiet && !names.has('null') && !names.has('failures')) {
+            if (attempt.stdout) write(attempt.stdout);
+            if (attempt.stderr && !attempt.error) write(attempt.stderr);
+          }
+          printAttempt(label, project.id, {...attempt, status:resultFor(attempt).status});
+        }
         if (spec.outcome === 'unexpected' && names.has('github')) {
           const last = spec.attempts.at(-1);
           const message = last?.errors?.[0]?.message ?? last?.stderr ?? last?.error ?? '';

@@ -283,5 +283,31 @@ try {
   const grouped = await run([]);
   assert.equal(read('events'), 'startA 1.1 3.2 stopA startB 2.1 stopB startA 4.1 stopA ');
   assert.deepEqual(grouped.specs.map(s => s.attempts[0].workerIndex), [0,1,0,2]);
+  // Terminal reporters show an attempt while later tests still run, and never twice.
+  config("testDir:'./live', workers:1, retries:1, projects:[{name:'web'}]");
+  write('live/a.spec.ts', `
+    import {test, expect} from '@playwright/test';
+    import {existsSync} from 'node:fs';
+    test('first', () => { process.stdout.write('hello'); });
+    test('waits', async () => { await expect.poll(() => existsSync('seen'), {timeout:10000}).toBe(true); });
+    test.skip('later', () => {});
+    test('again', ({}, info) => { expect(info.retry).toBe(1); });
+    test('crash', () => { process.exit(3); });
+  `);
+  for (const [reporter, first, all] of [
+    ['list', /✓  1 \[web\] › a\.spec\.ts:4:5 › first \(\d+m?s\)\n/, [/^  -  \d \[web\] › a\.spec\.ts:6:10 › later$/mg, /^  ✘  \d .* › again \(/mg, /^  ✓  \d .* › again \(retry #1\) \(/mg, /^  ✘  \d .* › crash \(\d+ms\)$/mg]],
+    ['line', /^\[1\] \[web\] › a\.spec\.ts:4:5 › first\n/m, [/^\[\d\] .* › later$/mg, /^\[\d\] .* › again$/mg, /^\[\d\] .* › again \(retry #1\)$/mg, /^\[\d\] .* › crash$/mg]],
+    ['dot', /hello·/, [/^hello··°×±×F$/mg]],
+  ]) {
+    rmSync(join(dir, 'seen'), {force:true});
+    const child = spawn(process.execPath, ['client/project-cli.mjs', dir, '--reporter=' + reporter],
+      {timeout:30000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir, 'last.json')}});
+    let output = '';
+    child.stderr.on('data', data => { if (first.test(output += data)) write('seen', ''); });
+    const [code] = await once(child, 'close');
+    assert.equal(code, 1, output);
+    for (const pattern of all) assert.equal(output.match(pattern)?.length, 1, reporter + ' ' + pattern + '\n' + output);
+    assert.equal(output.match(/hello/g).length, 1);
+  }
   console.log('Project lifecycle, dependency failures, reporting and server cleanup passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

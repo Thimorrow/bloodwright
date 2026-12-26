@@ -3,7 +3,8 @@ import { failurePrinter } from './report-filter.mjs';
 
 // The worker writes output and completion records to the same ordered journal.
 // Only parse complete lines. Drain the last bytes before the scheduler clears it.
-export function followAttempts(file, write, omitTags, seen) {
+// onAttempt sees every finished attempt first and returns true to replace the failure report.
+export function followAttempts(file, write, omitTags, seen, onAttempt) {
   const descriptor = openSync(file, 'r');
   const printer = failurePrinter(write);
   const bytes = Buffer.alloc(65536);
@@ -20,8 +21,9 @@ export function followAttempts(file, write, omitTags, seen) {
         if (event.stream) printer.stream(event.text);
         if (!event.finished || event.tail) continue;
         const [project,path,title,retry] = JSON.parse(event.key);
-        const tags = omitTags ? [] : event.tags.filter(tag => !title.split(/\s+/).includes(tag));
         if (seen) seen.add(event.testId + ':' + retry);
+        if (onAttempt?.(title, project, {...event, retry})) continue;
+        const tags = omitTags ? [] : event.tags.filter(tag => !title.split(/\s+/).includes(tag));
         const name = [title,...tags].join(' ');
         printer.attempt(JSON.stringify([project,path,title]), name, {
           ...event, retry, errors:event.details?.map(error => event.status === 'timedOut' ?

@@ -54,7 +54,7 @@ function attachment(item) {
   }
   if (!data) return escape(item.name);
   const type = item.contentType === 'image/png' ? 'image/png' : 'application/octet-stream';
-  const suffix = type === 'image/png' ? '.png' : item.contentType === 'application/zip' ? '.zip' : '.bin';
+  const suffix = {'image/png':'.png', 'application/zip':'.zip', 'video/webm':'.webm'}[item.contentType] ?? '.bin';
   return '<a download="' + escape(item.name) + suffix + '" href="data:' + type + ';base64,' +
     escape(data) + '">' + escape(item.name) + ' ↓</a>';
 }
