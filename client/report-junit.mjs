@@ -99,6 +99,18 @@ export function junit(report, target, local) {
         ...suite, time:duration}, children.join('\n')));
     }
   }
+  // Playwright leaves these out, so a run with a broken setup looks successful.
+  if (report.errors?.length) {
+    const suite = counts(), children = [];
+    for (const error of report.errors) {
+      const p = problem({errors:[{...error, message:error.message ?? String(error.value)}]});
+      ++suite.tests;
+      ++suite[p.tag + 's'];
+      children.push(xml('testcase', {name:p.attrs.message, classname:'Run errors', time:0}, xml(p.tag, p.attrs, data(text(p.detail)))));
+    }
+    for (const key of Object.keys(total)) total[key] += suite[key];
+    suites.push(xml('testsuite', {name:'Run errors', timestamp:report.stats.startTime, ...suite, time:0}, children.join('\n')));
+  }
   return xml('testsuites', {id:env.SUITE_ID ?? '', name:env.SUITE_NAME ?? '', ...total,
     time:report.stats.duration / 1000}, suites.join('\n')) + '\n';
 }

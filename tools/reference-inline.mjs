@@ -1155,7 +1155,8 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   if (!targets.custom.length) rawOutput += teardownOutput;
   for (const target of targets.junit) {
     const enabled = filtered('junit',target.options);
-    const content = junit(enabled ? failureReport(report) : report, {...target,onlyFailures:enabled}, safe);
+    // The original omits errors outside of tests.
+    const content = junit({...(enabled ? failureReport(report) : report), errors:[]}, {...target,onlyFailures:enabled}, safe);
     if (!target.path) rawOutput += content;
     else {
       const file = safe(target.path);

@@ -67,6 +67,26 @@ test('public test and merge commands keep the complete archive and filter each o
   assert.deepEqual(specNames('part.json'),names);
 });
 
+test('failure-only JUnit reports a run that broke before any test', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'blood run errors '));
+  t.after(() => rmSync(cwd, {recursive:true,force:true}));
+  const put = (name, text) => writeFileSync(join(cwd,name), text);
+  put('playwright.config.cjs', `module.exports={globalSetup:'./setup.cjs',reporter:[['junit',{onlyFailures:true,outputFile:'part.xml'}],['blob']]}`);
+  put('merge.cjs', `module.exports={reporter:[['junit',{onlyFailures:true,outputFile:'merged.xml'}]]}`);
+  put('setup.cjs', `module.exports=()=>{throw Error('no <database>')}`);
+  put('example.spec.js', `require('@playwright/test').test('never runs',()=>{})`);
+  const run = (file, ...args) => spawnSync(process.execPath, [resolve('client/' + file), ...args], {cwd,encoding:'utf8',timeout:20000,
+    env:{...process.env,BLOOD_LAST_FAILED_FILE:join(cwd,'last.json')}});
+  const result = run('project-cli.mjs', cwd);
+  assert.equal(result.status, 1, result.stderr);
+  const merged = run('merge-reports.mjs', '-c', 'merge.cjs', 'blob-report');
+  assert.equal(merged.status, 0, merged.stderr);
+  for (const file of ['part.xml','merged.xml']) {
+    const report = readFileSync(join(cwd,file), 'utf8');
+    assert.match(report, /<testsuites [^>]*tests="1" failures="0" errors="1"/);
+    assert.match(report, /<testsuite name="Run errors"[\s\S]*<error message="[^"]*no &lt;database&gt;"/);
+  }
+});
 test('public failures output arrives while the next callback is blocked', async t => {
   const cwd = mkdtempSync(join(tmpdir(),'bw-progress-'));
   t.after(() => rmSync(cwd,{recursive:true,force:true}));
