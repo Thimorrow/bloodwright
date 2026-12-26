@@ -83,7 +83,7 @@ case "${1:-help}" in
     test)
         shift
         build_blood
-        exec ./runner/runner "$@" ;;
+        exec node client/project-cli.mjs "$caller" "$@" ;;
     verify)
         : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
         : "${FIREFOX:?Run ./pw install or set FIREFOX}"
@@ -105,6 +105,7 @@ case "${1:-help}" in
         node tools/reuse-test.mjs
         node tools/runner-options-test.mjs
         node tools/runner-project-test.mjs
+        node tools/runner-discovery-test.mjs
         node tools/runner-last-failed-test.mjs
         node tools/reference-inline-test.mjs
         node tools/reference-inline-plan-test.mjs

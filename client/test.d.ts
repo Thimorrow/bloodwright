@@ -80,7 +80,7 @@ export interface TestInfo {
   repeatEachIndex: number;
   workerIndex: number;
   parallelIndex: number;
-  project: { name: string; use: Record<string, unknown> };
+  project: { name: string; use: Record<string, unknown>; testDir?: string; metadata?: Record<string, unknown> };
   config: Record<string, unknown>;
   timeout: number;
   expectedStatus: TestStatus;
@@ -214,3 +214,23 @@ type MergeTests<T extends readonly TestType<any, any>[], A = {}, W = {}> =
     : TestType<A & PlaywrightTestArgs, W & PlaywrightWorkerArgs>;
 export function mergeTests<T extends TestType<any, any>[]>(...tests: T): MergeTests<T>;
 export default test;
+
+export interface PlaywrightTestProject<Options = {}> {
+  name?: string;
+  testDir?: string;
+  testMatch?: string | RegExp | (string | RegExp)[];
+  testIgnore?: string | RegExp | (string | RegExp)[];
+  respectGitIgnore?: boolean;
+  use?: Partial<Options> & BrowserContextOptions & { browserName?: 'chromium' | 'firefox' | 'webkit' };
+  timeout?: number;
+  retries?: number;
+  repeatEach?: number;
+  workers?: number;
+  metadata?: Record<string, unknown>;
+}
+export interface PlaywrightTestConfig<Options = {}> extends PlaywrightTestProject<Options> {
+  projects?: PlaywrightTestProject<Options>[];
+  tsconfig?: string;
+  forbidOnly?: boolean;
+}
+export function defineConfig<Options = {}>(config: PlaywrightTestConfig<Options>, ...fragments: PlaywrightTestConfig<Options>[]): PlaywrightTestConfig<Options>;

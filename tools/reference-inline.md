@@ -41,9 +41,7 @@ Each worker loads its selected modules in an isolated registry. The
 discovery and worker registries must agree on titles. A temporary event log
 preserves the ordering of actual output, including interrupted attempts.
 
-This measures the fixture adapter and Blood together. It does not add project
-configuration, regex selection, reporters or decorator transforms to the public
-Blood CLI. Arbitrary CLI commands, blob merging and live reporters remain
+This measures the fixture adapter and Blood together. The public [project loader](../runner/README.md) shares module resolution and file collection. The inline adapter adds its own selection, reporting and decorator handling. Arbitrary CLI commands, blob merging and live reporters remain
 unsupported. Local reporters can use `onBegin`, `onError`, `onTestBegin`,
 `onTestEnd` and `onEnd` for a single project. Per-attempt streams retain individual host
 writes as UTF-8 text or base64 binary chunks, capped at 256 KiB per stream.

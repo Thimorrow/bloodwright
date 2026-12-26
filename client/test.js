@@ -387,14 +387,14 @@ async function configureReferenceClock(context) {
 
 // Capture registration sites only during inline reference discovery.
 function modifierLocation() {
-  const site = getCallSites().find(frame => frame.scriptName !== import.meta.url);
+  const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
   if (!site) return;
   const file = site.scriptName.startsWith('file:') ? fileURLToPath(site.scriptName) : site.scriptName;
   return {file, line:site.lineNumber, column:site.columnNumber};
 }
 
 function registrationSite() {
-  const site = getCallSites().find(frame => frame.scriptName !== import.meta.url);
+  const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
   return site && { line: site.lineNumber, column: site.columnNumber };
 }
 
@@ -813,4 +813,19 @@ export function buildTestInfo(entry, { title, retry, file, browserName }) {
     },
   };
   return info;
+}
+
+// Playwright config fragments merge use defaults and projects by name.
+export function defineConfig(config, ...fragments) {
+  return fragments.reduce((base, extra) => {
+    const merged = { ...base, ...extra, use: { ...base.use, ...extra.use } };
+    if (base.projects && extra.projects) {
+      merged.projects = base.projects.map(project => {
+        const override = extra.projects.find(item => item.name === project.name);
+        return override ? defineConfig(project, override) : project;
+      });
+      merged.projects.push(...extra.projects.filter(item => !base.projects.some(project => project.name === item.name)));
+    }
+    return merged;
+  }, config);
 }

@@ -29,6 +29,7 @@ import { withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
 import { CallbackClock, captureWorkerErrors, runCallback } from './test-clock.js';
 import * as engines from './index.js';
+import { loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { fixtureBrowsers } from './driver.js';
 
 // Already active in this process. Do not let the relative path leak into user processes.
@@ -64,6 +65,13 @@ if ((action === 'list' && process.permission && specURL.includes('/.reference/pl
 
 // Resolve the standard import only inside this child. Never change the user's
 // project, node_modules tree, or the upstream reference process.
+const project = process.env.BLOOD_TEST_PROJECT ? JSON.parse(readFileSync(process.env.BLOOD_TEST_PROJECT, 'utf8')) : undefined;
+delete process.env.BLOOD_TEST_PROJECT;
+if (project) process.chdir(project.cwd);
+const projectUse = inline?.use ?? project?.use;
+const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? process.env.BLOOD_TEST_TSCONFIG,
+  inline?.configFile ?? project?.configSource);
+delete process.env.BLOOD_TEST_TSCONFIG;
 registerHooks({
   resolve(specifier, context, next) {
     if (inlineSuite && !process.permission && specifier === './playwright-test-fixtures' && context.parentURL === pathToFileURL(specFile).href)
@@ -124,7 +132,7 @@ registerHooks({
       return { url: new URL('./test.js', import.meta.url).href, shortCircuit: true };
     if (specifier === 'playwright' || specifier === 'playwright-core')
       return { url: new URL('./index.js', import.meta.url).href, shortCircuit: true };
-    return next(specifier, context);
+    return resolveProject(specifier, context, next);
   },
   load(url, context, next) {
     // Node only strips types. This one upstream fixture also uses decorators.
@@ -135,14 +143,16 @@ registerHooks({
       });
       return {format:'module', source:outputText, shortCircuit:true};
     }
+    if (inline || project || /\.[jt]sx$/.test(url)) return loadProjectModule(url, context, next);
     return next(url, context);
   },
 });
 
 async function loadSpec() {
+  resolveProject.validate(specFile);
   // Loading .cts through the ESM translator gives it a require function
   // which bypasses synchronous resolution hooks in Node 25.
-  if (specFile.endsWith('.cts') || (inline && !/\.m[jt]s$/.test(specFile))) {
+  if (/\.c[jt]s$/.test(specFile) || (inline && !/\.m[jt]s$/.test(specFile))) {
     // The ESM-to-CJS translator bypasses module hooks in nested require().
     // Synchronous loading still supports ES modules without top-level await.
     try { createRequire(import.meta.url)(specFile); }
@@ -251,7 +261,7 @@ class WorkerSession {
       this.workerModifiers.delete(scope.id);
       const scopesUpTo = [...this.activeScopes, scope];
       for (const hook of scope.afterAll) {
-        const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+        const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
         await this.allHook('afterAll', hook, hookPool, hookInfo, teardownErrors);
       }
     }
@@ -306,7 +316,7 @@ class WorkerSession {
       }
       this.servers.reset();
     }
-    const pool = getEffectivePool(entry, inline?.use);
+    const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,
       retry: testRetry,
@@ -314,6 +324,10 @@ class WorkerSession {
       browserName: this.engineName,
     });
     if (notifySlow) info._notifySlow = notifySlow;
+    if (project) {
+      info.project = project;
+      info.config = { configFile: project.configFile, rootDir: project.rootDir };
+    }
     inline?.configure(info, entry);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.includes('/.reference/playwright/tests/')) {
       // The pinned suite compares JPEG and WebP decoded pixels. Different
@@ -472,7 +486,7 @@ class WorkerSession {
             }
             if (skipped) break;
             for (const hook of scope.beforeAll) {
-              const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+              const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
               const from = info.annotations.length;
               if (await this.allHook('beforeAll', hook, hookPool, info, setupErrors)) {
                 this.skippedScopes.set(scope.id, info.annotations.at(-1));
@@ -526,7 +540,7 @@ class WorkerSession {
                 const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.beforeEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
                   let hookArgs;
                   try {
                     hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
@@ -613,7 +627,7 @@ class WorkerSession {
                 const scopesUpTo = entry.scopes.slice(0, i + 1);
                 for (const hook of scope.afterEach) {
                   if (info._clock?.exhausted()) return;
-                  const hookPool = getScopePool(hook.pool, scopesUpTo, inline?.use);
+                  const hookPool = getScopePool(hook.pool, scopesUpTo, projectUse);
                   try {
                     const hookArgs = (await this.fixtureRunner.resolveArguments(hookPool, hook.deps, {
                       scope: 'test',
