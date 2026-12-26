@@ -526,7 +526,8 @@ async function frameIsVisible(frame) {
 export class ElementHandle extends JSHandle {
   async dispatchEvent(type, init = {}) {
     assertAlive(this);
-    await this[kPage]._dispatchToElement(this, type, init);
+    try { await this[kPage]._dispatchToElement(this, type, init); }
+    finally { await this[kPage]._driver?._doSlowMo?.(this); }
   }
   async #resolveFrame(method) {
     assertAlive(this);
@@ -644,6 +645,10 @@ export class ElementHandle extends JSHandle {
   }
 
   async scrollIntoViewIfNeeded(options = {}) {
+    try { await this.#scrollIntoView(options); }
+    finally { await this[kPage]._driver?._doSlowMo?.(this); }
+  }
+  async #scrollIntoView(options) {
     assertAlive(this);
     const { signal } = options;
     throwIfAborted(signal);

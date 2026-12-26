@@ -463,6 +463,25 @@ class BrowserContext {
   }
 }
 
+// Frames, locators and handles forward their actions to Page. dblclick
+// and setChecked already delegate to click and check/uncheck respectively.
+const pacedActions = [
+  'blur', 'check', 'click', 'dispatchEvent', 'fill', 'focus', 'goto', 'hover', 'press',
+  'selectOption', 'setInputFiles', 'tap', 'type', 'uncheck', '_drop', 'selectText',
+  'scrollIntoViewIfNeeded', 'goBack', 'goForward', 'reload',
+];
+function installActionDelay(page) {
+  const driver = page._driver;
+  if (!driver.slowMo && !fixtureBrowsers) return;
+  for (const name of pacedActions) {
+    const action = page[name];
+    Object.defineProperty(page, name, {configurable:true, writable:true, value:async function(...args) {
+      try { return await action.apply(this, args); }
+      finally { await driver._doSlowMo(this); }
+    }});
+  }
+}
+
 class Page extends Queries {
   constructor(context, id, opener, viewport) {
     super();
@@ -483,7 +502,8 @@ class Page extends Queries {
         const {locatorDescription} = await import('./recorder/locators.js');
         return {description:locatorDescription(sdkLanguage, selector)};
       }}};
-      this._connection = {localUtils:() => localUtils};
+      this._connection = this._driver;
+      this._connection.localUtils = () => localUtils;
       // The pinned crash fixture uses this private inspector entry point on
       // Firefox and WebKit. It accepts no arbitrary protocol method or args.
       const _contextIdToContext = new Map();
@@ -503,6 +523,7 @@ class Page extends Queries {
     installNetwork(this, request);
     installPageEvents(this, request);
     installWebSocketRoutes(this);
+    installActionDelay(this);
   }
 
   context() { return this._context; }
@@ -1058,7 +1079,7 @@ class Page extends Queries {
   async dispatchEvent(selector, type, init = {}, options) {
     if (selector.includes('internal:control=')) {
       const element = await this.waitForSelector(selector, {...options, strict:true, state:'attached'});
-      try { return await element.dispatchEvent(type, init); }
+      try { return await this._dispatchToElement(element, type, init); }
       finally { await element.dispose(); }
     }
     const encoded = serializeArgument(init, this);
@@ -1391,7 +1412,15 @@ class Page extends Queries {
   async isHidden(selector) { return !await this.isVisible(selector); }
   setChecked(selector, value, options) { return value ? this.check(selector, options) : this.uncheck(selector, options); }
 
-  close({reason} = {}) {
+  close({reason, runBeforeUnload = false} = {}) {
+    if (runBeforeUnload && (!this._context._owned || this._popup)) {
+      return this._driver.closePage(this, async () => {
+        if (this.isClosed() || this._closing) return;
+        await this.#send('runBeforeUnload');
+        this._unloading = true;
+        this._listen();
+      });
+    }
     this._closeReason ??= reason;
     this._beginClose();
     return this._driver.closePage(this, async () => {
@@ -1572,6 +1601,10 @@ class Frame extends Queries {
   }
   async goto(url, options = {}) {
     if (!this._parent) return this._page.goto(url, options);
+    try { return await this.#gotoChild(url, options); }
+    finally { await this._page._driver._doSlowMo(this); }
+  }
+  async #gotoChild(url, options) {
     if (this.isDetached()) throw Error('Frame was detached');
     const before = this._documentRequest;
     const commit = this._commits;

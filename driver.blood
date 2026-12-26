@@ -138,6 +138,17 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         return session
     }
     if c.method == "closeContext" { p.close_context(c.context)?; p.downloads.close_context(c.context)?; return "" }
+    if c.method == "runBeforeUnload" {
+        // A dialog can remain undecided after close() returns. Only a
+        // subsequent target detach is proof that the page actually closed.
+        let _ = p.validate_tab(c.context, c.page)?
+        if p.engine == "webkit" {
+            p.send_quietly("", "Playwright.closePage", "{\"pageProxyId\":${std.json.encode(c.page)},\"runBeforeUnload\":true}")?
+        } else {
+            p.send_quietly(c.page, "Page.close", if p.engine == "firefox" { r#"{"runBeforeUnload":true}"# } else { "{}" })?
+        }
+        return ""
+    }
     if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     if c.method == "network.resume" {
         let _ = p.validate_tab(c.context, c.page)?

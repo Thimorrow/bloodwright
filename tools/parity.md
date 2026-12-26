@@ -18,6 +18,16 @@ Die Testsuche lädt Definitionen mit eingeschränkten Node-Rechten. Sie führt k
 
 Die DOM-Gruppe enthält zehn Dateien mit 231 Fällen pro Browser. Die 20 Dateien für Ereignisse laufen einmal unter dem Projektnamen Chromium und benötigen keinen Browser. Playwright Test arbeitet mit bytegleichen Kopien, eigenen Standard-Fixtures und dem lokalen Testserver. Bei der zusätzlichen Chromium-Instanz des Inspectors verhindert der Start-Hook eine Abschaltung der Sandbox. Bloodwright verwendet den nativen Runner und die Projektadapter für die Originaldateien. Teile der Generator-Tests prüfen die gemeinsam verwendeten Playwright-Helfer direkt. Ihr Bestehen ist kein Beleg für eine unabhängige Implementierung dieser Helfer.
 
+Die weiteren geprüften Gruppen sind `actions` (39 Fälle), `unload` (12), `assertions` (148), `handles` (101) und `elements` (191) pro Browser. Der Referenzlauf nutzt für alle drei Desktop-Browser dieselben Original-Helfer und bei Bedarf die zum Projekt gehörenden Originalbilder. Die Testdateien bleiben unverändert.
+
+```sh
+for group in actions unload assertions handles elements; do
+  python3 tools/parity_matrix.py --catalog "$run/catalog.json" --suite "$group" --out "$run/$group" || break
+done
+```
+
+Die Einstufung in `parity_scope.py` dient der Planung. `local-candidate` benötigt noch einen eigenen Vergleich, `adapter` zusätzliche Testumgebung und `upstream-only` würde direkt die Referenzimplementierung prüfen. `excluded` bleibt zurückgestellt. Keine dieser Kategorien startet Tests oder zählt als Skip.
+
 ## Wiederholung
 
 ```sh
@@ -25,7 +35,7 @@ python3 tools/parity_matrix.py --catalog "$run/catalog.json" --browser firefox -
 python3 tools/parity_matrix.py --catalog "$run/catalog.json" --browser firefox --shard 7/10 --reuse-reference "$run/small" --out "$run/recheck"
 ```
 
-Shards verteilen vollständige, nach relativem Pfad sortierte Dateien zyklisch. In jeder Runde zuerst den passenden Shard und nach der Korrektur beide Gruppen vollständig prüfen. Der Referenzcache gilt für dieselbe Auswahl, Umgebung, Version und Workerzahl. Nur vollständige erfolgreiche Referenzberichte mit übereinstimmenden Fällen werden wiederverwendet. Für einen frischen Vergleich `--reuse-reference` weglassen. Jeder Lauf benötigt ein neues Zielverzeichnis. Fehlende Ergebnisse, unterschiedliche Status, Infrastrukturfehler und Referenzfehler bleiben von übereinstimmenden Passes, Skips und erwarteten Fehlern getrennt. Nur bei beiden Runnern erfolgreiche Fälle gelten als gemeinsame Passes.
+Shards verteilen vollständige, nach relativem Pfad sortierte Dateien zyklisch. In jeder Runde zuerst den passenden Shard und nach der Korrektur alle freigegebenen Gruppen vollständig prüfen. Der Referenzcache gilt für dieselbe Auswahl, Umgebung, Version und Workerzahl. Nur vollständige erfolgreiche Referenzberichte mit übereinstimmenden Fällen werden wiederverwendet. Für einen frischen Vergleich `--reuse-reference` weglassen. Jeder Lauf benötigt ein neues Zielverzeichnis. Fehlende Ergebnisse, unterschiedliche Status, Infrastrukturfehler und Referenzfehler bleiben von übereinstimmenden Passes, Skips und erwarteten Fehlern getrennt. Nur bei beiden Runnern erfolgreiche Fälle gelten als gemeinsame Passes.
 
 ## Zeit und Speicher
 

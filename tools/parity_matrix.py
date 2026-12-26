@@ -28,7 +28,23 @@ DOM = (
     'page/locator-wait-for-function.spec.ts',
 )
 EVENTS = tuple(sorted(p + '.spec.ts' for p in RUNNER_SPECS if p.startswith('library/events/')))
-FILES = DOM + EVENTS
+ACTIONS = ('library/slowmo.spec.ts',)
+UNLOAD = ('library/beforeunload.spec.ts',)
+ASSERTIONS = tuple(f'page/{name}.spec.ts' for name in (
+    'expect-boolean', 'expect-matcher-result', 'expect-to-have-accessible',
+    'expect-to-have-text', 'expect-to-have-value', 'matchers.misc'))
+HANDLES = tuple(f'page/{name}.spec.ts' for name in (
+    'elementhandle-eval-on-selector', 'eval-on-selector-all', 'jshandle-as-element',
+    'jshandle-evaluate', 'jshandle-json-value', 'jshandle-properties', 'jshandle-to-string',
+    'locator-highlight', 'locator-is-visible', 'page-check', 'page-dialog', 'page-evaluate-handle',
+    'page-strict'))
+ELEMENTS = tuple(f'page/{name}.spec.ts' for name in (
+    'elementhandle-click', 'elementhandle-content-frame', 'elementhandle-convenience',
+    'elementhandle-misc', 'elementhandle-owner-frame', 'elementhandle-select-text',
+    'eval-on-selector', 'frame-frame-element', 'page-wait-for-selector-1',
+    'page-wait-for-selector-2', 'queryselector', 'selectors-frame', 'selectors-register'))
+SUITES = {'dom': DOM, 'events': EVENTS, 'actions': ACTIONS, 'assertions': ASSERTIONS, 'unload': UNLOAD, 'handles': HANDLES, 'elements': ELEMENTS}
+FILES = tuple(path for suite in SUITES.values() for path in suite)
 BENCH = Path('bench/node_modules').resolve()
 BROWSERS = Path('.reference/browsers').resolve()
 
@@ -62,17 +78,31 @@ def reference(work, files, browser, workers, output):
     (lib / 'lib').symlink_to(BENCH / 'playwright-core/lib', target_is_directory=True)
     for folder in ('config', 'page', 'library'):
         (work / 'tests' / folder).mkdir(parents=True)
+    if any(path in ACTIONS + ASSERTIONS + HANDLES + ELEMENTS for path in files):
+        shutil.copyfile(ROOT / 'tests/config/utils.ts', work / 'tests/config/utils.ts')
     if any(path in EVENTS for path in files):
         (work / 'tests/library/events').mkdir()
         shutil.copyfile(ROOT / 'tests/library/events/utils.ts', work / 'tests/library/events/utils.ts')
     for path in files:
         shutil.copyfile(ROOT / 'tests' / path, work / 'tests' / path)
+    if 'page/expect-matcher-result.spec.ts' in files:
+        snapshots = 'tests/page/expect-matcher-result.spec.ts-snapshots'
+        shutil.copytree(ROOT / snapshots, work / snapshots)
     fixture = (work / 'tests/config/browserTest.ts')
     fixture.write_text("""
 import { test as base, expect } from '@playwright/test';
 export { expect };
 export const contextTest = base.extend({
   mode: ['default', {scope:'worker'}],
+  isAndroid: [false, {scope:'worker'}],
+  isElectron: [false, {scope:'worker'}],
+  electronMajorVersion: [0, {scope:'worker'}],
+  browserType: [async ({playwright, browserName}, use) => {
+    await use(playwright[browserName]);
+  }, {scope:'worker'}],
+  toImpl: async ({playwright}, use) => {
+    await use(playwright._connection.toImpl);
+  },
   server: async ({}, use) => {
     const {createServers} = await import(%s);
     const servers = await createServers();
@@ -90,7 +120,10 @@ export const contextTest = base.extend({
   },
 });
 """ % json.dumps(str(Path('tools/reference-server.mjs').resolve())))
-    (work / 'tests/page/pageTest.ts').write_text("export {contextTest as test, expect} from '../config/browserTest';\n")
+    page_test = "export {contextTest as test, expect} from '../config/browserTest';\n"
+    if any(path in ELEMENTS for path in files):
+        page_test += "export { rafraf } from '../config/utils';\n"
+    (work / 'tests/page/pageTest.ts').write_text(page_test)
     # Playwright launches a second Chromium instance for the inspector. Keep
     # its sandbox enabled too, even though it has separate launch options.
     guard = work / 'sandbox.cjs'
@@ -103,7 +136,8 @@ cp.spawn = function(file, args, options) {
 };
 require('node:module').syncBuiltinESMExports();
 """)
-    config = {'testDir':'./tests', 'timeout':15000, 'workers':workers, 'retries':0,
+    config = {'snapshotPathTemplate':'{testDir}/{testFilePath}-snapshots/{arg}-{projectName}{ext}',
+              'testDir':'./tests', 'timeout':15000, 'workers':workers, 'retries':0,
               'reporter':[['json', {'outputFile':str(output)}]],
               'projects':[{'name':browser, 'use':{'browserName':browser,
                           'launchOptions':{'chromiumSandbox':True} if browser == 'chromium' else {}}}]}
@@ -157,7 +191,7 @@ def cached_reference(cache, info, engine, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', choices=('dom', 'events'), default='dom')
+    parser.add_argument('--suite', choices=tuple(SUITES), default='dom')
     parser.add_argument('--browser', choices=(*ENGINES, 'all'), default='all')
     parser.add_argument('--workers', type=int, default=1, choices=range(1, 5))
     parser.add_argument('--shard', default='1/1')
@@ -167,7 +201,7 @@ def main():
     args = parser.parse_args()
     check_pin()
     catalog = json.loads(args.catalog.read_text())
-    files = shard(DOM if args.suite == 'dom' else EVENTS, args.shard)
+    files = shard(SUITES[args.suite], args.shard)
     if args.suite == 'events':
         if args.browser not in ('all','chromium'):
             parser.error('Event tests run once under the Chromium project label')

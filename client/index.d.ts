@@ -56,6 +56,8 @@ export interface AriaSnapshotNode {
   [property: string]: unknown;
 }
 export interface LaunchOptions {
+  /** Milliseconds to wait after each browser action. Defaults to 0. */
+  slowMo?: number;
   downloadsPath?: string;
   artifactsDir?: string;
   driverPath?: string;
@@ -546,7 +548,8 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   opener(): Promise<Page | null>;
   context(): BrowserContext;
   isClosed(): boolean;
-  close(options?: {reason?: string}): Promise<void>;
+  /** With runBeforeUnload, request a close without waiting for the dialog decision. */
+  close(options?: {reason?: string; runBeforeUnload?: boolean}): Promise<void>;
   addLocatorHandler(locator: Locator, handler: (locator: Locator) => Promise<unknown> | unknown,
     options?: {times?: number; noWaitAfter?: boolean}): Promise<void>;
   removeLocatorHandler(locator: Locator): Promise<void>;

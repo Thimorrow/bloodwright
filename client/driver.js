@@ -77,7 +77,16 @@ export class Driver {
   #eventReads = new WeakMap();
   #backgroundRead;
 
-  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup }, onClose) {
+  // Delay once at the action boundary, outside the serialized transport.
+  // Retried probes, event reads and route callbacks must keep making progress.
+  async _doSlowMo() {
+    if (this.slowMo) await new Promise(resolve => setTimeout(resolve, this.slowMo));
+  }
+
+  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup, slowMo = 0 }, onClose) {
+    if (!Number.isFinite(slowMo) || slowMo < 0 || slowMo > 2147483647)
+      throw new TypeError('slowMo must be a non-negative number of milliseconds up to 2147483647');
+    this.slowMo = slowMo;
     this.engine = engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };

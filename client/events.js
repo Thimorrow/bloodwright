@@ -110,7 +110,15 @@ class Dialog {
     if (this.#finished) throw Error('Cannot handle dialog which is already handled!');
     this.#finished = true;
     clearTimeout(this._timer);
+    const page = this._page;
+    const dismissClose = !accept && this.type() === 'beforeunload' && page?._unloading;
+    // A browser can coalesce a second close while it is still processing
+    // the first dismissal. Wait for the browser's own acknowledgement.
+    const closed = dismissClose && !page._closing
+      ? page.waitForEvent('dialogclosed', dialog => dialog === this) : undefined;
+    if (dismissClose) page._unloading = false;
     this._reply({id:this._event.id,accept,promptText});
+    if (closed) await closed;
   }
   accept(promptText) { return this._handle(true, promptText); }
   dismiss() { return this._handle(false); }
@@ -201,7 +209,7 @@ export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
   const sockets = installWebSockets(page, installEvents);
   const workers = installWorkers(page, request, installEvents);
-  const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._pendingPage || page._context._watchTargets || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
+  const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._unloading || page._pendingPage || page._context._watchTargets || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || !watched()) return;

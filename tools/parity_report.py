@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from parity_scope import DECISIONS
 from suite_discovery import REFERENCE, ROOT
 
 
@@ -141,13 +142,8 @@ def boundary(path, reviewed):
     if re.search(r'(?:https?|wss?)://(?!localhost\b|127\.0\.0\.1\b|\[::1\]|\$\{server\.)[\w.-]+', text) or \
             re.search('connect|proxy|remote|selenium|webview|webdriver', path):
         return 'excluded', 'nonlocal URL or remote transport indicator'
-    if suite == 'playwright-test':
-        return 'review-required', 'generated projects, child processes and reporters'
-    if suite == 'mcp':
-        return 'review-required', 'MCP and CLI tool effects'
-    if suite == 'library' and path.startswith('library/unit/'):
-        return 'review-required', 'upstream implementation dependencies'
-    return 'review-required', 'fixture, helper and asset review'
+    # Explicit, pinned review decisions never add to the executable suites.
+    return DECISIONS.get(path, ('review-required', 'not in the reviewed inventory'))
 
 
 def audit(catalog, out, reviewed, prior=None):

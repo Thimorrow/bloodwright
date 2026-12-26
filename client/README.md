@@ -22,6 +22,10 @@ try {
 
 Der Treiberpfad kommt aus `driverPath`, `BLOOD_DRIVER` oder `./form-test`. Für den Browser wählt `executablePath` das Programm. Alternativ funktionieren `CHROMIUM`, `FIREFOX` und `WEBKIT`. Firefox und WebKit benötigen die Playwright-Builds mit ihren jeweiligen Protokollen. Die drei Browser verwenden getrennte Prozesse. Eine über `browser.newPage()` erstellte Seite besitzt ihren Kontext und schließt ihn beim Schließen der Seite mit.
 
+Mit `chromium.launch({ slowMo: 100 })` wartet der Client nach unterstützten Aktionen wie Klicken, Tippen und Navigieren jeweils 100 ms. Die Verzögerung gilt auch für Firefox und WebKit. Abfragen, interne Wiederholungen und die Verarbeitung von Ereignissen laufen weiter.
+
+Für eine mit `context.newPage()` erstellte Seite stößt `page.close({ runBeforeUnload: true })` das Schließen an. Wer den Bestätigungsdialog bearbeiten will, registriert vorher einen Listener für `dialog`. Nach `dialog.dismiss()` bleibt die Seite nutzbar. Wer nach der Bestätigung auf das Schließen angewiesen ist, wartet zusätzlich auf `close`. Ohne diese Option schließt die Seite direkt. Bei `browser.newPage()` schließt der zugehörige Kontext auch mit dieser Option direkt.
+
 `browser.browserType()` gibt das Objekt zurück, das den Browser gestartet hat. Dessen `executablePath()` zeigt den Standardpfad für die Engine. Eine Pfadangabe in `launch({ executablePath })` gilt für diesen Start. `browser.version()` liefert synchron die Browserversion. Chromium und Firefox melden sie über ihr Protokoll. WebKit verwendet wie die Playwright-Referenz die Version des festgelegten Safari-Profils, auch bei einem eigenen WebKit-Pfad.
 
 ## Selektoren und Frames

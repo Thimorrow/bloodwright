@@ -2,7 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from parity_matrix import DOM, cached_reference, shard
+from parity_matrix import DOM, FILES, SUITES, cached_reference, shard
+from parity_scope import DECISIONS
 from parity_report import blood_rows, compare, unique
 
 
@@ -14,6 +15,14 @@ class ParityTests(unittest.TestCase):
         for bad in ['0/2', '2/1', '1/11']:
             with self.assertRaises(ValueError):
                 shard(DOM, bad)
+
+    def test_review_is_separate_from_execution(self):
+        self.assertEqual(len(set(FILES)), len(FILES))
+        self.assertTrue(set(FILES).isdisjoint(DECISIONS))
+        for suite in SUITES.values():
+            count = min(len(suite), 3)
+            pieces = [shard(suite, f'{n}/{count}') for n in range(1, count + 1)]
+            self.assertEqual(sorted(sum(pieces, [])), sorted(suite))
 
     def test_no_result_is_not_a_skip(self):
         with tempfile.TemporaryDirectory() as temp:
