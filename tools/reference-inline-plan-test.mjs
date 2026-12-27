@@ -220,7 +220,11 @@ test('cooperative timeout runs hooks and fixture cleanup before a fresh worker',
   assert.equal(result.exitCode, 1, result.output);
   assert.deepEqual(result.results.map(r => [r.status, r.workerIndex]), [['timedOut', 0], ['passed', 1]]);
   assert.deepEqual(result.outputLines, ['hook-timedOut', 'fixture-timedOut', 'hook-passed']);
-  assert.deepEqual(result.results[0].attachments, [{name:'evidence', body:'YWJj', contentType:'text/plain'}]);
+  const [evidence, context] = result.results[0].attachments;
+  assert.deepEqual(evidence, {name:'evidence', body:'YWJj', contentType:'text/plain'});
+  // As in Playwright, every failed attempt leaves its error context.
+  assert.equal(context.name, 'error-context');
+  assert.equal(result.results[0].attachments.length, 2);
 });
 
 test('native watchdog stops a synchronous callback even after a timeout override', async () => {

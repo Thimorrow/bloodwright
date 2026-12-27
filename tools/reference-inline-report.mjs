@@ -11,7 +11,7 @@ export function reportProject(project) {
 }
 
 export function reportTargets(params, config, cwd, configDir, env) {
-  const github = [], html = [], perfetto = [], terminal = [], json = [], custom = [], junit = [], blob = [], terminalOptions = {};
+  const github = [], html = [], perfetto = [], terminal = [], json = [], custom = [], junit = [], blob = [], coverage = [], terminalOptions = {};
   const requested = params.reporter ? params.reporter.split(',').map(name => [name]) :
     typeof config.reporter === 'string' ? [[config.reporter]] : config.reporter ?? [];
   const extra = [params['add-reporter'] ?? []].flat().map(name => [name]);
@@ -31,6 +31,9 @@ export function reportTargets(params, config, cwd, configDir, env) {
       if (Object.keys(options).some(key => !['outputFolder','onlyFailures','open'].includes(key)) ||
           (options.open && options.open !== 'never')) throw Error('Unsupported HTML reporter options');
       html.push({path:resolve(configDir, options.outputFolder ?? 'playwright-report'),options});
+    } else if (name === 'coverage') {
+      if (Object.keys(options).some(key => key !== 'outputDir')) throw Error('Unsupported coverage reporter options');
+      coverage.push({outputDir:resolve(configDir, options.outputDir ?? 'coverage')});
     } else if (name === 'perfetto') {
       if (Object.keys(options).some(key => key !== 'outputFile')) throw Error('Unsupported Perfetto options');
       perfetto.push(options.outputFile);
@@ -61,5 +64,5 @@ export function reportTargets(params, config, cwd, configDir, env) {
     } else throw Error('Unsupported reporter: ' + name);
   }
   if (json.length && !terminal.length) terminal.push(env.ci ? 'dot' : 'line');
-  return {github, terminal, json, custom, junit, blob, html, perfetto, terminalOptions};
+  return {github, terminal, json, custom, junit, blob, coverage, html, perfetto, terminalOptions};
 }

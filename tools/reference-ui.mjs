@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFileSync, rmSync } from 'node:fs';
 import { chromium } from '../client/index.js';
 import { runInlineTest, test as base, writeFiles, expect } from './reference-inline.mjs';
-import { uiHTML } from './reference-ui-page.mjs';
+import { uiArguments, uiHTML } from './reference-ui-page.mjs';
 export { expect };
 export { dumpTestTree, traceFrame } from '../.reference/playwright/tests/playwright-test/ui-mode-fixtures.ts';
 export const retries = 0;
@@ -40,21 +40,18 @@ export const test = base.extend({
         const progress = new Map();
         const onStart = event => {
           const [project,file,title] = JSON.parse(event.key);
-          progress.set(JSON.stringify([project,file,title]), {file,title,status:'running'});
+          progress.set(JSON.stringify([project,file,title]), {project,file,title,status:'running'});
         };
         const onAttempt = (title, project, event) => {
           const [,file] = JSON.parse(event.key);
-          progress.set(JSON.stringify([project,file,title]), {file,title,status:event.status, duration:event.duration});
+          progress.set(JSON.stringify([project,file,title]), {project,file,title,status:event.status, duration:event.duration,
+            steps:event.steps, stdout:event.stdio?.stdout, stderr:event.stdio?.stderr, annotations:event.annotations});
           return true;
         };
         const execute = async (params, paths = []) => {
           const additionalArgs = paths.map(path => RegExp.escape(path) + '$');
-          const args = options.additionalArgs ?? [];
-          for (let i = 0; i < args.length; i++) {
-            if (['--grep', '--grep-invert'].includes(args[i])) params[args[i].slice(2)] = args[++i];
-            else additionalArgs.push(args[i]);
-          }
-          const task = runInlineTest(info, {}, {workers:1, ...params}, env, {cwd:options.cwd, additionalArgs}, false, {reuse:true, ui:true, reportSteps:true, onAttempt, onStart, signal:active?.signal ?? controller.signal});
+          additionalArgs.push(...uiArguments(options.additionalArgs, params));
+          const task = runInlineTest(info, {}, {workers:1, 'repeat-each':1, ...params}, env, {cwd:options.cwd, additionalArgs}, false, {reuse:true, ui:true, reportSteps:true, onAttempt, onStart, signal:active?.signal ?? controller.signal});
           pending.add(task);
           try { return await task; } finally { pending.delete(task); }
         };
@@ -74,7 +71,7 @@ export const test = base.extend({
               return route.fulfill({json:{}});
             }
             if (url.pathname !== '/run' || request.method() !== 'POST') return route.fulfill({status:404});
-            const {files, grep} = request.postDataJSON();
+            const {files, grep, projects, noDeps, maxFailures} = request.postDataJSON();
             if (active) return route.fulfill({status:409});
             active = new AbortController();
             const run = active;
@@ -82,16 +79,22 @@ export const test = base.extend({
             controller.signal.addEventListener('abort', cancel, {once:true});
             progress.clear();
             result = undefined;
-            execute({grep}, files).then(({report, output:text}) => {
+            const params = {grep, ...projects?.length && {project:projects}, ...noDeps && {'no-deps':true},
+              ...maxFailures && {'max-failures':maxFailures}};
+            execute(params, files).then(({report, output:text}) => {
               output += text;
               result = {report, output:text};
-            }, error => { result = {error:error.message}; }).finally(() => {
+            }, error => {
+              result = run.signal.aborted ? {stopped:true, progress:[...progress.values()]} : {error:error.message};
+            }).finally(() => {
               controller.signal.removeEventListener('abort', cancel);
               active = undefined;
             });
             return route.fulfill({json:{}});
           } catch (error) { return route.fulfill({status:500, body:error.message}); }
         });
+        // A closed UI must not leave its run behind.
+        page.on('close', () => active?.abort());
         await page.goto(origin + '/');
         uiPages.set(page, sources);
         const kill = () => page.close();

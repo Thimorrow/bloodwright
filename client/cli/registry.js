@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -12,7 +12,7 @@ export const version = process.env.PLAYWRIGHT_CLI_VERSION_FOR_TEST ||
   /version: "([^"]+)"/.exec(readFileSync(join(root, 'package.blood'), 'utf8'))[1];
 const hash = text => createHash('sha1').update(text).digest('hex').slice(0, 16);
 
-function sessionsRoot() {
+export function sessionsRoot() {
   if (process.env.PWTEST_DAEMON_SESSION_DIR) return process.env.PWTEST_DAEMON_SESSION_DIR;
   const cache = process.platform === 'darwin' ? join(homedir(), 'Library', 'Caches') : process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
   return join(cache, 'playwright-blood', 'daemon');
@@ -78,7 +78,7 @@ export function socketPath(file) {
   return candidate;
 }
 
-function read(file) {
+export function read(file) {
   try { return {file, config:JSON.parse(readFileSync(file, 'utf8'))}; }
   catch { return undefined; }
 }
@@ -92,6 +92,19 @@ export function listSessions(workspace, all) {
   });
 }
 export const forgetSession = entry => rmSync(entry.file, {force:true});
+
+// Browser server descriptors whose socket no longer answers. Only the test
+// registry is pruned, and only files that have the descriptor's shape.
+export async function pruneServerRegistry() {
+  const dir = process.env.PWTEST_SERVER_REGISTRY;
+  if (!dir || !existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const entry = read(join(dir, name));
+    const {browser, endpoint} = entry?.config ?? {};
+    if (typeof browser?.guid !== 'string' || typeof endpoint !== 'string' || !isAbsolute(endpoint)) continue;
+    if (!await isAlive({config:{socketPath:endpoint}})) forgetSession(entry);
+  }
+}
 
 const open = entry => new Promise((done, reject) => {
   const socket = connect(entry.config.socketPath, () => done(socket));
@@ -121,4 +134,31 @@ export function isCompatible(entry) {
   const client = parse(version), daemon = parse(entry.config.version);
   for (let i = 0; i < 3; i++) if (client[i] !== daemon[i]) return client[i] > daemon[i];
   return true;
+}
+
+export const connectHint = 'Enable remote debugging at chrome://inspect/#remote-debugging';
+export const isEndpointURL = value => /^(https?|wss?):\/\//i.test(value);
+export const channelName = value => value.replace(/^remote-debugging:\/\//, '');
+
+// Only the browser the caller names is looked up, through the port file that
+// Chromium writes while remote debugging is on. No ports are scanned.
+export function channelEndpoint(value) {
+  const channel = channelName(value);
+  const folders = {
+    chrome:['google-chrome', 'Google/Chrome'], 'chrome-beta':['google-chrome-beta', 'Google/Chrome Beta'],
+    'chrome-dev':['google-chrome-unstable', 'Google/Chrome Dev'], 'chrome-canary':['google-chrome-canary', 'Google/Chrome Canary'],
+    chromium:['chromium', 'Chromium'], msedge:['microsoft-edge', 'Microsoft Edge'],
+  };
+  if (!Object.hasOwn(folders, channel)) throw Error('Unknown browser channel');
+  if (process.env.PWTEST_CLI_CHANNEL_SCAN_DISABLED_FOR_TEST) throw Error('No browser was found');
+  const [linux, mac] = folders[channel];
+  const base = process.env.CHROME_CONFIG_HOME
+    ? join(process.env.CHROME_CONFIG_HOME, linux)
+    : process.platform === 'darwin' ? join(homedir(), 'Library', 'Application Support', mac)
+    : join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), linux);
+  const file = join(base, 'DevToolsActivePort');
+  if (!existsSync(file)) throw Error('DevToolsActivePort file not found at ' + file);
+  const [port, path] = readFileSync(file, 'utf8').split(/\r?\n/);
+  if (!/^\d+$/.test(port) || !path?.startsWith('/devtools/')) throw Error('Invalid DevToolsActivePort file at ' + file);
+  return `ws://127.0.0.1:${port}${path}`;
 }

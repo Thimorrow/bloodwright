@@ -343,7 +343,7 @@ fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.jso
     }
     let (path, link) = reference_output_path(config, name)?
     let use_base = !filename.is_empty() && !config.str_or("baseDir", "")?.is_empty()
-    let base_path = if use_base { std.path.normalize(std.path.join(config.str_or("baseDir", "")?, filename.clone())) } else { "" }
+    let base_path = if use_base { std.path.normalize(std.path.join(config.str_or("baseDir", "")?, filename)) } else { "" }
     if std.sys.Fs.exists(path)? { fail BrowserError { message: "File already exists: $link" } }
 
     let payload = "{${std.text.join(options, ",")}}"
@@ -367,7 +367,7 @@ fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.jso
             wrote_base = true
             if config.str_or("filePaths", "relative")? == "absolute" { link = base_path.clone() }
         } catch {
-            std.sys.IoError { .. } => {},
+            std.sys.IoError { .. } => { wrote_base = false },
             _ => ?
         }
     }

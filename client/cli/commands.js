@@ -27,7 +27,7 @@ add('core', 'open', 'Open the browser', {url:['string?', 'The URL to navigate to
   persistent:['boolean?', 'Reuse a temporary Chromium profile for this session'],
   profile:['string?', 'Path to a Chromium profile in the system temporary directory'],
 });
-add('core', 'close', 'Close the browser');
+add('core', 'close', 'Close the browser', {}, {all:['boolean?', 'Close all browser sessions in this workspace']});
 add('core', 'goto', 'Navigate to a URL', {url:['string', 'The URL to navigate to']});
 add('core', 'type', 'Type text into the focused element', {text:['string', 'Text to type']}, {submit:['boolean?', 'Press Enter after typing']});
 for (const [name, text] of [['click','Perform click on a web page'],['dblclick','Perform double click on a web page']])
@@ -162,12 +162,24 @@ add('devtools', 'webmcp-call', 'Call a WebMCP tool registered on the page', {nam
   frame:['string?', 'Frame URL or selector to disambiguate'],
 });
 add('config', 'config-print', 'Print the resolved configuration', {}, {}, {hidden:true});
+add('browsers', 'attach', 'Attach to a running Chromium browser over CDP', {name:['string?', 'Browser server name (not supported yet)']}, {
+  cdp:['string?', 'Loopback CDP URL or browser channel, for example chrome or chrome-dev'],
+  endpoint:['string?', 'Browser server endpoint (not supported yet)'],
+  extension:['flag?', 'Connect through the browser extension (not supported yet)'],
+  config:['string?', 'Path to the configuration file, defaults to .playwright/cli.config.json'],
+  'idle-timeout':['number?', 'Close the session after this many milliseconds without a command. Defaults to one hour. Pass 0 to disable'],
+});
+add('browsers', 'detach', 'Disconnect an attached session and leave its browser running');
+add('browsers', 'show', 'Start the local dashboard', {}, {
+  port:['number?', 'Port on 127.0.0.1, defaults to a free port'],
+  kill:['boolean?', 'Stop the dashboard'],
+});
 add('browsers', 'list', 'List browser sessions', {}, {all:['boolean?', 'Include all workspaces']});
 add('browsers', 'close-all', 'Close all browser sessions in this workspace');
 add('browsers', 'kill-all', 'Close all registered sessions');
 
 export {commands};
-export const unsupported = new Set(['attach', 'detach', 'show', 'tray', 'recording-start', 'recording-stop',
+export const unsupported = new Set(['tray', 'recording-start', 'recording-stop',
   'video-start', 'video-stop', 'video-chapter', 'video-show-actions', 'video-hide-actions',
   'pause-at', 'resume', 'step-over']);
 

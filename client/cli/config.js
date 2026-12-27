@@ -12,8 +12,25 @@ function merge(base, extra) {
   }
   return result;
 }
+// Dotted keys, one per line: browser.isolated=false
+function parseIni(text) {
+  const config = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*([^#;=\s][^=]*?)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const keys = match[1].split('.');
+    if (keys.includes('__proto__') || keys.includes('constructor')) throw Error('Invalid configuration key: ' + match[1]);
+    let value = match[2];
+    try { value = JSON.parse(value); } catch {}
+    let target = config;
+    for (const key of keys.slice(0, -1)) target = isObject(target[key]) ? target[key] : (target[key] = {});
+    target[keys.at(-1)] = value;
+  }
+  return config;
+}
 function load(file) {
-  const config = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  const config = file.endsWith('.ini') ? parseIni(text) : JSON.parse(text);
   if (!isObject(config)) throw Error('Expected an object in ' + file);
   const base = dirname(file);
   if (config.outputDir) config.outputDir = resolve(base, config.outputDir);

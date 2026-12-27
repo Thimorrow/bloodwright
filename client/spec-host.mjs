@@ -877,6 +877,8 @@ class WorkerSession {
       }
       // Run afterEach hooks in inner-to-outer scope order, FIFO within each scope.
       if (ranBeforeEachOrBody) {
+        if (entry.scopes.some(s => s.afterEach.length > 0))
+          await info._captures?.snapshot?.();
         try {
           await runWithTestContext(runCtx, () =>
             withSoftAssertions(async () => {

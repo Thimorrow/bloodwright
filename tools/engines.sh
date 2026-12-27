@@ -15,4 +15,5 @@ for root in "$PW_BROWSER_DIR" "$HOME/Library/Caches/ms-playwright" "${XDG_CACHE_
     done
 done
 export CHROMIUM FIREFOX WEBKIT
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$PW_BROWSER_DIR}"
 if [ -n "${BLOOD_FFMPEG:-}" ]; then export BLOOD_FFMPEG; fi

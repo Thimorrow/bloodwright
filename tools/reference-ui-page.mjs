@@ -2,6 +2,19 @@
 // must not reference anything outside its own body. Report strings only reach the
 // DOM through textContent, attributes and form values.
 
+// Moves the command line options which the inline runner only takes as
+// parameters. The returned arguments are passed through.
+export function uiArguments(args = [], params = {}) {
+  const rest = [];
+  for (let i = 0; i < args.length; i++) {
+    const [, name, value] = /^--(grep|grep-invert|output|tsconfig)(?:=(.*))?$/s.exec(args[i]) ?? [];
+    if (name) params[name] = value ?? args[++i];
+    else if (args[i] === '--ignore-snapshots') params['ignore-snapshots'] = true;
+    else rest.push(args[i]);
+  }
+  return rest;
+}
+
 const styles = `
   :root { color-scheme: light; --bg:#fff; --fg:#222; --line:#ddd; --sel:#cce5ff; --dim:#777; }
   :root[data-theme=dark] { color-scheme: dark; --bg:#1e1e1e; --fg:#ddd; --line:#444; --sel:#094771; --dim:#999; }
@@ -27,7 +40,8 @@ const styles = `
   .codicon-error::before { content:"\\2717"; color:#d33; }
   .codicon-loading::before { content:"\\21BB"; }
   .codicon-clock::before { content:"\\25F7"; }
-  .ui-mode-tree-item-title { flex:1; overflow:hidden; text-overflow:ellipsis; }
+  .ui-mode-tree-item-title { flex:1; display:flex; overflow:hidden; }
+  .tag:first-of-type { margin-left:auto; }
   .tag { margin-left:4px; padding:0 4px; border:1px solid var(--line); border-radius:8px; font-size:11px; }
   .ui-mode-tree-item-time { color:var(--dim); }
   .actions { display:none; gap:2px; }
@@ -47,7 +61,9 @@ const styles = `
   .tree-view-entry:hover { background:color-mix(in srgb,var(--sel) 55%,var(--bg)); }
   .actions button { padding:1px 5px; background:transparent; border-color:transparent; }
   #status { padding:4px 8px; border-bottom:1px solid var(--line); }
-  #output { flex:1; overflow:auto; margin:0; padding:8px; white-space:pre-wrap; }
+  #output { flex:1; overflow:auto; padding:8px; }
+  #output-text { margin:0; white-space:pre-wrap; }
+  #project-filters ul { list-style:none; margin:0; padding:0; }
 `;
 
 function client() {
@@ -63,8 +79,8 @@ function client() {
   };
   const statuses = ['passed', 'failed', 'skipped'];
   const state = {
-    tests: [], projects: [], enabled: new Set(), results: new Map(), running: new Set(),
-    expanded: new Map(), selected: null, status: new Set(), busy: false, merge: false,
+    tests: [], projects: [], configs: [], enabled: new Set(), results: new Map(), running: new Set(),
+    expanded: new Map(), selected: null, selectedTest: null, revealed: new Set(), tab: 'source', status: new Set(), busy: false, merge: false,
     summary: '', output: '',
   };
   const watched = new Set();
@@ -92,7 +108,7 @@ function client() {
           const titles = [...parents, { title: spec.title, line: spec.line || 0 }];
           tests.push({
             id: JSON.stringify([project, path, titles.map(t => t.title), spec.line, test.repeatEachIndex]),
-            project, path, location:{file:dir + '/' + spec.file, line:spec.line, column:spec.column}, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
+            project, projectIndex:projects.findIndex(p => p.id === test.projectId), path, location:{file:dir + '/' + spec.file, line:spec.line, column:spec.column}, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
           });
         }
       }
@@ -121,13 +137,14 @@ function client() {
     const last = results[results.length - 1];
     if (last.status === 'interrupted') return null;
     const status = test.status === 'unexpected' ? 'failed' : test.status === 'skipped' ? 'skipped' : 'passed';
-    return { status, duration: last.duration, steps:last.steps, attachments:last.attachments, annotations:last.annotations ?? test.annotations };
+    return { status, duration: last.duration, stdout:last.stdout, stderr:last.stderr, steps:last.steps, attachments:last.attachments, annotations:last.annotations ?? test.annotations };
   }
 
   const statusOf = test => state.results.get(test.id)?.status;
 
   function matches(test) {
-    if (state.projects.length && !state.enabled.has(test.project)) return false;
+    // No checked project means no project filter.
+    if (state.enabled.size && !state.enabled.has(test.project)) return false;
     if (state.running.has(test.id)) return true;
     if (state.status.size && !state.status.has(statusOf(test))) return false;
     const haystack = [test.path, ...test.titles.map(t => t.title)].join(' ').toLowerCase();
@@ -145,7 +162,8 @@ function client() {
       }
       return node;
     };
-    const multiple = state.enabled.size > 1;
+    const multiple = (state.enabled.size || state.projects.length) > 1;
+    const leaves = new Set();
     for (const test of visible) {
       let node = top;
       let titles = test.titles;
@@ -165,7 +183,15 @@ function client() {
           { title, line: state.merge ? 0 : line, tags: leaf ? test.tags : [] });
         node.tests.push(test);
       }
-      if (multiple) child(node, 'project:' + test.project, { title: test.project, line: 0, tags: [] }).tests.push(test);
+      if (multiple) {
+        child(node, 'project:' + test.project, { title: test.project, line: 0, tags: [] }).tests.push(test);
+        leaves.add(node);
+      }
+    }
+    // A test which belongs to one project needs no project level.
+    for (const node of leaves) {
+      if (node.children.size === 1) node.children.clear();
+      else node.perProject = true;
     }
     let roots = [...top.children.values()];
     // Folders shared by every file carry no information.
@@ -189,7 +215,7 @@ function client() {
   function isExpanded(node, depth) {
     if (!node.children.size) return false;
     if (state.expanded.has(node.id)) return state.expanded.get(node.id);
-    return depth === 0 || !!$('filter').value.trim();
+    return depth === 0 || state.revealed.has(node.id) || !!$('filter').value.trim();
   }
 
   function setExpanded(node, value, deep) {
@@ -200,8 +226,8 @@ function client() {
   function details(node) {
     const doc = $('trace').contentDocument;
     const test = node?.tests[0];
-    if (!test || !doc?.body) return;
-    const result = state.results.get(test.id);
+    if (!doc?.body) return;
+    const result = test && state.results.get(test.id);
     const style = doc.createElement('style');
     style.textContent = [
       'body{margin:0;color:#242830;font:13px system-ui}',
@@ -214,9 +240,13 @@ function client() {
     ].join('');
     doc.head.replaceChildren(style);
     const open = make('button', { title:'Open in VS Code', onclick:() => window.__logForTest?.({method:'open', params:{location:test.location}}) }, 'Open in VS Code');
-    open.hidden = !window.__logForTest;
+    open.hidden = !window.__logForTest || !test;
     const actions = make('div', {'data-testid':'actions-tree', role:'tree'});
-    if (!result) actions.textContent = 'Did not run';
+    if (!result) actions.textContent = test ? 'Did not run' : 'Select a test to view its actions';
+    actions.tabIndex = 0;
+    const runStatus = make('div', {'data-testid':'workbench-run-status'},
+      !result ? '' : result.status === 'passed' ? 'Passed' : result.status === 'skipped' ? 'Skipped' : 'Failed');
+    runStatus.hidden = !result;
     const attachments = make('section', {class:'tab-attachments attachments-tab', role:'tabpanel', 'aria-label':'Attachments'});
     const strip = make('div', {});
     const controls = new Map();
@@ -279,15 +309,16 @@ function client() {
       }
     }
     addSteps(result?.steps);
-    const filename = make('strong', {class:'source-tab-file-name'}, test.file);
+    const filename = make('strong', {class:'source-tab-file-name'}, test?.file ?? '');
     const code = make('pre', {class:'CodeMirror CodeMirror-code', 'data-testid':'source-code-mirror'});
-    const location = test.diagnostic?.location ?? test.location;
-    const lines = (sources[test.path] ?? sources[test.file] ?? '').split('\n');
+    const location = test?.diagnostic?.location ?? test?.location;
+    const source_text = test && (sources[test.path] ?? sources[test.file]);
+    const lines = source_text ? source_text.split('\n') : [];
     lines.forEach((text, i) => code.append(make('div', {class:i+1 === location.line ? 'source-line-running' : ''}, make('span', {'aria-hidden':'true'}, String(i+1)), text)));
-    if (test.diagnostic) code.append(make('div', {class:'CodeMirror-linewidget'}, test.diagnostic.message));
+    if (test?.diagnostic) code.append(make('div', {class:'CodeMirror-linewidget'}, test.diagnostic.message));
     const annotations = make('section', {class:'annotations-tab'});
     annotations.hidden = true;
-    for (const {type, description} of result?.annotations ?? test.test.annotations ?? []) {
+    for (const {type, description} of result?.annotations ?? test?.test.annotations ?? []) {
       const row = make('p', {class:'annotation-item'}, make('strong', {}, type), ' ');
       for (const piece of (description ?? '').split(/(https?:\/\/[^\s]+)/g)) {
         const link = /^https?:\/\//.test(piece);
@@ -296,21 +327,33 @@ function client() {
       annotations.append(row);
     }
     const source = make('section', {'data-testid':'source-code'}, filename, ' ', open, code);
-    function show(tab) {
-      for (const pane of [attachments, annotations, source]) pane.hidden = pane !== tab;
+    // The inline runner reports only the test process streams, not page messages.
+    const messages = make('div', {role:'listbox'});
+    for (const stream of [result?.stdout, result?.stderr]) for (const entry of stream ?? []) {
+      const text = entry.text ?? new TextDecoder().decode(Uint8Array.from(atob(entry.buffer ?? ''), c => c.charCodeAt(0)));
+      messages.append(make('div', {role:'option'}, make('span', {class:'console-source'}, 'test'), ' ',
+        make('span', {class:'console-line-message'}, plain(text).replace(/\n$/, ''))));
     }
-    show(source);
+    const output = make('section', {class:'console-tab', role:'tabpanel', 'aria-label':'Console'}, messages);
+    const panes = {annotations, source, attachments, console:output};
+    function show(tab) {
+      state.tab = Object.keys(panes).find(name => panes[name] === tab);
+      for (const pane of Object.values(panes)) pane.hidden = pane !== tab;
+    }
+    show(panes[state.tab]);
     const tabs = make('section', {role:'tablist'},
       make('button', {role:'tab', onclick:() => show(annotations)}, 'Annotations'),
-      make('button', {role:'tab', onclick:() => show(source)}, test.diagnostic ? make('span', {}, 'Source', make('sup', {}, '1')) : 'Source'),
-      make('button', {role:'tab', onclick:() => show(attachments)}, 'Attachments'));
+      make('button', {role:'tab', onclick:() => show(source)}, test?.diagnostic ? make('span', {}, 'Source', make('sup', {}, '1')) : 'Source'),
+      make('button', {role:'tab', onclick:() => show(attachments)}, 'Attachments'),
+      make('button', {role:'tab', onclick:() => show(output)}, 'Console'));
     tabs.style.display = 'flex';
     tabs.style.gap = '6px';
-    doc.body.replaceChildren(strip, actions, tabs, source, annotations, attachments);
+    doc.body.replaceChildren(strip, runStatus, actions, tabs, source, annotations, attachments, output);
   }
 
   function select(node) {
     state.selected = node.id;
+    state.selectedTest = !node.children.size && node.tests.length === 1 ? node.tests[0].id : null;
     details(node);
     render();
     $('tree').focus({ preventScroll: true });
@@ -344,7 +387,7 @@ function client() {
       },
     });
     const button = (label, text, props) => make('button', { type: 'button', 'aria-label': label, title: label, ...props }, text);
-    const run = button('Run', '▶', { onclick: event => { event.stopPropagation(); state.selected = node.id; runTests(node.tests); } });
+    const run = button('Run', '▶', { onclick: event => { event.stopPropagation(); select(node); runTests(node.tests); } });
     run.disabled = state.busy;
     const actions = make('span', { class: 'actions', ondblclick: event => event.stopPropagation() }, run,
       button('Show source', '↗', { onclick:event => {event.stopPropagation(); select(node);} }),
@@ -373,11 +416,36 @@ function client() {
     return item;
   }
 
+  function firstFailed(nodes) {
+    for (const node of nodes) {
+      if (!node.children.size) {
+        if (node.tests.some(t => statusOf(t) === 'failed')) return node;
+        continue;
+      }
+      const found = firstFailed(sorted(node.children.values()));
+      if (found) return found;
+    }
+  }
+
+  function followSelection(roots) {
+    state.revealed.clear();
+    if (!state.selectedTest) return;
+    const pending = [...roots];
+    for (let node; (node = pending.pop());) {
+      pending.push(...node.children.values());
+      if (node.children.size || node.tests.length !== 1 || node.tests[0].id !== state.selectedTest) continue;
+      for (let parent = node.parent; parent?.id; parent = parent.parent) state.revealed.add(parent.id);
+      state.selected = node.id;
+    }
+  }
+
   function render() {
     visible = state.tests.filter(matches);
     rows = [];
     const scroll = $('tree').scrollTop;
-    $('tree').replaceChildren(...sorted(buildTree()).map(node => renderNode(node, 0)));
+    const roots = buildTree();
+    followSelection(roots);
+    $('tree').replaceChildren(...sorted(roots).map(node => renderNode(node, 0)));
     $('tree').scrollTop = scroll;
     $('summary').textContent = 'Status: ' + (statuses.filter(s => state.status.has(s)).join(' ') || 'all') +
       (state.projects.length ? ' Projects: ' + state.projects.filter(p => state.enabled.has(p)).join(' ') : '');
@@ -386,7 +454,7 @@ function client() {
     $('reload').disabled = state.busy;
     $('status').hidden = !state.summary;
     $('status').textContent = state.summary;
-    $('output').textContent = $('output').hidden ? '' : state.output;
+    $('output-text').textContent = $('output').hidden ? '' : state.output;
   }
 
   // Selects exactly the requested tests. An empty request means the whole suite.
@@ -403,19 +471,38 @@ function client() {
     return body;
   }
 
+  // Unchecked dependencies and teardowns of checked projects do not run.
+  function projectSelection() {
+    const projects = state.projects.filter(name => state.enabled.has(name));
+    if (!projects.length) return {};
+    const noDeps = projects.some(name => {
+      const config = state.configs.find(p => p.name === name);
+      return [...config?.dependencies ?? [], config?.teardown].some(dep => state.projects.includes(dep) && !state.enabled.has(dep));
+    });
+    return {projects, ...noDeps && {noDeps}};
+  }
+
   async function json(url, options) {
     const response = await fetch(url, options);
     if (!response.ok) throw Error(url + ' failed with HTTP ' + response.status + ': ' + await response.text());
     return response.json();
   }
 
-  const errorsOf = report => (report.errors || []).map(e => plain(e.message || e.stack || '')).join('\n');
+  // Node and Playwright's compiler word this parse error differently.
+  const errorsOf = report => (report.errors || []).map(e => plain(e.message || e.stack || '')
+    .replace("await isn't allowed in non-async function", '"await" can only be used inside an "async" function')).join('\n');
+
+  function summarize(results, total) {
+    const parts = statuses.map(s => [s, results.filter(r => r.status === s).length]).filter(([,n]) => n).map(([s,n]) => n + ' ' + s);
+    return results.length + '/' + total + ' (' + Math.floor(results.length * 100 / total) + '%)' +
+      (parts.length ? ' — ' + parts.join(', ') : '');
+  }
 
   async function runTests(targets) {
     if (state.busy || !targets.length) return;
     targets = targets.filter(t => t.titles.length);
     if (!targets.length) return;
-    const body = request(targets);
+    const body = {...request(targets), ...projectSelection(), ...$('max-failures').checked && {maxFailures:1}};
     state.busy = true;
     state.running = new Set(targets.map(t => t.id));
     for (const id of state.running) state.results.delete(id);
@@ -427,44 +514,55 @@ function client() {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
       let data;
+      const find = event => targets.find(t => t.projectIndex === Number(event.project) && event.file.endsWith('/' + t.path) &&
+        t.titles.map(t => t.title).join(' › ') === event.title);
+      const statusFor = status => status === 'passed' || status === 'skipped' ? status : 'failed';
       for (;;) {
         await new Promise(resolve => setTimeout(resolve, 100));
         data = await json('/progress');
         if (data.error) throw Error(data.error);
-        if (data.report) break;
+        if (data.report || data.stopped) break;
         for (const event of data.progress) {
-          const target = targets.find(t => event.file.endsWith('/' + t.path) && t.titles.map(t => t.title).join(' › ') === event.title);
+          const target = find(event);
           if (!target) continue;
           if (event.status === 'running') state.active = target.id;
-          else {
-            state.results.set(target.id, event);
-            state.running.delete(target.id);
+          else if (state.running.delete(target.id)) {
+            state.results.set(target.id, {...event, status:statusFor(event.status)});
+            if (state.selectedTest === target.id) details({tests:[target]});
           }
         }
         const completed = data.progress.filter(e => e.status !== 'running').length;
-        const summary = statuses.map(s => [s, data.progress.filter(v => v.status === s).length])
+        const summary = statuses.map(s => [s, data.progress.filter(v => v.status !== 'running' && statusFor(v.status) === s).length])
           .filter(([,n]) => n).map(([s,n]) => n + ' ' + s);
         state.summary = 'Running ' + completed + '/' + targets.length + ' (' + Math.floor(100 * completed / targets.length) + '%)' +
           (summary.length ? ' — ' + summary.join(', ') : '');
         render();
       }
-      const { report, output } = data;
-      const ran = collect(report);
-      const counts = { passed: 0, failed: 0, skipped: 0 };
-      let done = 0;
-      for (const entry of ran) {
-        const result = resultOf(entry.test);
-        if (!result) continue;
-        state.results.set(entry.id, result);
-        counts[result.status]++;
-        done++;
+      if (data.stopped) {
+        // Tests which were in flight count as skipped. The rest did not run.
+        for (const event of data.progress) {
+          const target = find(event);
+          if (target && event.status !== 'running') state.results.set(target.id, {...event, status:statusFor(event.status)});
+        }
+        // The status line counts an interrupted test as skipped. The tree keeps it unrun.
+        const results = [...targets.map(t => state.results.get(t.id)).filter(Boolean),
+          ...data.progress.filter(e => e.status === 'running' && find(e)).map(() => ({status:'skipped'}))];
+        state.summary = summarize(results, targets.length);
+      } else {
+        const { report, output } = data;
+        const ran = collect(report);
+        const results = [];
+        for (const entry of ran) {
+          const result = resultOf(entry.test);
+          if (!result) continue;
+          state.results.set(entry.id, result);
+          results.push(result);
+        }
+        state.summary = ran.length ? summarize(results, ran.length) : 'No tests were run';
+        const text = plain(output || '');
+        const errors = errorsOf(report);
+        state.output += text + (errors && !text.includes(errors) ? '\n' + errors : '') + '\n';
       }
-      const parts = statuses.filter(s => counts[s]).map(s => counts[s] + ' ' + s);
-      state.summary = ran.length ? done + '/' + ran.length + ' (' + Math.floor(done * 100 / ran.length) + '%)' +
-        (parts.length ? ' — ' + parts.join(', ') : '') : 'No tests were run';
-      const text = plain(output || '');
-      const errors = errorsOf(report);
-      state.output += text + (errors && !text.includes(errors) ? '\n' + errors : '') + '\n';
     } catch (error) {
       state.summary = 'Run failed';
       state.output += error.message + '\n';
@@ -475,23 +573,25 @@ function client() {
     state.running = new Set();
     if (!rows.some(r => r.node.id === state.selected)) state.selected = null;
     render();
-    details(rows.find(row => row.node.id === state.selected)?.node);
-    if (!state.selected) {
-      const failed = rows.find(r => !r.node.children.size && r.node.tests.some(t => statusOf(t) === 'failed'));
-      if (failed) select(failed.node);
+    const selected = rows.find(row => row.node.id === state.selected)?.node;
+    details(selected);
+    // A selection which is not one test or group moves to the first failure.
+    if (!selected || selected.perProject) {
+      const failed = firstFailed(sorted(buildTree()));
+      if (failed) select(failed);
     }
     if (changed) await refresh();
   }
 
   function projectFilters() {
-    $('project-filters').replaceChildren(...state.projects.map(name => {
+    $('project-filters').replaceChildren(make('ul', {}, ...state.projects.map(name => {
       const box = make('input', {
         type: 'checkbox',
         onchange: () => { state.enabled[box.checked ? 'add' : 'delete'](name); render(); },
       });
       box.checked = state.enabled.has(name);
-      return make('label', { class: 'filter-entry' }, box, name);
-    }));
+      return make('li', {}, make('label', { class: 'filter-entry' }, box, name));
+    })));
   }
 
   async function load() {
@@ -507,6 +607,7 @@ function client() {
       sources = data.sources || {};
       fixtureOrigin = data.fixtureOrigin;
       state.tests = collect(report);
+      state.configs = report.config?.projects ?? [];
       const names = report.config?.projects?.map(p => p.name) || state.tests.map(t => t.project);
       state.projects = [...new Set(names)].filter(Boolean);
       for (const name of state.enabled) if (!state.projects.includes(name)) state.enabled.delete(name);
@@ -556,9 +657,10 @@ function client() {
   window.addEventListener('projectchange', refresh);
   $('changed').onchange = load;
   $('reload').onclick = load;
-  $('collapse').onclick = () => { state.selected = null; for (const root of buildTree()) setExpanded(root, false, true); render(); };
+  $('collapse').onclick = () => { state.selected = state.selectedTest = null; for (const root of buildTree()) setExpanded(root, false, true); render(); };
   $('expand').onclick = () => { for (const root of buildTree()) setExpanded(root, true, true); render(); };
   $('toggle-output').onclick = () => { $('output').hidden = !$('output').hidden; render(); };
+  $('clear-output').onclick = () => { state.output = ''; render(); };
   $('merge').onchange = () => { state.merge = $('merge').checked; render(); };
   $('theme').onchange = () => { document.documentElement.dataset.theme = $('theme').value; };
   $('tree').onkeydown = event => {
@@ -593,9 +695,7 @@ function client() {
   }
   window.addEventListener('keydown', shortcut);
   $('trace').contentWindow.addEventListener('keydown', shortcut);
-  const placeholder = make('div', {'data-testid':'actions-tree', tabindex:0}, 'Select a test to view its actions');
-  placeholder.style.cssText = 'font:13px system-ui;color:#58606e;padding:12px';
-  $('trace').contentDocument.body.append(placeholder);
+  details();
   load();
 }
 
@@ -628,8 +728,15 @@ export function uiHTML() {
     <button type="button" id="collapse" title="Collapse all">Collapse all</button>
     <button type="button" id="expand" title="Expand all">Expand all</button>
     <button type="button" id="toggle-output" title="Toggle output">Output</button>
+    <button type="button" id="clear-output" title="Clear output">Clear output</button>
   </div>
   <div id="tree" role="tree" data-testid="test-tree" tabindex="0"></div>
+  <details>
+    <summary>Testing Options</summary>
+    <div class="bar">
+      <label><input type="checkbox" id="max-failures">Stop on first failure</label>
+    </div>
+  </details>
   <details>
     <summary>Settings</summary>
     <div class="bar">
@@ -641,7 +748,7 @@ export function uiHTML() {
 <main>
   <div id="status" data-testid="status-line" role="status" hidden></div>
   <iframe id="trace" name="trace-viewer" title="Test details" style="border:none;flex:1"></iframe>
-  <pre id="output" data-testid="output" hidden></pre>
+  <div id="output" data-testid="output" hidden><pre id="output-text" role="textbox" aria-readonly="true" aria-multiline="true" aria-label="Terminal input" tabindex="0"></pre></div>
 </main>
 <script>(${client})();</script>
 </body>

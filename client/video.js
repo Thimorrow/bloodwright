@@ -242,6 +242,8 @@ export class Videos {
   #driver;
   #settings = new Map();
   #active = new Map();
+  // Recordings which page.screencast.start() owns.
+  #manual = new Set();
   #temporary;
   #disconnected = false;
 
@@ -275,6 +277,21 @@ export class Videos {
 
   of(page) { return this.#active.get(page)?.video; }
 
+  // page.screencast.start() records through the settings made by configure().
+  // It feeds the frames itself and finishes the video.
+  claim(key) {
+    const settings = this.#settings.get(key);
+    this.#settings.delete(key);
+    return {
+      dir:settings.dir,
+      record:() => {
+        const video = new Video(settings, () => this.#disconnected);
+        this.#manual.add(video);
+        return video;
+      },
+    };
+  }
+
   async finishPage(page) {
     await this.of(page)?._finish();
     this.#active.delete(page);
@@ -297,6 +314,8 @@ export class Videos {
 
   async close() {
     await Promise.all([...this.#active.keys()].map(page => this.finishPage(page)));
+    await Promise.all([...this.#manual].map(video => video._finish()));
+    this.#manual.clear();
     if (this.#temporary) rmSync(this.#temporary, {recursive:true, force:true});
     this.#temporary = undefined;
   }

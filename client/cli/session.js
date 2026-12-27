@@ -115,7 +115,7 @@ export class Session {
     const existing = this.#contexts.get(isolated);
     if (existing) return existing;
     const {contextOptions, isolated:inMemory} = this.config.browser;
-    const context = !isolated && !inMemory ? this.browser.contexts()[0] :
+    const context = (!isolated && !inMemory ? this.browser.contexts()[0] : undefined) ??
       await this.browser.newContext({acceptDownloads:true, ...contextOptions});
     this.#contexts.set(isolated, context);
     context.on('page', page => this.#adopt(page, isolated));

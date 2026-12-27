@@ -6,7 +6,8 @@ import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commandHelp, commands, globalHelp, isVariadic, parseArgv, unknownOptions, unsupported, UsageError } from './commands.js';
-import { daemonPath, eraseProfile, findWorkspace, forgetSession, isAlive, isCompatible, listSessions, readSession, request, root, sessionFiles, version } from './registry.js';
+import { channelName, daemonPath, eraseProfile, findWorkspace, forgetSession, isAlive, isCompatible, isEndpointURL, listSessions, pruneServerRegistry,
+  read, readSession, request, root, sessionFiles, sessionsRoot, version } from './registry.js';
 
 const cwd = process.cwd();
 const workspace = findWorkspace(cwd);
@@ -17,6 +18,7 @@ class Failure extends Error {
   constructor(message, {help, stdout = false} = {}) { super(message); Object.assign(this, {help, stdout}); }
 }
 const prefix = name => 'playwright-cli' + (name === 'default' ? '' : ` -s=${name}`);
+const dashboardFile = () => join(sessionsRoot(), 'dashboard.json');
 
 async function stopSession(entry) {
   if (!entry) return false;
@@ -29,16 +31,20 @@ async function startSession(name, options) {
   await stopSession(readSession(workspace, name));
   const {dir, log} = sessionFiles(workspace, name);
   mkdirSync(dir, {recursive:true, mode:0o700});
+  return startDaemon(daemonPath, {name, cwd, workspace, options}, log, 'The browser session did not start');
+}
+
+// Resolves once the detached process is ready. Its stderr goes to the log.
+async function startDaemon(script, payload, log, failure) {
   const errors = openSync(log, 'w', 0o600);
-  const child = spawn(process.execPath, [daemonPath, JSON.stringify({name, cwd, workspace, options})],
-    {detached:true, stdio:['ignore', 'pipe', errors], cwd});
+  const child = spawn(process.execPath, [script, JSON.stringify(payload)], {detached:true, stdio:['ignore', 'pipe', errors], cwd});
   closeSync(errors);
   const interrupt = () => { child.kill('SIGTERM'); process.exit(130); };
   process.on('SIGINT', interrupt);
   await new Promise((done, reject) => {
     child.stdout.once('data', done);
     child.once('error', reject);
-    child.once('close', () => reject(new Failure(readFileSync(log, 'utf8').trim() || 'The browser session did not start')));
+    child.once('close', () => reject(new Failure(readFileSync(log, 'utf8').trim() || failure)));
   });
   process.off('SIGINT', interrupt);
   child.stdout.destroy();
@@ -60,13 +66,20 @@ async function runCommand(name, message) {
 }
 
 async function list(all) {
+  await pruneServerRegistry();
+  // Forget dead daemons in every workspace, then list the requested ones.
+  const alive = new Set();
+  for (const entry of listSessions(workspace, true)) {
+    if (await isAlive(entry)) alive.add(entry.file);
+    else forgetSession(entry);
+  }
   const browsers = [];
   for (const entry of listSessions(workspace, all)) {
-    if (!await isAlive(entry)) { forgetSession(entry); continue; }
+    if (!alive.has(entry.file)) continue;
     const {config} = entry;
     browsers.push({name:config.name, workspace:config.workspaceDir ?? dirname(entry.file), status:'open',
       browserType:config.browser.launchOptions.channel ?? config.browser.browserName, userDataDir:config.browser.userDataDir ?? null,
-      headed:!config.browser.launchOptions.headless, persistent:!!config.browser.userDataDir, attached:false, compatible:isCompatible(entry), version:config.version});
+      headed:!config.browser.launchOptions.headless, persistent:!!config.browser.userDataDir, attached:!!config.attached, compatible:isCompatible(entry), version:config.version});
   }
   const lines = browsers.length ? ['### Browsers'] : ['  (no browsers)'];
   for (const [dir, group] of Map.groupBy(browsers, browser => browser.workspace)) {
@@ -74,7 +87,8 @@ async function list(all) {
     for (const browser of group) {
       lines.push(`- ${browser.name}:`, '  - status: open');
       if (!browser.compatible) lines.push(`  - version: v${browser.version} [incompatible please re-open]`);
-      lines.push(`  - browser-type: ${browser.browserType}`, '  - user-data-dir: ' + (browser.userDataDir ?? '<in-memory>'), `  - headed: ${browser.headed}`);
+      if (browser.attached) lines.push(`  - browser-type: ${browser.browserType} (attached)`);
+      else lines.push(`  - browser-type: ${browser.browserType}`, '  - user-data-dir: ' + (browser.userDataDir ?? '<in-memory>'), `  - headed: ${browser.headed}`);
     }
   }
   emit(all ? {browsers, servers:[], channelSessions:[]} : {browsers}, lines.join('\n'));
@@ -85,7 +99,7 @@ async function list(all) {
 async function killAll() {
   const filter = process.env.PWTEST_KILL_ALL_PID_FILTER_FOR_TEST?.split(',').map(Number);
   const pids = [];
-  for (const entry of listSessions(workspace, true)) {
+  for (const entry of [...listSessions(workspace, true), read(dashboardFile())].filter(Boolean)) {
     const {pid} = entry.config.pid ? entry.config : await request(entry, {method:'pid'}).catch(() => ({}));
     if (!Number.isSafeInteger(pid) || pid <= 0 || (filter && !filter.includes(pid))) continue;
     if (await stopSession(entry)) pids.push(pid);
@@ -93,6 +107,53 @@ async function killAll() {
   emit({killed:pids.length, pids}, pids.length
     ? [...pids.map(pid => `Killed daemon process ${pid}`), `Killed ${pids.length} daemon process${pids.length === 1 ? '' : 'es'}.`].join('\n')
     : 'No daemon processes found.');
+}
+
+async function show({port = 0, kill}) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Failure(`Error: invalid port ${port}`);
+  const file = dashboardFile();
+  if (kill) {
+    const stopped = await stopSession(read(file));
+    return emit({status:stopped ? 'closed' : 'not-open'}, stopped ? 'Dashboard closed.' : 'No dashboard is running.');
+  }
+  let entry = read(file);
+  // Reuse a running dashboard unless another port was asked for.
+  if (!entry || !await isAlive(entry) || (port && entry.config.port !== port)) {
+    await stopSession(entry);
+    mkdirSync(sessionsRoot(), {recursive:true, mode:0o700});
+    await startDaemon(fileURLToPath(new URL('./dashboard.js', import.meta.url)), {file, port},
+      join(sessionsRoot(), 'dashboard.err'), 'The dashboard did not start');
+    entry = read(file);
+  }
+  const {pid} = await request(entry, {method:'pid'});
+  const {url} = entry.config;
+  emit({pid, url}, `### Dashboard opened with pid ${pid}.\nListening on ${url}`);
+}
+
+async function attach({name, cdp, endpoint, extension, ...settings}, options) {
+  if ([name, cdp, endpoint, extension || undefined].filter(value => value !== undefined).length > 1)
+    throw new Failure('Error: only one of [name], --cdp, --endpoint, or --extension can be specified');
+  if (name !== undefined) throw new Failure('Error: attaching by server name is not supported by Playwright in Blood yet; use --cdp or --endpoint');
+  if (extension || cdp?.startsWith('extension:')) throw new Failure('Error: attaching through the browser extension is not supported by Playwright in Blood yet; use --cdp');
+  if (!cdp && !endpoint) throw new Failure('Error: attach requires --cdp=<url-or-channel> or --endpoint=<ws>');
+  const target = cdp ?? endpoint;
+  const session = options.session ?? process.env.PLAYWRIGHT_CLI_SESSION ?? (endpoint || isEndpointURL(cdp) ? 'default' : channelName(cdp));
+  const pid = await startSession(session, {...settings, ...(cdp ? {cdp} : {endpoint})});
+  const text = await runCommand(session, {command:'snapshot', positional:[], options:{}, raw:options.raw});
+  emit(json && {session, pid, result:JSON.parse(text)},
+    `### Session \`${session}\` created, attached to \`${target}\`.\nRun commands with: playwright-cli -s=${session} <command>\n\n${text}`);
+}
+
+async function detach(session) {
+  const entry = readSession(workspace, session);
+  if (!entry || !await isAlive(entry)) {
+    if (entry) forgetSession(entry);
+    return emit({session, status:'not-attached'}, `Browser '${session}' is not attached.`);
+  }
+  if (!entry.config.attached)
+    throw new Failure(`Error: session '${session}' was not attached; use '${prefix(session)} close' to stop it.`);
+  await stopSession(entry);
+  emit({session, status:'detached'}, `Browser '${session}' detached\n`);
 }
 
 function install({skills, global}) {
@@ -180,13 +241,16 @@ async function main() {
   const params = bindArguments(command, args, options);
   if (name === 'list') return list(params.all);
   if (name === 'kill-all') return killAll();
+  if (name === 'show') return show(params);
+  if (name === 'attach') return attach(params, options);
+  if (name === 'detach') return detach(session);
   if (name === 'install') return install(params);
   if (name === 'install-browser') return installBrowser(params);
-  if (name === 'close') {
+  if (name === 'close' && !params.all) {
     const closed = await stopSession(readSession(workspace, session));
     return emit({session, status:closed ? 'closed' : 'not-open'}, closed ? `Browser '${session}' closed\n` : `Browser '${session}' is not open.`);
   }
-  if (name === 'close-all') {
+  if (name === 'close-all' || name === 'close') {
     const closed = [];
     for (const entry of listSessions(workspace)) if (await stopSession(entry)) closed.push(entry.config.name);
     return emit({closed});

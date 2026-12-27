@@ -2,7 +2,7 @@ namespace playwright
 
 // Each driver context owns a private directory. Only the engine-generated
 // identifier is a path component. URLs and suggested names stay metadata.
-struct DownloadDirectory { path: str, public_path: str, accept: bool }
+struct DownloadDirectory { path: str, public_path: str, accept: bool, owned: bool }
 struct DownloadRecord {
     context: str
     page: str
@@ -26,30 +26,54 @@ fn DownloadStore.close_context(mut store: DownloadStore, context: str) needs { s
     for id in store.items.keys_view() {
         if store.items.get_view(id) is .Some(item) && item.context == context { ids.push(id.clone()) }
     }
-    for id in ids { let _ = store.items.remove(id) }
-    std.sys.Fs.remove_tree(dir.path)?
+    for id in ids {
+        if !dir.owned {
+            let file = "${dir.path}/$id"
+            if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+        }
+        let _ = store.items.remove(id)
+    }
+    if dir.owned { std.sys.Fs.remove_tree(dir.path)? }
     let _ = store.dirs.remove(context)
 }
 
 fn DownloadStore.clear(store: DownloadStore) needs { std.sys.Fs } fails { std.sys.IoError } {
     for key in store.dirs.keys_view() {
-        if store.dirs.get_view(key) is .Some(dir) { std.sys.Fs.remove_tree(dir.path)? }
+        if store.dirs.get_view(key) is .Some(dir) {
+            if dir.owned {
+                std.sys.Fs.remove_tree(dir.path)?
+            } else {
+                for id in store.items.keys_view() {
+                    if store.items.get_view(id) is .Some(item) && item.context == key {
+                        let file = "${dir.path}/$id"
+                        if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+                    }
+                }
+            }
+        }
     }
 }
 
 fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let accept = options.bool_or("acceptDownloads", true)?
+    let flat = options.bool_or("downloadsFlat", false)?
     let root = options.str_or("downloadsPath", p.profile.path())?
     std.sys.Fs.make_dir_all(root)?
-    let (pid, seed) = std.sys.Fs.temp_seed("blood-downloads")
-    let folder = "blood-downloads-$pid-$seed"
-    let path = "${std.sys.Fs.resolve(root)?}/$folder"
-    // Preserve the caller's absolute path spelling (e.g. /var on macOS).
-    // All file operations and cleanup use the resolved private directory.
-    let public_path = if root.starts_with("/") { std.path.join(root, folder) } else { path.clone() }
-    std.sys.Fs.create_dir_mode(path, 448)?
-    p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept })
+    let resolved = std.sys.Fs.resolve(root)?
+    let (path, public_path) = if flat {
+        (resolved.clone(), if root.starts_with("/") { root.clone() } else { resolved })
+    } else {
+        let (pid, seed) = std.sys.Fs.temp_seed("blood-downloads")
+        let folder = "blood-downloads-$pid-$seed"
+        let dir_path = "$resolved/$folder"
+        // Preserve the caller's absolute path spelling (e.g. /var on macOS).
+        // All file operations and cleanup use the resolved private directory.
+        let pub_path = if root.starts_with("/") { std.path.join(root, folder) } else { dir_path.clone() }
+        std.sys.Fs.create_dir_mode(dir_path, 448)?
+        (dir_path, pub_path)
+    }
+    p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept, owned: !flat })
     let ctx = "\"browserContextId\":${std.json.encode(context)}"
     let dest = std.json.encode(path)
     if p.engine == "chromium" {

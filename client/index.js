@@ -129,7 +129,7 @@ function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
   };
 }
 
-function contextSettings(options, downloadsPath, recordVideo) {
+function contextSettings(options, downloadsPath, recordVideo, downloadsFlat) {
   if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
     throw TypeError('serviceWorkers must be "allow" or "block"');
   if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
@@ -155,7 +155,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
   const media = contextMediaOptions(options);
   if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
   const video = options.recordVideo ? recordVideo(options.recordVideo, metrics.viewport) : undefined;
-  const settings = { ...emulation, ...metrics, video, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy) };
+  const settings = { ...emulation, ...metrics, video, downloadsPath, downloadsFlat: downloadsFlat || undefined, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy) };
   return {settings, credentials, headers, apply(context) {
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.
@@ -191,6 +191,7 @@ class Browser {
     this.#type = type;
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
+    this._downloadsFlat = options.downloadsPath === undefined && options.artifactsDir !== undefined;
     this._proxy = options.proxy;
     this._launchArgs = options.setup?.args;
     this._recordVideo = (video, viewport) => (this._driver.videos ??= new Videos(this._driver)).configure(video, viewport, options.artifactsDir);
@@ -222,7 +223,7 @@ class Browser {
   // The browser already owns this context and possibly some of its pages.
   _attachContext(options = {}, connection) {
     return this._driver.run(async () => {
-      const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo);
+      const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo, this._downloadsFlat);
       const value = JSON.stringify({...settings, ...connection});
       const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
       this._version = version;
@@ -250,7 +251,7 @@ class Browser {
   async #createContext(owned, options = {}) {
     const defaults = this._contextDefaults?.();
     if (defaults) options = {...defaults.options, ...options};
-    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
+    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo, this._downloadsFlat);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));

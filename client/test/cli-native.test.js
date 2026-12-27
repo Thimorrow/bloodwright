@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commands, parseArgv } from '../cli/commands.js';
@@ -140,4 +140,163 @@ test('CLI clicks a reference inside a data: frame', async t => {
   assert.ok(clicked.stdout.includes("await page.locator('iframe').first().contentFrame().getByRole('button', { name: 'World' }).click();"), clicked.stdout);
   assert.match(await snapshot(clicked), /- button "true"/);
   assert.match((await cli('click', 'f1e99')).stdout, /Ref f1e99 not found/);
+});
+
+async function workspaceCli(t, extra = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'pwb-cli-'));
+  await mkdir(join(dir, '.playwright'));
+  const env = {...process.env, PWTEST_DAEMON_SESSION_DIR:join(dir, 'daemon'), PWTEST_CLI_GLOBAL_CONFIG:dir, ...extra};
+  delete env.PWTEST_SOCKETS_DIR;
+  delete env.PLAYWRIGHT_CLI_SESSION;
+  const cli = (...args) => new Promise(done => execFile(process.execPath, [main, ...args], {cwd:dir, env, timeout:30000},
+    (error, stdout, stderr) => done({code:error ? error.code : 0, stdout, stderr})));
+  t.after(async () => {
+    await cli('kill-all');
+    await rm(dir, {recursive:true, force:true});
+  });
+  return {cli, dir, env};
+}
+const alive = pid => { try { return process.kill(pid, 0); } catch { return false; } };
+async function until(check) {
+  for (let i = 0; i < 100; i++) {
+    const value = await check();
+    if (value) return value;
+    await new Promise(done => setTimeout(done, 100));
+  }
+  assert.fail('Timed out: ' + check);
+}
+
+test('attach validates its flags and names the session after a channel', async t => {
+  const {cli, dir} = await workspaceCli(t, {PWTEST_CLI_CHANNEL_SCAN_DISABLED_FOR_TEST:'1'});
+  const errorLogs = async () => (await readdir(join(dir, 'daemon'), {recursive:true})).map(file => basename(file));
+  for (const args of [['--cdp=chrome-dev', '--endpoint=/tmp/foo'], ['name', '--extension'], ['--cdp=chrome', '--extension']]) {
+    const result = await cli('attach', ...args);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /only one of \[name\], --cdp, --endpoint, or --extension can be specified/);
+  }
+  assert.match((await cli('attach')).stderr, /requires --cdp/);
+  const failed = await cli('attach', '--cdp=chrome-dev');
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /Could not connect to chrome-dev[\s\S]*chrome:\/\/inspect\/#remote-debugging/);
+  assert.ok((await errorLogs()).includes('chrome-dev.err'));
+  assert.ok(!(await errorLogs()).includes('default.err'));
+  await cli('attach', '--cdp=chrome-beta', '-s=explicit');
+  assert.ok((await errorLogs()).includes('explicit.err'));
+  assert.ok(!(await errorLogs()).includes('chrome-beta.err'));
+  assert.match((await cli('-s=nobody', 'detach')).stdout, /Browser 'nobody' is not attached\./);
+});
+
+test('show starts a loopback dashboard that kill-all stops', async t => {
+  const {cli, env} = await workspaceCli(t);
+  const show = async () => {
+    const {stdout, stderr, code} = await cli('show');
+    assert.equal(code, 0, stderr);
+    const [, pid] = /### Dashboard opened with pid (\d+)\./.exec(stdout) ?? assert.fail(stdout);
+    return {pid:Number(pid), url:/Listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stdout)?.[1] ?? assert.fail(stdout)};
+  };
+  const first = await show();
+  assert.equal((await show()).pid, first.pid);
+  assert.equal((await fetch(first.url)).status, 200);
+  const rebound = await new Promise(done => get(first.url, {headers:{host:'example.com'}}, done));
+  rebound.resume();
+  assert.equal(rebound.statusCode, 403);
+
+  env.PWTEST_KILL_ALL_PID_FILTER_FOR_TEST = '1';
+  assert.match((await cli('kill-all')).stdout, /No daemon processes found/);
+  env.PWTEST_KILL_ALL_PID_FILTER_FOR_TEST = String(first.pid);
+  const killed = await cli('kill-all');
+  assert.match(killed.stdout, new RegExp(`Killed daemon process ${first.pid}\nKilled 1 daemon process\\.`));
+  await until(() => !alive(first.pid));
+
+  const second = await show();
+  assert.match((await cli('show', '--kill')).stdout, /Dashboard closed/);
+  await until(() => !alive(second.pid));
+  assert.match((await cli('show', '--kill')).stdout, /No dashboard is running/);
+});
+
+test('list removes stale session and server entries', async t => {
+  const {cli, dir, env} = await workspaceCli(t);
+  env.PWTEST_SERVER_REGISTRY = join(dir, 'registry');
+  const stale = join(dir, 'daemon', 'other-workspace', 'gone.session');
+  await mkdir(join(dir, 'daemon', 'other-workspace'), {recursive:true});
+  await writeFile(stale, JSON.stringify({name:'gone', version:'0.0.0', socketPath:join(dir, 'gone.sock'), browser:{launchOptions:{}}}));
+  await mkdir(env.PWTEST_SERVER_REGISTRY);
+  await writeFile(join(env.PWTEST_SERVER_REGISTRY, 'stale-1'), JSON.stringify({browser:{guid:'stale-1'}, endpoint:join(dir, 'stale.sock')}));
+  await writeFile(join(env.PWTEST_SERVER_REGISTRY, 'unrelated'), '{}');
+  assert.match((await cli('list')).stdout, /no browsers/);
+  assert.ok(!existsSync(stale));
+  assert.deepEqual(await readdir(env.PWTEST_SERVER_REGISTRY), ['unrelated']);
+});
+
+test('close logs a graceful shutdown and idle timeout removes the session', async t => {
+  const {cli, dir, env} = await workspaceCli(t);
+  Object.assign(env, {DEBUG:'pw:browser', DEBUG_FILE:join(dir, 'daemon.log')});
+  const {pid} = JSON.parse((await cli('--json', 'open')).stdout);
+  assert.match((await cli('close', '--all')).stdout + (await cli('list')).stdout, /no browsers/);
+  await until(() => !alive(pid));
+  const log = await readFile(env.DEBUG_FILE, 'utf8');
+  assert.match(log, /<gracefully close start>/);
+  assert.doesNotMatch(log, /<forcefully close>/);
+
+  const idle = JSON.parse((await cli('--json', 'open', '--idle-timeout=1000')).stdout);
+  await until(() => !alive(idle.pid));
+  assert.deepEqual((await readdir(join(dir, 'daemon'), {recursive:true})).filter(file => file.endsWith('.session')), []);
+});
+
+test('attach over CDP drives an external browser and detach leaves it running', async t => {
+  const executable = process.env.CHROMIUM;
+  if (!executable) return t.skip('Set CHROMIUM to a Chromium executable');
+  const config = await mkdtemp(join(tmpdir(), 'pwb-external-'));
+  const profile = join(config, 'google-chrome-unstable');
+  const server = createServer((_, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end('<title>Title</title>Hello, world!');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const external = spawn(executable, ['--headless', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', url], {stdio:'ignore'});
+  t.after(async () => {
+    external.kill();
+    if (external.exitCode === null && external.signalCode === null) await once(external, 'exit');
+    server.closeAllConnections();
+    server.close();
+    await rm(config, {recursive:true, force:true, maxRetries:10});
+  });
+  const port = await until(async () => (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]);
+  const endpoint = 'http://127.0.0.1:' + port;
+  const pages = async () => (await (await fetch(endpoint + '/json/list')).json()).filter(target => target.type === 'page').map(target => target.url);
+  await until(async () => (await pages()).includes(url));
+  const {cli, dir} = await workspaceCli(t, {CHROME_CONFIG_HOME:config});
+
+  await writeFile(join(dir, 'config.ini'), '\nbrowser.isolated=false\n');
+  const attached = await cli('attach', '--cdp=' + endpoint, '--config=config.ini');
+  assert.equal(attached.code, 0, attached.stderr);
+  assert.match(attached.stdout, /### Session `default` created/);
+  assert.match(attached.stdout, /Page Title: Title/);
+  assert.match((await cli('list')).stdout, /- default:\n  - status: open\n  - browser-type: chromium \(attached\)/);
+  assert.match((await cli('eval', 'document.body.textContent')).stdout, /Hello, world!/);
+
+  assert.match((await cli('tracing-start')).stdout, /Trace recording started/);
+  await cli('reload');
+  const stopped = (await cli('tracing-stop')).stdout;
+  const stamp = /trace-(\d+)\.trace/.exec(stopped)?.[1] ?? assert.fail(stopped);
+  for (const file of [`trace-${stamp}.trace`, `trace-${stamp}.network`, 'resources'])
+    assert.ok(existsSync(join(dir, '.playwright-cli', 'traces', file)), file);
+
+  assert.match((await cli('detach')).stdout, /Browser 'default' detached/);
+  assert.doesNotMatch((await cli('list')).stdout, /default/);
+  assert.equal(external.exitCode, null);
+  assert.deepEqual(await pages(), [url]);
+
+  // By channel name, through the port file of the running browser.
+  const byChannel = await cli('attach', '--cdp=chrome-dev');
+  assert.equal(byChannel.code, 0, byChannel.stderr);
+  assert.match((await cli('-s=chrome-dev', 'eval', 'document.title')).stdout, /Title/);
+  assert.match((await cli('-s=chrome-dev', 'close')).stdout, /closed/);
+  assert.deepEqual(await pages(), [url]);
+
+  assert.equal((await cli('open')).code, 0);
+  const refused = await cli('detach');
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /session 'default' was not attached[\s\S]*close/);
 });

@@ -1,12 +1,28 @@
 // Command handlers. Each receives (session, tab, params, response).
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
+import { ZipArchive } from '../har-zip.js';
 import { media, UsageError } from './commands.js';
 import { quote } from './response.js';
 import { resolveTarget } from './targets.js';
 
+// Playwright CLI leaves the trace unpacked, so put those files beside the zip.
+async function unpackTrace(file) {
+  const zip = await ZipArchive.open(file), dir = dirname(file), stem = basename(file, '.zip');
+  for (const name of zip.names()) {
+    const part = name === 'trace.trace' || name === 'trace.network' ? stem + extname(name)
+      : /^resources\/[\w.-]+$/.test(name) && !name.endsWith('..') ? name : undefined;
+    if (!part) continue;
+    const target = join(dir, part);
+    await mkdir(dirname(target), {recursive:true});
+    await writeFile(target, await zip.read(name, 256 * 1024 * 1024));
+  }
+  const resources = join(dir, 'resources');
+  await mkdir(resources, {recursive:true});
+  return [['Trace', join(dir, stem + '.trace')], ['Network log', join(dir, stem + '.network')], ['Resources', resources]];
+}
 const mimeTypes = {'.json':'application/json', '.html':'text/html', '.txt':'text/plain', '.js':'text/javascript', '.css':'text/css',
   '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.webp':'image/webp', '.xml':'application/xml'};
 const portable = modifier => ['Control', 'Meta'].includes(modifier) ? 'ControlOrMeta' : modifier;
@@ -467,7 +483,8 @@ export const tools = {
     await mkdir(dirname(file), {recursive:true});
     await session.traced.tracing.stop({path:file});
     session.traced = undefined;
-    response.text(`Trace recording stopped.\n- [Trace](${response.link(file)})`);
+    const links = [...await unpackTrace(file), ['Trace archive', file]].map(([label, part]) => `- [${label}](${response.link(part)})`);
+    response.text(['Trace recording stopped.', ...links].join('\n'));
   },
   async 'generate-locator'(session, tab, {target}, response) {
     const {locator, code} = await resolveTarget(tab.page, target);

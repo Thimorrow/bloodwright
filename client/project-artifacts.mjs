@@ -33,6 +33,8 @@ export function validateCaptures(use) {
 
 export function captures(info, dir) {
   const pending = [];
+  const screenshotters = [];
+  const snapped = new WeakSet();
   let folder, traces = 0, number = 0, videos = 0;
   const stage = (name, contentType, file, retain) => {
     folder ??= mkdtempSync(join(dir, 'capture-'));
@@ -65,23 +67,31 @@ export function captures(info, dir) {
       const {mode:shot, ...shotOptions} = normalize(screenshot, screenshotModes, 'screenshot');
       const retry = info.retry;
       const recording = records(mode, retry);
+      const shouldSnap = shot === 'on' || shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0);
+      const snap = async () => {
+        if (!shouldSnap || context.isClosed()) return;
+        const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
+        for (const page of context.pages()) {
+          if (page.isClosed() || snapped.has(page)) continue;
+          snapped.add(page);
+          const path = stage('screenshot', 'image/png', 'test-' + (failed ? 'failed-' : 'finished-') + (++number) + '.png', shot === 'on');
+          await page.screenshot({...shotOptions, path, type:'png'}).catch(() => {});
+        }
+      };
+      if (shouldSnap) screenshotters.push(snap);
       if (recording) await context.tracing.start({title:info.title, screenshots:true, snapshots:true, ...options});
       return async () => {
         if (context.isClosed()) return;
-        const failed = info.status !== 'skipped' && info.status !== info.expectedStatus;
         if (recording) {
           const file = ++traces === 1 ? 'trace.zip' : 'trace-' + traces + '.zip';
           const path = stage('trace', 'application/zip', file, retains(mode, retry));
           await context.tracing.stop({path});
         }
-        if (shot === 'on' || shot === 'only-on-failure' || (shot === 'on-first-failure' && retry === 0)) {
-          for (const page of context.pages()) {
-            if (page.isClosed()) continue;
-            const path = stage('screenshot', 'image/png', 'test-' + (failed ? 'failed-' : 'finished-') + (++number) + '.png', shot === 'on');
-            await page.screenshot({...shotOptions, path, type:'png'});
-          }
-        }
+        await snap();
       };
+    },
+    async snapshot() {
+      for (const snap of screenshotters) await snap();
     },
     finish(result) {
       try {

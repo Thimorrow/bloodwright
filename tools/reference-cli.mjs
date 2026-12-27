@@ -41,4 +41,23 @@ export const test = baseTest.extend({
     try { await use(server.wsEndpoint()); }
     finally { await server.close(); }
   },
+  cdpServer:async ({mcpBrowser}, use, testInfo) => {
+    test.skip(!['chrome', 'msedge', 'chromium'].includes(mcpBrowser), 'CDP is not supported for non-Chromium browsers');
+    let browserContext;
+    const port = 9100 + (testInfo.workerIndex || 0);
+    try {
+      await use({
+        endpoint: `http://localhost:${port}`,
+        start: async () => {
+          if (browserContext && browserContext.browser()?.isConnected())
+            throw new Error('CDP server already exists');
+          browserContext = await engines.chromium.launchPersistentContext(testInfo.outputPath('cdp-user-data-dir'), {
+            headless: true,
+            args: [`--remote-debugging-port=${port}`],
+          });
+          return browserContext;
+        },
+      });
+    } finally { await browserContext?.close().catch(() => {}); }
+  },
 });
