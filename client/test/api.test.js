@@ -438,7 +438,8 @@ test('timeouts, failOnStatusCode, invalid inputs, connection refused, and dispos
   const tempServer = await startServer(t, (_req, res) => res.end('ok'));
   const deadPort = tempServer.port;
   await new Promise(resolve => tempServer.server.close(resolve));
-  const deadCtx = await request.newContext({ timeout: 2000 });
+  // Windows retries a refused TCP connection for just over two seconds.
+  const deadCtx = await request.newContext({ timeout: process.platform === 'win32' ? 6000 : 2000 });
   await assert.rejects(deadCtx.get(`http://127.0.0.1:${deadPort}/`), /Connect failed|refused|network/i);
   await deadCtx.dispose();
   assert.ok(closedPort > 0);

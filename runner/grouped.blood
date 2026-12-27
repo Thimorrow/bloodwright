@@ -345,10 +345,9 @@ priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals
     needs { std.sys.Process, std.sys.Clock } {
     let group = plan.groups[initial.group]
     let manifest = plan.projects[group.project].manifest
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker", "TEST_PARALLEL_INDEX=$slot",
+    let cmd = host_command([NODE_CACHE, "TEST_WORKER_INDEX=$worker", "TEST_PARALLEL_INDEX=$slot",
         "BLOOD_INLINE_PROJECT=$manifest", "node", "client/spec-host.mjs", group.path.clone(),
-        "serve", "", "chromium", "0"]
+        "serve", "", "chromium", "0"])
     let start = std.sys.Clock.now()
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
         std.sys.IoError { kind, .. } => {

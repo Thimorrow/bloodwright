@@ -20,7 +20,7 @@ import { installHar } from './har.js';
 import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
-import { TimeoutError } from './errors.js';
+import { formatErrorStack, TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
 import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
@@ -127,6 +127,8 @@ function contextSettings(options, downloadsPath, recordVideo) {
     context._media = media;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
     context._headers = headers;
+    if (context._driver.engine === 'webkit' && process.platform === 'win32')
+      context._language = emulation.locale || 'en-US';
     context._scriptsDisabled = options.javaScriptEnabled === false;
     context._baseURL = baseURL;
     context._userAgent = emulation.userAgent;
@@ -142,9 +144,12 @@ class Browser {
   _contexts = new Set();
   #closed = false;
   #type;
+  #launchOptions;
+  #isolated = new Set();
 
   constructor(type, options) {
     this.#type = type;
+    if (type.name() === 'webkit' && process.platform === 'win32') this.#launchOptions = {...options};
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
     this._proxy = options.proxy;
@@ -153,6 +158,7 @@ class Browser {
     this._driver = new Driver(options, () => {
       fixtureBrowsers?.delete(this);
       this.#closed = true;
+      for (const child of this.#isolated) child.close().catch(() => {});
       this._driver.videos?.disconnect();
       for (const context of this._contexts)
         context._didClose();
@@ -203,6 +209,32 @@ class Browser {
   async #createContext(owned, options = {}) {
     const defaults = this._contextDefaults?.();
     if (defaults) options = {...defaults.options, ...options};
+    // Windows WebKit shares curl proxy settings across contexts. Give each
+    // override its own network process so it cannot change another context.
+    if (this.#launchOptions && options.proxy !== undefined) {
+      const child = await this.#type.launch({...this.#launchOptions, proxy:options.proxy});
+      this.#isolated.add(child);
+      try {
+        child.#launchOptions = undefined;
+        const context = await child._driver.run(() => child.#createContext(owned, {...options, proxy:undefined}));
+        if (this._closing || this.#closed) throw Error('Browser has been closed');
+        context._parentBrowser = this;
+        this._contexts.add(context);
+        context._closeIsolated = () => {
+          this._contexts.delete(context);
+          this.#isolated.delete(child);
+          return child.close();
+        };
+        if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
+        if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
+        this._emit('context', context);
+        return context;
+      } catch (error) {
+        this.#isolated.delete(child);
+        await child.close().catch(() => {});
+        throw error;
+      }
+    }
     const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
@@ -253,6 +285,7 @@ class Browser {
     return this._driver.run(async () => {
       const context = await this.#createContext(true, options);
       try {
+        if (context._parentBrowser) return await context._driver.run(() => context._createPage());
         return await context._createPage();
       } catch (error) {
         await context._close().catch(() => {});
@@ -302,7 +335,9 @@ class Browser {
     this._closing = true;
     for (const context of this._contexts) for (const page of context._pages) page._beginClose();
     const videos = this._driver.videos?.close();
-    return videos ? this._driver.close().finally(() => videos) : this._driver.close();
+    const done = videos ? this._driver.close().finally(() => videos) : this._driver.close();
+    if (!this.#isolated.size) return done;
+    return Promise.all([done, ...Array.from(this.#isolated, child => child.close())]).then(() => {});
   }
 }
 
@@ -330,7 +365,7 @@ class BrowserContext {
     }));
   }
 
-  browser() { return this._browser; }
+  browser() { return this._parentBrowser ?? this._browser; }
   pages() { return [...this._pages].filter(page => !page._pendingPage); }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
@@ -395,7 +430,7 @@ class BrowserContext {
   async _preparePage(page) {
     if (this._routes.length) await page._syncRoutes();
     if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
-    if ((this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
+    if ((this._language || this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
   }
 
   _addPage(id, opener = null, pending = false, viewport = this._viewport) {
@@ -465,8 +500,10 @@ class BrowserContext {
     // The default context lives as long as its browser or the connection.
     if (this._default) return this.isClosed() ? Promise.resolve() : this._browser.close();
     // Finish the files first, without holding up commands of other contexts.
-    if (this._video) return this._driver.videos.finish(this._video).then(() => this._driver.run(() => this._close()));
-    return this._driver.run(() => this._close());
+    // Closing an isolated browser queues a second command on this driver.
+    // Wait for that command only after releasing the context command.
+    const close = () => this._driver.run(() => this._close()).then(() => this._isolatedClosed);
+    return this._video ? this._driver.videos.finish(this._video).then(close) : close();
   }
 
   async _startRecording(options, log) { await (await recorderFor(this)).startRecording(options, log); }
@@ -483,6 +520,10 @@ class BrowserContext {
   _didClose() {
     if (this.isClosed()) return;
     this._browser._contexts.delete(this);
+    if (this._closeIsolated) {
+      this._isolatedClosed = this._closeIsolated();
+      this._isolatedClosed.catch(() => {});
+    }
     if (this._video) this._driver.videos.release(this._video);
     // Release response bodies even if user code removed all close listeners.
     this.request.dispose().catch(() => {});
@@ -865,6 +906,7 @@ class Page extends Queries {
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];
     const merged = new Map();
+    if (this._context._language) merged.set('accept-language', {name:'Accept-Language', value:this._context._language});
     for (const field of [...(contextHeaders || []), ...this._context._proxyLogin, ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
     await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
   }
@@ -1227,7 +1269,7 @@ class Page extends Queries {
     } catch (error) {
       if (error !== failure && error instanceof Error)
         error.stack += '\n' + failure.stack.split('\n').slice(1).join('\n');
-      throw error;
+      throw formatErrorStack(error);
     } finally { clearTimeout(timer); }
   }
   #urlMatches(pattern) {
@@ -1527,7 +1569,7 @@ class Page extends Queries {
       this._driver.pages.delete(this._id);
       this._context._pages.delete(this);
       this._closed();
-    });
+    }).then(() => this._context._isolatedClosed);
   }
 }
 function containsHandles(value) {

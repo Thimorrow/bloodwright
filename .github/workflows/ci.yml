@@ -109,6 +109,7 @@ jobs:
             tools/runner-report-test.mjs \
             tools/runner-artifacts-test.mjs \
             tools/runner-last-failed-test.mjs \
+            tools/reference-inline-report-test.mjs \
             tools/reference-inline-test.mjs \
             tools/reference-inline-plan-test.mjs \
             tools/reference-inline-locks-test.mjs \
@@ -117,3 +118,30 @@ jobs:
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
           ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts
+
+  windows:
+    # The Windows template is a VM, not a GitHub runner label. Never expose
+    # machine credentials to PR code, forks, or a non-owner rerun.
+    if: >-
+      vars.INSTABOX_WINDOWS_CI == 'true' &&
+      github.repository == 'Thimorrow/bloodwright' &&
+      github.repository_id == '1511826894' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: instabox-medium
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install InstaBox CLI
+        run: npm install --prefix "$RUNNER_TEMP/ib" --no-audit --no-fund instabox@0.8.928
+      - name: Build and verify Windows x64 on InstaBox
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+        run: |
+          : "${INSTABOX_API_KEY:?Configure an InstaBox machine key for Windows CI}"
+          export PATH="$RUNNER_TEMP/ib/node_modules/.bin:$PATH"
+          bash tools/windows/instabox.sh "$GITHUB_SHA"

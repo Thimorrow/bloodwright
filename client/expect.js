@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
+import { formatErrorStack } from './errors.js';
 import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -661,6 +662,7 @@ function createExpect(defaults = {}, custom = {}) {
         if (original.matcherResult) err.matcherResult = original.matcherResult;
         if (original.stack) err.stack = err.toString() + original.stack.slice(original.toString().length);
       }
+      formatErrorStack(err);
       const bucket = soft && softErrors.getStore();
       if (!bucket) throw err;
       const steps = getActiveTestContext()?.steps;

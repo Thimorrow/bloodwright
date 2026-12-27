@@ -4,6 +4,7 @@ import { SourceMap } from 'node:module';
 import { dirname, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
+import { nativeStack } from './errors.js';
 
 export function originalLocation(file, source, site) {
   const match = source?.match(/\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([\w+/=]+)/);
@@ -44,7 +45,7 @@ export function diagnostics(sources, root) {
     chain.add(error);
     const message = (error.matcherResult ? 'Error' : error.name || 'Error') +
       (error.message ? ': ' + error.message : '');
-    const frames = String(boxes.get(error) ?? error.stack ?? '').split('\n')
+    const frames = nativeStack(String(boxes.get(error) ?? error.stack ?? '')).split('\n')
       .filter(s => /^\s*at /.test(s) && own(s));
     const result = {message:message.slice(0,65536), stack:[message,...frames].join('\n').slice(0,65536)};
     if (error._stepPath) result.stepPath = error._stepPath;
@@ -79,7 +80,7 @@ export function diagnostics(sources, root) {
   }
   return {serialize, flatten, box(error, stack) {
     if (!(error instanceof Error) || boxes.has(error)) return;
-    const frames = stack.split('\n').filter(own);
+    const frames = nativeStack(stack).split('\n').filter(own);
     // The first user frame is the call to test.step itself. A boxed step
     // reports its caller, while nested errors retain their own throw sites.
     boxes.set(error, frames.slice(frames.length > 1 ? 1 : 0).join('\n'));

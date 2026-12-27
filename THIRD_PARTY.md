@@ -10,3 +10,5 @@ Keep the [license](LICENSE) and [NOTICE](NOTICE) with the source archive. The re
 | [Pixel comparison](client/third_party/pixelmatch.js) | Playwright's copy of pixelmatch with an ES module export. Retain the Mapbox copyright and ISC license at the top of the file. |
 
 The source archive excludes the Blood compiler, installed npm packages, browsers and reference checkout. For a binary distribution, review the linked Blood runtime and its [upstream license and notices](https://github.com/anomalyco/blood/tree/v0.0.24) separately. Recheck all dependencies before bundling any additional software.
+
+The npm package includes the unmodified [Windows x64 curl 8.24.0_4 build](https://curl.se/windows/dl-8.24.0_4/curl-8.24.0_4-win64-mingw.zip). See `licenses/curl` in the archive for notices and the build manifest with dependency source URLs, including the Mozilla Public License 2.0 public suffix list.

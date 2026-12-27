@@ -26,7 +26,8 @@ async function setup(t, name) {
   t.after(async () => {
     server.closeAllConnections();
     server.close();
-    await rm(root, {recursive:true, force:true});
+    // WebKit can briefly retain a file handle after browser shutdown on Windows.
+    await rm(root, {recursive:true, force:true, maxRetries:5});
   });
   const dir = join(root, 'downloads');
   const browser = await engines[name].launch({downloadsPath:relative(process.cwd(), dir)});
@@ -68,7 +69,9 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       assert.equal(dirname(dirname(path)), dir);
       assert.notEqual(dirname(path), dirname(secondPath));
       assert.notEqual(basename(path), a.suggestedFilename());
-      assert.equal((await stat(dirname(path))).mode & 0o077, 0);
+      const directory = await stat(dirname(path));
+      assert.ok(directory.isDirectory());
+      if (process.platform !== 'win32') assert.equal(directory.mode & 0o077, 0);
       // A stale or forged handle must not let one context delete another's file.
       await assert.rejects(browser._driver.run(() => browser._driver.send('download.delete', {
         context:other.context()._id, selector:basename(path),

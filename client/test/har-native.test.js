@@ -72,7 +72,9 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.equal(await get(page, '/data-moved'), '{"live":true}');
     await page.goto(origin + '/moved');
     await context.close();
-    assert.equal((await lstat(path)).mode & 0o777, 0o600);
+    const archive = await lstat(path);
+    assert.ok(archive.isFile());
+    if (process.platform !== 'win32') assert.equal(archive.mode & 0o777, 0o600);
     assert.deepEqual(await readdir(join(dir, 'new')), ['full.har']);
 
     const {version, creator, browser:recorded, pages, entries} = await log(path);

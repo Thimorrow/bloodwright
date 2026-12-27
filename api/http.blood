@@ -852,21 +852,23 @@ priv fn send_http1_native(
     response
 }
 
+priv fn absolute_curl_path(path: str) -> bool {
+    if !std.os.windows() { return std.path.is_abs(path) }
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() < 3 { return false }
+    let drive = bytes[0]
+    let letter = (drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)
+    letter && bytes[1] == 58 && (bytes[2] == 47 || bytes[2] == 92)
+}
+
 priv fn escape_curl_config_value(s: str) -> str {
-    let out = ""
-    let bytes = std.bytes.of_str(s)
-    let i: u64 = 0
-    while i < bytes.len() {
-        let b = bytes[i]
-        if b == 92 { out.push("\\\\") }
-        else if b == 34 { out.push("\\\"") }
-        else if b == 9 { out.push("\\t") }
-        else if b == 13 { out.push("\\r") }
-        else if b == 10 { out.push("\\n") }
-        else { out.push(std.text.from_utf8_slice(bytes.view_of()[i..i + 1]) ?? "") }
-        i += 1
-    }
-    out
+    // Preserve UTF-8 in temporary paths and passphrases. Escape literal
+    // backslashes first so the escapes introduced below survive unchanged.
+    let out = std.text.replace(s, "\\", "\\\\")
+    out = std.text.replace(out, "\"", "\\\"")
+    out = std.text.replace(out, "\t", "\\t")
+    out = std.text.replace(out, "\r", "\\r")
+    std.text.replace(out, "\n", "\\n")
 }
 
 // For https:// URLs and proxied hops, delegate the connection to curl via safe argv + stdin config
@@ -885,7 +887,13 @@ priv fn send_via_curl(
     let rem_ns = remaining_timeout_ns(deadline_ns)?
     let temp_path = ""
 
-    let cmd = std.sys.command("curl")
+    // A packaged OpenSSL build can supply PEM, proxy ALPN and peer
+    // certificate reporting on Windows. Never search PATH for an override.
+    let executable = std.sys.Env.var("BLOOD_API_CURL")
+    if executable is .Some(path) && !absolute_curl_path(path) {
+        fail api_code_err("https_error", "BLOOD_API_CURL must be an absolute executable path")
+    }
+    let cmd = std.sys.command(executable ?? "curl")
     std.sys.arg(mut cmd, "-q")
     std.sys.arg(mut cmd, "--globoff")
     std.sys.arg(mut cmd, "--silent")

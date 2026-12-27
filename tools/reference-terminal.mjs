@@ -86,7 +86,8 @@ export function terminalOutput(report, format, options, env) {
   const count = tests.length;
   const lines = [];
   if (count) lines.push('Running ' + count + (count === 1 ? ' test' : ' tests') + ' using ' +
-    env.width + (env.width === 1 ? ' worker' : ' workers'), '');
+    env.width + (env.width === 1 ? ' worker' : ' workers') +
+    (env.seed === undefined ? '' : ' (shuffle seed ' + env.seed + ')'), '');
   let index = 0, dots = '', failure = 0;
   if (env.ordered?.length && !env.quiet)
     lines.push(env.ordered.map(chunk => chunk.text).join('').replace(/\n$/, ''));
@@ -111,9 +112,7 @@ export function terminalOutput(report, format, options, env) {
       const skipped = result.status === 'skipped';
       const last = i === test.results.length - 1;
       if (format === 'dot') {
-        dots += skipped ? show('°', 33) : !last ? show('×', 33) :
-          test.status === 'flaky' ? show('±', 33) : ok ? show('·', 32) : show(result.status === 'timedOut' ? 'T' : 'F', 31);
-        if (index % 80 === 0) dots += '\n';
+        dots += skipped ? '°' : !last ? '×' : test.status === 'flaky' ? '±' : ok ? '·' : result.status === 'timedOut' ? 'T' : 'F';
       } else if (format === 'line') {
         const heading = '[' + index + '/' + count + '] ' + (retry ? '(retries) ' : '') + title + retry;
         lines.push(heading);
@@ -131,7 +130,7 @@ export function terminalOutput(report, format, options, env) {
         const mark = skipped ? '-' : ok ? '✓' : '✘';
         list(index, title + retry, spec.title, result, mark);
       }
-      if (!env.quiet && format !== 'list') {
+      if (!env.ordered && !env.quiet && format !== 'list') {
         for (const chunks of [result.stdout, result.stderr]) {
           if (!chunks.length) continue;
           if (format === 'line') lines.push(chunks.map(c => streamText([c])).join('\n\n').trimEnd());
@@ -172,7 +171,10 @@ export function terminalOutput(report, format, options, env) {
         if (a.name === 'error-context' && a.path) diagnostics.push('Error Context: ' + relative(env.dir, a.path));
     }
   }
-  if (dots) lines.push(dots.trimEnd());
+  // The scheduler also counts tests blocked by a failed suite hook.
+  if (format === 'dot' && env.progress) dots = env.progress;
+  if (dots) lines.push(dots.replace(/./gu, (mark, i) => (i && i % 80 === 0 ? '\n' : '') +
+    show(mark, mark === '·' ? 32 : '×°±'.includes(mark) ? 33 : 31)));
   if (!inline) lines.push(...diagnostics);
   if (env.limit && env.didNotRun && report.stats.unexpected >= env.limit)
     lines.push('Testing stopped early after ' + env.limit + ' maximum allowed failures.');

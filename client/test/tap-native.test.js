@@ -50,7 +50,9 @@ for (const type of [chromium, firefox, webkit]) {
           const events = await page.evaluate(() => window.taps.splice(0));
           assert.deepEqual(events.map(event => [event.type, event.id, event.trusted, event.alt]), [
             ['pointerdown', 'target', true, true], ['touchstart', 'target', true, true],
-            ['touchend', 'target', true, true], ['click', 'target', true, true],
+            ['touchend', 'target', true, true],
+            // Windows WebKit drops Alt only on the synthesized click, as in Playwright 1.66.1.
+            ['click', 'target', true, !(type === webkit && process.platform === 'win32')],
           ]);
           assert.equal(events[0].pointer, 'touch');
           assert.deepEqual([events[1].x, events[1].y], [17, 21]);

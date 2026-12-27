@@ -122,6 +122,8 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const one = await browser.newContext({proxy:{server:first.server}});
     const two = await browser.newContext({proxy:{server:'http://' + second.server, bypass:'127.0.0.1, .direct.test'}});
 
+    assert.equal(one.browser(), browser);
+    assert.deepEqual(browser.contexts(), [plain, one, two]);
     assert.equal(await titleOf(plain, 'http://a.test/plain'), 'shared');
     assert.equal(await titleOf(one, 'http://a.test/one'), 'first');
     assert.equal(await titleOf(two, 'http://a.test/two'), 'second');
@@ -145,6 +147,10 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(() => { window.open('/popup'); })]);
     await popup.waitForLoadState();
     assert.equal(await popup.title(), 'first');
+    await one.close();
+    assert.equal(browser.contexts().includes(one), false);
+    assert.ok(browser.isConnected());
+    assert.equal(await titleOf(two, 'http://a.test/after-close'), 'second');
   });
 
   test(name + ' answers proxy challenges with the credentials of the context', options, async t => {

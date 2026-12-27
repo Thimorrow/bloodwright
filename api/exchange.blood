@@ -7,14 +7,14 @@ priv fn elapsed_ms(started: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - started).to_f64() / 1000000.0
 }
 
-// ECONNRESET is 104 on Linux and 54 on macOS.
+// ECONNRESET is 104 on Linux, 54 on macOS and 10054 on Windows.
 priv fn is_reset(kind: std.sys.IoKind) -> bool {
-    kind == .BrokenPipe || kind == .Other { code: 104 } || kind == .Other { code: 54 }
+    kind == .BrokenPipe || kind == .Other { code: 104 } || kind == .Other { code: 54 } || kind == .Other { code: 10054 }
 }
 
-// ECONNREFUSED is 111 on Linux and 61 on macOS.
+// ECONNREFUSED is 111 on Linux, 61 on macOS and 10061 on Windows.
 priv fn is_refused(kind: std.sys.IoKind) -> bool {
-    kind == .Other { code: 111 } || kind == .Other { code: 61 }
+    kind == .Other { code: 111 } || kind == .Other { code: 61 } || kind == .Other { code: 10061 }
 }
 
 priv fn read_error(kind: std.sys.IoKind) -> ApiError {

@@ -1,6 +1,7 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -49,7 +50,7 @@ const EXIT_NO_RETRY = 81;
 const [path, action, title, engine, retry] = process.argv.slice(2);
 let specFile = path ? resolvePath(path) : '';
 const inlineSuite = process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
-  specFile.includes('/.reference/playwright/tests/playwright-test/');
+  pathToFileURL(specFile).href.includes('/.reference/playwright/tests/playwright-test/');
 const inline = process.env.BLOOD_INLINE_PROJECT
   ? (await import('../tools/reference-inline.mjs')).installInlineHost(specFile)
   : undefined;
@@ -81,8 +82,8 @@ delete process.env.BLOOD_TEST_TSCONFIG;
 // Report the user's code, not the frames of this host. The upstream
 // comparison keeps the complete inspected error for its triage.
 const sources = new Map();
-const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
-const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const hostFrames = [import.meta.dirname + sep, pathToFileURL(import.meta.dirname).href + '/'];
+const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path)));
 
 // Soft assertions and several independent failures arrive in one
 // AggregateError. List the failures themselves.
@@ -124,7 +125,7 @@ registerHooks({
       if (eventSuite && specifier === './utils')
         return {url:new URL('./utils.ts',context.parentURL).href,shortCircuit:true};
       if ((eventSuite && specifier === '../../../packages/playwright-core/lib/coreBundle') ||
-          (pageListeners && specifier === '../../packages/playwright-core/lib/coreBundle'))
+          (pageListeners && context.parentURL === specURL && specifier === '../../packages/playwright-core/lib/coreBundle'))
         return {url:new URL('../tools/reference-events.mjs',import.meta.url).href,shortCircuit:true};
       // Match the resolved path, including imports from nested suites.
       const source = specifier.startsWith('.') ? new URL(specifier, context.parentURL).pathname : '';
@@ -179,7 +180,7 @@ registerHooks({
     return resolveProject(specifier, context, next);
   },
   load(url, context, next) {
-    if (action !== 'list' && url.startsWith('file:') && !url.includes('/node_modules/') && !hostFrames.some(path => url.startsWith(path + '/')) &&
+    if (action !== 'list' && url.startsWith('file:') && !url.includes('/node_modules/') && !hostFrames.some(path => url.startsWith(path)) &&
         /\.[cm]?[jt]sx?$/.test(url))
       sources.set(fileURLToPath(url), readFileSync(fileURLToPath(url), 'utf8'));
     // Node only strips types. This one upstream fixture also uses decorators.
@@ -379,7 +380,9 @@ class WorkerSession {
       try { await this.servers.stop(); } catch (e) { errors.push(e); }
       this.servers = undefined;
     }
-    for (const dir of this.outputDirs || []) rmSync(dir,{recursive:true,force:true});
+    // Windows may release profile locks after the browser process exits.
+    for (const dir of this.outputDirs || [])
+      await rm(dir, {recursive:true, force:true, maxRetries:process.platform === 'win32' ? 6 : 0});
     this.outputDirs = [];
     return errors;
   }

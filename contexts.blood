@@ -279,6 +279,18 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
         p.settle_spare()?
         p.spare = Spare {}
     }
+    if std.os.windows() && p.engine == "webkit" {
+        // The Windows network process retains open files for unfinished transfers.
+        let pending: Vec<str> = []
+        for id in p.downloads.items.keys_view() {
+            if p.downloads.items.get_view(id) is .Some(item) && item.context == context && !item.done {
+                pending.push(id.clone())
+            }
+        }
+        for id in pending {
+            let _ = p.send_engine("Playwright.cancelDownload", "{\"uuid\":${std.json.encode(id)}}")?
+        }
+    }
     let _ = p.call("Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(context)}}")?
     p.tracing.on_context_close(context)
     p.video.close_context(context)

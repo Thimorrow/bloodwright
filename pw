@@ -120,6 +120,7 @@ case "${1:-help}" in
         node tools/runner-artifacts-test.mjs
         node tools/runner-last-failed-test.mjs
         node tools/reference-inline-test.mjs
+        node tools/reference-inline-report-test.mjs
         node tools/reference-inline-plan-test.mjs
         node tools/reference-inline-locks-test.mjs
         node tools/tracing-test.mjs

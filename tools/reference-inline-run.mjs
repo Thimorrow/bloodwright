@@ -60,6 +60,10 @@ function runNative(runtime, plan, deadline, signal) {
       PATH: dirname(process.execPath), HOME: runtime, TMPDIR: runtime, NODE_NO_WARNINGS: '1',
       BLOOD_SUITE_PLAN: path, BLOOD_DRIVER: join(root, 'form-test'),
     };
+    if (process.platform === 'win32') Object.assign(env, {
+      SystemRoot:process.env.SystemRoot, TEMP:runtime, TMP:runtime,
+      BLOOD_WINDOWS_HOST:join(root, 'client/windows-host.mjs'),
+    });
     if (process.env.CHROMIUM) env.CHROMIUM = process.env.CHROMIUM;
     const child = spawn(join(root, 'runner/runner'), ['--json', '--reuse-browser'], {
       env, cwd:runtime, detached:process.platform !== 'win32', stdio:['ignore', 'pipe', 'pipe'],

@@ -17,7 +17,7 @@ See the [Apache-2.0 license](LICENSE), [NOTICE](NOTICE) and [third-party notices
 
 [Website](https://bloodwright.thimofej.de) · [npm](https://www.npmjs.com/package/bloodwright)
 
-Use Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64). Windows requires a Linux environment such as WSL2. No Blood compiler is required.
+Use Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64). On [Windows x64](RELEASING.md#windows-x64), use x64 Node and the Visual C++ Redistributable. Native Windows support is experimental. No Blood compiler is required.
 
 ```sh
 npm install -D bloodwright

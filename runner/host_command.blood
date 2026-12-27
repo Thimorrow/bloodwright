@@ -1,0 +1,14 @@
+namespace runner
+
+// Only fixed JS runs here. Test paths, titles and worker settings stay in argv.
+fn host_command(move args: Vec<str>) -> std.sys.Command {
+    if std.os.windows() {
+        let cmd = std.sys.command("node.exe")
+        cmd.args = ["-e", r#"import(require('node:url').pathToFileURL(process.env.BLOOD_WINDOWS_HOST || 'client/windows-host.mjs'))"#, "--"]
+        for arg in args { cmd.args.push(arg.clone()) }
+        return cmd
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = args
+    cmd
+}

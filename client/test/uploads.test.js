@@ -21,9 +21,10 @@ test('normalizeUploadPayload resolves paths, clears, and encodes payloads with M
     paths: [resolve('relative/a.txt')],
   });
 
-  assert.deepEqual(normalizeUploadPayload(['/abs/a.txt', 'rel/b.png']), {
+  const absolute = resolve('/abs/a.txt');
+  assert.deepEqual(normalizeUploadPayload([absolute, 'rel/b.png']), {
     kind: 'paths',
-    paths: ['/abs/a.txt', resolve('rel/b.png')],
+    paths: [absolute, resolve('rel/b.png')],
   });
 
   const payload = normalizeUploadPayload({

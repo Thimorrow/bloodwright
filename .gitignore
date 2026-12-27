@@ -14,3 +14,5 @@ __pycache__/
 /playwright-report/
 /artifacts/
 /inventory.json
+
+/form-test.exe

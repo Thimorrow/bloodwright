@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
 
 // Keep process paths, environment data, and internal scheduler fields out
 // of the user-facing JSON file.
@@ -7,7 +7,7 @@ export function reportProject(project) {
   const {name, id, metadata, timeout, repeatEach, testDir, outputDir, dependencies, teardown} = project;
   const retries = project.retries.length === 1 && !project.retries[0].condition ?
     project.retries[0].count : project.retries;
-  return {name, id, metadata, timeout, repeatEach, testDir, outputDir, dependencies, teardown, retries};
+  return {name, id, metadata, timeout, repeatEach, testDir:testDir?.split(sep).join('/'), outputDir:outputDir?.split(sep).join('/'), dependencies, teardown, retries};
 }
 
 export function reportTargets(params, config, cwd, configDir, env) {

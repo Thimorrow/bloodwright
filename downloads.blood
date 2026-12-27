@@ -20,13 +20,25 @@ fn DownloadStore.new() -> DownloadStore {
     DownloadStore { dirs: Map.new<str, DownloadDirectory>(), items: Map.new<str, DownloadRecord>() }
 }
 
-fn DownloadStore.close_context(mut store: DownloadStore, context: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn DownloadStore.close_context(mut store: DownloadStore, context: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(dir) = store.dirs.get_cloned(context) else { return }
     let ids: Vec<str> = []
     for id in store.items.keys_view() {
         if store.items.get_view(id) is .Some(item) && item.context == context { ids.push(id.clone()) }
     }
     for id in ids { let _ = store.items.remove(id) }
+    // WebKit can release the last download handle after context disposal.
+    if std.os.windows() {
+        let attempt: u64 = 0
+        while attempt < 8 {
+            if (try std.sys.Fs.remove_tree(dir.path)) is .Ok(_) {
+                let _ = store.dirs.remove(context)
+                return
+            }
+            std.time.sleep(std.time.millis(50))
+            attempt += 1
+        }
+    }
     std.sys.Fs.remove_tree(dir.path)?
     let _ = store.dirs.remove(context)
 }
@@ -51,7 +63,7 @@ fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) nee
     std.sys.Fs.create_dir_mode(path, 448)?
     p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept })
     let ctx = "\"browserContextId\":${std.json.encode(context)}"
-    let dest = std.json.encode(path)
+    let dest = std.json.encode(if std.os.windows() { path.replace("/", "\\") } else { path.clone() })
     if p.engine == "chromium" {
         let behavior = if accept { "allowAndName" } else { "deny" }
         let _ = p.call("Browser.setDownloadBehavior", "{$ctx,\"behavior\":\"$behavior\",\"downloadPath\":$dest,\"eventsEnabled\":true}")?
@@ -185,7 +197,7 @@ fn Page.download_command(mut p: Page, context: str, command: DownloadCommand) ->
     if !item.error.is_empty() { fail BrowserError { message: item.error } }
     if method == "download.path" { return "${dir.public_path}/$id" }
     if method == "download.saveAs" {
-        if (try std.path.parent(value)).ok() is .Some(parent) && !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        ensure_output_parent(value)?
         let _ = std.sys.Fs.copy_file(path, value)?
         return "ok"
     }

@@ -404,7 +404,7 @@ export function buildUpstreamFixtures(engine) {
   return {
     video: 'off',
     toImpl: object => object,
-    asset: name => decodeURIComponent(new URL('../.reference/playwright/tests/assets/' + name,import.meta.url).pathname),
+    asset: name => fileURLToPath(new URL('../.reference/playwright/tests/assets/' + name, import.meta.url)),
     browserVersion, browserMajorVersion: parseInt(browserVersion || '0'),
     get macVersion() { return process.platform === 'darwin' ? parseInt(execFileSync('/usr/bin/sw_vers',['-productVersion'],{encoding:'utf8'})) : 0; },
     defaultSameSiteCookieValue: engine === 'chromium' || (engine === 'webkit' && process.platform === 'linux') ? 'Lax' : 'None',

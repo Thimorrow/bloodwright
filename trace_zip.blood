@@ -255,10 +255,6 @@ fn ZipWriter.finish(move w: ZipWriter) -> Vec<u8> fails { ZipError } {
 
 fn ZipWriter.write_to_file(move w: ZipWriter, path: str) needs { std.sys.Fs } fails { ZipError, std.sys.IoError } {
     let bytes = w.finish()?
-    if (try std.path.parent(path)).ok() is .Some(parent) {
-        if !parent.is_empty() && parent != "." {
-            std.sys.Fs.make_dir_all(parent)?
-        }
-    }
+    ensure_output_parent(path)?
     std.sys.Fs.write(path, bytes)?
 }

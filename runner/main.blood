@@ -302,8 +302,7 @@ const NODE_CACHE: str = "NODE_COMPILE_CACHE=.blood/node-cache"
 
 priv fn host(path: str, retry: u64, title: str, engine: str) -> std.sys.Command {
     let action = if engine.is_empty() { "list" } else { "run" }
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", path.clone(), action.clone(), title.clone(), engine.clone(), "$retry"]
+    let cmd = host_command([NODE_CACHE, "node", "client/spec-host.mjs", path.clone(), action.clone(), title.clone(), engine.clone(), "$retry"])
     cmd
 }
 
@@ -311,7 +310,7 @@ priv fn attempt(spec: Spec, retry: u64, timeout: u32) -> Attempt needs { std.sys
     let path = spec.path.clone()
     let is_js = !spec.browser.is_empty()
     let cmd = if !is_js {
-        std.sys.command(if path.contains("/") { path.clone() } else { "./$path" })
+        std.sys.command(if path.contains("/") || (std.os.windows() && path.contains("\\")) { path.clone() } else { "./$path" })
     } else {
         let js = host(path, retry, spec.title, spec.browser)
         if spec.repeat is .Some(index) { js.args.push("$index") }
