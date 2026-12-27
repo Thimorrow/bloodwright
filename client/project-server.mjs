@@ -143,7 +143,7 @@ export async function startServer(server, dir, resources, signal) {
       throw Error('webServer ' + (url ?? port) + ' is already used');
     }
     const child = spawn(command, {
-      cwd: resolve(dir, server.cwd ?? '.'), shell:true, detached:true, stdio:['ignore','pipe','pipe'],
+      cwd: resolve(dir, server.cwd ?? '.'), shell:true, detached:process.platform !== 'win32', windowsHide:true, stdio:['ignore','pipe','pipe'],
       env:{ BROWSER:'none', FORCE_COLOR:'1', DEBUG_COLORS:'1', ...process.env, ...server.env },
     });
     const closed = new Promise(done => child.once('close', done));
