@@ -477,6 +477,23 @@ priv fn pump_stdin_feed(move sink: std.sync.Sink<str>, move initial: std.bytes.B
 // Wait for the next client command while proactively pushing browser events.
 priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, BrowserError } {
+    // While page tasks are in flight, Node actively polls them with page.poll
+    // (or discards them). Waiting on stdin avoids pumping a modal dialog event
+    // ahead of the client's next poll for an already-completed task reply.
+    if !browser.page_tasks.is_empty() {
+        loop {
+            if browser.wait_client_line(1000000000)? is .Some(line) {
+                let request = try { parse_command(line)? } catch {
+                    std.json.Bad { .. } => {
+                        respond("", false, "Invalid driver request")?
+                        continue
+                    }
+                }
+                return .Some(request)
+            }
+            if browser.client_eof() { return .None }
+        }
+    }
     // Most sequential client commands arrive within ~0.2 ms of the previous
     // reply. Waiting briefly on stdin avoids blocking on the browser pipe
     // between back-to-back actions while keeping pushed events immediate.

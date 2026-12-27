@@ -1051,33 +1051,8 @@ async function listProject() {
   write(JSON.stringify(results));
 }
 
-async function listBatch() {
-  console.log = console.error;
-  const results = [];
-  for (const path of [specFile, ...process.argv.slice(7)]) {
-    resetRegistry();
-    specFile = resolvePath(path);
-    try {
-      await loadSpec();
-      let titles = listTitles();
-      const beforeFilter = titles.length;
-      if (project) {
-        writeCatalog(project.resultsDir, specFile, registry);
-        titles = projectTitles(titles);
-      }
-      const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
-      results.push({ path, titles: items, filtered: Boolean(beforeFilter && !items.length), error: '' });
-    } catch (error) {
-      results.push({ path, titles: [], filtered: false, error: inspect(error, { depth: 4 }).slice(0, 65536) });
-    }
-  }
-  process.stdout.write(JSON.stringify(results));
-}
-
 if (action === 'project-list' && (inline || project)) {
   await listProject();
-} else if (action === 'list-batch') {
-  await listBatch();
 } else if (action === 'serve') {
   await serve();
 } else {

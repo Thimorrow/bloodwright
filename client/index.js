@@ -575,6 +575,12 @@ class Page extends Queries {
 
   #engines = '[]';
   #testId = 'data-testid';
+  #eventFailure;
+  get _eventFailure() { return this.#eventFailure; }
+  set _eventFailure(error) {
+    this.#eventFailure = error;
+    if (error) this._driver?._notifyEvent?.();
+  }
   async #send(method, selector, value) {
     if (this.isClosed())
       throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
@@ -1218,6 +1224,11 @@ class Page extends Queries {
       if (expired) throw failure;
       if (this._crashed) throw Error('Page crashed');
       if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
+      if (this._eventFailure) {
+        const error = this._eventFailure;
+        this._eventFailure = undefined;
+        throw error;
+      }
     };
     const wait = async matches => {
       for (;;) {
