@@ -1,0 +1,2 @@
+# Public sample WebSocket nonce from RFC 6455, not a secret.
+c6863af252bfe5a036717fe443e2992e1144aabf:client/test/browser-server.test.js:generic-api-key:24
