@@ -9,6 +9,9 @@ import { test as base, expect as baseExpect } from '../client/test.js';
 import { chromium } from '../client/index.js';
 import { commonFixtures } from '../.reference/playwright/tests/config/commonFixtures.ts';
 import { resolveConfig } from './reference-mcp-config.mjs';
+import { connectTestMcp, prepareDebugTest as prepareDebug } from './reference-test-mcp-client.mjs';
+
+export const prepareDebugTest = (...args) => prepareDebug(writeFiles, ...args);
 
 export async function writeFiles(files, {update = false} = {}) {
   const {writeFiles: writeProject} = await import('./reference-inline.mjs');
@@ -185,10 +188,19 @@ export const test = serverTest.extend({
       });
     } finally { await browserContext?.close().catch(() => {}); }
   },
-  startClient: async ({server, mcpBrowser, mcpArgs, mcpCaps}, use, info) => {
+  startClient: async ({server, mcpBrowser, mcpArgs, mcpCaps, mcpServerType}, use, info) => {
     const clients = [];
     try {
       await use(async (options = {}) => {
+        if (mcpServerType === 'test-mcp') {
+          let args = [...mcpArgs ?? [], ...options.args ?? []];
+          if (!args.some(arg => arg.startsWith('--config'))) args.unshift('--config=' + info.outputPath());
+          args = args.filter(arg => !options.omitArgs?.includes(arg));
+          const session = await connectTestMcp({cwd:options.cwd ?? info.outputPath(), args,
+            roots:options.roots, clientName:options.clientName});
+          clients.push(session.client);
+          return {client:session.client, stderr:session.stderr};
+        }
         const {browser, config, outputDir, cwd: clientCwd, roots} = resolveConfig(options, {origin:server.PREFIX, cwd:info.outputPath(),
           browser:mcpBrowser, args:mcpArgs, caps:mcpCaps});
         const parsedRoots = !config.ignoreRoots && roots?.length

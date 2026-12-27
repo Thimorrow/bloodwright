@@ -49,6 +49,438 @@ priv fn header_object(headers: Vec<Header>) -> str {
     "{${std.text.join(entries, ",")}}"
 }
 
+// Routes of the MCP browser_route tools. A JSON-RPC session has no route
+// client on standard input, so matching and replies are decided here.
+priv struct McpRoute {
+    pattern: str
+    resource_type: str = ""
+    abort: str = ""
+    status: Option<u64> = .None
+    body: Option<str> = .None
+    body_file: Option<str> = .None
+    // The bytes of bodyFile, in base64, read when the route is added.
+    file_body: str = ""
+    content_type: str = ""
+    add_headers: Vec<Header> = []
+    remove_headers: Vec<str> = []
+    allow_origin: Option<str> = .None
+    upstream: Option<str> = .None
+    hits: u64 = 0
+}
+
+priv struct McpRoutes {
+    priv entries: Vec<McpRoute> = []
+    // Requests whose real response still needs the route's headers.
+    priv pending: Map<str, McpOverride>
+}
+
+priv struct McpOverride {
+    status: Option<u64> = .None
+    content_type: str = ""
+    allow_origin: Option<str> = .None
+}
+
+priv fn McpRoutes.new() -> McpRoutes { McpRoutes { pending: Map.new<str, McpOverride>() } }
+
+// Whether a paused request belongs to these routes instead of the client.
+priv fn McpRoutes.active(r: McpRoutes) -> bool { !r.entries.is_empty() || !r.pending.is_empty() }
+
+priv fn McpRoutes.is_empty(r: McpRoutes) -> bool { r.entries.is_empty() }
+
+@derive(Copy)
+priv enum GlobToken {
+    Byte { value: u8 },
+    Segment,
+    Any,
+    AnyDirectory,
+    OptionalDirectory,
+}
+
+priv fn glob_alternatives(glob: str) -> Vec<str> fails { BrowserError } {
+    let done: Vec<str> = [""]
+    let group: Vec<str> = []
+    let inside = false
+    let start: u64 = 0
+    let i: u64 = 0
+    // Split outside escapes. A group multiplies the alternatives before it.
+    while i < glob.len() {
+        let c = glob.byte(i)
+        if c == 92 && i + 1 < glob.len() {
+            i += 2
+            continue
+        }
+        if c == 123 || c == 125 || (c == 44 && inside) {
+            if c == 123 && inside { fail BrowserError { message: "Invalid glob pattern ${std.json.encode(glob)}: nested '{' is not supported" } }
+            if c == 125 && !inside { fail BrowserError { message: "Invalid glob pattern ${std.json.encode(glob)}: unmatched '}'" } }
+            let piece = glob[start..i].clone()
+            if c == 123 {
+                let next: Vec<str> = []
+                for head in done { next.push("$head$piece") }
+                done = move next
+                group = []
+                inside = true
+            } else {
+                group.push(piece)
+                if c == 125 {
+                    if done.len() * group.len() > 64 { fail BrowserError { message: "Too many alternatives in a glob pattern" } }
+                    let next: Vec<str> = []
+                    for head in done { for tail in group { next.push("$head$tail") } }
+                    done = move next
+                    inside = false
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if inside { fail BrowserError { message: "Invalid glob pattern ${std.json.encode(glob)}: unmatched '{'" } }
+    let rest = glob[start..glob.len()].clone()
+    let out: Vec<str> = []
+    for head in done { out.push("$head$rest") }
+    out
+}
+
+priv fn glob_tokens(glob: str) -> Vec<GlobToken> {
+    let tokens: Vec<GlobToken> = []
+    let i: u64 = 0
+    while i < glob.len() {
+        let c = glob.byte(i)
+        if c == 92 && i + 1 < glob.len() {
+            tokens.push(.Byte { value: glob.byte(i + 1) })
+            i += 2
+        } else if c == 42 {
+            let after_slash = i > 0 && glob.byte(i - 1) == 47
+            let end = i
+            while end < glob.len() && glob.byte(end) == 42 { end += 1 }
+            if end - i == 1 {
+                tokens.push(.Segment)
+            } else if end < glob.len() && glob.byte(end) == 47 {
+                tokens.push(if after_slash { .OptionalDirectory } else { .AnyDirectory })
+                end += 1
+            } else {
+                tokens.push(.Any)
+            }
+            i = end
+        } else {
+            tokens.push(.Byte { value: c })
+            i += 1
+        }
+    }
+    tokens
+}
+
+// Track every reachable URL offset, so stars cannot backtrack exponentially.
+priv fn glob_tokens_match(tokens: Vec<GlobToken>, url: str) -> bool {
+    let size = url.len() + 1
+    let reached: Vec<bool> = Vec.filled<bool>(size, false)
+    reached[0] = true
+    for token in tokens {
+        let next: Vec<bool> = Vec.filled<bool>(size, false)
+        // An earlier offset from which this token can still extend.
+        let open = false
+        for j in 0..size {
+            match token {
+                .Byte { value } => {
+                    next[j] = j > 0 && reached[j - 1] && url.byte(j - 1) == value
+                },
+                .Segment => {
+                    if j > 0 && url.byte(j - 1) == 47 { open = false }
+                    if reached[j] { open = true }
+                    next[j] = open
+                },
+                .Any => {
+                    if reached[j] { open = true }
+                    next[j] = open
+                },
+                .AnyDirectory => {
+                    next[j] = open && url.byte(j - 1) == 47
+                    if reached[j] { open = true }
+                },
+                .OptionalDirectory => {
+                    next[j] = reached[j] || (open && url.byte(j - 1) == 47)
+                    if j > 0 && reached[j - 1] { open = true }
+                },
+            }
+        }
+        reached = move next
+    }
+    reached[url.len()]
+}
+
+// Playwright's URL glob. A bare origin also matches its root path.
+priv fn route_pattern_matches(pattern: str, url: str) -> bool fails { BrowserError } {
+    let glob = pattern.clone()
+    if (glob.starts_with("http://") || glob.starts_with("https://")) && !glob.contains("*") {
+        let parts = glob.split("/")
+        if parts.len() == 3 { glob.push("/") }
+    }
+    glob = glob.replace(" ", "%20")
+    for alternative in glob_alternatives(glob)? {
+        if glob_tokens_match(glob_tokens(alternative), url) { return true }
+    }
+    false
+}
+
+priv const ROUTE_RESOURCE_TYPES: str = " document stylesheet image media font script texttrack xhr fetch eventsource manifest beacon ping cspreport other "
+
+priv fn abort_reason(code: str) -> str fails { BrowserError } {
+    match code {
+        "failed" => "Failed",
+        "aborted" => "Aborted",
+        "accessdenied" => "AccessDenied",
+        "addressunreachable" => "AddressUnreachable",
+        "blockedbyclient" => "BlockedByClient",
+        "blockedbyresponse" => "BlockedByResponse",
+        "connectionaborted" => "ConnectionAborted",
+        "connectionclosed" => "ConnectionClosed",
+        "connectionfailed" => "ConnectionFailed",
+        "connectionrefused" => "ConnectionRefused",
+        "connectionreset" => "ConnectionReset",
+        "internetdisconnected" => "InternetDisconnected",
+        "namenotresolved" => "NameNotResolved",
+        "timedout" => "TimedOut",
+        _ => fail BrowserError { message: "Invalid abort error code ${std.json.encode(code)}" }
+    }
+}
+
+priv fn route_content_type(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    for pair in [".json application/json", ".html text/html", ".htm text/html", ".txt text/plain",
+        ".js text/javascript", ".mjs text/javascript", ".css text/css", ".csv text/csv",
+        ".xml application/xml", ".svg image/svg+xml", ".png image/png", ".jpg image/jpeg",
+        ".jpeg image/jpeg", ".gif image/gif", ".webp image/webp", ".pdf application/pdf",
+        ".wasm application/wasm"] {
+        let parts = pair.split(" ")
+        if lower.ends_with(parts[0]) { return parts[1].clone() }
+    }
+    "application/octet-stream"
+}
+
+// Header names are case-insensitive. The last value of a name wins.
+priv fn set_route_header(mut headers: Vec<Header>, name: str, value: str) {
+    let key = std.text.ascii_lower_str(name)
+    remove_route_header(mut headers, key)
+    headers.push(Header { name: key, value: value.clone() })
+}
+
+priv fn remove_route_header(mut headers: Vec<Header>, name: str) {
+    let key = std.text.ascii_lower_str(name)
+    let kept: Vec<Header> = []
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) != key { kept.push(Header { name: h.name.clone(), value: h.value.clone() }) }
+    }
+    headers = move kept
+}
+
+// `args` are the browser_route arguments. `file_body` is the base64 content of
+// bodyFile, which the caller reads because this module has no file access.
+priv fn McpRoutes.add(mut r: McpRoutes, args: std.json.Cursor, file_body: str = "") -> str
+    fails { std.json.Bad, BrowserError } {
+    let route = McpRoute { pattern: args.field("pattern")?.as_str()?, file_body: file_body.clone() }
+    // Reject a malformed glob now, not on the first request.
+    let _ = route_pattern_matches(route.pattern, "")?
+    if args.opt_field("headers")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(item) {
+            let line = item.as_str()?
+            let colon = try { line.find(":")? } catch { NotFound => 0 }
+            if colon == 0 { fail BrowserError { message: "Invalid header \"$line\": expected \"Name: Value\"" } }
+            let name = line[0..colon].trim().clone()
+            let value = line[colon + 1..line.len()].trim().clone()
+            if name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n") {
+                fail BrowserError { message: "Invalid header: line breaks are not allowed" }
+            }
+            route.add_headers.push(Header { name, value })
+        }
+    }
+    let removed = args.str_or("removeHeaders", "")?
+    if !removed.is_empty() {
+        for name in removed.split(",") { route.remove_headers.push(name.trim().clone()) }
+    }
+    route.resource_type = args.str_or("resourceType", "")?
+    if !route.resource_type.is_empty() && !ROUTE_RESOURCE_TYPES.contains(" ${route.resource_type} ") {
+        fail BrowserError { message: "Invalid resourceType ${std.json.encode(route.resource_type)}" }
+    }
+    route.abort = args.str_or("abort", "")?
+    if !route.abort.is_empty() { let _ = abort_reason(route.abort)? }
+    route.body = args.opt_str("body")?
+    route.body_file = args.opt_str("bodyFile")?
+    route.upstream = args.opt_str("upstream")?
+    let sources: Vec<str> = []
+    if !route.abort.is_empty() { sources.push("\"abort\"") }
+    if route.body.is_some() { sources.push("\"body\"") }
+    if route.body_file.is_some() { sources.push("\"bodyFile\"") }
+    if route.upstream.is_some() { sources.push("\"upstream\"") }
+    if sources.len() > 1 {
+        fail BrowserError { message: "Options ${std.text.join(sources, " and ")} are mutually exclusive" }
+    }
+    if route.upstream is .Some(url) && !url.starts_with("http://") && !url.starts_with("https://") {
+        fail BrowserError { message: "Invalid upstream \"$url\": expected an absolute http(s) URL" }
+    }
+    if args.opt_field("status")? is .Some(status) {
+        let code = status.as_u64()?
+        if code < 100 || code > 599 { fail BrowserError { message: "Invalid status $code" } }
+        route.status = .Some(code)
+    }
+    route.content_type = args.str_or("contentType", "")?
+    route.allow_origin = args.opt_str("allowOrigin")?
+    if r.entries.len() >= 256 { fail BrowserError { message: "Too many routes" } }
+    let message = "Route added for pattern: ${route.pattern}"
+    r.entries.push(move route)
+    message
+}
+
+// An empty pattern removes every route.
+priv fn McpRoutes.remove(mut r: McpRoutes, pattern: str = "") -> str {
+    let kept: Vec<McpRoute> = []
+    let removed: u64 = 0
+    while !r.entries.is_empty() {
+        let entry = try { r.entries.pop()? } catch { NotFound => break }
+        if pattern.is_empty() || entry.pattern == pattern { removed += 1 } else { kept.push(move entry) }
+    }
+    while !kept.is_empty() {
+        let entry = try { kept.pop()? } catch { NotFound => break }
+        r.entries.push(move entry)
+    }
+    if pattern.is_empty() { "Removed all $removed route(s)" }
+    else { "Removed $removed route(s) for pattern: $pattern" }
+}
+
+priv fn McpRoutes.list(r: McpRoutes) -> str {
+    if r.entries.is_empty() { return "No active routes" }
+    let lines: Vec<str> = []
+    for i in 0..r.entries.len() {
+        let details: Vec<str> = []
+        let pattern = r.entries[i].pattern.clone()
+        if !r.entries[i].resource_type.is_empty() { details.push("resourceType=${r.entries[i].resource_type}") }
+        if !r.entries[i].abort.is_empty() { details.push("abort=${r.entries[i].abort}") }
+        if r.entries[i].status is .Some(status) { details.push("status=$status") }
+        if r.entries[i].body is .Some(body) {
+            let shown = if body.len() > 50 { "${body[0..body.floor_char_boundary(50)]}..." } else { body.clone() }
+            details.push("body=$shown")
+        }
+        if r.entries[i].body_file is .Some(path) { details.push("bodyFile=$path") }
+        if !r.entries[i].content_type.is_empty() { details.push("contentType=${r.entries[i].content_type}") }
+        if !r.entries[i].add_headers.is_empty() {
+            let fields: Vec<str> = []
+            for h in r.entries[i].add_headers { fields.push("${std.json.encode(h.name)}:${std.json.encode(h.value)}") }
+            details.push("addHeaders={${std.text.join(fields, ",")}}")
+        }
+        if !r.entries[i].remove_headers.is_empty() { details.push("removeHeaders=${std.text.join(r.entries[i].remove_headers, ",")}") }
+        if r.entries[i].allow_origin is .Some(origin) { details.push("allowOrigin=$origin") }
+        if r.entries[i].upstream is .Some(url) { details.push("upstream=$url") }
+        details.push("hits=${r.entries[i].hits}")
+        lines.push("${i + 1}. $pattern (${std.text.join(details, ", ")})")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn status_phrase(status: u64) -> str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content",
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 418 => "I'm a teapot", 429 => "Too Many Requests",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway",
+        503 => "Service Unavailable", 504 => "Gateway Timeout",
+        _ => "Unknown"
+    }
+}
+
+priv fn McpRoute.fulfillment(route: McpRoute) -> str {
+    let headers: Vec<Header> = []
+    for h in route.add_headers { set_route_header(mut headers, h.name, h.value) }
+    if route.allow_origin is .Some(origin) { set_route_header(mut headers, "access-control-allow-origin", origin) }
+    let from_file = route.body_file.is_some()
+    let content_type = if !route.content_type.is_empty() { route.content_type.clone() }
+        else if route.body_file is .Some(path) { route_content_type(path) }
+        else { "" }
+    if !content_type.is_empty() { set_route_header(mut headers, "content-type", content_type) }
+    let body = if from_file { route.file_body.clone() } else { std.enc.base64_str(std.bytes.of_str(route.body ?? "").view_of(), .Standard) }
+    let status = route.status ?? 200
+    let mime = if content_type.is_empty() { "text/plain" } else { content_type }
+    "{\"action\":\"fulfill\",\"status\":$status,\"statusText\":${std.json.encode(status_phrase(status))},\"mimeType\":${std.json.encode(mime)},\"headers\":${std.json.encode(headers)},\"body\":${std.json.encode(body)}}"
+}
+
+priv fn McpRoutes.response_reply(mut r: McpRoutes, key: str, event: std.json.Cursor) -> str
+    fails { std.json.Bad } {
+    let found = r.pending.remove(key)
+    if event.opt_str("responseErrorReason")? is .Some(reason) {
+        return "{\"action\":\"abort\",\"reason\":${std.json.encode(reason)}}"
+    }
+    let .Some(change) = found else { return "{\"action\":\"continueResponse\"}" }
+    let headers: Vec<Header> = []
+    if event.opt_field("responseHeaders")? is .Some(list) { headers = list.decode<Vec<Header>>()? }
+    // Keep repeated headers such as Set-Cookie. Replace only the named ones.
+    if change.allow_origin is .Some(origin) { set_route_header(mut headers, "access-control-allow-origin", origin) }
+    if !change.content_type.is_empty() { set_route_header(mut headers, "content-type", change.content_type) }
+    let status = change.status ?? event.field("responseStatusCode")?.as_u64()?
+    "{\"action\":\"continueResponse\",\"status\":$status,\"headers\":${std.json.encode(headers)}}"
+}
+
+// The reply for one paused request, in the shape route_reply accepts. Later
+// routes win. A route which only edits headers falls back to earlier ones.
+priv fn McpRoutes.intercept(mut r: McpRoutes, engine: str, source: str, id: str, event: std.json.Cursor, resource: str) -> str
+    fails { std.json.Bad, BrowserError } {
+    let key = "$source $id"
+    if event.opt_field("responseStatusCode")?.is_some() || event.opt_field("responseErrorReason")?.is_some() {
+        return r.response_reply(key, event)?
+    }
+    let unchanged = "{\"action\":\"continue\"}"
+    // Routes apply to the first request of a redirect chain only.
+    if event.opt_str("redirectedRequestId")?.is_some() || event.opt_str("redirectedFrom")?.is_some() { return unchanged }
+    let req = event.opt_field("request")? ?? event
+    let url = req.field("url")?.as_str()?
+    let headers: Vec<Header> = []
+    if req.opt_field("headers")? is .Some(found) {
+        let fields = found
+        if engine == "firefox" {
+            headers = fields.decode<Vec<Header>>()?
+        } else {
+            while fields.next_field()? is .Some(field) {
+                headers.push(Header { name: field.key_str()?, value: field.value.as_str()? })
+            }
+        }
+    }
+    let edited = false
+    let i = r.entries.len()
+    while i > 0 {
+        i -= 1
+        if !route_pattern_matches(r.entries[i].pattern, url)? { continue }
+        if !r.entries[i].resource_type.is_empty() && r.entries[i].resource_type != resource { continue }
+        r.entries[i].hits += 1
+        if !r.entries[i].abort.is_empty() {
+            let reason = abort_reason(r.entries[i].abort)?
+            // Firefox and WebKit have their own, shorter lists of reasons.
+            return if engine == "chromium" { "{\"action\":\"abort\",\"reason\":\"$reason\"}" }
+                else { "{\"action\":\"abort\"}" }
+        }
+        let mocked = r.entries[i].upstream.is_none() &&
+            (r.entries[i].status.is_some() || r.entries[i].body.is_some() || r.entries[i].body_file.is_some())
+        if mocked { return r.entries[i].fulfillment() }
+        for h in r.entries[i].add_headers { set_route_header(mut headers, h.name, h.value) }
+        for name in r.entries[i].remove_headers { remove_route_header(mut headers, name) }
+        if !r.entries[i].add_headers.is_empty() || !r.entries[i].remove_headers.is_empty() { edited = true }
+        if r.entries[i].upstream.is_some() || r.entries[i].allow_origin.is_some() {
+            if engine != "chromium" {
+                return "{\"action\":\"abort\"}"
+            }
+            let change = McpOverride {
+                status: r.entries[i].status, content_type: r.entries[i].content_type.clone(),
+                allow_origin: r.entries[i].allow_origin.clone()
+            }
+            r.pending.insert(key, move change)
+            let out = "{\"action\":\"continue\",\"interceptResponse\":true"
+            if r.entries[i].upstream is .Some(target) { out.push(",\"url\":${std.json.encode(target)}") }
+            if edited { out.push(",\"headers\":${std.json.encode(headers)}") }
+            out.push("}")
+            return out
+        }
+    }
+    if edited { "{\"action\":\"continue\",\"headers\":${std.json.encode(headers)}}" } else { unchanged }
+}
+
 // Keep context headers separate from opener-only overrides. A new target
 // must have them before its first navigation leaves the browser.
 fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.sys.Stdio, std.sys.Clock }
@@ -137,6 +569,11 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
         if !enabled && !authenticate { let _ = p.call("Fetch.disable", "{}")? }
         let _ = p.call("Network.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
         if enabled && !authenticate { let _ = p.call("Fetch.enable", "{}")? }
+        for frame_session in p.page_isolated_sessions(p.session) {
+            if !enabled && !authenticate { p.send_quietly(frame_session, "Fetch.disable", "{}")? }
+            p.send_quietly(frame_session, "Network.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
+            if enabled && !authenticate { p.send_quietly(frame_session, "Fetch.enable", "{}")? }
+        }
     }
     if enabled { let _ = p.routing.insert(p.session.clone()) }
     else { let _ = p.routing.remove(p.session) }
@@ -201,12 +638,13 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     if !p.storage_session.is_empty() && source == p.storage_session {
         return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
     }
+    let owner = p.frame_owner_session(source) ?? source.clone()
     if p.engine == "chromium" {
-        if p.tabs.get_view(source) is .Some(tab) && p.answers_challenges(tab.context) {
+        if p.tabs.get_view(owner) is .Some(tab) && p.answers_challenges(tab.context) {
             let id = event.str_or("networkId", request_id)?
             p.auth_requests.insert("$source $id", "$source $request_id")
         }
-        if !p.routing.contains(source) {
+        if !p.routing.contains(source) && !p.routing.contains(owner) {
             return p.send_quietly(source, "Fetch.continueRequest", "{\"requestId\":${std.json.encode(request_id)}}")?
         }
     }
@@ -224,7 +662,7 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
         }
     }
     let key = std.json.encode(request_id)
-    let session = std.json.encode(source)
+    let session = std.json.encode(owner)
     let net = std.json.encode(event.str_or("networkId", request_id)?)
     let raw = try { std.text.from_utf8_slice(req.raw()?)? } catch {
         std.Malformed { .. } => fail BrowserError { message: "Invalid browser request" },
@@ -305,6 +743,8 @@ priv fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: 
         }
     } else if action == "continue" {
         method = if wk { "Network.interceptWithRequest" } else if ff { "Network.resumeInterceptedRequest" } else { "Fetch.continueRequest" }
+        // The MCP routes edit a real response after it arrives.
+        if reply.bool_or("interceptResponse", false)? { extra.push(",\"interceptResponse\":true") }
         for field in ["url", "method", "postData"] {
             if reply.opt_str(field)? is .Some(value) { extra.push(",\"$field\":${std.json.encode(value)}") }
         }
@@ -312,6 +752,13 @@ priv fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: 
             let headers = list.decode<Vec<Header>>()?
             let encoded = if wk { header_object(headers) } else { std.json.encode(headers) }
             extra.push(",\"headers\":$encoded")
+        }
+    } else if action == "continueResponse" {
+        // Chromium only. Without overrides the response passes unchanged.
+        method = "Fetch.continueResponse"
+        if reply.opt_field("status")? is .Some(status) {
+            let headers = reply.field("headers")?.decode<Vec<Header>>()?
+            extra = ",\"responseCode\":${status.as_u64()?},\"responseHeaders\":${std.json.encode(headers)}"
         }
     } else {
         method = if wk { "Network.interceptRequestWithError" } else if ff { "Network.abortInterceptedRequest" } else { "Fetch.failRequest" }
@@ -387,4 +834,97 @@ test "Chromium route type lookup is optional, bounded and preserves the debug pi
         let reply = p.call("Browser.getVersion", "{}")?
         assert !std.json.Cursor.new(reply).field("product")?.as_str()?.is_empty()
     }
+}
+
+test "MCP route globs follow Playwright's segment and group rules" {
+    assert route_pattern_matches("**/api/users", "http://localhost:1/api/users")?
+    assert !route_pattern_matches("**/api/users", "http://localhost:1/api/users?x=1")?
+    assert !route_pattern_matches("**/api/users", "http://localhost:1/api/users/2")?
+    assert route_pattern_matches("**", "https://example.com/a/b?c")?
+    assert route_pattern_matches("**/", "http://localhost:1/")?
+    assert route_pattern_matches("http://localhost:1", "http://localhost:1/")?
+    assert route_pattern_matches("http://h/*.js", "http://h/a.js")?
+    assert !route_pattern_matches("http://h/*.js", "http://h/d/a.js")?
+    assert route_pattern_matches("http://h/**/a.js", "http://h/a.js")?
+    assert route_pattern_matches("http://h/**/a.js", "http://h/x/y/a.js")?
+    assert !route_pattern_matches("http://h/**/a.js", "http://h/xa.js")?
+    assert route_pattern_matches("**/*.{png,jpg}", "http://h/i/x.jpg")?
+    assert !route_pattern_matches("**/*.{png,jpg}", "http://h/i/x.gif")?
+    assert route_pattern_matches("**/a?b=1", "http://h/a?b=1")?
+    assert route_pattern_matches("**/\\*", "http://h/*")?
+    assert !route_pattern_matches("**/\\*", "http://h/x")?
+    for bad in ["{a", "a}", "{a,{b}}"] {
+        let message = try {
+            let _ = route_pattern_matches(bad, "")?
+            "accepted"
+        } catch { BrowserError { message } => message }
+        assert message.starts_with("Invalid glob pattern")
+    }
+}
+
+priv fn route_event(url: str, headers: str = "{}") -> str {
+    "{\"requestId\":\"1\",\"request\":{\"url\":${std.json.encode(url)},\"method\":\"GET\",\"headers\":$headers}}"
+}
+
+priv fn route_decision(mut routes: McpRoutes, event: str, resource: str = "fetch") -> str
+    fails { std.json.Bad, BrowserError } {
+    routes.intercept("chromium", "s", "1", std.json.Cursor.new(event), resource)?
+}
+
+test "MCP routes give later routes precedence and fall back through header edits" {
+    let routes = McpRoutes.new()
+    assert routes.list() == "No active routes"
+    assert !routes.active()
+    let _ = routes.add(std.json.Cursor.new(r#"{"pattern":"**/a","body":"old"}"#))?
+    let _ = routes.add(std.json.Cursor.new(r#"{"pattern":"**","headers":["X-A: 1","x-a: 2"],"removeHeaders":"X-Drop"}"#))?
+    // The header route falls back to the earlier mock of the same URL.
+    assert route_decision(mut routes, route_event("http://h/a"))?.contains("\"body\":\"b2xk\"")
+    let edited = route_decision(mut routes, route_event("http://h/b", r#"{"X-Drop":"y","X-Keep":"z"}"#))?
+    assert edited == r#"{"action":"continue","headers":[{"name":"X-Keep","value":"z"},{"name":"x-a","value":"2"}]}"#
+    let _ = routes.add(std.json.Cursor.new(r#"{"pattern":"**/a","status":404,"resourceType":"image"}"#))?
+    assert route_decision(mut routes, route_event("http://h/a"), "image")?.contains("\"status\":404")
+    // Another resource type skips that route without counting a hit.
+    assert route_decision(mut routes, route_event("http://h/a"))?.contains("\"status\":200")
+    let list = routes.list()
+    assert list.contains("1. **/a (body=old, hits=2)")
+    assert list.contains("3. **/a (resourceType=image, status=404, hits=1)")
+    assert routes.remove("**/a") == "Removed 2 route(s) for pattern: **/a"
+    assert routes.list().starts_with("1. ** (addHeaders={\"X-A\":\"1\",\"x-a\":\"2\"}, removeHeaders=X-Drop, hits=3)")
+    assert routes.remove() == "Removed all 1 route(s)"
+    assert !routes.active()
+}
+
+test "MCP routes edit a real response only after it arrives" {
+    let routes = McpRoutes.new()
+    let _ = routes.add(std.json.Cursor.new(r#"{"pattern":"**/a","allowOrigin":"*","upstream":"http://u/x"}"#))?
+    assert route_decision(mut routes, route_event("http://h/a"))? == r#"{"action":"continue","interceptResponse":true,"url":"http://u/x"}"#
+    assert routes.remove() == "Removed all 1 route(s)"
+    // The pending response still belongs to the routes.
+    assert routes.active()
+    let response = r#"{"requestId":"1","responseStatusCode":201,"responseHeaders":[{"name":"Set-Cookie","value":"a"},{"name":"Set-Cookie","value":"b"}],"request":{"url":"http://u/x","method":"GET"}}"#
+    let reply = route_decision(mut routes, response)?
+    assert reply == r#"{"action":"continueResponse","status":201,"headers":[{"name":"Set-Cookie","value":"a"},{"name":"Set-Cookie","value":"b"},{"name":"access-control-allow-origin","value":"*"}]}"#
+    assert !routes.active()
+    let redirected = r#"{"requestId":"2","redirectedRequestId":"1","request":{"url":"http://h/a","method":"GET"}}"#
+    assert route_decision(mut routes, redirected)? == r#"{"action":"continue"}"#
+}
+
+test "MCP route arguments are validated" {
+    let routes = McpRoutes.new()
+    for pair in [
+        (r#"{"pattern":"a","headers":["NotAHeader"]}"#, "Invalid header \"NotAHeader\""),
+        (r#"{"pattern":"a","abort":"failed","body":""}"#, "mutually exclusive"),
+        (r#"{"pattern":"a","abort":"nope"}"#, "Invalid abort"),
+        (r#"{"pattern":"a","upstream":"file:///etc/passwd"}"#, "Invalid upstream"),
+        (r#"{"pattern":"a","resourceType":"nope"}"#, "Invalid resourceType")] {
+        let (args, expected) = pair
+        let message = try {
+            routes.add(std.json.Cursor.new(args))?
+        } catch {
+            BrowserError { message } => message,
+            _ => ?
+        }
+        assert message.contains(expected)
+    }
+    assert routes.is_empty()
 }

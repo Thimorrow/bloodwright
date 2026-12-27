@@ -34,7 +34,7 @@ function install(name) {
   }
   function callback(key) {
     return (...args) => new Promise((resolve,reject) => {
-      if (top !== globalThis.top) throw Error('Exposed functions are not supported in cross-origin frames');
+      const crossOrigin = top !== globalThis.top;
       if (typeof args.toJSON === 'function' && !Array.isArray(args.toJSON()))
         throw Error('serializedArgs is not an array. This can happen when Array.prototype.toJSON is defined incorrectly');
       let copy;
@@ -63,7 +63,8 @@ function install(name) {
       }
       const direct = copy !== args && plain(copy, 0);
       const id = top.__blood_bindings__.add({name:key,args:copy,path,resolve,reject,taken:direct});
-      top.__blood_notify__(direct ? JSON.stringify({id, name:key, args:copy, path}) : '');
+      const meta = crossOrigin ? {id, name:key, args:copy, path, crossOrigin:true, url:location.href} : {id, name:key, args:copy, path};
+      top.__blood_notify__(direct ? JSON.stringify(meta) : '');
     });
   }
   if (top !== globalThis && !globalThis.__blood_bindings__)
@@ -141,12 +142,18 @@ export function installBindings(page) {
       await enable();
       const source = '(' + install + ')(' + JSON.stringify(name) + ')';
       script = await page.addInitScript(source, undefined, undefined, false, fromContext || '');
-      const visitFrames = () => page._bindingEvaluate(source => {
-        (function visit(view) {
-          try { view.eval(source); } catch { return; }
-          for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
-        })(window);
-      },source);
+      const visitFrames = async () => {
+        await page._bindingEvaluate(source => {
+          (function visit(view) {
+            try { view.eval(source); } catch { return; }
+            for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
+          })(window);
+        }, source);
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame() || frame.isDetached()) continue;
+          await frame.evaluate(s => { if (globalThis.top !== globalThis) (0, eval)(s); }, source).catch(() => {});
+        }
+      };
       // A popup can replace its first document meanwhile. Installing twice is harmless.
       for (let attempt = 0;; attempt++) {
         try { await visitFrames(); break; }
@@ -174,19 +181,31 @@ export function installBindings(page) {
     if (typeof callback !== 'function') return Promise.reject(TypeError('Expected a callback for "' + name + '"'));
     return page.exposeBinding(name, (source,...args) => callback(...args));
   };
-  async function answer({id,name,args,path}, generation) {
-    let reply;
+  async function answer({id,name,args,path,crossOrigin,url}, generation) {
+    let reply, targetFrame;
     try {
-      const findFrame = () => path.reduce((frame,i) => frame?.childFrames()[i], page.mainFrame());
+      const findFrame = () => {
+        if (crossOrigin) {
+          const children = page.frames().filter(f => f !== page.mainFrame() && !f.isDetached());
+          const byUrl = url ? children.find(f => f.url() === url) : undefined;
+          return byUrl ?? children[0];
+        }
+        return path.reduce((frame,i) => frame?.childFrames()[i], page.mainFrame());
+      };
       if (!findFrame()) await page._refreshDocument();
       const frame = findFrame();
       if (!frame) throw Error('Frame was detached');
+      targetFrame = frame;
       const callback = documentCallbacks.get(name) ?? bindings.get(name);
       if (!callback) throw Error('Binding has been disposed');
       const value = await callback({page,context:page.context(),frame},...args);
       reply = {id,value};
     } catch (value) { reply = {id,failed:true,value}; }
     if (generation !== page._generation || page.isClosed()) return;
+    if (crossOrigin && targetFrame && !targetFrame.isDetached()) {
+      await targetFrame.evaluate(reply => globalThis.__blood_bindings__?.settle(reply), reply).catch(() => {});
+      return;
+    }
     await page._bindingEvaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
   }
   page._takeBindingCalls = async data => {

@@ -89,6 +89,7 @@ priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) need
             sessions.push(session.clone())
             if p.engine == "chromium" {
                 for worker in p.page_worker_sessions(session) { sessions.push(worker.clone()) }
+                for frame_session in p.page_isolated_sessions(session) { sessions.push(frame_session.clone()) }
             }
         }
     }

@@ -1,8 +1,118 @@
 namespace playwright
 
+priv fn Page.emulation_trace_options(p: Page, context: str) -> str {
+    let .Some(emu) = p.context_emulation.get_view(context) else { return "" }
+    let fields: Vec<str> = []
+    if emu.viewport is .Some(vp) {
+        fields.push("\"viewport\":{\"width\":${vp.width},\"height\":${vp.height}}")
+    }
+    if emu.scale != 1.0 {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, emu.scale, 3)
+        fields.push("\"deviceScaleFactor\":$s")
+    }
+    if emu.mobile || !fields.is_empty() || !emu.user_agent.is_empty() {
+        fields.push("\"isMobile\":${emu.mobile}")
+    }
+    if !emu.user_agent.is_empty() {
+        fields.push("\"userAgent\":${std.json.encode(emu.user_agent)}")
+    }
+    if fields.is_empty() { return "" }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if p.engine != "chromium" || session.is_empty() || request_id.is_empty() { return [] }
+    try {
+        p.id += 1
+        let expected = p.id
+        let active = p.session.clone()
+        p.process.write_all("{\"id\":$expected,\"method\":\"Network.getResponseBody\",\"params\":{\"requestId\":${std.json.encode(request_id)}},\"sessionId\":${std.json.encode(session)}}\0")?
+        let deadline = std.sys.Clock.now() + 500000000
+        loop {
+            let frame = try { p.receive(deadline)? } catch {
+                BrowserError { .. } => { let _ = p.quiet.insert(expected); return [] },
+                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return [] },
+                e => { fail e }
+            }
+            let msg = std.json.Cursor.new(frame)
+            if msg.u64_or("id", 0)? == expected {
+                if msg.opt_field("error")?.is_some() { return [] }
+                let result = msg.field("result")?
+                let body = result.str_or("body", "")?
+                if body.is_empty() { return [] }
+                if result.bool_or("base64Encoded", false)? {
+                    return std.enc.base64_decode_vec(body, .Standard)?
+                }
+                return std.bytes.of_str(body)
+            }
+            p.observe(msg)?
+            if active != p.session {
+                let _ = p.quiet.insert(expected)
+                return []
+            }
+        }
+    } catch {
+        BrowserError { .. } => [],
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn Page.flush_trace_network(mut p: Page, context: str, force: bool)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if !p.tracing.wants_snapshots(context) || p.trace_requests.is_empty() { return }
+    let ready: Vec<str> = []
+    for key in p.trace_requests.keys_view() {
+        if p.trace_requests.get_view(key) is .Some(req) {
+            if req.context == context && req.received && (req.finished || force) {
+                ready.push(key.clone())
+            }
+        }
+    }
+    for key in ready {
+        let .Some(req) = p.trace_requests.remove(key) else { continue }
+        if !is_http_trace_url(req.url) { continue }
+        let is_js = is_js_trace_resource(req.mime, req.resource_type)
+        let body: Vec<u8> = if is_js {
+            []
+        } else {
+            p.try_get_response_body(req.source, req.request_id)
+        }
+        p.tracing.record_network(
+            TraceNetwork {
+                context: req.context,
+                page_id: req.source,
+                url: req.url,
+                method: req.verb,
+                status: req.status,
+                mime_type: req.mime,
+                headers_size: req.headers_size,
+                body_size: req.body_size,
+                omit_file: is_js,
+                request_headers_json: req.request_headers_json,
+                response_headers_json: req.response_headers_json,
+                post_data: req.post_data,
+            },
+            body.view_of(),
+        )
+    }
+}
+
 fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    if method == "trace.stop" || method == "trace.stopChunk" {
+        p.flush_trace_network(context, true)
+    }
+    if method == "trace.start" {
+        let emu_json = p.emulation_trace_options(context)
+        if !emu_json.is_empty() {
+            p.tracing.set_pending_options(context, emu_json)
+        }
+    }
     let pages: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
@@ -35,7 +145,107 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     reply
 }
 
+priv const DOM_SNAPSHOT_JS: str = r#"(() => {
+  const MAX_NODES = 4000;
+  const MAX_DEPTH = 64;
+  let seen = 0;
+  const serialize = (node, depth, inHead) => {
+    if (!node || depth > MAX_DEPTH || ++seen > MAX_NODES) return null;
+    const t = node.nodeType;
+    if (t === 3) return node.nodeValue || '';
+    if (t !== 1) return null;
+    const tag = node.tagName ? node.tagName.toUpperCase() : '';
+    if (!tag || tag === 'SCRIPT' || tag === 'NOSCRIPT') return null;
+    if (inHead && (tag === 'IFRAME' || tag === 'FRAME')) return null;
+    const nextInHead = inHead || tag === 'HEAD';
+    const attrs = {};
+    if (node.attributes) {
+      for (let i = 0; i < node.attributes.length; i++) {
+        const a = node.attributes[i];
+        attrs[a.name] = a.value;
+      }
+    }
+    const out = [tag, attrs];
+    if (node.shadowRoot) {
+      const sr = node.shadowRoot;
+      for (let c = sr.firstChild; c; c = c.nextSibling) {
+        const s = serialize(c, depth + 1, nextInHead);
+        if (s !== null) out.push(s);
+      }
+    }
+    for (let c = node.firstChild; c; c = c.nextSibling) {
+      const s = serialize(c, depth + 1, nextInHead);
+      if (s !== null) out.push(s);
+    }
+    return out;
+  };
+  const root = document.documentElement;
+  const html = root ? (serialize(root, 0, false) || ['HTML', {}]) : ['HTML', {}];
+  const doctype = document.doctype ? document.doctype.name : '';
+  return JSON.stringify({
+    frameUrl: String(location.href || ''),
+    doctype,
+    html,
+    viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+  });
+})()"#
+
+priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if p.engine != "chromium" || shot.call_id.is_empty() || shot.page_id.is_empty() { return }
+    if shot.phase != "before" && shot.phase != "after" { return }
+    if !p.tracing.wants_snapshots(shot.context) || p.session != shot.page_id { return }
+    let frame_id = if p.tabs.get_view(shot.page_id) is .Some(tab) { tab.target.clone() } else { shot.page_id.clone() }
+    let payload: Option<str> = try {
+        p.id += 1
+        let expected = p.id
+        let active = p.session.clone()
+        p.process.write_all("{\"id\":$expected,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(DOM_SNAPSHOT_JS)},\"returnByValue\":true},\"sessionId\":${std.json.encode(active)}}\0")?
+        let deadline = std.sys.Clock.now() + 300000000
+        loop {
+            let frame = try { p.receive(deadline)? } catch {
+                BrowserError { .. } => { let _ = p.quiet.insert(expected); return },
+                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return },
+                e => { fail e }
+            }
+            let msg = std.json.Cursor.new(frame)
+            if msg.u64_or("id", 0)? == expected {
+                if msg.opt_field("error")?.is_some() { return }
+                let result = msg.field("result")?
+                if result.opt_field("exceptionDetails")?.is_some() { return }
+                break result.field("result")?.opt_str("value")?
+            }
+            p.observe(msg)?
+            if active != p.session {
+                let _ = p.quiet.insert(expected)
+                return
+            }
+        }
+    } catch {
+        BrowserError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None
+    }
+    if payload is .Some(json) && !json.is_empty() {
+        p.tracing.record_frame_snapshot(TraceFrameSnapshot {
+            context: shot.context.clone(),
+            call_id: shot.call_id.clone(),
+            phase: shot.phase.clone(),
+            page_id: shot.page_id.clone(),
+            frame_id,
+            payload_json: json,
+        })
+    }
+}
+
 priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+    if shot.phase == "before" {
+        p.flush_trace_network(shot.context, false)
+    }
+    if p.tracing.wants_snapshots(shot.context) && (shot.phase == "before" || shot.phase == "after") {
+        capture_trace_dom_snapshot(mut p, shot)
+    }
     let want_action = p.tracing.wants_action_screenshots(shot.context)
     let want_screen = p.tracing.wants_screenshots(shot.context)
     if !want_action && !want_screen { return }

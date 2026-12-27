@@ -66,6 +66,11 @@ fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
         let _ = p.send_engine("Page.addBinding", r#"{"name":"__blood_notify__","script":""}"#)?
     } else {
         let _ = p.call("Runtime.addBinding", BINDING)?
+        if p.engine == "chromium" {
+            for frame_session in p.page_isolated_sessions(p.session) {
+                p.send_quietly(frame_session, "Runtime.addBinding", BINDING)?
+            }
+        }
     }
     let _ = p.bound.insert(p.session.clone())
 }
@@ -153,6 +158,20 @@ fn Page.frame_owner_session(p: Page, session: str) -> Option<str> {
     .None
 }
 
+fn Page.page_isolated_sessions(p: Page, owner: str) -> Vec<str> {
+    let sessions: Vec<str> = []
+    let prefix = "$owner "
+    for key in p.isolated.keys_view() {
+        if key.starts_with(prefix) {
+            if p.isolated.get_view(key) is .Some(target) {
+                let id = target.to_owned()
+                if !sessions.contains(id) { sessions.push(id) }
+            }
+        }
+    }
+    sessions
+}
+
 priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target: str) fails { std.sys.IoError } {
     let owner = p.frame_owner_session(parent) ?? parent.clone()
     if p.tabs.contains(owner) {
@@ -162,8 +181,27 @@ priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target
         p.send_quietly(session, "Log.enable", "{}")?
         p.send_quietly(session, "Runtime.enable", "{}")?
         // This renderer can send the first request which the proxy challenges.
-        if p.tabs.get_cloned(owner) is .Some(tab) && p.proxy_login(tab.context).is_some() {
+        let auth_fetch = p.tabs.get_view(owner) is .Some(tab) && (p.proxy_login(tab.context).is_some() || p.answers_challenges(tab.context))
+        if auth_fetch {
             p.send_quietly(session, "Fetch.enable", r#"{"handleAuthRequests":true}"#)?
+        }
+        if p.routing.contains(owner) {
+            p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
+            if !auth_fetch { p.send_quietly(session, "Fetch.enable", "{}")? }
+        }
+        if p.bound.contains(owner) {
+            p.send_quietly(session, "Runtime.addBinding", BINDING)?
+        }
+        if p.file_choosers.contains(owner) {
+            p.send_quietly(session, "Page.setInterceptFileChooserDialog", r#"{"enabled":true}"#)?
+        }
+        if p.context_offline(owner) {
+            p.send_quietly(session, "Network.emulateNetworkConditions", r#"{"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"#)?
+        }
+        if p.chromium_scripts.get_cloned(owner) is .Some(scripts) {
+            for script in scripts {
+                p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", init_script_params(script.source, false))?
+            }
         }
         if p.needs_frame_settings(owner) {
             for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }

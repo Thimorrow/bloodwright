@@ -136,7 +136,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
     if engine == "firefox" {
-        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP BLOOD_FIREFOX_PREFS; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
             "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
     } else if engine == "webkit" {
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
@@ -157,6 +157,14 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         e => {
             dir.close_quiet()
             fail e
+        }
+    }
+    if engine == "firefox" {
+        try { write_firefox_user_prefs(dir.path())? } catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            }
         }
     }
     let opts = std.sys.SpawnOptions.piped()
@@ -296,7 +304,8 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     // A cross-site frame starts its navigation in the parent session but
     // can commit it and finish the response in a separate renderer.
     if !p.isolated.is_empty() && (method.starts_with("Network.") || method == "Log.entryAdded" || method == "Page.frameNavigated" ||
-        method == "Page.navigatedWithinDocument" || method == "Page.frameAttached" || method == "Page.frameDetached") &&
+        method == "Page.navigatedWithinDocument" || method == "Page.frameAttached" || method == "Page.frameDetached" ||
+        method == "Runtime.consoleAPICalled" || method == "Page.fileChooserOpened" || method == "Runtime.bindingCalled") &&
         p.frame_owner_session(source) is .Some(owner) {
         return p.relay(owner, msg, true)?
     }
@@ -390,4 +399,72 @@ pub fn Page.open(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     if !p.session.is_empty() { return }
     let context = if p.engine == "chromium" { "" } else { p.new_context()? }
     let _ = p.new_page(context)?
+}
+
+priv fn is_firefox_pref_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn format_firefox_user_js(raw: str) -> str fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    try {
+        let check = std.json.Cursor.new(raw)
+        check.skip_value()?
+        if !check.at_end() { fail std.sys.io(.Invalid, "Trailing data in BLOOD_FIREFOX_PREFS") }
+        let cursor = std.json.Cursor.new(raw)
+        if cursor.kind()? != .Object { fail std.sys.io(.Invalid, "BLOOD_FIREFOX_PREFS must be a JSON object") }
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !is_firefox_pref_name(key) {
+                fail std.sys.io(.Invalid, "Invalid Firefox user preference name: $key")
+            }
+            let val = field.value
+            let kind = val.kind()?
+            let encoded = if kind == .Str {
+                let s = val.as_str()?
+                if s.contains("\0") {
+                    fail std.sys.io(.Invalid, "Invalid NUL byte in Firefox user preference value for $key")
+                }
+                let json_s = std.json.encode(s)
+                if json_s.contains("\u{2028}") || json_s.contains("\u{2029}") {
+                    fail std.sys.io(.Invalid, "Invalid line separator in Firefox user preference value for $key")
+                }
+                json_s
+            } else if kind == .Bool {
+                if val.as_bool()? { "true" } else { "false" }
+            } else if kind == .Number {
+                let n = val.as_i64()?
+                if n < -2147483648 || n > 2147483647 {
+                    fail std.sys.io(.Invalid, "Firefox user preference $key must be a 32-bit signed integer")
+                }
+                "$n"
+            } else {
+                fail std.sys.io(.Invalid, "Unsupported value type for Firefox user preference $key")
+            }
+            lines.push("user_pref(${std.json.encode(key)}, $encoded);")
+        }
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "Invalid BLOOD_FIREFOX_PREFS JSON"),
+        _ => ?
+    }
+    if lines.is_empty() { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn write_firefox_user_prefs(profile: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("BLOOD_DRIVER_MODE") != .Some("1") { return }
+    let .Some(raw) = std.sys.Env.var("BLOOD_FIREFOX_PREFS") else { return }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return }
+    let content = format_firefox_user_js(trimmed)?
+    if !content.is_empty() {
+        std.sys.Fs.write_atomic("$profile/user.js", std.bytes.of_str(content))?
+    }
 }

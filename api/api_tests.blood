@@ -218,3 +218,40 @@ test "proxy routes follow Playwright's bypass rule and keep credentials out of t
     let direct = proxy_route(.Some(ProxySettings { server: "http://localhost:1", bypass: "a.test" }), url)?
     assert !direct.proxied && direct.config == "noproxy = \"*\"\n"
 }
+
+test "client certificate matching normalizes origin and maps OpenSSL legacy errors" {
+    let ctx = empty_test_ctx()
+    ctx.client_certificates.push(ClientCertificate {
+        origin: "https://EXAMPLE.TEST:443/",
+        pfxBase64: "AQID",
+        passphrase: "secret",
+    })
+    ctx.client_certificates.push(ClientCertificate {
+        origin: "https://127.0.0.1:8443",
+        certBase64: "Y2VydA==",
+        keyBase64: "a2V5",
+    })
+
+    let u_match_default = std.url.parse("https://example.test/api")?
+    let u_match_port = std.url.parse("https://127.0.0.1:8443/hello")?
+    let u_diff_host = std.url.parse("https://localhost:8443/hello")?
+    let u_diff_port = std.url.parse("https://127.0.0.1:9443/hello")?
+    let u_diff_scheme = std.url.parse("http://127.0.0.1:8443/hello")?
+
+    let m1 = client_cert_for(ctx, u_match_default)
+    assert m1.is_some()
+    if m1 is .Some(c) { assert c.pfxBase64 == "AQID" }
+    let m2 = client_cert_for(ctx, u_match_port)
+    assert m2.is_some()
+    if m2 is .Some(c) { assert c.certBase64 == "Y2VydA==" }
+    assert client_cert_for(ctx, u_diff_host).is_none()
+    assert client_cert_for(ctx, u_diff_port).is_none()
+    assert client_cert_for(ctx, u_diff_scheme).is_none()
+
+    let mapped = map_curl_cert_error("curl: (58) Error: RC2-40-CBC unsupported", true)
+    assert mapped.contains("Unsupported TLS certificate")
+    let pass_err = map_curl_cert_error("curl: (58) could not parse PKCS12 file: mac verify failure", true)
+    assert pass_err.contains("mac verify failure")
+    let no_cert = map_curl_cert_error("curl: (58) unsupported", false)
+    assert no_cert == "curl: (58) unsupported"
+}

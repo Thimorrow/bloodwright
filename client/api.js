@@ -4,6 +4,7 @@ import { randomBytes, X509Certificate } from 'node:crypto';
 import { ReadStream, readFileSync } from 'node:fs';
 import { arch, release } from 'node:os';
 import { basename, extname } from 'node:path';
+import { createSecureContext } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { inspect, promisify } from 'node:util';
 import { brotliDecompress } from 'node:zlib';
@@ -601,7 +602,79 @@ export class APIRequestContext {
   }
 }
 
-function requestDefaults(options) {
+// Playwright's input rules for clientCertificates.
+function validateClientCertificates(certificates) {
+  for (const {origin, certPath, cert = certPath, keyPath, key = keyPath, pfxPath, pfx = pfxPath, passphrase} of certificates ?? []) {
+    if (!origin) throw new Error('clientCertificates.origin is required');
+    if (!cert && !key && !passphrase && !pfx) throw new Error('None of cert, key, passphrase or pfx is specified');
+    if (cert && !key) throw new Error('cert is specified without key');
+    if (!cert && key) throw new Error('key is specified without cert');
+    if (pfx && (cert || key)) throw new Error('pfx is specified together with cert, key or passphrase');
+  }
+}
+
+function normalizeCertOrigin(origin) {
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return origin;
+  }
+}
+
+function readCertBytes(content, filePath, field) {
+  if (content !== undefined) {
+    if (typeof content === 'string')
+      return Buffer.from(content);
+    if (content instanceof Uint8Array)
+      return Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+    if (content instanceof ArrayBuffer)
+      return Buffer.from(content);
+    throw new TypeError(`${field} must be a Buffer, Uint8Array, ArrayBuffer, or string`);
+  }
+  if (filePath !== undefined)
+    return readFileSync(filePath);
+  return undefined;
+}
+
+function detectUnsupportedTlsCertificate({ cert, key, pfx, passphrase }) {
+  if (!pfx && !(cert && key)) return '';
+  try {
+    createSecureContext({
+      ...(pfx ? { pfx } : { cert, key }),
+      ...(passphrase !== undefined ? { passphrase } : {}),
+    });
+    return '';
+  } catch (error) {
+    if (error?.message === 'unsupported' || error?.code === 'ERR_CRYPTO_UNSUPPORTED_OPERATION') {
+      return [
+        'Unsupported TLS certificate.',
+        'Most likely, the security algorithm of the given certificate was deprecated by OpenSSL.',
+        'For more details, see https://github.com/openssl/openssl/blob/master/README-PROVIDERS.md#the-legacy-provider',
+        'You could probably modernize the certificate by following the steps at https://github.com/nodejs/node/issues/40672#issuecomment-1243648223',
+      ].join('\n');
+    }
+    return '';
+  }
+}
+
+function prepareClientCertificates(certificates) {
+  if (!certificates?.length) return [];
+  return certificates.map(({ origin, certPath, cert, keyPath, key, pfxPath, pfx, passphrase }) => {
+    const certBuf = readCertBytes(cert, certPath, 'clientCertificates.cert');
+    const keyBuf = readCertBytes(key, keyPath, 'clientCertificates.key');
+    const pfxBuf = readCertBytes(pfx, pfxPath, 'clientCertificates.pfx');
+    return {
+      origin: normalizeCertOrigin(origin),
+      certBase64: certBuf ? certBuf.toString('base64') : '',
+      keyBase64: keyBuf ? keyBuf.toString('base64') : '',
+      pfxBase64: pfxBuf ? pfxBuf.toString('base64') : '',
+      passphrase: passphrase ?? '',
+      tlsError: detectUnsupportedTlsCertificate({ cert: certBuf, key: keyBuf, pfx: pfxBuf, passphrase }),
+    };
+  });
+}
+
+function requestDefaults(options, clientCertificates = []) {
   const extraHTTPHeaders = normalizeHeaders(options.extraHTTPHeaders);
   if (!hasHeaderCI(extraHTTPHeaders, 'user-agent'))
     extraHTTPHeaders.push({ name: 'User-Agent', value: String(options.userAgent || defaultUserAgent()) });
@@ -615,6 +688,7 @@ function requestDefaults(options) {
     ignoreHTTPSErrors: Boolean(options.ignoreHTTPSErrors) || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0',
     httpCredentials: normalizeCredentials(options.httpCredentials),
     proxy: normalizeProxySettings(options.proxy),
+    clientCertificates,
   };
 }
 
@@ -623,9 +697,11 @@ export const request = {
     if (options === null || typeof options !== 'object')
       throw new TypeError('options must be an object');
     requestDefaults(options);
+    validateClientCertificates(options.clientCertificates);
+    const clientCertificates = prepareClientCertificates(options.clientCertificates);
     const jar = new CookieJar(await loadStorageState(options.storageState));
     const pool = acquirePool(options.driverPath || process.env.BLOOD_API_DRIVER || DEFAULT_API_DRIVER);
-    return new APIRequestContext(pool, { jar, defaults: async () => requestDefaults(options) });
+    return new APIRequestContext(pool, { jar, defaults: async () => requestDefaults(options, clientCertificates) });
   },
 };
 
@@ -652,6 +728,6 @@ export function browserRequests(context) {
       httpCredentials: context._httpCredentials,
       proxy: context._proxy,
       userAgent: context._userAgent || await context._driver.userAgent(),
-    }),
+    }, prepareClientCertificates(context._clientCertificates)),
   });
 }

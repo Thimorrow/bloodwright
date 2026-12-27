@@ -5,6 +5,7 @@ import { waitForSelector } from './selector-wait.js';
 import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, serializeArgument } from './handles.js';
 import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
+import { captureLocation, installDebugger, installDebuggerPage } from './debugger.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
 import { createCredentials } from './credentials.js';
 import { Queries, Locator, selectors, customEngines, testIdAttribute } from './locators.js';
@@ -398,6 +399,7 @@ class BrowserContext {
     this.credentials = createCredentials(this);
     installTraceCoverage(this, (method, value) => this._driver.run(() => this._driver.send(method, {context:this._id, value})));
     installHarTracing(this);
+    installDebugger(this);
   }
 
   browser() { return this._browser; }
@@ -529,7 +531,7 @@ class BrowserContext {
     return saved.then(error => this.#stop().then(() => { if (error) throw error; }));
   }
   #stop() {
-    if (this._recorder) return this._recorder.stop().then(() => this.#close());
+    if (this._recorder) return this._recorder.stop({keepAppRef:true}).then(() => this.#close());
     return this.#close();
   }
   #close() {
@@ -544,6 +546,7 @@ class BrowserContext {
   async _startRecording(options, log) { await (await recorderFor(this)).startRecording(options, log); }
   async _stopRecording() { await this._recorder?.stopRecording(); }
   async _showRecorder(options) { await (await recorderFor(this)).show(options); }
+  _wrapApiCall(fn, options) { return this.debugger._wrapApiCall(fn, options); }
 
   async _close() {
     if (this.isClosed())
@@ -564,6 +567,7 @@ class BrowserContext {
       this._driver.routes.delete(page._id);
       this._driver.pages.delete(page._id);
     }
+    this.debugger?._dispose();
     this._emit('close',this);
   }
 }
@@ -633,6 +637,7 @@ class Page extends Queries {
     installActionDelay(this);
     logCalls(this, 'page', context._logger);
     installScreencastActions(this);
+    installDebuggerPage(this);
   }
 
   get webmcp() { return this.mainFrame().webmcp; }
@@ -764,7 +769,15 @@ class Page extends Queries {
   }
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
-  async pause() { await (await recorderFor(this._context)).pause(this); }
+  async pause(options) {
+    const location = captureLocation();
+    const dbg = this._context.debugger;
+    if (dbg?._hasPausedArming() && !this._context._recorder?.isShowing()) {
+      return dbg._runCall({ method: 'pause', title: 'Pause', location, isPauseCall: true, isPausable: true, isAutoWaiting: false }, () => {});
+    }
+    await (await recorderFor(this._context)).pause(this, options, location);
+  }
+  _wrapApiCall(fn, options) { return this._context.debugger._wrapApiCall(fn, options); }
   async pickLocator() {
     const token = this._picking = {};
     const recorder = await recorderFor(this._context);
@@ -1519,13 +1532,14 @@ class Page extends Queries {
     const add = (id, parent, index, slot, name, url, remote) => {
       const current = previous.get(id);
       const frame = current ?? new Frame(this);
+      const effectiveUrl = remote && current?._commits > 0 && current._url ? current._url : url;
       if (!current) attached.push(frame);
-      if (!current || current._url !== url) navigated.push(frame);
+      if (!current || current._url !== effectiveUrl) navigated.push(frame);
       frame._id = id;
       frame._parent = parent;
       frame._name = name;
-      frame._url = url;
-      recordStorageOrigin(this._context, url);
+      frame._url = effectiveUrl;
+      recordStorageOrigin(this._context, effectiveUrl);
       frame._remote = remote || !!parent._remote;
       frame._protocolOnly = !!parent._protocolOnly;
       frame._prefix = parent._prefix + 'iframe, frame >> nth=' + index + ' >> internal:control=enter-frame >> ';

@@ -115,6 +115,8 @@ export class Session {
     const existing = this.#contexts.get(isolated);
     if (existing) return existing;
     const {contextOptions, isolated:inMemory} = this.config.browser;
+    // A browser attached by server name already has the owner's pages.
+    if (!isolated && !inMemory && !this.browser.contexts().length) await this.browser._attachShared?.();
     const context = (!isolated && !inMemory ? this.browser.contexts()[0] : undefined) ??
       await this.browser.newContext({acceptDownloads:true, ...contextOptions});
     this.#contexts.set(isolated, context);

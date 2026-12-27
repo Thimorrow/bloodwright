@@ -88,17 +88,49 @@ function makeDisposable(disposeFn) {
   };
 }
 
+function normalizeBaseURL(raw) {
+  if (typeof raw !== 'string' || !raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.pathname === '/' && !parsed.search && !parsed.hash)
+      return parsed.origin;
+  } catch {}
+  return raw;
+}
+
+// Allowlist only non-sensitive context options for trace metadata.
+function sanitizeContextOptions(context) {
+  if (context === null || typeof context !== 'object') return undefined;
+  const out = {};
+  const baseURL = normalizeBaseURL(context._baseURL);
+  if (baseURL !== undefined) out.baseURL = baseURL;
+  const vp = context._viewport;
+  if (vp !== null && typeof vp === 'object' && !Array.isArray(vp) &&
+      Number.isInteger(vp.width) && Number.isInteger(vp.height)) {
+    out.viewport = { width: vp.width, height: vp.height };
+  }
+  if (typeof context._userAgent === 'string' && context._userAgent.length > 0)
+    out.userAgent = context._userAgent;
+  if (Object.keys(out).length > 0 || context._isMobile === true) {
+    if (typeof context._isMobile === 'boolean')
+      out.isMobile = context._isMobile;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * Playwright-compatible tracing client backed by a bound driver request function.
  */
 export class Tracing {
   #request;
   #sources;
+  #context;
 
-  constructor(request) {
+  constructor(request, context) {
     if (typeof request !== 'function')
       throw new TypeError('Expected request function');
     this.#request = request;
+    this.#context = context;
   }
 
   /**
@@ -112,6 +144,7 @@ export class Tracing {
     assertOptionalBoolean(options.sources, 'options.sources');
     assertOptionalBoolean(options.live, 'options.live');
     const normalizedSnapshots = normalizeSnapshots(options.snapshots);
+    const contextOptions = sanitizeContextOptions(this.#context);
     const payload = {
       ...(options.name !== undefined ? { name: options.name } : {}),
       ...(options.title !== undefined ? { title: options.title } : {}),
@@ -119,6 +152,7 @@ export class Tracing {
       ...normalizedSnapshots,
       sources: Boolean(options.sources),
       live: Boolean(options.live),
+      ...(contextOptions ? { contextOptions } : {}),
     };
     const files = options.sources ? callerFiles() : undefined;
     await this.#request('trace.start', JSON.stringify(payload));
@@ -225,7 +259,7 @@ export function installTracing(context, request) {
     throw new TypeError('Expected browser context object');
   if (typeof request !== 'function')
     throw new TypeError('Expected request function');
-  const tracing = new Tracing(request);
+  const tracing = new Tracing(request, context);
   context.tracing = tracing;
   return tracing;
 }

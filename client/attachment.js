@@ -14,6 +14,7 @@ import { driverProxy, launchProxy } from './proxy.js';
 
 const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
   '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
+  '--enable-features=IsolateSandboxedIframes',
   '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
 
@@ -171,7 +172,7 @@ export async function watchBrowser(browser, args = []) {
   });
 }
 
-function adoptPages(browser, context) {
+export function adoptPages(browser, context) {
   const driver = browser._driver;
   driver.adoptPage = ({page:id, url}) => {
     const page = context._addPage(id);

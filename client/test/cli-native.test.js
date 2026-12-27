@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { bindArguments, commands, parseArgv } from '../cli/commands.js';
 import { errorText, terminalSafe } from '../cli/response.js';
 import { parseLocator } from '../cli/targets.js';
+import { channelListing, extensionError, findServer, listServers, renderServers } from '../cli/registry.js';
+import { chromium } from '../index.js';
 
 const main = fileURLToPath(new URL('../cli/main.js', import.meta.url));
 
@@ -299,4 +301,72 @@ test('attach over CDP drives an external browser and detach leaves it running', 
   const refused = await cli('detach');
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /session 'default' was not attached[\s\S]*close/);
+});
+
+function environment(t, values) {
+  const saved = Object.keys(values).map(key => [key, process.env[key]]);
+  Object.assign(process.env, values);
+  t.after(() => {
+    for (const [key, value] of saved) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+}
+
+test('server registry lists live servers, prunes dead ones and finds by title', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pwb-registry-'));
+  environment(t, {PWTEST_SERVER_REGISTRY:dir});
+  const live = createServer().listen(0, '127.0.0.1');
+  await once(live, 'listening');
+  t.after(async () => { live.close(); await rm(dir, {recursive:true, force:true}); });
+  const descriptor = (title, endpoint, workspaceDir) => JSON.stringify({title, endpoint, workspaceDir,
+    playwrightVersion:'1.2.3', browser:{guid:title, browserName:'chromium', launchOptions:{}}});
+  await writeFile(join(dir, 'a'), descriptor('live\x1b[31m', `ws://127.0.0.1:${live.address().port}/x`, join(dir, 'workspace1')));
+  await writeFile(join(dir, 'b'), descriptor('dead', join(dir, 'dead.sock')));
+  await writeFile(join(dir, 'unrelated'), '{}');
+  const servers = await listServers();
+  assert.deepEqual((await readdir(dir)).sort(), ['a', 'unrelated']);
+  assert.equal(renderServers(servers, dir).join('\n'), '### Browser servers available for attach\nworkspace1:\n' +
+    '- browser "live":\n  - browser: chromium\n  - version: v1.2.3\n  - data-dir: <in-memory>\n' +
+    '  - run `playwright-cli attach "live"` to attach');
+  assert.equal((await findServer('live\x1b[31m')).title, 'live\x1b[31m');
+  await assert.rejects(findServer('dead'), /no browser server named 'dead'/);
+});
+
+test('channel listing names profiles only when scanning is allowed', {skip:process.platform !== 'linux'}, async t => {
+  const config = await mkdtemp(join(tmpdir(), 'pwb-channels-'));
+  t.after(() => rm(config, {recursive:true, force:true}));
+  const data = join(config, 'google-chrome');
+  await mkdir(join(data, 'Profile 1'), {recursive:true});
+  await writeFile(join(data, 'Local State'), JSON.stringify({profile:{info_cache:{'Profile 1':{name:'Work'}}}}));
+  environment(t, {CHROME_CONFIG_HOME:config, PWTEST_CLI_CHANNEL_SCAN_DISABLED_FOR_TEST:'1'});
+  assert.equal(channelListing(), '');
+  process.env.PWTEST_CLI_CHANNEL_SCAN_DISABLED_FOR_TEST = '';
+  assert.match(channelListing(), /### Browsers available to attach\n- chrome:\n  - data-dir: .*\n[\s\S]*- chrome - Work:/);
+  assert.match(extensionError('extension://chrome/Profile 1'), /^Error: Playwright Extension not found in ".*Profile 1"/);
+  assert.match(extensionError('extension://chrome/../..'), /not supported/);
+});
+
+// These need the wiring in cli/main.js.
+const wired = readFileSync(main, 'utf8').includes('findServer');
+
+test('CLI lists and attaches to a bound browser server', {skip:!wired || !process.env.CHROMIUM, timeout:90000}, async t => {
+  const {cli, dir, env} = await workspaceCli(t);
+  env.PWTEST_SERVER_REGISTRY = join(dir, 'registry');
+  environment(t, {PWTEST_SERVER_REGISTRY:env.PWTEST_SERVER_REGISTRY});
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  await browser.bind('foobar', {workspaceDir:'workspace1'});
+  assert.match((await cli('list', '--all')).stdout, /### Browser servers available for attach\nworkspace1:\n- browser "foobar":/);
+  const refused = await cli('attach', 'foobar');
+  assert.match(refused.stderr, /Error: unable to connect to a browser that does not have any contexts/);
+  const page = await browser.newPage();
+  await page.setContent('<title>My Page</title>');
+  const attached = await cli('attach', 'foobar');
+  assert.equal(attached.code, 0, attached.stderr);
+  assert.match(attached.stdout, /### Session `foobar` created, attached to `foobar`\./);
+  assert.match(attached.stdout, /Page Title: My Page/);
+  assert.match((await cli('list', '--all')).stdout, /- foobar:\n  - status: open\n  - browser-type: chromium \(attached\)\n\n### Browser servers/);
+  await cli('-s', 'foobar', 'eval', 'document.title = "From CLI"');
+  assert.equal(await page.title(), 'From CLI');
+  assert.match((await cli('-s', 'foobar', 'close')).stdout, /closed/);
+  assert.equal(await page.title(), 'From CLI');
 });

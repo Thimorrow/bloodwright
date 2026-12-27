@@ -432,7 +432,13 @@ export function installRecorder(InjectedScript, options) {
     }
     if (state.paused) window.__pw_resume = () => send({type:'resume'});
     else delete window.__pw_resume;
-    if (toolbar || highlighted || isRecording() || isPicking()) showOverlay();
+    if (isTop && state.actionPoint && typeof state.actionPoint.x === 'number' && typeof state.actionPoint.y === 'number') {
+      showOverlay();
+      overlay.showActionPoint(state.actionPoint.x, state.actionPoint.y);
+    } else {
+      overlay.hideActionPoint();
+    }
+    if (toolbar || highlighted || isRecording() || isPicking() || (isTop && state.actionPoint)) showOverlay();
     else { overlay.uninstall(); hiddenOverlay = false; }
   }
 
@@ -467,7 +473,7 @@ export function installRecorder(InjectedScript, options) {
   }
   const keepAlive = () => {
     if (window[key] !== api || moved()) return;
-    if (hiddenOverlay || !glass.isConnected && (toolbar || highlighted)) showOverlay();
+    if (hiddenOverlay || !glass.isConnected && (toolbar || highlighted || (isTop && state.actionPoint))) showOverlay();
     builtins.setTimeout(keepAlive, 250);
   };
   let ready = false;

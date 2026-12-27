@@ -162,7 +162,7 @@ add('devtools', 'webmcp-call', 'Call a WebMCP tool registered on the page', {nam
   frame:['string?', 'Frame URL or selector to disambiguate'],
 });
 add('config', 'config-print', 'Print the resolved configuration', {}, {}, {hidden:true});
-add('browsers', 'attach', 'Attach to a running Chromium browser over CDP', {name:['string?', 'Browser server name (not supported yet)']}, {
+add('browsers', 'attach', 'Attach to a browser server by name, or to a running Chromium browser over CDP', {name:['string?', 'Title of a browser server from browser.bind()']}, {
   cdp:['string?', 'Loopback CDP URL or browser channel, for example chrome or chrome-dev'],
   endpoint:['string?', 'Browser server endpoint (not supported yet)'],
   extension:['flag?', 'Connect through the browser extension (not supported yet)'],

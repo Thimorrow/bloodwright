@@ -6,8 +6,9 @@ import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commandHelp, commands, globalHelp, isVariadic, parseArgv, unknownOptions, unsupported, UsageError } from './commands.js';
-import { channelName, daemonPath, eraseProfile, findWorkspace, forgetSession, isAlive, isCompatible, isEndpointURL, listSessions, pruneServerRegistry,
-  read, readSession, request, root, sessionFiles, sessionsRoot, version } from './registry.js';
+import { runTraceCommand } from './trace.js';
+import { channelListing, channelName, daemonPath, eraseProfile, extensionError, findServer, findWorkspace, forgetSession, isAlive, isCompatible,
+  isEndpointURL, listServers, listSessions, read, readSession, renderServers, request, root, sessionFiles, sessionsRoot, version } from './registry.js';
 
 const cwd = process.cwd();
 const workspace = findWorkspace(cwd);
@@ -66,7 +67,7 @@ async function runCommand(name, message) {
 }
 
 async function list(all) {
-  await pruneServerRegistry();
+  const servers = await listServers();
   // Forget dead daemons in every workspace, then list the requested ones.
   const alive = new Set();
   for (const entry of listSessions(workspace, true)) {
@@ -81,7 +82,7 @@ async function list(all) {
       browserType:config.browser.launchOptions.channel ?? config.browser.browserName, userDataDir:config.browser.userDataDir ?? null,
       headed:!config.browser.launchOptions.headless, persistent:!!config.browser.userDataDir, attached:!!config.attached, compatible:isCompatible(entry), version:config.version});
   }
-  const lines = browsers.length ? ['### Browsers'] : ['  (no browsers)'];
+  const lines = browsers.length ? ['### Browsers'] : [];
   for (const [dir, group] of Map.groupBy(browsers, browser => browser.workspace)) {
     if (all) lines.push((relative(cwd, dir) || '/') + ':');
     for (const browser of group) {
@@ -91,7 +92,15 @@ async function list(all) {
       else lines.push(`  - browser-type: ${browser.browserType}`, '  - user-data-dir: ' + (browser.userDataDir ?? '<in-memory>'), `  - headed: ${browser.headed}`);
     }
   }
-  emit(all ? {browsers, servers:[], channelSessions:[]} : {browsers}, lines.join('\n'));
+  const sections = lines.length ? [lines.join('\n')] : [];
+  if (all) {
+    const serverLines = renderServers(servers, cwd);
+    if (serverLines.length) sections.push(Array.isArray(serverLines) ? serverLines.join('\n') : serverLines);
+    const channelText = channelListing();
+    if (channelText) sections.push(channelText);
+  }
+  if (!sections.length) sections.push('  (no browsers)');
+  emit(all ? {browsers, servers, channelSessions:[]} : {browsers}, sections.join('\n\n'));
 }
 
 // Stop only our registered sessions, through their own private control sockets.
@@ -133,12 +142,20 @@ async function show({port = 0, kill}) {
 async function attach({name, cdp, endpoint, extension, ...settings}, options) {
   if ([name, cdp, endpoint, extension || undefined].filter(value => value !== undefined).length > 1)
     throw new Failure('Error: only one of [name], --cdp, --endpoint, or --extension can be specified');
-  if (name !== undefined) throw new Failure('Error: attaching by server name is not supported by Playwright in Blood yet; use --cdp or --endpoint');
-  if (extension || cdp?.startsWith('extension:')) throw new Failure('Error: attaching through the browser extension is not supported by Playwright in Blood yet; use --cdp');
-  if (!cdp && !endpoint) throw new Failure('Error: attach requires --cdp=<url-or-channel> or --endpoint=<ws>');
-  const target = cdp ?? endpoint;
-  const session = options.session ?? process.env.PLAYWRIGHT_CLI_SESSION ?? (endpoint || isEndpointURL(cdp) ? 'default' : channelName(cdp));
-  const pid = await startSession(session, {...settings, ...(cdp ? {cdp} : {endpoint})});
+  if (extension || cdp?.startsWith('extension:')) throw new Failure(extensionError(cdp));
+  let target = cdp ?? endpoint;
+  let attachOptions = cdp ? {cdp} : {endpoint};
+  let session = options.session ?? process.env.PLAYWRIGHT_CLI_SESSION ?? (endpoint || isEndpointURL(cdp) ? 'default' : channelName(cdp ?? ''));
+  if (name !== undefined) {
+    const server = await findServer(name);
+    if (!server) throw new Failure(`Error: server '${name}' not found. Run 'playwright-cli list --all' to see available servers.`);
+    target = name;
+    attachOptions = {endpoint:server.endpoint};
+    session = options.session ?? process.env.PLAYWRIGHT_CLI_SESSION ?? name;
+  } else if (!cdp && !endpoint) {
+    throw new Failure('Error: attach requires --cdp=<url-or-channel>, --endpoint=<ws>, or [name]');
+  }
+  const pid = await startSession(session, {...settings, ...attachOptions});
   const text = await runCommand(session, {command:'snapshot', positional:[], options:{}, raw:options.raw});
   emit(json && {session, pid, result:JSON.parse(text)},
     `### Session \`${session}\` created, attached to \`${target}\`.\nRun commands with: playwright-cli -s=${session} <command>\n\n${text}`);
@@ -218,6 +235,7 @@ function installBrowser({browser, list, 'dry-run': dryRun, shell}) {
 }
 
 async function main() {
+  if (process.argv[2] === 'trace') return runTraceCommand(process.argv.slice(3), {cwd});
   const {positional, options} = parseArgv(process.argv.slice(2));
   json = options.json === true;
   const [name, ...args] = positional;

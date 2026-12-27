@@ -380,3 +380,76 @@ test('stop and stopChunk report filesystem error codes', async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('installTracing sends only sanitized contextOptions and strips secrets', async () => {
+  const { calls, request } = createRecorder();
+  const context = {
+    _baseURL: 'http://localhost:1234/',
+    _viewport: { width: 500, height: 600 },
+    _isMobile: false,
+    _userAgent: 'custom-ua',
+    _httpCredentials: { username: 'user', password: 'secret-password' },
+    _headers: [{ name: 'x-secret', value: 'secret-header' }],
+    _proxy: { server: 'http://user:secret-proxy@proxy:8080' },
+    _proxyLogin: ['Proxy-Authorization: secret'],
+    storageState: { cookies: [{ name: 'sid', value: 'secret-cookie' }] },
+  };
+  installTracing(context, request);
+  await context.tracing.start();
+  const sent = calls[0][1];
+  assert.deepEqual(sent.contextOptions, {
+    baseURL: 'http://localhost:1234',
+    viewport: { width: 500, height: 600 },
+    isMobile: false,
+    userAgent: 'custom-ua',
+  });
+  const raw = JSON.stringify(sent);
+  assert.ok(!raw.includes('secret-password'));
+  assert.ok(!raw.includes('secret-header'));
+  assert.ok(!raw.includes('secret-proxy'));
+  assert.ok(!raw.includes('secret-cookie'));
+  assert.ok(!raw.includes('Proxy-Authorization'));
+});
+
+test('installTracing reads contextOptions lazily after installTracing returns', async () => {
+  const { calls, request } = createRecorder();
+  const context = {};
+  installTracing(context, request);
+  // Matches BrowserContext construction where apply() runs after installTracing().
+  context._baseURL = 'http://localhost:5678/';
+  context._viewport = { width: 800, height: 600 };
+  context._isMobile = true;
+  context._userAgent = 'lazy-ua';
+  context._httpCredentials = { username: 'u', password: 'never-leak-this' };
+  await context.tracing.start();
+  const sent = calls[0][1];
+  assert.deepEqual(sent.contextOptions, {
+    baseURL: 'http://localhost:5678',
+    viewport: { width: 800, height: 600 },
+    isMobile: true,
+    userAgent: 'lazy-ua',
+  });
+  assert.ok(!JSON.stringify(sent).includes('never-leak-this'));
+});
+
+test('installTracing preserves subpath baseURL and omits empty contextOptions', async () => {
+  const rec1 = createRecorder();
+  const withSubpath = {
+    _baseURL: 'http://localhost:1234/app/',
+  };
+  installTracing(withSubpath, rec1.request);
+  await withSubpath.tracing.start();
+  assert.deepEqual(rec1.calls[0][1].contextOptions, {
+    baseURL: 'http://localhost:1234/app/',
+  });
+
+  const rec2 = createRecorder();
+  const emptyCtx = {
+    _httpCredentials: { username: 'u', password: 'hidden' },
+    _viewport: null,
+    _isMobile: false,
+  };
+  installTracing(emptyCtx, rec2.request);
+  await emptyCtx.tracing.start();
+  assert.equal('contextOptions' in rec2.calls[0][1], false);
+});

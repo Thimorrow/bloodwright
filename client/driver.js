@@ -54,6 +54,32 @@ const inspections = new Set(['events','frameTree','expect','count','url','title'
   'isVisible','isChecked','isEnabled','isDisabled','isEditable']);
 const yieldsToRoutes = method => inspections.has(method) || method.startsWith('handle.');
 
+const FIREFOX_PREF_NAME = /^[A-Za-z0-9_.-]{1,256}$/;
+
+function encodeFirefoxUserPrefs(prefs) {
+  if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs))
+    throw new TypeError('firefoxUserPrefs must be a plain object');
+  const validated = {};
+  for (const [name, value] of Object.entries(prefs)) {
+    if (!FIREFOX_PREF_NAME.test(name))
+      throw new Error(`Invalid Firefox user preference name: ${name}`);
+    if (typeof value === 'boolean') {
+      validated[name] = value;
+    } else if (typeof value === 'string') {
+      if (/[\0\u2028\u2029]/.test(value))
+        throw new Error(`Invalid character in Firefox user preference value for ${name}`);
+      validated[name] = value;
+    } else if (typeof value === 'number') {
+      if (!Number.isSafeInteger(value) || value < -2147483648 || value > 2147483647)
+        throw new RangeError(`Firefox user preference ${name} must be a 32-bit signed integer`);
+      validated[name] = value;
+    } else {
+      throw new TypeError(`Firefox user preference ${name} must be a string, boolean, or integer`);
+    }
+  }
+  return Object.keys(validated).length ? JSON.stringify(validated) : '';
+}
+
 export class Driver {
   routes = new Map();
   pages = new Map();
@@ -85,7 +111,7 @@ export class Driver {
     if (this.slowMo) await new Promise(resolve => setTimeout(resolve, this.slowMo));
   }
 
-  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup, slowMo = 0 }, onClose) {
+  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup, slowMo = 0, firefoxUserPrefs, env: launchEnv }, onClose) {
     if (!Number.isFinite(slowMo) || slowMo < 0 || slowMo > 2147483647)
       throw new TypeError('slowMo must be a non-negative number of milliseconds up to 2147483647');
     this.slowMo = slowMo;
@@ -93,11 +119,26 @@ export class Driver {
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
     delete env.BLOOD_REFERENCE_PROXY_PORT;
+    delete env.BLOOD_FIREFOX_PREFS;
     if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)
       env.BLOOD_REFERENCE_PROXY_PORT = String(_referenceProxyPort);
     // Never inherit a profile, port or endpoint from the surrounding process.
     if (setup) env.BLOOD_BROWSER_SETUP = JSON.stringify(setup);
     else delete env.BLOOD_BROWSER_SETUP;
+    if (engine === 'firefox') {
+      if (firefoxUserPrefs !== undefined) {
+        const encoded = encodeFirefoxUserPrefs(firefoxUserPrefs);
+        if (encoded) env.BLOOD_FIREFOX_PREFS = encoded;
+      }
+      if (launchEnv && typeof launchEnv === 'object' && Object.hasOwn(launchEnv, 'PLAYWRIGHT_FIREFOX_POLICIES_JSON')) {
+        const policies = launchEnv.PLAYWRIGHT_FIREFOX_POLICIES_JSON;
+        if (policies === undefined) delete env.PLAYWRIGHT_FIREFOX_POLICIES_JSON;
+        else if (typeof policies !== 'string') throw new TypeError('PLAYWRIGHT_FIREFOX_POLICIES_JSON must be a string');
+        else env.PLAYWRIGHT_FIREFOX_POLICIES_JSON = policies;
+      }
+    } else if (firefoxUserPrefs !== undefined) {
+      throw new Error('firefoxUserPrefs is only supported in Firefox');
+    }
     const key = engine.toUpperCase();
     const executable = executablePath ?? browserExecutablePath(engine);
     if (executable || executablePath !== undefined) {

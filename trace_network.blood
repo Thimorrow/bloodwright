@@ -1,30 +1,191 @@
 namespace playwright
 
-struct TraceRequest { url: str, verb: str }
+struct TraceRequest {
+    source: str
+    context: str
+    request_id: str
+    url: str
+    verb: str
+    resource_type: str = ""
+    status: u64 = 0
+    mime: str = ""
+    headers_size: i64 = -1
+    body_size: i64 = -1
+    encoded_len: f64 = 0.0
+    request_headers_json: str = "[]"
+    response_headers_json: str = "[]"
+    post_data: str = ""
+    received: bool = false
+    finished: bool = false
+}
+
+fn is_http_trace_url(url: str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn is_js_trace_resource(mime_type: str, resource_type: str) -> bool {
+    if resource_type == "Script" || resource_type == "script" { return true }
+    let base = if (try std.text.split_once(mime_type, ";")).ok() is .Some(pair) {
+        pair.before.trim()
+    } else {
+        mime_type.trim()
+    }
+    let lower = std.text.ascii_lower_str(base)
+    lower == "text/javascript" || lower == "application/javascript" || lower == "application/x-javascript" || lower == "text/ecmascript" || lower == "application/ecmascript"
+}
+
+priv fn parse_ascii_i64(s: str) -> i64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return -1 }
+    let out: i64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48 || b > 57 { return -1 }
+        out = out * 10 + (b - 48).to_i64()
+    }
+    out
+}
+
+priv fn response_sizes(res: std.json.Cursor) -> (i64, i64) fails { std.json.Bad } {
+    let headers_size: i64 = -1
+    let body_size: i64 = -1
+    if res.opt_str("headersText")? is .Some(text) && !text.is_empty() {
+        headers_size = text.len().to_i64()
+    }
+    if res.opt_field("headers")? is .Some(headers) && headers.kind()? is .Object {
+        let hdrs = headers
+        let computed: i64 = 17
+        while hdrs.next_field()? is .Some(field) {
+            let k = field.key_str()?
+            let fv = field.value
+            let v = if fv.kind()? is .Str { fv.as_str()? } else { "" }
+            if headers_size < 0 {
+                computed += k.len().to_i64() + 2 + v.len().to_i64() + 2
+            }
+            if body_size < 0 && std.text.ascii_lower_str(k) == "content-length" {
+                body_size = parse_ascii_i64(v)
+            }
+        }
+        if headers_size < 0 {
+            headers_size = computed + 2
+        }
+    }
+    if body_size < 0 {
+        let enc = res.f64_or("encodedDataLength", 0.0)?
+        if enc > 0.0 {
+            let total = std.f64.round(enc).to_i64()
+            body_size = total
+        }
+    }
+    (headers_size, body_size)
+}
+
+priv fn encode_headers_array(obj: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(obj.kind()? is .Object) { return "[]" }
+    let hdrs = obj
+    let parts: Vec<str> = []
+    while hdrs.next_field()? is .Some(field) {
+        let k = field.key_str()?
+        let fv = field.value
+        let v = if fv.kind()? is .Str { fv.as_str()? } else { "" }
+        parts.push("{\"name\":${std.json.encode(k)},\"value\":${std.json.encode(v)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
 
 fn Page.trace_network_event(mut p: Page, source: str, method: str, params: std.json.Cursor)
     needs { std.sys.Clock } fails { std.json.Bad } {
     let .Some(tab) = p.tabs.get_cloned(source) else { return }
-    let key = "$source:${params.str_or("requestId", "")?}"
-    if method == "Network.loadingFailed" || method == "Network.requestFailed" || method == "Network.loadingFinished" || method == "Network.requestFinished" {
-        let _ = p.trace_requests.remove(key)
+    let request_id = params.str_or("requestId", "")?
+    if request_id.is_empty() { return }
+    let key = "$source:$request_id"
+    let wants = p.tracing.has_context(tab.context) && p.tracing.wants_snapshots(tab.context)
+    if !wants {
+        if method == "Network.loadingFailed" || method == "Network.requestFailed" || method == "Network.loadingFinished" || method == "Network.requestFinished" {
+            let _ = p.trace_requests.remove(key)
+        }
         return
     }
-    if !p.tracing.has_context(tab.context) || !p.tracing.is_recording(tab.context) { return }
     if method == "Network.requestWillBeSent" {
         let req = params.opt_field("request")? ?? params
         let url = req.str_or("url", "")?
         let verb = req.str_or("method", "GET")?
-        p.trace_requests.insert(key, TraceRequest { url, verb })
+        let rtype = params.str_or("type", "")?
+        let req_headers_json = if req.opt_field("headers")? is .Some(h) { encode_headers_array(h)? } else { "[]" }
+        let post_data = req.str_or("postData", "")?
+        p.trace_requests.insert(key, TraceRequest { source: source.clone(), context: tab.context, request_id, url, verb, resource_type: rtype, request_headers_json: req_headers_json, post_data })
     } else if method == "Network.responseReceived" {
-        let req = p.trace_requests.remove(key) ?? TraceRequest { url: "", verb: "GET" }
+        let req = p.trace_requests.remove(key) ?? TraceRequest { source: source.clone(), context: tab.context.clone(), request_id: request_id.clone(), url: "", verb: "GET" }
         let res = params.opt_field("response")? ?? params
-        let url = res.str_or("url", req.url)?
-        let status = res.u64_or("status", 0)?
-        let mime = res.str_or("mimeType", "")?
-        if url.starts_with("http://") || url.starts_with("https://") {
+        req.url = res.str_or("url", req.url)?
+        req.status = res.u64_or("status", 0)?
+        req.mime = res.str_or("mimeType", "")?
+        let rtype = params.str_or("type", "")?
+        if !rtype.is_empty() { req.resource_type = rtype }
+        if res.opt_field("headers")? is .Some(h) { req.response_headers_json = encode_headers_array(h)? }
+        let (hs, bs) = response_sizes(res)?
+        if hs >= 0 { req.headers_size = hs }
+        if bs >= 0 { req.body_size = bs }
+        req.received = true
+        p.trace_requests.insert(key, req)
+    } else if method == "Network.loadingFinished" || method == "Network.requestFinished" {
+        let .Some(req) = p.trace_requests.remove(key) else { return }
+        req.finished = true
+        let enc = params.f64_or("encodedDataLength", 0.0)?
+        if enc > 0.0 {
+            req.encoded_len = enc
+            if req.body_size <= 0 {
+                let total = std.f64.round(enc).to_i64()
+                req.body_size = if req.headers_size > 0 && total > req.headers_size { total - req.headers_size } else { total }
+            }
+        }
+        if req.received && is_js_trace_resource(req.mime, req.resource_type) {
+            if is_http_trace_url(req.url) {
+                let empty: Vec<u8> = []
+                p.tracing.record_network(
+                    TraceNetwork {
+                        context: req.context,
+                        page_id: req.source,
+                        url: req.url,
+                        method: req.verb,
+                        status: req.status,
+                        mime_type: req.mime,
+                        headers_size: req.headers_size,
+                        body_size: req.body_size,
+                        omit_file: true,
+                        request_headers_json: req.request_headers_json,
+                        response_headers_json: req.response_headers_json,
+                        post_data: req.post_data,
+                    },
+                    empty.view_of(),
+                )
+            }
+            return
+        }
+        p.trace_requests.insert(key, req)
+    } else if method == "Network.loadingFailed" || method == "Network.requestFailed" {
+        let req = p.trace_requests.remove(key) ?? TraceRequest { source: source.clone(), context: tab.context.clone(), request_id, url: "", verb: "GET" }
+        let error_text = params.str_or("errorText", "net::ERR_FAILED")?
+        if is_http_trace_url(req.url) {
             let empty: Vec<u8> = []
-            p.tracing.record_network(TraceNetwork { context: tab.context, page_id: source.clone(), url, method: req.verb, status, mime_type: mime }, empty.view_of())
+            p.tracing.record_network(
+                TraceNetwork {
+                    context: tab.context,
+                    page_id: source.clone(),
+                    url: req.url,
+                    method: req.verb,
+                    status: 0,
+                    mime_type: req.mime,
+                    headers_size: -1,
+                    body_size: 0,
+                    failure_text: error_text,
+                    omit_file: true,
+                    request_headers_json: req.request_headers_json,
+                    response_headers_json: req.response_headers_json,
+                    post_data: req.post_data,
+                },
+                empty.view_of(),
+            )
         }
     }
 }

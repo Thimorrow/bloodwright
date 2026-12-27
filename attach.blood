@@ -69,7 +69,7 @@ priv fn local_resolver_rules(arg: str) -> bool {
 // Only switches which leave the sandbox and web security alone. Everything
 // else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
-    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
     if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
         || arg == "--test-third-party-cookie-phaseout" || local_resolver_rules(arg) { return true }
     if !arg.starts_with(PORT_FLAG) { return false }
@@ -149,15 +149,18 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         if setup.ignore_all_default_args && arg != "--remote-debugging-pipe" && !arg.starts_with("--headless") && !arg.starts_with("--user-data-dir=") { continue }
         // Chromium only honors the last switch of each kind. Preserve
         // the defaults when enabling or disabling additional features.
-        if arg.starts_with("--enable-features=") && setup.args.contains("--enable-features=WebMCP") {
-            args.push("$arg,WebMCP")
+        if arg.starts_with("--enable-features=") {
+            let merged = arg.clone()
+            if setup.args.contains("--enable-features=WebMCP") { merged.push(",WebMCP") }
+            if setup.args.contains("--enable-features=IsolateSandboxedIframes") { merged.push(",IsolateSandboxedIframes") }
+            args.push(merged)
         } else if arg.starts_with("--disable-features=") && setup.args.contains(CLASSIC_SCROLLBARS) {
             args.push("$arg,OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars")
         } else if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
         else { args.push(arg) }
     }
     for arg in setup.args {
-        if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS
+        if arg == "--enable-features=WebMCP" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS
             || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
@@ -405,6 +408,30 @@ priv fn Page.apply_default_overrides(mut p: Page) needs { std.sys.Clock, std.sys
     for session in sessions { p.apply_storage_overrides(context, session)? }
 }
 
+// One message from a client of a bound browser. It goes to a browser session
+// opened for that client. Replies and events return as CDP session events.
+priv fn Page.relay_client(mut p: Page, value: str) fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let request = std.json.Cursor.new(value)
+    let session = request.field("session")?.as_str()?
+    if request.bool_or("forget", false)? {
+        // Keep swallowing what the target still sends.
+        if p.inspector.sessions.remove(session) is .Some(_) { let _ = p.inspector.ignored.insert(session.clone()) }
+        return
+    }
+    if !p.inspector.sessions.contains(session) {
+        // Only a target announced to a client session, never one of the driver's own.
+        if !p.inspector.ignored.remove(session) { fail BrowserError { message: "Target page, context or browser has been closed" } }
+        p.inspector.sessions.insert(session.clone(), "")
+    }
+    // Other clients now create and close targets.
+    p.attachment.shared = true
+    let method = std.json.encode(request.field("method")?.as_str()?)
+    let params = request.field("params")?.as_str()?
+    p.id += 1
+    p.inspector.calls.insert(p.id, InspectorCall { session: session.clone(), token: request.field("token")?.as_str()? })
+    p.process.write_all("{\"id\":${p.id},\"method\":$method,\"params\":$params,\"sessionId\":${std.json.encode(session)}}\0")?
+}
+
 fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method == "browser.port" { return p.await_debugging_port()? }
@@ -413,6 +440,7 @@ fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std
     if method == "browser.settings" { p.apply_default_overrides()?; return "" }
     if method == "browser.versionInfo" { return p.call("Browser.getVersion", "{}")? }
     if method == "browser.poll" { p.drain_browser(500000)?; return "" }
+    if method == "browser.relay" { p.relay_client(value)?; return "" }
     fail BrowserError { message: "Unknown browser command $method" }
 }
 
@@ -425,10 +453,10 @@ test "browser arguments only accept explicit loopback mappings for reserved test
 }
 
 test "browser arguments accept known Chromium options" {
-    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--enable-features=WebMCP", CLASSIC_SCROLLBARS] {
+    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--enable-features=WebMCP", CLASSIC_SCROLLBARS, "--disable-web-security"] {
         assert check_browser_argument(arg)
     }
-    for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox", "--disable-web-security",
+    for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox",
         "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=65536", "--remote-debugging-port=1e3",
         "--remote-debugging-port=9339 --no-sandbox", "--remote-debugging-address=0.0.0.0", "--user-data-dir=/tmp/other",
         "--remote-allow-origins=*", "--site-per-process=1", "--enable-features=WebMCP,Other", "--disable-features=Other"] {

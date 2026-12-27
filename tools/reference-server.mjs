@@ -23,7 +23,7 @@ function local(factory) {
   return (...args) => {
     const server = factory(...args);
     const listen = server.listen.bind(server);
-    server.listen = () => listen(0, '127.0.0.1');
+    server.listen = (port = 0) => listen(typeof port === 'number' ? port : 0, '127.0.0.1');
     return server;
   };
 }

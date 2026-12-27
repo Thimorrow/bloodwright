@@ -27,10 +27,12 @@ priv struct ContextTrace {
     actions: u64 = 0
     frame_width: u64 = 0
     frame_height: u64 = 0
+    options_json: str = "{}"
 }
 
 pub struct TraceStore {
     priv contexts: Map<str, ContextTrace>
+    priv pending_options: Map<str, str>
     priv next_call_id: u64 = 1
     priv next_trace_id: u64 = 1
 }
@@ -38,9 +40,21 @@ pub struct TraceStore {
 fn TraceStore.new() -> TraceStore {
     TraceStore {
         contexts: Map.new<str, ContextTrace>(),
+        pending_options: Map.new<str, str>(),
         next_call_id: 1,
         next_trace_id: 1,
     }
+}
+
+fn TraceStore.set_pending_options(mut t: TraceStore, context: str, options_json: str) {
+    t.pending_options.insert(context.clone(), options_json.clone())
+}
+
+fn TraceStore.wants_snapshots(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.recording && ctx.want_snapshot_dom
+    }
+    false
 }
 
 fn TraceStore.is_recording(t: TraceStore, context: str) -> bool {
@@ -255,11 +269,84 @@ priv fn alloc_call_id(mut t: TraceStore) -> str {
     id
 }
 
+priv fn build_context_options(start: std.json.Cursor, emu_json: str) -> str fails { std.json.Bad } {
+    let base_url = ""
+    let has_vp = false
+    let vp_w: u64 = 0
+    let vp_h: u64 = 0
+    let has_scale = false
+    let scale: f64 = 1.0
+    let has_mobile = false
+    let mobile = false
+    let user_agent = ""
+
+    if !emu_json.trim_view().is_empty() {
+        let emu = std.json.Cursor.new(emu_json)
+        if emu.opt_str("baseURL")? is .Some(v) && !v.is_empty() { base_url = v }
+        if emu.opt_field("viewport")? is .Some(vp) && vp.kind()? is .Object {
+            if vp.opt_u64("width")? is .Some(w) {
+                if vp.opt_u64("height")? is .Some(h) {
+                    has_vp = true
+                    vp_w = w
+                    vp_h = h
+                }
+            }
+        }
+        if emu.opt_f64("deviceScaleFactor")? is .Some(v) && v != 1.0 {
+            has_scale = true
+            scale = v
+        }
+        if emu.opt_bool("isMobile")? is .Some(v) {
+            has_mobile = true
+            mobile = v
+        }
+        if emu.opt_str("userAgent")? is .Some(v) && !v.is_empty() { user_agent = v }
+    }
+
+    if start.opt_field("contextOptions")? is .Some(co) && co.kind()? is .Object {
+        if co.opt_str("baseURL")? is .Some(v) && !v.is_empty() { base_url = v }
+        if co.opt_field("viewport")? is .Some(vp) && vp.kind()? is .Object {
+            if vp.opt_u64("width")? is .Some(w) {
+                if vp.opt_u64("height")? is .Some(h) {
+                    has_vp = true
+                    vp_w = w
+                    vp_h = h
+                }
+            }
+        }
+        if co.opt_f64("deviceScaleFactor")? is .Some(v) && v != 1.0 {
+            has_scale = true
+            scale = v
+        }
+        if co.opt_bool("isMobile")? is .Some(v) {
+            has_mobile = true
+            mobile = v
+        }
+        if co.opt_str("userAgent")? is .Some(v) && !v.is_empty() { user_agent = v }
+    }
+
+    let fields: Vec<str> = []
+    if !base_url.is_empty() { fields.push("\"baseURL\":${std.json.encode(base_url)}") }
+    if has_vp { fields.push("\"viewport\":{\"width\":$vp_w,\"height\":$vp_h}") }
+    if has_scale {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, scale, 3)
+        fields.push("\"deviceScaleFactor\":$s")
+    }
+    if has_mobile && (mobile || !fields.is_empty() || !user_agent.is_empty()) {
+        fields.push("\"isMobile\":$mobile")
+    }
+    if !user_agent.is_empty() { fields.push("\"userAgent\":${std.json.encode(user_agent)}") }
+    if fields.is_empty() { return "{}" }
+    "{${std.text.join(fields, ",")}}"
+}
+
 priv fn emit_context_options(mut ctx: ContextTrace) needs { std.sys.Clock } {
     let wall = now_wall_ms()
     let mono = fmt_ms(now_mono_ms())
     let title_field = if ctx.title.is_empty() { "" } else { ",\"title\":${std.json.encode(ctx.title)}" }
-    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":{},\"sdkLanguage\":\"javascript\",\"testIdAttributeName\":\"data-testid\"}"
+    let opts = if ctx.options_json.is_empty() { "{}" } else { ctx.options_json.clone() }
+    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":$opts,\"sdkLanguage\":\"javascript\",\"testIdAttributeName\":\"data-testid\"}"
     emit_line(mut ctx.trace_buf, line)
 }
 
@@ -411,6 +498,8 @@ priv fn handle_start(
     if c.opt_bool("snapshotScreen")? is .Some(v) { want_screen = v }
     let sources = c.bool_or("sources", false)?
     let live = c.bool_or("live", false)?
+    let emu_json = t.pending_options.remove(context) ?? ""
+    let options_json = build_context_options(c, emu_json)?
 
     let ctx = ContextTrace {
         engine: engine.clone(),
@@ -435,6 +524,7 @@ priv fn handle_start(
         waiting: Map.new<str, str>(),
         waiting_seen: Map.new<str, f64>(),
         action_keys: Map.new<str, str>(),
+        options_json,
     }
     start_new_chunk(mut ctx, open_pages)
     t.contexts.insert(context.clone(), move ctx)
@@ -642,10 +732,12 @@ fn TraceStore.on_page_close(mut t: TraceStore, context: str, page_id: str) needs
 
 fn TraceStore.on_context_close(mut t: TraceStore, context: str) {
     let _ = t.contexts.remove(context)
+    let _ = t.pending_options.remove(context)
 }
 
 fn TraceStore.clear(mut t: TraceStore) {
     t.contexts.clear()
+    t.pending_options.clear()
 }
 
 // Class and method as in Playwright's protocol, which trace readers use to
@@ -692,7 +784,10 @@ priv fn action_meta(method: str, selector: str, value: str) -> ActionMeta {
     }
     if method == "handle.elementHandle" { return frame_call("querySelector", selector_params(selector)) }
     if method == "handle.elementHandles" { return frame_call("querySelectorAll", selector_params(selector)) }
-    if method == "upload.setInputFiles" { return frame_call("setInputFiles", if selector.is_empty() { "{}" } else { selector_params(selector) }) }
+    if method == "upload.setInputFiles" {
+        let params = if selector.is_empty() || selector.starts_with("handle:") { "{}" } else { selector_params(selector) }
+        return frame_call("setInputFiles", params)
+    }
     if method == "input.mouse.move" { return page_call("mouseMove", "{}") }
     if method == "input.mouse.click" { return page_call("mouseClick", "{}") }
     if method == "input.mouse.dblclick" { return frame_call("dblclick", "{}") }
@@ -765,6 +860,22 @@ pub struct TraceNetwork {
     pub method: str
     pub status: u64
     pub mime_type: str
+    pub headers_size: i64 = -1
+    pub body_size: i64 = -1
+    pub failure_text: str = ""
+    pub omit_file: bool = false
+    pub request_headers_json: str = "[]"
+    pub response_headers_json: str = "[]"
+    pub post_data: str = ""
+}
+
+priv fn client_attempt(value: str) -> u64 {
+    if !value.starts_with("{") { return 0 }
+    try {
+        std.json.Cursor.new(value).u64_or("clientAttempt", 0)?
+    } catch {
+        std.json.Bad { .. } => 0
+    }
 }
 
 fn TraceStore.begin_action(
@@ -773,6 +884,10 @@ fn TraceStore.begin_action(
 ) -> str needs { std.sys.Clock } {
     let .Some(ctx) = t.contexts.remove(action.context) else { return "" }
     if !ctx.recording {
+        t.contexts.insert(action.context.clone(), move ctx)
+        return ""
+    }
+    if client_attempt(action.value) > 1 {
         t.contexts.insert(action.context.clone(), move ctx)
         return ""
     }
@@ -902,6 +1017,58 @@ fn TraceStore.set_frame_size(mut t: TraceStore, context: str, width: u64, height
     t.contexts.insert(context.clone(), move ctx)
 }
 
+pub struct TraceFrameSnapshot {
+    pub context: str
+    pub call_id: str
+    pub phase: str
+    pub page_id: str
+    pub frame_id: str
+    pub payload_json: str
+}
+
+priv fn format_frame_snapshot(snap: TraceFrameSnapshot, ts: str, wall: i64) -> Option<str> {
+    let parsed = try {
+        let cur = std.json.Cursor.new(snap.payload_json)
+        let frame_url = cur.str_or("frameUrl", "")?
+        let doctype = cur.str_or("doctype", "")?
+        let html = if cur.opt_field("html")? is .Some(h) {
+            std.text.from_utf8_slice(h.raw()?)?
+        } else {
+            "[\"HTML\",{}]"
+        }
+        let vp_json = if cur.opt_field("viewport")? is .Some(vp) {
+            std.text.from_utf8_slice(vp.raw()?)?
+        } else {
+            "{\"width\":0,\"height\":0}"
+        }
+        let dt_field = if doctype.is_empty() { "" } else { ",\"doctype\":${std.json.encode(doctype)}" }
+        .Some("{\"type\":\"frame-snapshot\",\"snapshot\":{\"callId\":${std.json.encode(snap.call_id)},\"phase\":${std.json.encode(snap.phase)},\"pageId\":${std.json.encode(snap.page_id)},\"frameId\":${std.json.encode(snap.frame_id)},\"frameUrl\":${std.json.encode(frame_url)}$dt_field,\"html\":$html,\"viewport\":$vp_json,\"timestamp\":$ts,\"wallTime\":$wall,\"collectionTime\":0,\"resourceOverrides\":[],\"isMainFrame\":true}}")
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    parsed
+}
+
+fn TraceStore.record_frame_snapshot(
+    mut t: TraceStore,
+    snap: TraceFrameSnapshot,
+) needs { std.sys.Clock } {
+    if snap.call_id.is_empty() || snap.payload_json.is_empty() { return }
+    let .Some(ctx) = t.contexts.remove(snap.context) else { return }
+    if !ctx.recording || !ctx.want_snapshot_dom {
+        t.contexts.insert(snap.context.clone(), move ctx)
+        return
+    }
+    let ts = fmt_ms(now_mono_ms())
+    let wall = now_wall_ms()
+    let context_id = snap.context.clone()
+    if format_frame_snapshot(snap, ts, wall) is .Some(line) {
+        emit_line(mut ctx.trace_buf, line)
+    }
+    t.contexts.insert(context_id, move ctx)
+}
+
 fn TraceStore.record_network(
     mut t: TraceStore,
     entry: TraceNetwork,
@@ -915,30 +1082,52 @@ fn TraceStore.record_network(
     let mono = fmt_ms(now_mono_ms())
     let started = fmt_iso8601_utc(std.sys.Clock.wall().ns)
     let clean_mime = if entry.mime_type.is_empty() { "x-unknown" } else { entry.mime_type }
-    let body_len = body.len()
-    let file_field = if body_len > 0 {
-        let hash = sha1_hex(body)
-        let ext = mime_extension(clean_mime)
-        let file = "resources/$hash$ext"
-        if !ctx.cross_chunk_resources.contains_str(file) {
-            ctx.cross_chunk_resources.insert(file.clone(), clone_slice_to_vec(body))
-        }
-        ",\"_file\":${std.json.encode(file)}"
-    } else {
-        ""
-    }
-    let headers = if entry.mime_type.is_empty() {
-        "[]"
-    } else {
-        "[{\"name\":\"content-type\",\"value\":${std.json.encode(entry.mime_type)}}]"
-    }
     let page_fields = if entry.page_id.is_empty() {
         ""
     } else {
         ",\"pageref\":${std.json.encode(entry.page_id)},\"_frameref\":${std.json.encode(entry.page_id)}"
     }
-    let status_text = http_status_text(entry.status)
-    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":0},\"response\":{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$body_len,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":$body_len},\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields,\"_monotonicTime\":$mono}}"
+    let req_headers = if entry.request_headers_json.is_empty() { "[]" } else { entry.request_headers_json.clone() }
+    let post_data_field = if entry.post_data.is_empty() {
+        ""
+    } else {
+        let pd_bytes = std.bytes.of_str(entry.post_data)
+        let pd_hash = sha1_hex(pd_bytes.view_of())
+        let pd_file = "resources/$pd_hash.txt"
+        if !ctx.cross_chunk_resources.contains_str(pd_file) {
+            ctx.cross_chunk_resources.insert(pd_file.clone(), pd_bytes)
+        }
+        ",\"postData\":{\"mimeType\":\"text/plain\",\"text\":${std.json.encode(entry.post_data)},\"_file\":${std.json.encode(pd_file)}}"
+    }
+    let req_body_size: u64 = entry.post_data.len()
+    let response_json = if !entry.failure_text.is_empty() {
+        "{\"status\":-1,\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":[],\"content\":{\"size\":0,\"mimeType\":\"x-unknown\"},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":0,\"_failureText\":${std.json.encode(entry.failure_text)}}"
+    } else {
+        let body_len = body.len()
+        let file_field = if !entry.omit_file {
+            let hash = sha1_hex(body)
+            let ext = mime_extension(clean_mime)
+            let file = "resources/$hash$ext"
+            if !ctx.cross_chunk_resources.contains_str(file) {
+                ctx.cross_chunk_resources.insert(file.clone(), clone_slice_to_vec(body))
+            }
+            ",\"_file\":${std.json.encode(file)}"
+        } else {
+            ""
+        }
+        let resp_body_size: i64 = if entry.body_size >= 0 { entry.body_size } else { body_len.to_i64() }
+        let content_size: i64 = if body_len > 0 { body_len.to_i64() } else { resp_body_size }
+        let headers = if !entry.response_headers_json.is_empty() && entry.response_headers_json != "[]" {
+            entry.response_headers_json.clone()
+        } else if entry.mime_type.is_empty() {
+            "[]"
+        } else {
+            "[{\"name\":\"content-type\",\"value\":${std.json.encode(entry.mime_type)}}]"
+        }
+        let status_text = http_status_text(entry.status)
+        "{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$content_size,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":${entry.headers_size},\"bodySize\":$resp_body_size}"
+    }
+    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$req_headers,\"queryString\":[],\"headersSize\":-1,\"bodySize\":$req_body_size$post_data_field},\"response\":$response_json,\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields,\"_monotonicTime\":$mono}}"
     emit_line(mut ctx.network_buf, line)
     t.contexts.insert(entry.context.clone(), move ctx)
 }

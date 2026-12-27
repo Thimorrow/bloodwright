@@ -184,10 +184,118 @@ test('bind serves the same browser and removes its descriptor', native, async ()
   assert.deepEqual(readdirSync(registry), []);
 });
 
-test('bind refuses a browser without a CDP endpoint', native, async () => {
+test('bind shares a default launch over the debugging pipe', native, async () => {
   const browser = await chromium.launch();
   try {
-    await assert.rejects(browser.bind('default'), /requires a Chromium browser with a CDP endpoint/);
+    assert.equal(browser._cdp, undefined, 'a default launch opens no debugging port');
+    for (const options of [{}, {host:'localhost', port:0}]) {
+      const {endpoint} = await browser.bind('default', options);
+      if (options.port === undefined) assert.match(endpoint, /browser-[a-f\d]+\.sock$/);
+      else assert.match(endpoint, /^ws:\/\/(127\.0\.0\.1|\[::1\]):\d+\/[a-f\d]{32}$/);
+      const client = await chromium.connect(endpoint);
+      assert.match(client.version(), /^\d+\./);
+      assert.equal(client.contexts().length, 0);
+      const page = await client.newPage();
+      await page.goto('data:text/html,<h1>over the pipe</h1>');
+      assert.equal(await page.locator('h1').textContent(), 'over the pipe');
+      await page.locator('h1').click();
+      await client.close();
+      await browser.unbind();
+      assert.deepEqual(readdirSync(registry), []);
+    }
+    const own = await browser.newPage();
+    await own.setContent('<p>host still works</p>');
+    assert.equal(await own.textContent('p'), 'host still works');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a client over the pipe has popups, routes, frames and CDP sessions', native, async t => {
+  const site = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    if (request.url === '/frame') return response.end('<button onclick="this.textContent=\'clicked\'">inner</button>');
+    response.end(`<iframe src="http://localhost:${site.address().port}/frame"></iframe><a target=_blank href="/popup">open</a>`);
+  });
+  site.listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  const browser = await chromium.launch({args:['--site-per-process']});
+  t.after(async () => { await browser.close(); site.closeAllConnections(); site.close(); });
+  const {endpoint} = await browser.bind('default');
+  const client = await chromium.connect(endpoint);
+  const page = await client.newPage();
+  await page.route('**/popup', route => route.fulfill({contentType:'text/html', body:'<h1>routed</h1>'}));
+  await page.context().route('**/popup', route => route.fulfill({contentType:'text/html', body:'<h1>routed</h1>'}));
+  await page.goto('http://127.0.0.1:' + site.address().port + '/');
+  const button = page.frameLocator('iframe').getByRole('button');
+  await button.click();
+  assert.equal(await button.textContent(), 'clicked');
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.click('a')]);
+  assert.equal(await popup.textContent('h1'), 'routed');
+  const session = await page.context().newCDPSession(page);
+  assert.equal((await session.send('Runtime.evaluate', {expression:'6 * 7'})).result.value, 42);
+  await assert.rejects(session.send('No.suchMethod'), /wasn't found/);
+  await session.detach();
+  await client.close();
+  const own = await browser.newPage();
+  await own.setContent('<p>host still works</p>');
+  assert.equal(await own.textContent('p'), 'host still works');
+});
+
+test('bound clients are isolated and their contexts end with them', native, async () => {
+  const browser = await chromium.launch();
+  try {
+    const {endpoint} = await browser.bind('default');
+    const first = await chromium.connect(endpoint);
+    const second = await chromium.connect(endpoint);
+    const a = await first.newPage();
+    const b = await second.newPage();
+    await a.setContent('<h1>first</h1>');
+    await b.setContent('<h1>second</h1>' + 'x'.repeat(200000));
+    assert.equal(await a.textContent('h1'), 'first');
+    assert.equal(await b.textContent('h1'), 'second');
+    const session = await browser.newBrowserCDPSession();
+    const contexts = async () => (await session.send('Target.getBrowserContexts')).browserContextIds.length;
+    const open = await contexts();
+    await first.close();
+    for (let i = 0; i < 100 && await contexts() !== open - 1; i++) await new Promise(done => setTimeout(done, 50));
+    assert.equal(await contexts(), open - 1);
+    assert.equal(await b.evaluate(() => 6 * 7), 42);
+    const gone = once(second, 'disconnected');
+    await browser.unbind();
+    await gone;
+    await session.detach();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a bound browser can hand its own pages to an attaching client', native, async () => {
+  const browser = await chromium.launch();
+  try {
+    const {endpoint} = await browser.bind('default');
+    const empty = await chromium.connect(endpoint);
+    await assert.rejects(empty._attachShared(), /does not have any contexts/);
+    await empty.close();
+    const page = await browser.newPage();
+    await page.setContent('<title>Host page</title>');
+    const client = await chromium.connect(endpoint);
+    await client._attachShared();
+    const [shared] = client.contexts()[0].pages();
+    assert.equal(await shared.title(), 'Host page');
+    await shared.evaluate(() => document.title = 'Changed');
+    assert.equal(await page.title(), 'Changed');
+    await client.close();
+    assert.equal(await page.title(), 'Changed');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('bind is limited to Chromium', {skip:!process.env.FIREFOX, timeout:60000}, async () => {
+  const browser = await firefox.launch();
+  try {
+    await assert.rejects(browser.bind('nope'), /only supported in Chromium/);
     await browser.unbind();
   } finally {
     await browser.close();

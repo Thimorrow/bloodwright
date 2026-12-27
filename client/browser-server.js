@@ -1,22 +1,24 @@
 // BrowserServer, browserType.connect() and browser.bind().
 //
-// The server relays one WebSocket per client to its own connection on the
-// Chromium debugging port. A client is an ordinary CDP client of the Blood
-// driver, so it has its own contexts, which Chromium disposes when it leaves.
+// The server relays one WebSocket per client to its own connection to
+// Chromium: a socket on the debugging port, or, for a browser which only has
+// the private pipe, a browser session multiplexed through the Blood driver.
+// A client is an ordinary CDP client of the Blood driver, so it has its own
+// contexts, which Chromium disposes when it leaves.
 //
 // Run as a script, this file is the driver's transport helper for connect().
 // It is like cdp-transport.mjs, but it reports a refused handshake and can
 // reach a Unix socket.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkEndpoint, isLoopback } from './cdp-endpoint.js';
-import { checkTimeout, within, watchBrowser } from './attachment.js';
-import { version } from './cli/registry.js';
+import { adoptPages, checkTimeout, within, watchBrowser } from './attachment.js';
+import { registryDirectory, version } from './cli/registry.js';
 import { TimeoutError } from './errors.js';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -153,7 +155,7 @@ function checkServerOptions({host = '127.0.0.1', port = 0, wsPath, allowedHosts}
 
 // Listen on a loopback port, or on a Unix socket when pipe is set. The random
 // path is the secret of a TCP server: nothing else reveals it.
-async function listen(upstream, {host = '127.0.0.1', port = 0, wsPath, allowedHosts, pipe = false}) {
+async function listen(open, {host = '127.0.0.1', port = 0, wsPath, allowedHosts, pipe = false}) {
   const path = '/' + (wsPath === undefined ? randomBytes(16).toString('hex') : wsPath.replace(/^\/+/, ''));
   const loopback = isLoopback(host === '::1' ? '[::1]' : host);
   const allowed = allowedHosts?.map(item => item.toLowerCase());
@@ -177,7 +179,7 @@ async function listen(upstream, {host = '127.0.0.1', port = 0, wsPath, allowedHo
         request.headers.upgrade?.toLowerCase() !== 'websocket') return refuse(socket, 400, 'Bad Request');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
       'Sec-WebSocket-Accept: ' + acceptKey(key) + '\r\n\r\n');
-    relay(new WebSocketPeer(socket, {head}), upstream, peers);
+    relay(new WebSocketPeer(socket, {head}), open, peers);
   });
 
   let directory, endpoint;
@@ -217,39 +219,132 @@ async function listen(upstream, {host = '127.0.0.1', port = 0, wsPath, allowedHo
   };
 }
 
-function relay(peer, {endpoint, headers}, peers) {
-  peers.add(peer);
-  let queue = [];
-  const socket = new WebSocket(endpoint, {headers});
-  socket.onopen = () => {
-    for (const message of queue) socket.send(message);
-    queue = undefined;
+// An upstream takes the callbacks for one client and returns send() and close().
+function socketUpstream({endpoint, headers}) {
+  return (deliver, closed) => {
+    let queue = [];
+    const socket = new WebSocket(endpoint, {headers});
+    socket.onopen = () => {
+      for (const message of queue) socket.send(message);
+      queue = undefined;
+    };
+    socket.onmessage = ({data}) => deliver(typeof data === 'string' ? data : Buffer.from(data).toString());
+    socket.onerror = () => {};
+    socket.onclose = closed;
+    return {
+      send(text) {
+        if (queue) queue.push(text);
+        else if (socket.readyState === WebSocket.OPEN) socket.send(text);
+      },
+      close: () => socket.close(),
+    };
   };
-  socket.onmessage = ({data}) => peer.send(typeof data === 'string' ? data : Buffer.from(data).toString());
-  socket.onerror = () => {};
-  socket.onclose = () => peer.close(1001, 'Browser closed');
+}
+
+// A second client of the private pipe. Nothing new listens in the browser.
+function pipeUpstream(driver) {
+  return (deliver, closed) => {
+    const sessions = new Set();
+    let root, finished = false;
+    const command = (method, args) => driver.detached(() => driver.send(method, args));
+    const forget = id => {
+      if (!sessions.delete(id)) return;
+      driver.sessions.delete(id);
+      command('browser.relay', {value:JSON.stringify({session:id, forget:true})}).catch(() => {});
+    };
+    // The driver routes session events by this table. See coverage.js.
+    const register = id => {
+      sessions.add(id);
+      driver.sessions.set(id, {
+        _active:() => false, _fail() {}, _didClose:() => closed(),
+        _message({id:token, result, error, method, params, closed:detached}) {
+          if (finished) return;
+          if (detached) return id === root ? closed() : forget(id);
+          if (method === 'Target.attachedToTarget') register(params.sessionId);
+          const sessionId = id === root ? undefined : id;
+          deliver(JSON.stringify(token === undefined ? {method, params, sessionId} :
+            {id:Number(token), sessionId, result, error:error === undefined ? undefined : {code:-32000, message:error}}));
+          if (method === 'Target.detachedFromTarget') forget(params.sessionId);
+        },
+      });
+    };
+    const ready = command('cdp.attachBrowser').then(async id => {
+      root = id;
+      register(id);
+      // Read the pipe while this client is connected, also between commands of the owner.
+      let idle = 0;
+      (async () => {
+        while (!finished) {
+          if (await command('cdp.poll')) idle = 0;
+          else await new Promise(resolve => setTimeout(resolve, Math.min(++idle, 10)));
+        }
+      })().catch(() => closed());
+    });
+    ready.catch(() => closed());
+    return {
+      send(text) {
+        const {id, method, params = {}, sessionId} = JSON.parse(text);
+        if (!Number.isSafeInteger(id) || typeof method !== 'string') return closed();
+        ready.then(() => command('browser.relay', {value:JSON.stringify(
+          {session:sessionId ?? root, token:String(id), method, params:JSON.stringify(params)})}))
+          .catch(error => { if (!finished) deliver(JSON.stringify({id, sessionId, error:{code:-32000, message:error.message}})); });
+      },
+      close() {
+        finished = true;
+        ready.then(async () => {
+          for (const id of [...sessions]) if (id !== root) forget(id);
+          driver.sessions.delete(root);
+          await command('cdp.detach', {selector:root});
+        }).catch(() => {});
+      },
+    };
+  };
+}
+
+// A client which attaches to the owner's pages asks for the default context.
+// Answer with the owner's first context, or with none if it has no context.
+function shareContexts(open, browser) {
+  return (deliver, closed) => {
+    const asked = new Set();
+    const upstream = open(text => {
+      if (asked.size) {
+        const message = JSON.parse(text);
+        if (message.sessionId === undefined && asked.delete(message.id) && message.result) {
+          message.result.defaultBrowserContextId = browser.contexts()[0]?._id ?? '';
+          text = JSON.stringify(message);
+        }
+      }
+      deliver(text);
+    }, closed);
+    return {
+      send(text) {
+        if (text.includes('Target.getBrowserContexts')) {
+          const {id, method, sessionId} = JSON.parse(text);
+          if (method === 'Target.getBrowserContexts' && sessionId === undefined) asked.add(id);
+        }
+        upstream.send(text);
+      },
+      close:() => upstream.close(),
+    };
+  };
+}
+
+function relay(peer, open, peers) {
+  peers.add(peer);
+  const upstream = open(message => peer.send(message), () => peer.close(1001, 'Browser closed'));
   peer.on('message', message => {
     let parsed;
     try { parsed = JSON.parse(message); } catch {}
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return peer.close(1003, 'Invalid message');
-    if (queue) queue.push(message);
-    else if (socket.readyState === WebSocket.OPEN) socket.send(message);
+    upstream.send(message);
   });
   peer.on('close', () => {
     peers.delete(peer);
-    socket.close();
+    upstream.close();
   });
 }
 
-const noEndpoint = 'requires a Chromium browser with a CDP endpoint: use launchServer(), connectOverCDP(), ' +
-  'or launch with args: ["--remote-debugging-port=0"]';
-
 // ---------------------------------------------------------------- bind()
-
-function registryDirectory() {
-  return process.env.PWTEST_SERVER_REGISTRY ||
-    join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'bloodwright', 'browsers');
-}
 
 const bindings = new WeakMap();
 
@@ -258,12 +353,13 @@ export async function bind(browser, title, options = {}) {
   checkServerOptions(options);
   if (bindings.has(browser)) throw Error('Browser is already bound');
   if (!browser.isConnected()) throw Error('Target page, context or browser has been closed');
-  if (!browser._cdp) throw Error('browser.bind ' + noEndpoint);
+  if (browser.browserType().name() !== 'chromium') throw Error('browser.bind is only supported in Chromium');
   const binding = {};
   bindings.set(browser, binding);
   binding.ready = (async () => {
     const {host, port, wsPath, workspaceDir, metadata} = options;
-    binding.server = await listen(browser._cdp,
+    const upstream = browser._cdp ? socketUpstream(browser._cdp) : pipeUpstream(browser._driver);
+    binding.server = await listen(shareContexts(upstream, browser),
       {host, port, wsPath, pipe:host === undefined && port === undefined});
     const directory = registryDirectory();
     await mkdir(directory, {recursive:true, mode:0o700});
@@ -385,7 +481,7 @@ export async function launchServer(type, options = {}) {
       if (options.logger?.isEnabled?.('protocol', 'verbose'))
         options.logger.log('protocol', 'verbose', '◀ RECV {"result":{"processInfo":[]}}', [], {});
       await session.detach();
-      const server = await listen(browser._cdp, {host, port, wsPath, allowedHosts});
+      const server = await listen(socketUpstream(browser._cdp), {host, port, wsPath, allowedHosts});
       if (expired) await server.close();
       const result = new BrowserServer(browser, server, processInfo.find(item => item.type === 'browser').id);
       if (expired) await result.close();
@@ -450,7 +546,28 @@ export async function connect(Browser, type, endpoint, options = {}) {
     await session.detach();
   }, timeout);
   await watchBrowser(browser);
+  if (await isBound(target)) browser._attachShared = () => attachShared(browser);
   return browser;
+}
+
+async function isBound(endpoint) {
+  const directory = registryDirectory();
+  for (const name of await readdir(directory).catch(() => [])) {
+    try { if (JSON.parse(await readFile(join(directory, name), 'utf8')).endpoint === endpoint) return true; }
+    catch {}
+  }
+  return false;
+}
+
+// Take over the owner's first context, without changing its settings.
+async function attachShared(browser) {
+  try {
+    const context = await browser._attachContext({}, {noDefaults:true, maxPageAttachTime:5000});
+    adoptPages(browser, context);
+  } catch (error) {
+    if (!/does not report its default context/.test(error.message)) throw error;
+    throw Error('Error: unable to connect to a browser that does not have any contexts', {cause:error});
+  }
 }
 
 // ------------------------------------------------------- Transport helper
