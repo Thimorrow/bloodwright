@@ -29,13 +29,16 @@ import {
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
 import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
-import { withSelectorScope } from './locators.js';
+import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
 import { CallbackClock, captureWorkerErrors, runCallback } from './test-clock.js';
-import * as engines from './index.js';
+import { chromium, firefox, webkit, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
+import { errors as clientErrors } from './errors.js';
+import { devices as clientDevices } from './third_party/device-descriptors.js';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
-import { fixtureBrowsers } from './driver.js';
+
+const engines = { chromium, firefox, webkit, selectors, request: lazyRequest, errors: clientErrors, devices: clientDevices };
 
 // Already active in this process. Do not let the relative path leak into user processes.
 delete process.env.NODE_COMPILE_CACHE;
@@ -943,7 +946,23 @@ async function serve() {
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of inputs) {
-      const { title: testTitle, retry: testRetry, file, next, repeat } = JSON.parse(line);
+      const request = JSON.parse(line);
+      if (request.discover) {
+        if (process.exitCode && process.exitCode !== 0) {
+          write(JSON.stringify({ ok: false, filtered: false, titles: [] }) + '\n');
+          break;
+        }
+        let titles = inline ? inline.titles(registry) : listTitles();
+        const beforeFilter = titles.length;
+        if (project) {
+          writeCatalog(project.resultsDir, specFile, registry);
+          titles = projectTitles(titles);
+        }
+        const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
+        write(JSON.stringify({ ok: true, filtered: Boolean(beforeFilter && !items.length), titles: items }) + '\n');
+        continue;
+      }
+      const { title: testTitle, retry: testRetry, file, next, repeat } = request;
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {

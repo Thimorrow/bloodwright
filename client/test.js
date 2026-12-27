@@ -3,11 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { FixturePool, parseFixtureDependencies, setFixtureSite, checkRegistrationErrors } from './fixtures.js';
-import { request as apiRequest } from './api.js';
+import { chromium, firefox, webkit, request as apiRequest } from './browser-types.js';
+import { selectors } from './locators.js';
+import { errors } from './errors.js';
+import { devices } from './third_party/device-descriptors.js';
 import { saveAttachment, snapshotFile } from './test-artifacts.js';
 import { expect } from './expect.js';
 
-export { chromium, firefox, webkit, selectors, request, errors, devices } from './index.js';
+export { chromium, firefox, webkit, selectors, errors, devices };
+export { apiRequest as request };
 export { expect };
 export { mergeExpects } from './expect.js';
 

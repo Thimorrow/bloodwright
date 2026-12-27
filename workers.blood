@@ -79,6 +79,8 @@ fn Page.attach_workers(mut p: Page, session: str) fails { std.sys.IoError } {
 
 fn Page.detect_worker_readiness(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    if p.worker_readiness_checked { return }
+    p.worker_readiness_checked = true
     let version = std.json.Cursor.new(p.call("Browser.getVersion", "{}")?).str_or("product", "")?
     let .Some(product) = (try std.text.split_once(version, "/")).ok() else { return }
     let .Some(parts) = (try std.text.split_once(product.after, ".")).ok() else { return }

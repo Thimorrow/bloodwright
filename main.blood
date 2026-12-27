@@ -7,7 +7,7 @@ fn submit_form(mut page: Page, name: str) needs { std.sys.Clock, std.sys.Stdio }
     page.expect_text("output", "Hallo $name")?
 }
 
-fn demo() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn demo() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if std.sys.Env.var("BLOOD_AGENT") is .Some("1") | .Some("mcp") { agent()?; return }
     if std.sys.Env.var("BLOOD_DRIVER_MODE") == .Some("1") { serve()?; return }
@@ -46,7 +46,7 @@ fn demo() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.s
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
-        demo()?
+        provide { std.tasks.PoolTasks } { demo()? }
         0
     } catch {
         BrowserError { message } => {

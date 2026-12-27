@@ -97,9 +97,12 @@ const WEBKIT_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) 
 // What navigator.userAgent reports in a context without a userAgent option.
 fn Page.default_user_agent(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.ua_cache.is_empty() { return p.ua_cache.clone() }
     if p.engine == "webkit" { return WEBKIT_USER_AGENT.clone() }
     let reply = if p.engine == "firefox" { p.send_engine("Browser.getInfo", "{}")? } else { p.call("Browser.getVersion", "{}")? }
-    std.json.Cursor.new(reply).field("userAgent")?.as_str()?
+    let ua = std.json.Cursor.new(reply).field("userAgent")?.as_str()?
+    p.ua_cache = ua.clone()
+    ua
 }
 
 fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextEmulation)

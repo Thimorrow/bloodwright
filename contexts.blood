@@ -46,7 +46,7 @@ const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":tru
 
 // A new renderer takes over 20 ms to start. Once a client has asked for a second
 // context, prepare the next empty one while the current page is in use.
-struct Spare { context: str = "", target: str = "", session: str = "", waiting: u64 = 0, claimed: bool = false }
+struct Spare { context: str = "", target: str = "", session: str = "", waiting: u64 = 0, claimed: bool = false, prepared: bool = false }
 
 priv fn Page.spare_send(mut p: Page, method: str, params: str) fails { std.sys.IoError } {
     p.id += 1
@@ -72,7 +72,17 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
         p.spare_send("Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
     } else if p.spare.session.is_empty() {
         p.spare.session = result.field("sessionId")?.as_str()?
-        p.spare_send("Page.enable", "{}")?
+        let session = p.spare.session.clone()
+        p.send_quietly(session, "Page.enable", "{}")?
+        if p.interactive {
+            p.send_quietly(session, "Runtime.enable", "{}")?
+            p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
+            p.send_quietly(session, "Network.enable", "{}")?
+            p.send_quietly(session, "Log.enable", "{}")?
+            p.send_quietly(session, "Inspector.enable", "{}")?
+            p.spare.prepared = true
+        }
+        p.spare_send("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
     }
 }
 
@@ -134,8 +144,12 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
     p.tabs.insert(session.clone(), Tab { context: context.clone(), target })
     p.session = session.clone()
     p.loaded.clear()
-    let _ = p.call(if ready.session.is_empty() { "Page.enable" } else { "Page.bringToFront" }, "{}")?
-    p.initialize_page(context, session)?
+    if ready.session.is_empty() {
+        p.send_quietly(session, "Page.enable", "{}")?
+    } else if !ready.prepared {
+        p.send_quietly(session, "Page.bringToFront", "{}")?
+    }
+    p.initialize_page(context, session, ready.prepared)?
     p.created += 1
     // Other clients of a shared browser would see the prepared page.
     if p.interactive && p.created > 1 && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
@@ -145,10 +159,10 @@ pub fn Page.new_page(mut p: Page, context: str) -> str needs { std.sys.Clock, st
 }
 
 // Apply the context's settings to the selected Chromium page. Page is enabled.
-fn Page.initialize_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.initialize_page(mut p: Page, context: str, session: str, prepared: bool = false) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.page_has_touch(session) {
-        let _ = p.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+        p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
     p.initialize_page_emulation(context)?
     p.start_video(session)?
@@ -157,17 +171,23 @@ fn Page.initialize_page(mut p: Page, context: str, session: str) needs { std.sys
     if p.interactive {
         if p.created == 0 { p.detect_worker_readiness()? }
         p.watch_page_targets(session)?
-        let _ = p.call("Runtime.enable", "{}")?
-        let _ = p.call("Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
-        let _ = p.call("Network.enable", "{}")?
-        p.send_quietly(session, "Log.enable", "{}")?
-        p.send_quietly(session, "Inspector.enable", "{}")?
+        if !prepared {
+            p.send_quietly(session, "Runtime.enable", "{}")?
+            p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
+            p.send_quietly(session, "Network.enable", "{}")?
+            p.send_quietly(session, "Log.enable", "{}")?
+            p.send_quietly(session, "Inspector.enable", "{}")?
+        }
     }
     p.apply_storage_overrides(context, session)?
     let clock = p.clock_source(session)
     if !clock.is_empty() { p.install_chromium_clock(clock, true)? }
     p.tracing.on_page_open(context, session)
-    let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    if prepared {
+        let _ = p.call("Page.bringToFront", "{}")?
+    } else {
+        let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    }
 }
 
 fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {

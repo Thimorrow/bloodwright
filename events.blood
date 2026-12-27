@@ -1,19 +1,9 @@
 namespace playwright
 
-// The client answers a driver event with exactly one line.
-fn read_client_reply(purpose: str) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, BrowserError } {
-    let bytes = std.bytes.Bytes.new()
-    loop {
-        if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while $purpose" } }
-        if bytes.len() > 16777216 { fail BrowserError { message: "Client reply too large while $purpose" } }
-        if bytes.view_of()[bytes.len()-1] == 10 { return bytes }
-    }
-}
-
 // A modal dialog blocks the command that triggered it. Use a separate reply
 // for the decision, just like Fetch pauses, without consuming the command id.
 fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
-    needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, BrowserError } {
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, BrowserError } {
     let kind = params.str_or("type", "alert")?
     let accept = kind == "beforeunload"
     let prompt = ""
@@ -22,8 +12,8 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
         let initial = params.str_or("defaultPrompt", params.str_or("defaultValue", "")?)?
         let id = "dialog-${p.id}"
         std.sys.Stdio.write_out("{\"event\":\"dialog\",\"id\":\"$id\",\"page\":${std.json.encode(source)},\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)},\"initial\":${std.json.encode(initial)}}\n")?
-        let bytes = read_client_reply("handling dialog")?
-        let reply = std.json.Cursor.new(bytes)
+        let line = p.read_sub_reply("Client ended while handling dialog", "Dialog reply too large")?
+        let reply = std.json.Cursor.new(line)
         if reply.field("id")?.as_str()? != id { fail BrowserError { message: "Mismatched dialog reply" } }
         accept = reply.field("accept")?.as_bool()?
         if reply.opt_str("promptText")? is .Some(text) { prompt = ",\"promptText\":${std.json.encode(text)}" }
@@ -70,7 +60,7 @@ fn Page.renderer_crashed(mut p: Page, session: str) needs { std.sys.Stdio } fail
 }
 
 fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = false)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.Malformed, BrowserError } {
     let method = msg.str_or("method", "")?
     if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
         return p.download_event(method, msg.field("params")?)?

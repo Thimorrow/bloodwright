@@ -48,7 +48,7 @@ try {
         return '"bloodwright-spec-host"';
       }));
     }
-    if (hosts !== 4) throw Error('Review runner host entry points before packaging');
+    if (hosts !== 5) throw Error('Review runner host entry points before packaging');
     mkdirSync(join(stage,'libexec'));
     writeFileSync(join(stage,'libexec/bloodwright-spec-host'), "#!/usr/bin/env node\nimport('../client/spec-host.mjs');\n", {mode:0o755});
     for (const arch of ['arm64','x64']) {

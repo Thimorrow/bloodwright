@@ -26,8 +26,9 @@ import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFree
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
-import { Videos } from './video.js';
 import { runLocatorHandlers } from './locator-handlers.js';
+import { chromium, firefox, webkit, _registerBrowserImpl } from './browser-types.js';
+export { chromium, firefox, webkit };
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -46,10 +47,8 @@ function httpCredentials(input) {
   }));
 }
 
-function browserType(engine) {
-  const type = {
-    name: () => engine,
-    executablePath: () => browserExecutablePath(engine),
+export function _browserTypeImpl(type, engine) {
+  return {
     async launch(options = {}) {
       const args = checkLaunchArgs(engine, options.args);
       const visible = showScrollbars(engine, options.ignoreDefaultArgs);
@@ -65,12 +64,8 @@ function browserType(engine) {
     launchPersistentContext: (userDataDir, options) => launchPersistent(Browser, type, userDataDir, options),
     connectOverCDP: (endpoint, options) => connect(Browser, type, endpoint, options),
   };
-  return type;
 }
-
-export const chromium = browserType('chromium');
-export const firefox = browserType('firefox');
-export const webkit = browserType('webkit');
+_registerBrowserImpl(_browserTypeImpl);
 
 // Match Playwright's context defaults. A null viewport keeps the native window size.
 function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
@@ -153,7 +148,8 @@ class Browser {
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
     this._proxy = options.proxy;
-    this._recordVideo = (video, viewport) => (this._driver.videos ??= new Videos(this._driver)).configure(video, viewport, options.artifactsDir);
+    this._artifactsDir = options.artifactsDir;
+    this._recordVideo = (video, viewport) => this._driver.videos.configure(video, viewport, this._artifactsDir);
     installEvents(this);
     this._driver = new Driver(options, () => {
       fixtureBrowsers?.delete(this);
@@ -178,9 +174,16 @@ class Browser {
   contexts() { return [...this._contexts]; }
   isClosed() { return this.#closed; }
   isConnected() { return !this.#closed; }
+  async _ensureVideos() {
+    if (!this._driver.videos) {
+      const { Videos } = await import('./video.js');
+      this._driver.videos ??= new Videos(this._driver);
+    }
+  }
   // The browser already owns this context and possibly some of its pages.
   _attachContext(options = {}, connection) {
     return this._driver.run(async () => {
+      if (options.recordVideo) await this._ensureVideos();
       const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo);
       const value = JSON.stringify({...settings, ...connection});
       const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
@@ -235,6 +238,7 @@ class Browser {
         throw error;
       }
     }
+    if (options.recordVideo) await this._ensureVideos();
     const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const id = await this._driver.send('newContext', {value});
@@ -612,6 +616,12 @@ class Page extends Queries {
 
   #engines = '[]';
   #testId = 'data-testid';
+  #eventFailure;
+  get _eventFailure() { return this.#eventFailure; }
+  set _eventFailure(error) {
+    this.#eventFailure = error;
+    if (error) this._driver?._notifyEvent?.();
+  }
   async #send(method, selector, value) {
     if (this.isClosed())
       throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
@@ -819,7 +829,7 @@ class Page extends Queries {
           await this.#request('events');
         }
       }
-    }).catch(error => { redirect.error = error; }).finally(() => { redirect.done = true; });
+    }).catch(error => { redirect.error = error; }).finally(() => { redirect.done = true; this._driver._notifyEvent?.(); });
   }
   #followRedirect(run) {
     const before = this._redirect;
@@ -1125,7 +1135,11 @@ class Page extends Queries {
       }
       const retryInClient = precheck && this._locatorHandlers?.size &&
         await runLocatorHandlers(this, end, failure, {log});
-      const command = retryInClient ? method + '.once' : method;
+      let command = retryInClient ? method + '.once' : method;
+      if (!retryInClient && this._driver.pushEvents && Number.isFinite(end)) {
+        const remaining = Math.ceil(end - performance.now());
+        if (remaining > 0 && remaining < 35) command = method + '@' + remaining;
+      }
       try { result = await this.#request(command, selector, payload); }
       catch (err) {
         const message = err.message.startsWith(command + ': ') ? err.message.slice(command.length + 2) : err.message;
@@ -1252,19 +1266,25 @@ class Page extends Queries {
       if (expired) throw failure;
       if (this._crashed) throw Error('Page crashed');
       if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
+      if (this._eventFailure) {
+        const error = this._eventFailure;
+        this._eventFailure = undefined;
+        throw error;
+      }
     };
     const wait = async matches => {
       for (;;) {
         check();
         if (matches() && (waitUntil === 'commit' || this._loadStates.has(waitUntil) ||
             (waitUntil === 'networkidle' && this._networkIdle()))) return;
-        await this.#request('events');
+        if (this._driver.pushEvents) await this._driver.waitEvent(waitUntil === 'networkidle' ? 20 : 0);
+        else await this.#request('events');
       }
     };
     try {
       if (!timeout) return await run(wait, check);
       return await Promise.race([run(wait, check), new Promise((_,reject) => {
-        timer = setTimeout(() => { expired = true; reject(failure); }, timeout);
+        timer = setTimeout(() => { expired = true; this._driver._notifyEvent?.(); reject(failure); }, timeout);
       })]);
     } catch (error) {
       if (error !== failure && error instanceof Error)

@@ -12,9 +12,49 @@ const line = section.split('\n', 8).find(line => /^\s*source\d*\s*=/.test(line))
 const ast = ts.createSourceFile('literal.js', line, ts.ScriptTarget.Latest);
 const literal = ast.statements[0]?.expression?.right;
 assert.ok(literal && ts.isStringLiteral(literal));
-const js = literal.text;
+let js = literal.text;
 assert.equal(createHash('sha256').update(js).digest('hex'),
     'c4a5431a065449d30ad2c2cfa4e886cdeb9911671f945463c77a917f2588adbe');
+
+// Deterministically strip comments and excess whitespace outside string,
+// template and regex literals without renaming identifiers.
+function compactScript(source) {
+  const sf = ts.createSourceFile('dom.js', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
+  const printed = printer.printFile(sf);
+  const parsed = ts.createSourceFile('dom2.js', printed, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const spans = [];
+  const visit = node => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node) ||
+        ts.isRegularExpressionLiteral(node)) {
+      spans.push([node.getStart(parsed), node.getEnd()]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed);
+  spans.sort((a, b) => a[0] - b[0]);
+  const compactChunk = chunk => chunk
+    .replace(/^[ \t]+/gm, '')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n+/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *([{}()[\];,:]) */g, '$1')
+    .replace(/ *(=>|===|!==|==|!=|<=|>=|&&|\|\||\?\?|\+=|-=|\*=|\/=|%=) */g, '$1')
+    .replace(/ *= */g, '=');
+  let out = '';
+  let pos = 0;
+  for (const [start, end] of spans) {
+    if (start > pos) out += compactChunk(printed.slice(pos, start));
+    out += printed.slice(start, end);
+    pos = end;
+  }
+  if (pos < printed.length) out += compactChunk(printed.slice(pos));
+  return out;
+}
+
+js = compactScript(js);
+new Function('module', js);
 assert.ok(!js.includes('"###'));
 const output = [
   'namespace playwright', '',
