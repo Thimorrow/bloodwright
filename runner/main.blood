@@ -899,7 +899,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         let n = r.specs.len()
         (r, n)
     } else {
-        let (jobs, total) = if configured { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
+        let (jobs, total) = if configured && options.reuse_browser { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {

@@ -292,7 +292,8 @@ const PROBE: str = r#"({
         function guard() {
             const types = ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick','contextmenu']
             let miss
-            // An event keeps defaultPrevented after its dispatch.
+            // The last click or submit event of each click. An event keeps
+            // defaultPrevented after its dispatch.
             const activations = []
             const observe = e => {
                 if (!e.isTrusted) return
@@ -307,14 +308,14 @@ const PROBE: str = r#"({
                 e.preventDefault()
                 e.stopImmediatePropagation()
             }
-            const submitted = e => { activations.push(e) }
+            const submitted = e => { activations[Math.max(0, activations.length - 1)] = e }
             probe.release()
             win.addEventListener('submit', submitted, true)
             for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
             probe.guard = () => {
                 for (const type of types) win.removeEventListener(type, observe, {capture:true})
                 win.removeEventListener('submit', submitted, true)
-                return miss || (activations.some(e => e.defaultPrevented) ? 'default prevented' : '')
+                return miss || (activations.length && activations.every(e => e.defaultPrevented) ? 'default prevented' : '')
             }
         }
         function confirmed() {
@@ -646,7 +647,7 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
         }
     }
     let missed = if guarded { p.release_press(before)? } else { "" }
-    // The page cancelled the link or submission, so do not wait for it to navigate.
+    // The page cancelled every link or submission, so do not wait for it to navigate.
     if missed == "default prevented" { return "" }
     if !missed.is_empty() { return missed }
     // Form submission is queued after mouse-up. One empty 12 ms pump

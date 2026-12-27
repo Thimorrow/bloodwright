@@ -108,5 +108,14 @@ try {
   assert.equal(shared.stats.expected, 8);
   assert.equal(pids(shared), 2);
   assert.equal(pids(run(['-c', 'shared', '--isolate-tests'])), 8);
+
+  // Isolated files are discovered apart, so titles may use module state.
+  write('titles/count.mts', 'let n = 0; export const next = () => ++n;');
+  for (const file of ['a','b'])
+    write('titles/' + file + '.spec.mts', `import { test } from '@playwright/test';
+      import { next } from './count.mjs';
+      test('title ' + next(), () => {});`);
+  write('titles/playwright.config.mjs', 'export default { workers:2 };');
+  assert.equal(run(['-c', 'titles', '--isolate-tests']).stats.expected, 2);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
