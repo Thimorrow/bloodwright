@@ -14,10 +14,11 @@ import { isUtf8 } from 'node:buffer';
 import { Console } from 'node:console';
 import { appendFileSync, readdirSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
+import { getCallSites, inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
+import { CallbackTimeout } from '../client/test-clock.js';
 import { executePhase, normalizedRetries, retriesFor, shuffleSeed, workerPoolKey } from './reference-inline-run.mjs';
 import { clearCache, takeCacheDir, updateCache } from './reference-cache.mjs';
 import { projectFiles } from '../client/project-files.mjs';
@@ -31,7 +32,7 @@ import { captures } from '../client/project-artifacts.mjs';
 import { attemptDirectory } from '../client/test-artifacts.js';
 import { configSession, sendResult, serveSetup } from './reference-setup.mjs';
 import { codeFrame, diagnostics, diagnosticText, originalLocation } from './reference-diagnostics.mjs';
-import { cases, writeBlob, mergeBlobs } from './reference-blob.mjs';
+import { cases, writeBlob, mergeBlobs, mergeArguments, takeBlobEnv } from './reference-blob.mjs';
 import { junit } from './reference-junit.mjs';
 import { githubOutput } from './reference-github.mjs';
 import { terminalOutput } from './reference-terminal.mjs';
@@ -61,6 +62,8 @@ function local(dir, name) {
   }
   return path;
 }
+
+const hostEnvironment = {...process.env};
 
 export function writeFiles(info, files, initial = false) {
   const dir = info.outputPath();
@@ -180,9 +183,7 @@ export const test = base.extend({
   mergeReports: async ({}, use, info) => {
     await use((folder, env, options = {}) => {
       const args = options.additionalArgs ?? [];
-      if (args.length && (args.length !== 2 || !['--config','-c'].includes(args[0])))
-        throw Error('Unsupported merge arguments');
-      return runInlineTest(info, {}, {config:args[1]}, env, {cwd:options.cwd}, false, {folder});
+      return runInlineTest(info, {}, mergeArguments(args), env, {cwd:options.cwd}, false, {folder});
     });
   },
   runCLICommand: async ({}, use, info) => use(async (files, name, args) => {
@@ -231,6 +232,15 @@ export function expectTestHelper({ report }) {
   };
 }
 
+const chromiumDiagnostic = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING):[^\]\n]+\] [^\n]*\n?$/;
+
+// Playwright reports its own deadlines without an error class.
+function plainTimeout(data) {
+  const prefix = /^Error: (?=Test timeout of |"[\w.]+" (?:hook|modifier) timeout of |Fixture ".+" timeout of |Tearing down ")/;
+  return {...data, ...(data.message && {message:data.message.replace(prefix, '')}),
+    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1')})};
+}
+
 function modulePath(path) {
   return [path, ...extensions.map(ext => path + ext)].find(file => lstatSync(file, { throwIfNoEntry: false })?.isFile());
 }
@@ -276,6 +286,10 @@ export function installInlineHost(file) {
     else process.env[key] = value;
   }
   process.env.PLAYWRIGHT_TEST = '1';
+  if (project.buildExternal?.length) process.env.BLOOD_BUILD_EXTERNAL = JSON.stringify(project.buildExternal);
+  if (project.uiList) process.env.BLOOD_INLINE_UI_LIST = '1';
+  // Assertions run a few frames deep. Keep the user's callers in their stacks.
+  Error.stackTraceLimit = 40;
   // Playwright workers emit color over pipes. Each reporter decides whether
   // to strip it. Leave discovery in the caller's color environment.
   if (selected) process.env.FORCE_COLOR = '1';
@@ -335,6 +349,14 @@ export function installInlineHost(file) {
     [...(item.title.match(/@\S+/g) ?? []), ...item.tags])];
   return {
     recordLoadError(error, registry) {
+      if (error.duplicates) {
+        const name = relative(project.cwd ?? dir, file);
+        const source = readFileSync(local(dir, file), 'utf8');
+        error.stack = error.duplicates.map(({title, first, second}) =>
+          'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line +
+          '\n\n   at ' + name + ':' + second.line + '\n\n' + codeFrame(source, second)).join('\n\n');
+        return false;
+      }
       if (!project.uiList || !registry.size) return false;
       const duplicate = /^Empty, invalid or duplicate test: (.+)$/.exec(error.message);
       if (!duplicate) return false;
@@ -354,6 +376,8 @@ export function installInlineHost(file) {
     },
     log(stream, data, encoding, inAttempt = false) {
       const bytes = typeof data === 'string' ? Buffer.from(data, typeof encoding === 'string' ? encoding : 'utf8') : Buffer.from(data);
+      // Playwright shows the browser's own diagnostics only under DEBUG.
+      if (stream === 'stderr' && chromiumDiagnostic.test(bytes.toString())) return;
       if (project.events && !project.quiet)
         appendFileSync(project.events, JSON.stringify({stream, text:bytes.subarray(0, 262144).toString()}) + '\n');
       if (!inAttempt || !current) return;
@@ -431,16 +455,32 @@ export function installInlineHost(file) {
         info.expectedStatus = plan.expectedStatus;
         info.annotations = plan.annotations;
       }
-      info.config = {rootDir:project.testDir, workers: project.workers, updateSnapshots:project.updateSnapshots};
+      info.config = {rootDir:project.testDir, workers: project.workers, updateSnapshots:project.updateSnapshots, argv:project.argv};
       const {configDir, snapshotDir, snapshotPathTemplate, ignoreSnapshots} = project;
       info.project = { ...info.project, name, timeout, testDir, outputDir, expect: project.expect, use: project.use,
+        workers: project.declaredWorkers,
         configDir, snapshotDir, snapshotPathTemplate, ignoreSnapshots };
       info.snapshotDir = resolve(snapshotDir, relative(testDir, file) + '-snapshots');
       info.repeatEachIndex = repeatEachIndex;
       Object.defineProperty(info, '_localFile', {value:path => local(dir, resolve(project.cwd ?? dir, path))});
       Object.defineProperty(info, '_rebaselines', {value:project.rebaselines});
       Object.defineProperty(info, '_steps', {value:[]});
-      info._reportError = errors.serialize;
+      // The nearest frames in the generated project. A boxed step reports the
+      // caller of the function that declared it.
+      const userLocation = (stack, depth = 0) => {
+        const roots = [dir, realpathSync(dir)].map(root => root + sep);
+        const own = site => roots.some(root => site.file.startsWith(root)) && !site.file.includes(sep + 'node_modules' + sep);
+        const path = name => name.startsWith('file:') ? fileURLToPath(name) : name;
+        if (!stack) return getCallSites(50, {sourceMap:true}).map(frame =>
+          ({file:path(frame.scriptName), line:frame.lineNumber, column:frame.columnNumber})).find(own);
+        const sites = stack.split('\n').flatMap(line => {
+          const match = /^\s+at (?:async )?(?:.*? \()?(.+?):(\d+):(\d+)\)?$/.exec(line);
+          return match ? [{file:path(match[1]), line:Number(match[2]), column:Number(match[3])}] : [];
+        }).filter(own);
+        return sites[Math.min(depth, sites.length - 1)];
+      };
+      Object.defineProperty(info, '_userLocation', {value:userLocation});
+      info._reportError = error => plainTimeout(errors.serialize(error));
       info._boxError = errors.box;
       if (project.globalTimeout || project.reportSteps) {
         const key = JSON.stringify([project.index, file, entry.fullTitle, info.retry]);
@@ -452,8 +492,11 @@ export function installInlineHost(file) {
         step[phase] = {stdout:stdio.stdout.length, stderr:stdio.stderr.length};
       }});
       if (project.reportSteps) {
-        info._reportStep = (category, title, parent = info._phase) => {
+        // A null location marks a step of the runner itself.
+        info._reportStep = (category, title, parent = info._phase, location) => {
           const record = {category, title, startTime:new Date()};
+          const site = location === null || category === 'fixture' ? undefined : location ?? userLocation();
+          if (site) record.location = site;
           const children = parent ? parent.steps ??= [] : info._steps;
           children.push(record);
           info._stepBoundary(record, 'begin');
@@ -468,7 +511,8 @@ export function installInlineHost(file) {
         info._attachToStep = attach;
         info.attach = async (name, options) => {
           const ctx = getActiveTestContext();
-          const step = info._reportStep('test.attach', 'Attach "' + name + '"', ctx?.activeStep);
+          const step = info._reportStep('test.attach', 'Attach', ctx?.activeStep);
+          step.record.title = 'Attach "' + name + '"';
           try {
             await runWithTestContext({...ctx, activeStep:step.record}, () => attach(name, options));
           } catch (error) { step.end(error); throw error; }
@@ -498,7 +542,9 @@ export function installInlineHost(file) {
       appendFileSync(project.events, JSON.stringify({key, pending}) + '\n');
     },
     formatErrors(failures, details) {
-      const list = errors.flatten(failures);
+      // List soft failures themselves, not the group which carried them.
+      const ungroup = error => error instanceof AggregateError && error._grouped ? error.errors.flatMap(ungroup) : [error];
+      const list = errors.flatten([...new Set(failures.flatMap(ungroup))]).map(plainTimeout);
       details?.push(...list);
       return list.map(e => diagnosticText(e)).join('\n').slice(0, 65536);
     },
@@ -615,6 +661,7 @@ async function replayReporter(reporter, {report, result, teardownOutput}, planne
       async function visit(steps, parent) {
         for (const value of steps ?? []) {
           const step = {title:value.title, category:value.category ?? 'test.step', parent, steps:[],
+            location:value.location, subtitle:value.subtitle, params:value.params,
             annotations:value.annotations ?? [], attachments:[], titlePath:() => [...(parent?.titlePath() ?? []), value.title]};
           (parent ?? current).steps.push(step);
           await reporter.onStepBegin?.(test, current, step);
@@ -641,8 +688,39 @@ async function replayReporter(reporter, {report, result, teardownOutput}, planne
   return override?.status;
 }
 
+// Config files and reporters run outside the test host. Give them the same
+// module resolution as tests.
+function hookFixtureModules(resolveProject) {
+  registerHooks({
+    load(url, context, next) {
+      // Strip imports used only as types before Node links the config or hook.
+      if (url.startsWith('file:') && url.endsWith('.ts') && !url.includes('/node_modules/')) {
+        const source = readFileSync(new URL(url), 'utf8');
+        if (/^\s*import\s+\{/m.test(source)) {
+          const ts = require(join(bench, 'typescript'));
+          process.setSourceMapsEnabled(true);
+          const {outputText} = ts.transpileModule(source, {
+            fileName:fileURLToPath(url),
+            compilerOptions:{target:ts.ScriptTarget.ESNext, module:ts.ModuleKind.ESNext, inlineSourceMap:true, inlineSources:true},
+          });
+          return {source:outputText, format:'module', shortCircuit:true};
+        }
+      }
+      return loadProjectModule(url, context, next);
+    },
+    resolve(specifier, context, next) {
+      if (specifier === '@playwright/test' || specifier === 'playwright/test')
+        return {url:new URL('../client/test.js', import.meta.url).href, shortCircuit:true};
+      if (specifier === 'playwright/lib/runner')
+        return {url:new URL('./reference-web-server.mjs', import.meta.url).href, shortCircuit:true};
+      return resolveProject(specifier, context, next);
+    },
+  });
+}
+
 async function serveReporters() {
   const [{config, projects, reporters}] = await once(process, 'message');
+  hookFixtureModules(projectResolver());
   const instances = [];
   for (const {file, options} of reporters) {
     globalThis.require = createRequire(file);
@@ -692,6 +770,7 @@ if (import.meta.main && process.argv[2] === 'plan') {
   try { await serveReporters(); }
   catch (error) { await sendResult({failure:error.stack ?? String(error)}, true); }
 } else if (import.meta.main && process.argv[4] === 'reporter') {
+  hookFixtureModules(projectResolver());
   const Reporter = (await import(pathToFileURL(process.argv[2]).href)).default;
   const data = JSON.parse(readFileSync(process.argv[3], 'utf8'));
   const status = await replayReporter(new Reporter(data.options), data);
@@ -708,33 +787,9 @@ if (import.meta.main && process.argv[2] === 'plan') {
       return (name.startsWith('.') && modulePath(resolve(globalThis.__dirname, name))) || configRequire.resolve(name, options);
     },
   });
-  registerHooks({
-    load(url, context, next) {
-      // Strip imports used only as types before Node links the config or hook.
-      if (url.startsWith('file:') && url.endsWith('.ts') && !url.includes('/node_modules/')) {
-        const source = readFileSync(new URL(url), 'utf8');
-        if (/^\s*import\s+\{/m.test(source)) {
-          const ts = require(join(bench, 'typescript'));
-          process.setSourceMapsEnabled(true);
-          const {outputText} = ts.transpileModule(source, {
-            fileName:fileURLToPath(url),
-            compilerOptions:{target:ts.ScriptTarget.ESNext, module:ts.ModuleKind.ESNext, inlineSourceMap:true, inlineSources:true},
-          });
-          return {source:outputText, format:'module', shortCircuit:true};
-        }
-      }
-      return loadProjectModule(url, context, next);
-    },
-    resolve(specifier, context, next) {
-      if (specifier === '@playwright/test' || specifier === 'playwright/test')
-        return {url:new URL('../client/test.js', import.meta.url).href, shortCircuit:true};
-      if (specifier === 'playwright/lib/runner')
-        return {url:new URL('./reference-web-server.mjs', import.meta.url).href, shortCircuit:true};
-      return resolveProject(specifier, context, next);
-    },
-  });
+  hookFixtureModules(resolveProject);
   const config = (await import(pathToFileURL(process.argv[2]).href)).default;
-  const {'@playwright/test':internal = {}, _plugins = [], ...options} = config;
+  const {'@playwright/test':internal = {}, _plugins = [], ...options} = config ?? {};
   checkKeys(internal, ['plugins']);
   const plugins = [...internal.plugins ?? [], ..._plugins];
   // JSON drops undefined values. A server variable set to undefined must unset it.
@@ -742,7 +797,7 @@ if (import.meta.main && process.argv[2] === 'plan') {
     for (const server of [entry.webServer ?? []].flat())
       for (const [key, value] of Object.entries(server.env ?? {}))
         if (value === undefined) server.env[key] = null;
-  const hasHooks = Boolean(plugins.length || config.globalSetup || config.globalTeardown);
+  const hasHooks = Boolean(plugins.length || config?.globalSetup || config?.globalTeardown);
   const data = JSON.stringify(options, (_, value) => {
     if (value instanceof RegExp) return { source: value.source, flags: value.flags };
     if (typeof value === 'function') throw Error('Unsupported inline config function');
@@ -931,7 +986,8 @@ function addTest(suites, item, project, outcome, attempts) {
   }
   const results = attempts.map(attempt => {
     const { status, retry, duration, stdout, stderr } = attempt;
-    const message = stderr?.split(/\n(?:> \d+ \||    at )/)[0] || attempt.error;
+    const message = stderr?.split(/\n(?:> \d+ \||    at )/)[0] ||
+      (attempt.error?.includes('worker process exited unexpectedly') ? 'Error: worker process exited unexpectedly' : attempt.error);
     const error = status !== 'passed' && status !== 'skipped' && status !== 'interrupted' && message ? { message } : undefined;
     return {
       status: status === 'expectedFailure' ? 'failed' : status === 'unexpectedPass' ? 'passed' : status,
@@ -997,6 +1053,17 @@ function formatTitle(item, project) {
   return prefix + item.file + ':' + line + ':' + column + ' › ' + item.title;
 }
 
+function workerCount(value) {
+  const percent = /^(\d+)%$/.exec(value);
+  return integer(percent ? Math.max(1, Math.floor(cpus().length * percent[1] / 100)) : value, 1, 64);
+}
+
+function readLastRun(dir, custom, folder, cwd) {
+  const path = local(dir, custom ? resolve(cwd, custom) : join(folder, '.last-run.json'));
+  if (!lstatSync(path, {throwIfNoEntry:false})?.isFile()) return;
+  return JSON.parse(readFileSync(path, 'utf8')).failedTests ?? [];
+}
+
 function integer(value, min, max) {
   if (!Number.isInteger(Number(value)) || Number(value) < min || Number(value) > max)
     throw Error('Unsupported inline numeric option: ' + value);
@@ -1026,11 +1093,28 @@ function cleanOutputs(dir, phases) {
 
 async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv, cwd, reportEnv) {
   const start = performance.now(), startTime = new Date().toISOString();
+  if ('--project' in params) {
+    params.project = params['--project'];
+    delete params['--project'];
+  }
   checkKeys(params, ['global-timeout','add-reporter','forbid-only', 'tsconfig', 'workers', 'list', 'reporter', 'grep', 'grep-invert', 'repeat-each', 'timeout', 'retries', 'debug', 'output', 'quiet', 'config',
     'pass-with-no-tests', 'fail-on-flaky-tests', 'test-list', 'test-list-invert', 'max-failures', 'shard', 'fully-parallel', 'shuffle', '-x', 'project', 'no-deps',
-    'update-snapshots', 'update-source-method', 'ignore-snapshots', 'only-changed', 'trace']);
+    'update-snapshots', 'update-source-method', 'ignore-snapshots', 'only-changed', 'trace', 'last-failed-file']);
+  if (params['last-failed-file']) reportEnv.lastRun = params['last-failed-file'];
+  // Playwright's own wording for values which it rejects.
+  const invalid = [];
+  for (const option of ['retries', 'timeout', 'repeat-each', 'max-failures', 'global-timeout'])
+    if (params[option] !== undefined && !/^\d+$/.test(String(params[option])))
+      invalid.push('--' + option + ' must be a non-negative number');
+  if (params.workers !== undefined && /^-/.test(String(params.workers))) invalid.push('Workers must be a positive number');
+  else if (params.workers !== undefined && !/^\d+%?$/.test(String(params.workers)))
+    invalid.push('Workers ' + params.workers + ' must be a number or percentage.');
+  const rejected = message => ({exitCode:1, report:{config:{projects:[]}, suites:[], errors:[{message}], stats:{}},
+    results:[], passed:0, failed:0, skipped:0, flaky:0, interrupted:0, didNotRun:0, stdout:'', stderr:message + '\n',
+    output:message + '\n', outputLines:[], rawOutput:message + '\n'});
+  if (invalid.length) return rejected(invalid.join('\n'));
   // The upstream inline fixture passes --workers=2 unless explicitly overridden.
-  const workers = integer(params.workers ?? 2, 1, 16);
+  let workers = workerCount(params.workers ?? 2);
   const seed = shuffleSeed(params.shuffle);
   const selected = params.config && local(dir, resolve(cwd, params.config));
   const folder = selected && lstatSync(selected, {throwIfNoEntry:false})?.isDirectory();
@@ -1040,19 +1124,33 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const tsconfig = params.tsconfig && local(dir, resolve(cwd, params.tsconfig));
   if (configPath && !lstatSync(local(dir, configPath), {throwIfNoEntry:false})?.isFile())
     configError = Error(configPath + ' does not exist');
+  if (tsconfig && !lstatSync(tsconfig, {throwIfNoEntry:false}))
+    return rejected('--tsconfig "' + params.tsconfig + '" does not exist');
   await using session = configPath && !configError ? configSession(local(dir, configPath), tsconfig, cwd, fixtureEnv) : undefined;
   try {
     if (session) ({ config, stdout:configOutput, hasHooks } = await session.read());
   } catch (error) { configError = error; }
+  const argv = ['playwright', 'test', ...additionalArgs];
+  if (additionalArgs.includes('--')) additionalArgs = additionalArgs.slice(0, additionalArgs.indexOf('--'));
   const remaining = [];
+  let lastFailed = false;
   for (let i = 0; i < additionalArgs.length; ++i) {
     const arg = additionalArgs[i];
     if (arg === '--reporter') {
       if (i + 1 === additionalArgs.length) throw Error('Missing inline reporter name');
       params.reporter = additionalArgs[++i];
     } else if (arg.startsWith('--reporter=')) params.reporter = arg.slice('--reporter='.length);
+    else if (arg === '--last-failed') lastFailed = true;
+    else if (arg.startsWith('--last-failed-file=')) reportEnv.lastRun = arg.slice('--last-failed-file='.length);
     else remaining.push(arg);
   }
+  if (config.tsconfig !== undefined) {
+    if (typeof config.tsconfig !== 'string') return rejected('config.tsconfig must be a string');
+    if (!lstatSync(local(dir, resolve(configDir, config.tsconfig)), {throwIfNoEntry:false}))
+      return rejected('config.tsconfig does not exist: ' + config.tsconfig);
+  }
+  if (config.workers !== undefined && !(Number.isInteger(config.workers) && config.workers > 0) &&
+      !/^\d+%$/.test(config.workers)) return rejected('config.workers must be a number or percentage');
   const targets = reportTargets(params, config, cwd, configDir, reportEnv);
   additionalArgs = remaining.filter(arg => {
     if (!arg.startsWith('--add-reporter=')) return true;
@@ -1070,7 +1168,10 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     'testMatch', 'testIgnore', 'respectGitIgnore', 'dependencies', 'fullyParallel', 'workers', 'teardown', 'default',
     'snapshotDir', 'snapshotPathTemplate', 'ignoreSnapshots'];
   checkKeys(config, [...allowed, 'tsconfig', 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet', 'reportSlowTests',
-    'globalTimeout', 'globalSetup', 'globalTeardown', 'updateSnapshots', 'updateSourceMethod', 'webServer']);
+    'globalTimeout', 'globalSetup', 'globalTeardown', 'updateSnapshots', 'updateSourceMethod', 'webServer',
+    'workers', 'forbidOnly', 'failOnFlakyTests', 'build']);
+  if (params.workers === undefined && config.workers !== undefined) workers = workerCount(config.workers);
+  const failOnFlaky = Boolean(params['fail-on-flaky-tests'] ?? config.failOnFlakyTests);
   const updateSnapshots = params['update-snapshots'] === true ? 'changed' : params['update-snapshots'] ?? config.updateSnapshots ?? 'default';
   if (!updateModes.includes(updateSnapshots)) throw Error('Invalid snapshot update mode: ' + updateSnapshots);
   const updateSourceMethod = params['update-source-method'] ?? config.updateSourceMethod ?? 'patch';
@@ -1084,7 +1185,9 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const metadata = {...config.metadata};
   if (fixtureEnv.JENKINS_URL && /^https?:\/\//.test(fixtureEnv.BUILD_URL ?? ''))
     metadata.ci ??= {commitHref:fixtureEnv.BUILD_URL};
-  let report = {config:{projects:[], rootDir, workers, metadata}, suites:[], errors:[],
+  const limit = integer(params['-x'] ? 1 : params['max-failures'] ?? config.maxFailures ?? 0, 0, 1000);
+  let report = {config:{projects:[], rootDir, workers, metadata, argv, globalTimeout, maxFailures:limit,
+    failOnFlakyTests:failOnFlaky, forbidOnly:Boolean(params['forbid-only'] ?? config.forbidOnly)}, suites:[], errors:[],
     stats:{startTime, expected:0, unexpected:0, skipped:0, flaky:0}};
   focusExclusions.set(report, []);
   if (configError) report.errors.push({message:configError.message});
@@ -1097,28 +1200,29 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const events = join(runtime, 'events.jsonl');
   writeFileSync(events, '');
   const rebaselines = join(runtime, 'rebaselines.jsonl');
-  const limit = integer(params['-x'] ? 1 : params['max-failures'] ?? config.maxFailures ?? 0, 0, 1000);
   let interrupted = 0, firstWorker = 0, width = 0, total = 0, dots = '';
   for (const override of config.projects ?? [{}]) {
     checkKeys(override, [...allowed, 'webServer']);
     const options = { ...config, ...override };
     const project = {
-      dir, cwd, name: options.name ?? '', id: options.name ?? '', events, debug:Boolean(params.debug), preserveOutput,
+      dir, cwd, argv, name: options.name ?? '', id: options.name ?? '', events, debug:Boolean(params.debug), preserveOutput,
       uiList:Boolean(reportEnv.ui && params.list), globalTimeout, reportSteps:reportEnv.reportSteps || targets.custom.length + targets.perfetto.length > 0,
       quiet:params.quiet ?? config.quiet ?? false,
-      workers: override.workers === undefined ? undefined : integer(override.workers, 1, 16),
+      workers: override.workers === undefined ? undefined : workerCount(override.workers),
+      declaredWorkers: override.workers === undefined ? undefined : workerCount(override.workers),
       testDir: local(dir, resolve(configDir, options.testDir ?? '.')),
       outputDir: local(dir, params.output ? resolve(cwd, params.output) : resolve(configDir, options.outputDir || defaultOutput(dir, configDir))),
       metadata:options.metadata ?? {},
       tags: [options.tag ?? []].flat(),
       timeout: integer(params.timeout ?? options.timeout ?? 30000, 0, 2147483647),
-      repeatEach: integer(params['repeat-each'] ?? options.repeatEach ?? 1, 1, 20),
+      repeatEach: integer(params['repeat-each'] ?? options.repeatEach ?? 1, 0, 20),
       retries: normalizedRetries(params.retries === undefined ? options.retries ?? 0 : integer(params.retries, 0, 10)),
       grep: options.grep, grepInvert: options.grepInvert, updateSnapshots, rebaselines,
       ...snapshotSettings(options, configDir, params),
       snapshotDir: local(dir, resolve(configDir, options.snapshotDir ?? options.testDir ?? '.')),
       configFile: tsconfig ? undefined : configPath,
       tsconfig: tsconfig ?? (config.tsconfig && local(dir, resolve(configDir, config.tsconfig))),
+      buildExternal: Array.isArray(config.build?.external) ? config.build.external : undefined,
       use: forceTrace({...reportEnv.ui && {screenshot:'on'}, ...config.use, ...override.use}, params.trace),
       testMatch: options.testMatch, testIgnore: options.testIgnore,
       fullyParallel: params['fully-parallel'] ?? options.fullyParallel ?? false,
@@ -1135,7 +1239,17 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     report.config.projects.push(reportProject(project));
     catalog.push({project, servers, defaults:options.repeatEach ?? 1, runs:[], prerequisites:[]});
   }
-  try { projectGraph(catalog, params); }
+  const names = catalog.map(({project}) => project.name);
+  const unknown = [params.project ?? []].flat().filter(wanted => {
+    const pattern = new RegExp('^' + wanted.split('*').map(RegExp.escape).join('.*') + '$', 'i');
+    return !names.some(name => pattern.test(name));
+  });
+  try {
+    if (unknown.length) throw Error((unknown.every(name => name.includes('*')) ? 'No projects matched' :
+      'Project(s) ' + unknown.map(name => '"' + name + '"').join(', ') + ' not found') +
+      '. Available projects: ' + names.map(name => '"' + name + '"').join(', '));
+    projectGraph(catalog, params);
+  }
   catch (error) { report.errors.push({message:error.message}); }
   let emptyShard = false, setup, teardownOutput = '', rebaselined = '';
   const streams = [];
@@ -1198,7 +1312,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
         if (configError) throw configError;
         const folder = local(dir, resolve(cwd, reportEnv.folder));
         const inputs = readdirSync(folder).filter(name => name.endsWith('.zip')).sort().map(name => local(dir, join(folder,name)));
-        report = await mergeBlobs(inputs, folder);
+        report = await mergeBlobs(inputs, folder, config.testDir && {rootDir:resolve(configDir, config.testDir)});
         results = [...cases(report)].flatMap(({test}) => test.results);
         total = [...cases(report)].length;
         width = report.config.workers;
@@ -1243,11 +1357,15 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       const specs = source.specs.filter(item => filter.file(item.file, item.path) && filter.spec(item, project) &&
         (!changed || entry.required || affected(item.path, changed, dir)));
       if (source.excluded) focusExclusions.get(report).push(...source.excluded);
-      if (params['forbid-only'] && specs.some(s => s.only)) {
+      if (report.config.forbidOnly && specs.some(s => s.only)) {
+        const source = params['forbid-only'] ? "'--forbid-only' CLI flag" :
+          "'forbidOnly' option in '" + relative(dir, configPath) + "'";
         for (const spec of specs.filter(s => s.only)) {
-          const name = [spec.file, ...spec.parts].join(' ');
-          report.errors.push({message:"Error: item focused with '.only' is not allowed due to the '--forbid-only' CLI flag: " + JSON.stringify(name),
-            location:{file:spec.path, ...spec.locations.at(-1)}});
+          const name = [relative(cwd, spec.path), ...spec.parts].join(' ');
+          const site = spec.locations.at(-1);
+          report.errors.push({message:"Error: item focused with '.only' is not allowed due to the " + source + ': ' +
+            JSON.stringify(name) + '\n\n' + codeFrame(readFileSync(spec.path, 'utf8'), site) +
+            '\n\n   at ' + relative(cwd, spec.path) + ':' + site.line, location:{file:spec.path, ...site}});
         }
       }
       report.errors.push(...errors);
@@ -1279,6 +1397,17 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       catch (error) { report.errors.push({message:error.message, reporterFailure:reporterHost.started}); }
     }
     retainedDirs.push(...phases.flat().map(({project}) => local(dir, project.outputDir)));
+    if (lastFailed) {
+      // Applied after sharding, so each shard reruns its own failures.
+      // Without an earlier run there is nothing to narrow the selection to.
+      const previous = retainedDirs.map(folder => readLastRun(dir, reportEnv.lastRun, folder, cwd)).filter(Boolean);
+      const failed = new Set(previous.flat());
+      for (const {project, runs, requested} of previous.length ? phases.flat() : []) {
+        if (!requested) continue;
+        for (const [repeat, run] of runs.entries())
+          runs[repeat] = run.filter(spec => failed.has(testId(project, spec.path, spec.parts, repeat)));
+      }
+    }
     const failedProjects = new Set();
     if (!params.list && !report.errors.length) cleanOutputs(dir, phases);
 
@@ -1335,7 +1464,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
         }
         if (outcome === 'interrupted') ++interrupted;
         else ++report.stats[outcome];
-        if (outcome === 'unexpected' || (params['fail-on-flaky-tests'] && outcome === 'flaky')) {
+        if (outcome === 'unexpected' || (failOnFlaky && outcome === 'flaky')) {
           failedProjects.add(project.name);
           exitCode = 1;
         }
@@ -1396,7 +1525,8 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
       !params['forbid-only'] && !params['test-list'] && !params['test-list-invert'])
     report.errors.push({message:'Error: No tests found'});
   const safe = path => local(dir, path);
-  for (const path of targets.blob) await writeBlob(safe(path), report, safe);
+  for (const path of targets.blob) await writeBlob(safe(path), report, safe, {params, cwd, env:reportEnv.blobEnv, tags:config.tag,
+    shard:params.shard ?? config.shard, workers:width, reporter:config.reporter, clean:!fixtureEnv.PWTEST_BLOB_DO_NOT_REMOVE});
   if (reportEnv.merge) {
     const path = safe(join(dir, 'blob-report', 'report.zip'));
     await writeBlob(path, report, safe);
@@ -1497,7 +1627,18 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
         budget -= bytes.length;
       }
   }
-  if (!params.list && retainedDirs.length) writeLastRun(report, exitCode, retainedDirs.map(path => local(dir,path)));
+  if (!params.list && retainedDirs.length) {
+    const folders = reportEnv.lastRun ? [join(runtime, 'last-run')] : retainedDirs.map(path => local(dir,path));
+    // Tests which never ran are still to be run by --last-failed.
+    const outcomes = JSON.parse(JSON.stringify(report));
+    for (const {test} of cases(outcomes)) if (!test.results.length) test.status = 'unexpected';
+    writeLastRun(outcomes, exitCode, folders);
+    if (reportEnv.lastRun) {
+      const target = local(dir, resolve(cwd, reportEnv.lastRun));
+      mkdirSync(dirname(target), {recursive:true});
+      writeFileSync(target, readFileSync(join(folders[0], '.last-run.json')));
+    }
+  }
   for (const target of targets.html) {
     const view = filtered('html', target.options) ? failureReport(report) : report;
     const folder = safe(target.path);
@@ -1523,8 +1664,12 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
 }
 
 export async function runInlineTest(info, files, params = {}, env = {}, options = {}, merge = false, mode = {}) {
+  const assigned = Object.fromEntries(Object.entries(fixtureChanges(hostEnvironment)).filter(([, value]) => value !== null));
+  env = {...assigned, ...env};
   const {PWTEST_SHARD_WEIGHTS:weights, PW_TEST_REPORTER:reporter, PW_TEST_DEBUG_REPORTERS:debugReporters,
-    PLAYWRIGHT_JSON_OUTPUT_NAME:name, PLAYWRIGHT_JSON_OUTPUT_FILE:file, PLAYWRIGHT_JSON_OUTPUT_DIR:outputDir, ...fixtureEnv} = env;
+    PLAYWRIGHT_JSON_OUTPUT_NAME:name, PLAYWRIGHT_JSON_OUTPUT_FILE:file, PLAYWRIGHT_JSON_OUTPUT_DIR:outputDir,
+    PLAYWRIGHT_LAST_RUN_OUTPUT_FILE:lastRun, TEST_WORKER_INDEX:workerIndex, ...fixtureEnv} = env;
+  if (workerIndex !== undefined) throw Error('Unsupported inline option: TEST_WORKER_INDEX');
   if (params['only-changed'] && (params.ui || params.watch)) {
     const mode = params.ui ? 'UI' : 'watch';
     return {exitCode:1, ...parseTestRunnerOutput('Error: --only-changed is not supported in ' + mode + ' mode\n')};
@@ -1532,10 +1677,11 @@ export async function runInlineTest(info, files, params = {}, env = {}, options 
   // Generated projects always use the async module loader.
   if (fixtureEnv.PLAYWRIGHT_FORCE_ASYNC_LOADER === '1') delete fixtureEnv.PLAYWRIGHT_FORCE_ASYNC_LOADER;
   const cacheDir = takeCacheDir(fixtureEnv);
+  const blobEnv = takeBlobEnv(fixtureEnv);
   if (debugReporters !== undefined && !['0','1'].includes(debugReporters)) throw Error('Invalid debug reporter option');
   if (process.env.FORCE_COLOR && fixtureEnv.NO_COLOR === undefined)
     fixtureEnv.FORCE_COLOR ??= process.env.FORCE_COLOR;
-  const reportEnv = {...mode, filter:{}, name, file, dir:outputDir, ci:!!fixtureEnv.CI, merge, debug:debugReporters === '1', junit:{},
+  const reportEnv = {...mode, blobEnv, filter:{}, name, file, lastRun, dir:outputDir, ci:!!fixtureEnv.CI, merge, debug:debugReporters === '1', junit:{},
     color:!!fixtureEnv.FORCE_COLOR && fixtureEnv.FORCE_COLOR !== '0' && fixtureEnv.NO_COLOR === undefined};
   for (const key of Object.keys(fixtureEnv)) {
     if (fixtureEnv[key] === undefined && (fixtureVariable(key) || /^PLAYWRIGHT_(JSON|HTML|JUNIT)_ONLY_FAILURES$/.test(key))) {
@@ -1556,6 +1702,8 @@ export async function runInlineTest(info, files, params = {}, env = {}, options 
   for (const [key, value] of Object.entries(fixtureEnv))
     if (!fixtureVariable(key) || typeof value !== 'string') throw Error('Unsupported inline option: ' + key);
   checkKeys(options, ['additionalArgs', 'cwd']);
+  if (options.additionalArgs?.[0] === '--config')
+    [params, options] = [{...params, ...mergeArguments(options.additionalArgs)}, {...options, additionalArgs:[]}];
   const dir = mode.folder || mode.reuse ? info.outputPath() : writeFiles(info, files, true);
   if (cacheDir) updateCache(info.outputPath(), cacheDir, dir, Object.keys(files));
   const runtime = mkdtempSync(join(tmpdir(), 'blood-inline-'));

@@ -49,7 +49,9 @@ test('merge two real Blood runs and keep failed attempts, streams, attachments a
   assert.match(xml, /tests="4" failures="0" errors="1" skipped="1"/);
   assert.match(xml, /<flakyFailure/);
   assert.match(xml, /<rerunError/);
-  await assert.rejects(mergeBlobs([paths[0], paths[0]]), /Duplicate/);
+  // Like Playwright, equal reports keep their tests apart.
+  const twice = [...cases(await mergeBlobs([paths[0], paths[0]]))].map(c => c.test.id);
+  assert.equal(new Set(twice).size, 4);
   const invalid = join(dir,'truncated.zip');
   writeFileSync(invalid, readFileSync(paths[0]).subarray(0, 60));
   await assert.rejects(mergeBlobs([invalid]));

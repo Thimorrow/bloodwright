@@ -141,8 +141,27 @@ add('network', 'network-state-set', 'Set the browser network state', {state:['on
 add('devtools', 'console', 'List console messages', {'min-level':['one:error|warning|info|debug?', 'Least severe level to print, defaults to info']}, {
   all:['boolean?', 'Include messages from before the last navigation'], clear:['boolean?', 'Clear the list'],
 });
+add('devtools', 'recording-start', 'Start recording actions as Playwright code');
+add('devtools', 'recording-stop', 'Stop recording actions and print the recorded Playwright code');
 add('devtools', 'tracing-start', 'Start trace recording');
 add('devtools', 'tracing-stop', 'Stop trace recording and save the trace');
+add('devtools', 'video-start', 'Start video recording', {filename:['string?', 'Path to save the video file']}, {
+  size:['string?', 'Video size as WxH, for example 800x600'],
+  fps:['number?', 'Frames per second'],
+  cursor:['boolean?', 'Show an animated mouse cursor for pointer actions'],
+});
+add('devtools', 'video-stop', 'Stop video recording and save the video');
+add('devtools', 'video-chapter', 'Show a chapter title card in the video', {title:['string', 'Chapter title']}, {
+  description:['string?', 'Chapter description'],
+  duration:['number?', 'Duration in milliseconds'],
+});
+add('devtools', 'video-show-actions', 'Show action annotations during video recording', {}, {
+  duration:['number?', 'Annotation duration in milliseconds'],
+  position:['one:top-left|top|top-right|bottom-left|bottom|bottom-right?', 'Position of the action title'],
+  'font-size':['number?', 'Font size in pixels'],
+  cursor:['one:none|pointer?', 'Cursor style'],
+});
+add('devtools', 'video-hide-actions', 'Hide action annotations during video recording');
 add('devtools', 'run-code', 'Run trusted Playwright code in the session process', {code:['string?', 'Function that receives page']}, {filename:['string?', 'Load code from this file']});
 add('devtools', 'highlight', 'Highlight matching elements', {target:['string?', TARGET]}, {
   hide:['boolean?', 'Remove highlights'], style:['string?', 'CSS declarations for the highlight'],
@@ -179,9 +198,7 @@ add('browsers', 'close-all', 'Close all browser sessions in this workspace');
 add('browsers', 'kill-all', 'Close all registered sessions');
 
 export {commands};
-export const unsupported = new Set(['tray', 'recording-start', 'recording-stop',
-  'video-start', 'video-stop', 'video-chapter', 'video-show-actions', 'video-hide-actions',
-  'pause-at', 'resume', 'step-over']);
+export const unsupported = new Set(['tray', 'pause-at', 'resume', 'step-over']);
 
 const globals = new Set(['json', 'raw', 'session', 'help', 'version']);
 const booleans = new Set(['json', 'raw', 'help', 'version']);

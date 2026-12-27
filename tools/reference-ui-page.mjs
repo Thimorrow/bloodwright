@@ -1,6 +1,7 @@
-// Inline UI mode page. The client function is serialized into the document, so it
-// must not reference anything outside its own body. Report strings only reach the
-// DOM through textContent, attributes and form values.
+// Inline UI mode page and cross-origin trace viewer document.
+// Serialized client functions must not reference anything outside their own
+// bodies. Report and trace strings only reach the DOM through textContent,
+// attributes and form values (never innerHTML).
 
 // Moves the command line options which the inline runner only takes as
 // parameters. The returned arguments are passed through.
@@ -21,7 +22,7 @@ const styles = `
   body { margin:0; font:13px sans-serif; background:var(--bg); color:var(--fg); display:flex; height:100vh; }
   [hidden] { display:none !important; }
   aside { width:420px; border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
-  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; position:relative; }
   .bar { display:flex; gap:4px; padding:4px; align-items:center; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   input[type=search] { flex:1; min-width:0; }
   .filter-summary { display:block; width:100%; text-align:left; background:none; border:0; color:inherit; cursor:pointer; padding:4px; }
@@ -64,9 +65,885 @@ const styles = `
   #output { flex:1; overflow:auto; padding:8px; }
   #output-text { margin:0; white-space:pre-wrap; }
   #project-filters ul { list-style:none; margin:0; padding:0; }
+  #disconnected { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; z-index:100; }
+  #disconnected .card { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px 24px; text-align:center; }
+  #disconnected a { color:#1262ae; margin-left:8px; }
 `;
 
+// Self-contained renderer for the trace viewer document. Works both directly
+// against a same-origin iframe document and inside the cross-origin trace
+// viewer page driven by postMessage.
+function createTraceRenderer(doc, callbacks) {
+  const make = (tag, props = {}, ...children) => {
+    const node = doc.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null) continue;
+      if (key.startsWith('on')) node[key] = value;
+      else node.setAttribute(key, value);
+    }
+    node.append(...children);
+    return node;
+  };
+  const uiState = {
+    tab: 'source',
+    netFilter: '',
+    netTypes: new Set(),
+    netSelectedUrl: null,
+    netSelectedIndex: -1,
+    netDetailTab: 'headers',
+    netPretty: true,
+    netSections: new Map(),
+    snapshotPhase: 'after',
+    selectedStepByTest: new Map(),
+    expandedStepsByTest: new Map(),
+    filteredStepByTest: new Map(),
+    lastTestId: null,
+  };
+
+  const ansiColors = {
+    30: 'rgb(0, 0, 0)',
+    31: 'rgb(205, 49, 49)',
+    32: 'rgb(0, 188, 0)',
+    33: 'rgb(148, 152, 0)',
+    34: 'rgb(4, 81, 165)',
+    35: 'rgb(188, 5, 188)',
+    36: 'rgb(5, 152, 188)',
+    37: 'rgb(229, 229, 229)',
+  };
+
+  function appendAnsi(container, raw) {
+    const text = String(raw).replace(/\n$/, '');
+    const pattern = /\x1b\[([0-9;]*)m/g;
+    let last = 0;
+    let color = null;
+    for (const match of text.matchAll(pattern)) {
+      if (match.index > last) {
+        const chunk = text.slice(last, match.index);
+        container.append(color ? make('span', { style: 'color:' + color }, chunk) : chunk);
+      }
+      const codes = (match[1] || '0').split(';').map(Number);
+      for (const code of codes) {
+        if (code === 0 || code === 39) color = null;
+        else if (ansiColors[code]) color = ansiColors[code];
+      }
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) {
+      const chunk = text.slice(last);
+      container.append(color ? make('span', { style: 'color:' + color }, chunk) : chunk);
+    }
+  }
+
+  function formatJson(text) {
+    const input = String(text);
+    let i = 0;
+    const n = input.length;
+    const ws = () => { while (i < n && (input[i] === ' ' || input[i] === '\t' || input[i] === '\r' || input[i] === '\n')) i++; };
+    function readString() {
+      if (input[i] !== '"') throw Error('str');
+      const start = i++;
+      while (i < n) {
+        const ch = input[i++];
+        if (ch === '\\') {
+          if (i >= n) throw Error('esc');
+          const esc = input[i++];
+          if (esc === 'u') {
+            if (!/^[0-9a-fA-F]{4}$/.test(input.slice(i, i + 4))) throw Error('u');
+            i += 4;
+          } else if (!'"\\/bfnrt'.includes(esc)) throw Error('esc');
+        } else if (ch === '"') return input.slice(start, i);
+        else if (ch.charCodeAt(0) < 0x20) throw Error('ctrl');
+      }
+      throw Error('unterm');
+    }
+    function readNumber() {
+      const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(input.slice(i));
+      if (!match) throw Error('num');
+      i += match[0].length;
+      return match[0];
+    }
+    function value(depth) {
+      ws();
+      if (i >= n) throw Error('eof');
+      const ch = input[i];
+      const pad = '  '.repeat(depth);
+      const inner = '  '.repeat(depth + 1);
+      if (ch === '{') {
+        i++; ws();
+        if (input[i] === '}') { i++; return '{}'; }
+        const entries = [];
+        for (;;) {
+          ws(); const key = readString(); ws();
+          if (input[i] !== ':') throw Error(':');
+          i++;
+          entries.push(inner + key + ': ' + value(depth + 1));
+          ws();
+          if (input[i] === ',') { i++; continue; }
+          if (input[i] === '}') { i++; break; }
+          throw Error('}');
+        }
+        return '{\n' + entries.join(',\n') + '\n' + pad + '}';
+      }
+      if (ch === '[') {
+        i++; ws();
+        if (input[i] === ']') { i++; return '[]'; }
+        const items = [];
+        for (;;) {
+          items.push(inner + value(depth + 1));
+          ws();
+          if (input[i] === ',') { i++; continue; }
+          if (input[i] === ']') { i++; break; }
+          throw Error(']');
+        }
+        return '[\n' + items.join(',\n') + '\n' + pad + ']';
+      }
+      if (ch === '"') return readString();
+      if (ch === 't' && input.startsWith('true', i)) { i += 4; return 'true'; }
+      if (ch === 'f' && input.startsWith('false', i)) { i += 5; return 'false'; }
+      if (ch === 'n' && input.startsWith('null', i)) { i += 4; return 'null'; }
+      if (ch === '-' || (ch >= '0' && ch <= '9')) return readNumber();
+      throw Error('tok');
+    }
+    try {
+      const formatted = value(0);
+      ws();
+      if (i !== n) throw Error('tail');
+      return { formatted, ok: true };
+    } catch {
+      return { formatted: input, ok: false };
+    }
+  }
+
+  function formatXml(text) {
+    const input = String(text).trim();
+    const tokens = input.match(/<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\/?[^>]+>|[^<]+/g);
+    if (!tokens) return { formatted: input, ok: false };
+    const lines = [];
+    let depth = 0;
+    const pad = d => '    '.repeat(Math.max(0, d));
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok.trim()) continue;
+      if (tok.startsWith('<?') || tok.startsWith('<!--') || tok.startsWith('<![CDATA[')) lines.push(pad(depth) + tok.trim());
+      else if (tok.startsWith('</')) { depth--; lines.push(pad(depth) + tok.trim()); }
+      else if (tok.startsWith('<') && tok.endsWith('/>')) lines.push(pad(depth) + tok.trim());
+      else if (tok.startsWith('<')) {
+        const name = /^<([^\s/>]+)/.exec(tok)?.[1];
+        const next = tokens[i + 1];
+        const after = tokens[i + 2];
+        if (next && !next.startsWith('<') && after === '</' + name + '>') {
+          lines.push(pad(depth) + tok + next + after);
+          i += 2;
+        } else {
+          lines.push(pad(depth) + tok.trim());
+          depth++;
+        }
+      } else lines.push(pad(depth) + tok.trim());
+    }
+    return { formatted: lines.join('\n'), ok: depth === 0 };
+  }
+
+  function prettyBody(text, mimeType) {
+    const mime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    const trimmed = String(text || '').trim();
+    if (mime === 'application/json' || mime.endsWith('+json') ||
+        ((!mime || mime === 'x-unknown' || mime === 'text/plain') && (trimmed.startsWith('{') || trimmed.startsWith('['))))
+      return formatJson(text);
+    if (mime === 'application/xml' || mime === 'text/xml' || mime.endsWith('+xml') || trimmed.startsWith('<?xml'))
+      return formatXml(text);
+    return { formatted: String(text || ''), ok: true };
+  }
+
+  const voidTags = new Set(['AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'LINK', 'META', 'PARAM', 'SOURCE', 'TRACK', 'WBR']);
+  const blockedTags = new Set(['SCRIPT', 'IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'APPLET']);
+  const escapeHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  function serializeSnapshotNode(node) {
+    if (typeof node === 'string') return escapeHtml(node);
+    if (!Array.isArray(node) || !node.length) return '';
+    const tag = String(node[0] || '').toUpperCase();
+    if (!/^[A-Z0-9-]+$/.test(tag) || blockedTags.has(tag)) return '';
+    const attrs = node[1] && typeof node[1] === 'object' && !Array.isArray(node[1]) ? node[1] : {};
+    const startIdx = attrs === node[1] ? 2 : 1;
+    let out = '<' + tag.toLowerCase();
+    for (const [k, v] of Object.entries(attrs)) {
+      const name = String(k).toLowerCase();
+      if (!/^[a-z0-9:-]+$/.test(name)) continue;
+      if (name.startsWith('on') || name.startsWith('__playwright_')) continue;
+      if (tag === 'META' && name === 'http-equiv') continue;
+      const val = String(v ?? '');
+      if ((name === 'href' || name === 'src' || name === 'action') && /^\s*javascript:/i.test(val)) continue;
+      out += ' ' + name + '="' + escapeHtml(val) + '"';
+    }
+    if (voidTags.has(tag)) return out + '>';
+    out += '>';
+    for (let i = startIdx; i < node.length; i++) out += serializeSnapshotNode(node[i]);
+    return out + '</' + tag.toLowerCase() + '>';
+  }
+  function snapshotSrcdoc(htmlNode) {
+    return '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">' +
+      serializeSnapshotNode(htmlNode);
+  }
+
+  function codeMirrorView(text) {
+    const box = make('div', { class: 'CodeMirror-code' });
+    for (const line of String(text).split('\n'))
+      box.append(make('div', { class: 'CodeMirror-line' }, line));
+    return box;
+  }
+
+  function shortUrl(url) {
+    try {
+      const parsed = new URL(url);
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      return (parts.at(-1) || '/') + parsed.search;
+    } catch {
+      return url;
+    }
+  }
+
+  function asCurl(entry) {
+    const esc = s => String(s).replace(/'/g, "'\\''");
+    const lines = ["curl '" + esc(entry.url) + "'"];
+    if (entry.method && entry.method !== 'GET') lines.push("  -X '" + esc(entry.method) + "'");
+    for (const h of entry.requestHeaders || []) {
+      if (h.name.startsWith(':')) continue;
+      lines.push("  -H '" + esc(h.name) + ': ' + esc(h.value) + "'");
+    }
+    if (entry.postData?.text) lines.push("  --data-raw '" + esc(entry.postData.text) + "'");
+    return lines.join(' \\\n');
+  }
+
+  function asFetch(entry) {
+    const headers = {};
+    for (const h of entry.requestHeaders || []) if (!h.name.startsWith(':')) headers[h.name] = h.value;
+    const init = { headers, ...(entry.postData?.text ? { body: entry.postData.text } : {}), method: entry.method || 'GET' };
+    return 'fetch(' + JSON.stringify(entry.url) + ', ' + JSON.stringify(init, null, 2) + ');';
+  }
+
+  function asPlaywright(entry) {
+    const method = String(entry.method || 'GET').toLowerCase();
+    const lines = ["await page.request." + method + "('" + String(entry.url).replace(/'/g, "\\'") + "', {"];
+    const headers = (entry.requestHeaders || []).filter(h => !h.name.startsWith(':'));
+    if (headers.length) {
+      lines.push('  headers: {');
+      for (const h of headers) lines.push("    '" + h.name.replace(/'/g, "\\'") + "': '" + h.value.replace(/'/g, "\\'") + "',");
+      lines.push('  },');
+    }
+    if (entry.postData?.text) lines.push("  data: '" + entry.postData.text.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "',");
+    lines.push('});');
+    return lines.join('\n');
+  }
+
+  function render(payload) {
+    if (!doc?.body) return;
+    const { test, result, running, sourceText, fixtureOrigin, canOpen, traceData } = payload || {};
+    const testKey = test?.id ?? '__none__';
+    if (test?.id !== uiState.lastTestId) {
+      uiState.lastTestId = test?.id ?? null;
+      uiState.netSelectedIndex = -1;
+      uiState.netSelectedUrl = null;
+      uiState.snapshotPhase = 'after';
+    }
+    const style = doc.createElement('style');
+    style.textContent = [
+      'body{margin:0;color:#242830;font:13px system-ui}',
+      '[hidden]{display:none !important}',
+      'button{border:1px solid #ccd3de;border-radius:4px;background:white;padding:4px 7px;color:#234669;cursor:pointer}',
+      'button.active,button[aria-pressed=true]{background:#1262ae;color:white;border-color:#1262ae}',
+      'section,[role=tree]{padding:14px 16px;border-bottom:1px solid #dde3eb}',
+      '[role=tree]{color:#5e6876;background:#f7f9fc}',
+      'pre{font:13px/1.8 ui-monospace,monospace;overflow:auto}',
+      'pre span.ln{display:inline-block;color:#667085;min-width:3ch;text-align:right;padding-right:14px;user-select:none}',
+      '.source-line-running{background:#e5f1ff}',
+      '.codicon{display:inline-block;width:14px;flex:none;text-align:center;font-style:normal;cursor:pointer}',
+      '.codicon-chevron-right::before{content:"\\25BA";font-size:9px}',
+      '.codicon-chevron-down::before{content:"\\25BC";font-size:9px}',
+      '.action-row{display:flex;align-items:center;gap:4px;padding:2px 4px;cursor:pointer}',
+      '[role=treeitem][aria-selected=true] > .action-row{background:#cce5ff;font-weight:500}',
+      '[role=group]{padding-left:16px}',
+      '.net-bar{display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin-bottom:8px}',
+      '.net-bar input{flex:1;min-width:120px;border:1px solid #ccd3de;border-radius:4px;padding:4px 7px}',
+      '.net-row{display:flex;gap:8px;padding:4px 6px;cursor:pointer;border-bottom:1px solid #eef1f5;font:12px ui-monospace,monospace}',
+      '.net-row[aria-selected=true]{background:#cce5ff}',
+      '.net-detail{margin-top:8px;border:1px solid #dde3eb;border-radius:4px;padding:8px}',
+      '.net-section-btn{display:block;width:100%;text-align:left;font-weight:600;margin-top:4px}',
+      '.net-copy-wrap{position:relative;display:inline-block}',
+      '.net-copy-menu{display:none;position:absolute;top:100%;left:0;background:white;border:1px solid #ccd3de;border-radius:4px;z-index:10;min-width:150px}',
+      '.net-copy-wrap:hover .net-copy-menu,.net-copy-wrap:focus-within .net-copy-menu{display:flex;flex-direction:column}',
+      '.CodeMirror-code{font:12px/1.5 ui-monospace,monospace;white-space:pre;overflow:auto;background:#f7f9fc;padding:8px;border-radius:4px}',
+      '.CodeMirror-line{min-height:1.5em}',
+      '.pretty-error{display:inline-block;margin-left:6px;padding:1px 5px;background:#d33;color:white;border-radius:3px;font-size:11px}',
+      '.console-source{display:inline-block;min-width:5ch;color:#667085}',
+      '.tab-errors{white-space:pre-wrap;font:12px/1.6 ui-monospace,monospace}',
+    ].join('');
+    doc.head.replaceChildren(style);
+
+    const openBtn = make('button', {
+      title: 'Open in VS Code',
+      style: 'float:right',
+      onclick: () => callbacks.open?.(test.location),
+    }, 'Open in VS Code');
+    openBtn.hidden = !canOpen || !test;
+
+    const actions = make('div', { 'data-testid': 'actions-tree', role: 'tree', tabindex: '0' });
+    if (!result) actions.textContent = running ? 'Running…' : test ? 'Did not run' : 'Select a test to view its actions';
+    const runStatus = make('div', { 'data-testid': 'workbench-run-status' },
+      running && !result ? 'Running' : !result ? '' : result.status === 'passed' ? 'Passed' : result.status === 'skipped' ? 'Skipped' : 'Failed');
+    runStatus.hidden = !result && !running;
+
+    const attachments = make('section', { class: 'tab-attachments attachments-tab', role: 'tabpanel', 'aria-label': 'Attachments' });
+    const strip = make('div', {});
+    const controls = new Map();
+    const screenshots = [];
+    const diffImages = { diff: null, actual: null, expected: null };
+    function linked(text) {
+      const row = make('span', {});
+      const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
+      let start = 0;
+      for (const match of text.matchAll(pattern)) {
+        const href = match[2] || match[3];
+        const link = make('a', { href, target: '_blank', rel: 'noopener noreferrer' }, match[1] || href);
+        link.onclick = event => {
+          event.preventDefault();
+          event.stopPropagation();
+          let url;
+          try { url = new URL(href); } catch { return; }
+          if (!fixtureOrigin || url.origin !== fixtureOrigin || url.username || url.password) return;
+          const popup = window.open('about:blank', '_blank');
+          if (popup) {
+            popup.opener = null;
+            popup.location.replace(url.href);
+          }
+        };
+        row.append(text.slice(start, match.index), link);
+        start = match.index + match[0].length;
+      }
+      row.append(text.slice(start));
+      return row;
+    }
+    for (const item of result?.attachments ?? []) {
+      if (item.name === 'screenshot' && item.contentType === 'image/png' && item.body) {
+        const src = 'data:image/png;base64,' + item.body;
+        strip.append(make('img', { class: 'film-strip-frame', width: 150, alt: item.name, src }));
+        screenshots.push(src);
+        continue;
+      }
+      if (item.name === 'trace') continue;
+      if (item.contentType?.startsWith('image/') && item.body) {
+        const src = 'data:' + item.contentType + ';base64,' + item.body;
+        if (/-diff\.\w+$/i.test(item.name)) diffImages.diff = src;
+        else if (/-actual\.\w+$/i.test(item.name)) diffImages.actual = src;
+        else if (/-expected\.\w+$/i.test(item.name)) diffImages.expected = src;
+      }
+      const body = make('pre', {});
+      body.hidden = true;
+      const button = make('button', { 'aria-label': item.name, onclick: () => body.hidden = !body.hidden }, linked(item.name));
+      controls.set(item.name, button);
+      const title = make('div', { class: 'expandable-title', style: 'display:flex;gap:8px;padding:4px' }, button);
+      if (item.body !== undefined) {
+        title.append(make('a', { download: item.name, href: 'data:application/octet-stream;base64,' + item.body }, 'download'));
+        if (item.contentType?.startsWith('text/')) {
+          const bytes = Uint8Array.from(atob(item.body), c => c.charCodeAt(0));
+          body.append(linked(new TextDecoder().decode(bytes)));
+        }
+      }
+      attachments.append(title, body);
+    }
+    if (diffImages.diff || (diffImages.actual && diffImages.expected)) {
+      const box = make('div', { 'data-testid': 'test-result-image-mismatch' });
+      const labels = make('div', { style: 'display:flex;gap:4px;margin-bottom:4px' });
+      const img = make('img', { alt: 'image diff', style: 'max-width:100%' });
+      const pick = (mode) => {
+        const src = diffImages[mode] || diffImages.diff || diffImages.actual || diffImages.expected;
+        if (src) img.setAttribute('src', src);
+      };
+      if (diffImages.diff) labels.append(make('button', { type: 'button', onclick: () => pick('diff') }, 'Diff'));
+      if (diffImages.actual) labels.append(make('button', { type: 'button', onclick: () => pick('actual') }, 'Actual'));
+      if (diffImages.expected) labels.append(make('button', { type: 'button', onclick: () => pick('expected') }, 'Expected'));
+      pick(diffImages.diff ? 'diff' : 'actual');
+      box.append(labels, img);
+      attachments.append(box);
+    }
+    if (screenshots.length) {
+      const section = make('div', { class: 'attachments-section' }, make('h4', {}, 'Screenshots'));
+      for (const src of screenshots)
+        section.append(make('div', { class: 'attachment-item' }, make('img', { alt: 'screenshot', src, style: 'max-width:100%' })));
+      attachments.append(section);
+    }
+
+    const snapshots = traceData?.snapshots ?? [];
+    const snapshotPanel = make('section', { class: 'snapshot-panel' });
+    const snapshotBar = make('div', { style: 'display:flex;gap:4px;margin-bottom:6px' });
+    const snapshotFrame = make('iframe', {
+      class: 'snapshot-visible',
+      name: 'snapshot',
+      title: 'DOM snapshot',
+      sandbox: '',
+      style: 'width:100%;height:220px;border:1px solid #dde3eb;border-radius:4px;background:white',
+    });
+    const snapshotCallIds = [];
+    for (const s of snapshots) {
+      if (s.callId && !snapshotCallIds.includes(s.callId)) snapshotCallIds.push(s.callId);
+    }
+    function renderSnapshot(preferredPhase) {
+      if (!snapshots.length) { snapshotPanel.hidden = true; return; }
+      snapshotPanel.hidden = false;
+      const phase = preferredPhase || uiState.snapshotPhase;
+      const topStepsList = result?.steps ?? [];
+      const curKey = uiState.selectedStepByTest.get(testKey);
+      let pool = snapshots;
+      if (curKey !== undefined && snapshotCallIds.length) {
+        // Map selected top-level non-hook step index to its matching callId when available.
+        const topIdx = Number(String(curKey).split('.')[0]);
+        const nonHookIndices = topStepsList.map((s, i) => [s, i]).filter(([s]) => !/^(Before|After) Hooks$/.test(s.title)).map(([, i]) => i);
+        const pos = nonHookIndices.indexOf(topIdx);
+        if (pos >= 0 && snapshotCallIds[pos]) {
+          const matched = snapshots.filter(s => s.callId === snapshotCallIds[pos]);
+          if (matched.length) pool = matched;
+        }
+      }
+      const exact = pool.filter(s => s.phase === phase);
+      const chosen = (exact.length ? exact : pool).at(-1);
+      snapshotFrame.setAttribute('srcdoc', snapshotSrcdoc(chosen.html));
+      snapshotBar.replaceChildren(
+        make('button', { type: 'button', class: phase === 'before' ? 'active' : '', onclick: () => { uiState.snapshotPhase = 'before'; renderSnapshot('before'); } }, 'Before'),
+        make('button', { type: 'button', class: phase === 'after' ? 'active' : '', onclick: () => { uiState.snapshotPhase = 'after'; renderSnapshot('after'); } }, 'After'),
+      );
+    }
+    snapshotPanel.append(snapshotBar, snapshotFrame);
+    renderSnapshot();
+
+    const expandedSteps = uiState.expandedStepsByTest.get(testKey) ?? new Set();
+    uiState.expandedStepsByTest.set(testKey, expandedSteps);
+    const topSteps = result?.steps ?? [];
+    let selectedStepKey = uiState.selectedStepByTest.get(testKey);
+    if (selectedStepKey === undefined && topSteps.length) {
+      const nonHook = topSteps.map((s, i) => [s, String(i)]).filter(([s]) => !/^(Before|After) Hooks$/.test(s.title));
+      selectedStepKey = nonHook.length ? nonHook.at(-1)[1] : String(topSteps.length - 1);
+      uiState.selectedStepByTest.set(testKey, selectedStepKey);
+    }
+    const filteredStepKey = uiState.filteredStepByTest.get(testKey) ?? null;
+
+    function buildStepItems(steps, prefix) {
+      const nodes = [];
+      for (let i = 0; i < (steps?.length ?? 0); i++) {
+        const step = steps[i];
+        const key = prefix ? prefix + '.' + i : String(i);
+        const children = step.steps ?? [];
+        const hasChildren = children.length > 0;
+        const expanded = hasChildren && expandedSteps.has(key);
+        const selected = key === selectedStepKey;
+        const chevron = make('i', {
+          class: 'codicon ' + (hasChildren ? (expanded ? 'codicon-chevron-down' : 'codicon-chevron-right') : 'codicon-blank'),
+          onclick: event => {
+            if (!hasChildren) return;
+            event.stopPropagation();
+            if (expandedSteps.has(key)) expandedSteps.delete(key);
+            else expandedSteps.add(key);
+            renderActionsTree();
+          },
+        });
+        const label = make('span', {}, step.title + (step.duration ?? 0) + 'ms');
+        const row = make('div', {
+          class: 'action-row',
+          onclick: () => {
+            selectedStepKey = key;
+            uiState.selectedStepByTest.set(testKey, key);
+            if (step.location?.line) { activeLine = step.location.line; renderSourceLines(); }
+            renderActionsTree();
+            renderSnapshot();
+            actions.focus({ preventScroll: true });
+          },
+          ondblclick: event => {
+            event.stopPropagation();
+            const next = uiState.filteredStepByTest.get(testKey) === key ? null : key;
+            if (next) uiState.filteredStepByTest.set(testKey, next);
+            else uiState.filteredStepByTest.delete(testKey);
+            renderActionsTree();
+          },
+        }, chevron, label);
+        for (const index of step.attachmentIndices ?? []) {
+          const name = result.attachments?.[index]?.name;
+          if (!name || !controls.has(name)) continue;
+          row.append(make('button', {
+            'aria-label': 'Open Attachment',
+            onclick: event => { event.stopPropagation(); show('attachments'); controls.get(name).scrollIntoView({ block: 'center' }); },
+          }, '↗'));
+        }
+        const item = make('div', {
+          role: 'treeitem',
+          'data-step-key': key,
+          'aria-selected': String(selected),
+          ...(hasChildren ? { 'aria-expanded': String(expanded) } : {}),
+        }, row);
+        if (expanded) item.append(make('div', { role: 'group' }, ...buildStepItems(children, key)));
+        nodes.push(item);
+      }
+      return nodes;
+    }
+
+    function findStepByKey(steps, targetKey, prefix = '') {
+      for (let i = 0; i < (steps?.length ?? 0); i++) {
+        const key = prefix ? prefix + '.' + i : String(i);
+        if (key === targetKey) return steps[i];
+        const found = findStepByKey(steps[i].steps, targetKey, key);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    function hoistedHookAttachments(steps) {
+      const found = [];
+      const walk = list => {
+        for (const s of list ?? []) {
+          if (s.attachmentIndices?.some(idx => controls.has(result.attachments?.[idx]?.name)))
+            found.push(s);
+          else
+            walk(s.steps);
+        }
+      };
+      for (const s of steps ?? []) {
+        if (/^(Before|After) Hooks$/.test(s.title)) walk(s.steps);
+      }
+      return found;
+    }
+
+    function renderActionsTree() {
+      if (!result) {
+        actions.textContent = running ? 'Running…' : test ? 'Did not run' : 'Select a test to view its actions';
+        return;
+      }
+      const activeFilter = uiState.filteredStepByTest.get(testKey);
+      const list = activeFilter
+        ? (() => { const s = findStepByKey(topSteps, activeFilter); return s ? [s] : topSteps; })()
+        : [...topSteps, ...hoistedHookAttachments(topSteps).filter(h => !topSteps.includes(h))];
+      actions.replaceChildren(...buildStepItems(list, activeFilter ? activeFilter + 'f' : ''));
+    }
+
+    actions.onkeydown = event => {
+      if (!selectedStepKey) return;
+      const step = findStepByKey(topSteps, selectedStepKey);
+      if (event.key === 'ArrowRight' && step?.steps?.length) {
+        event.preventDefault();
+        expandedSteps.add(selectedStepKey);
+        renderActionsTree();
+      } else if (event.key === 'ArrowLeft' && expandedSteps.has(selectedStepKey)) {
+        event.preventDefault();
+        expandedSteps.delete(selectedStepKey);
+        renderActionsTree();
+      }
+    };
+    renderActionsTree();
+
+    const filename = make('strong', { class: 'source-tab-file-name' }, test?.file ?? '');
+    const code = make('pre', { class: 'CodeMirror CodeMirror-code', 'data-testid': 'source-code-mirror' });
+    const location = test?.diagnostic?.location ?? test?.location;
+    const lines = sourceText ? sourceText.split('\n') : [];
+    let activeLine = location?.line || 0;
+    function renderSourceLines() {
+      code.replaceChildren();
+      lines.forEach((text, i) => code.append(make('div', { class: i + 1 === activeLine ? 'source-line-running' : '' },
+        make('span', { class: 'ln', 'aria-hidden': 'true' }, String(i + 1)), text)));
+      if (test?.diagnostic) code.append(make('div', { class: 'CodeMirror-linewidget' }, test.diagnostic.message));
+    }
+    renderSourceLines();
+    const source = make('section', { 'data-testid': 'source-code' }, filename, ' ', openBtn, code);
+
+    const annotations = make('section', { class: 'annotations-tab', role: 'tabpanel', 'aria-label': 'Annotations' });
+    for (const { type, description } of result?.annotations ?? test?.test?.annotations ?? []) {
+      const row = make('p', { class: 'annotation-item' }, make('strong', {}, type), ' ');
+      for (const piece of (description ?? '').split(/(https?:\/\/[^\s]+)/g)) {
+        const link = /^https?:\/\//.test(piece);
+        row.append(link ? make('a', { href: piece, rel: 'noreferrer', target: '_blank' }, piece) : piece);
+      }
+      annotations.append(row);
+    }
+
+    const messages = make('div', { role: 'listbox' });
+    for (const msg of traceData?.console ?? []) {
+      const msgSpan = make('span', { class: 'console-line-message' });
+      appendAnsi(msgSpan, msg.text);
+      messages.append(make('div', { role: 'option' }, make('span', { class: 'console-source' }, msg.source || 'page'), ' ', msgSpan));
+    }
+    for (const stream of [result?.stdout, result?.stderr]) for (const entry of stream ?? []) {
+      const text = entry.text ?? new TextDecoder().decode(Uint8Array.from(atob(entry.buffer ?? ''), c => c.charCodeAt(0)));
+      const msgSpan = make('span', { class: 'console-line-message' });
+      appendAnsi(msgSpan, text);
+      messages.append(make('div', { role: 'option' }, make('span', { class: 'console-source' }, 'test'), ' ', msgSpan));
+    }
+    const output = make('section', { class: 'console-tab', role: 'tabpanel', 'aria-label': 'Console' }, messages);
+
+    const errorsPanel = make('section', { class: 'tab-errors', role: 'tabpanel', 'aria-label': 'Errors' });
+    const resultErrors = result?.errors ?? [];
+    if (!resultErrors.length) {
+      errorsPanel.textContent = 'No errors';
+    } else {
+      const formatErrorWithCause = err => {
+        if (!err) return '';
+        let out = String(err.stack || err.message || err);
+        let cur = err.cause;
+        while (cur) {
+          out += '\n[cause]: ' + String(cur.message || cur).split('\n')[0];
+          cur = cur.cause;
+        }
+        if (out.includes('\n[cause]:'))
+          out = out.split('\n').filter(line => !/^\s+at\s+/.test(line)).join('\n');
+        return out;
+      };
+      const copyPrompt = make('button', {
+        onclick: () => {
+          const parts = [];
+          for (const err of resultErrors) {
+            const msg = formatErrorWithCause(err);
+            const locMatch = test?.file && new RegExp(test.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':(\\d+)(?::(\\d+))?').exec(msg);
+            const errLine = locMatch ? Number(locMatch[1]) : activeLine;
+            const errCol = locMatch && locMatch[2] ? Number(locMatch[2]) : 0;
+            const firstLine = String(err.message || msg).split('\n')[0];
+            parts.push(msg);
+            if (sourceText) {
+              const framed = lines.map((l, i) => {
+                const ln = i + 1;
+                const prefix = (ln === errLine ? '> ' : '  ') + String(ln).padStart(String(lines.length).length, ' ') + ' | ' + l;
+                if (ln !== errLine) return prefix;
+                const gutter = '  ' + ' '.repeat(String(lines.length).length) + ' | ' + ' '.repeat(Math.max(0, errCol - 1)) + '^ ' + firstLine;
+                return prefix + '\n' + gutter;
+              }).join('\n');
+              parts.push(framed);
+            }
+          }
+          navigator.clipboard?.writeText?.(parts.join('\n\n'));
+        },
+      }, 'Copy prompt');
+      errorsPanel.append(copyPrompt);
+      for (const err of resultErrors) {
+        const rawMsg = String(err.stack || err.message || err);
+        const msg = formatErrorWithCause(err);
+        errorsPanel.append(make('pre', {}, msg));
+        const match = test?.file && new RegExp(test.file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':(\\d+)').exec(rawMsg);
+        if (match) {
+          const errLine = Number(match[1]);
+          errorsPanel.append(make('button', {
+            onclick: () => { activeLine = errLine; renderSourceLines(); show('source'); },
+          }, test.file + ':' + errLine));
+        }
+      }
+    }
+
+    // Network tab
+    const netPanel = make('section', { class: 'tab-network', role: 'tabpanel', 'aria-label': 'Network' });
+    const netEntries = traceData?.network ?? [];
+    const hasSources = netEntries.some(e => e.source);
+    const filterInput = make('input', {
+      type: 'search',
+      placeholder: 'Filter network',
+      'aria-label': 'Filter network',
+      oninput: () => { uiState.netFilter = filterInput.value; renderNetwork(); },
+    });
+    filterInput.value = uiState.netFilter;
+    const typeNames = ['All', 'Fetch', 'HTML', 'JS', 'CSS', 'Font', 'Image'];
+    const typeButtons = make('div', { style: 'display:flex;gap:3px;flex-wrap:wrap' });
+    const listBox = make('div', { role: 'listbox', 'aria-label': 'Network requests' });
+    const detailBox = make('div', { class: 'net-detail' });
+    detailBox.hidden = true;
+    const netBar = make('div', { class: 'net-bar' }, filterInput, typeButtons);
+    if (hasSources) netBar.append(make('span', { style: 'margin-left:auto;color:#667085' }, 'Source'));
+    netPanel.append(netBar, listBox, detailBox);
+
+    function sectionToggle(id, title, bodyNode) {
+      if (!uiState.netSections.has(id)) uiState.netSections.set(id, true);
+      const isOpen = uiState.netSections.get(id);
+      const region = make('div', { role: 'region', 'aria-label': title }, bodyNode);
+      region.hidden = !isOpen;
+      const btn = make('button', {
+        type: 'button',
+        class: 'net-section-btn',
+        'aria-expanded': String(isOpen),
+        onclick: () => {
+          const next = !uiState.netSections.get(id);
+          uiState.netSections.set(id, next);
+          region.hidden = !next;
+          btn.setAttribute('aria-expanded', String(next));
+        },
+      }, title);
+      return make('div', {}, btn, region);
+    }
+
+    function renderNetworkDetail(entry) {
+      if (!entry) { detailBox.hidden = true; detailBox.replaceChildren(); return; }
+      detailBox.hidden = false;
+      const closeBtn = make('button', {
+        type: 'button',
+        'aria-label': 'Close',
+        onclick: () => { uiState.netSelectedIndex = -1; uiState.netSelectedUrl = null; renderNetwork(); },
+      }, 'Close');
+      const copyMenu = make('div', { class: 'net-copy-menu' },
+        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asCurl(entry)) }, 'Copy as cURL'),
+        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asFetch(entry)) }, 'Copy as Fetch'),
+        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asPlaywright(entry)) }, 'Copy as Playwright'),
+      );
+      const copyWrap = make('div', { class: 'net-copy-wrap' },
+        make('button', { type: 'button' }, 'Copy request'),
+        copyMenu,
+      );
+
+      const generalBody = make('div', {},
+        make('div', {}, 'Start ' + (entry.startedDateTime || '') + ' Duration' + Math.round(entry.duration || 0) + 'ms'),
+        make('div', {}, entry.method + ' ' + entry.url),
+        make('div', {}, 'Status: ' + entry.status + (entry.statusText ? ' ' + entry.statusText : '')),
+      );
+      const reqHeadersTitle = 'Request Headers × ' + (entry.requestHeaders?.length || 0);
+      const reqHeadersTable = make('table', {}, make('tbody', {}, ...(entry.requestHeaders || []).map(h =>
+        make('tr', {}, make('td', {}, h.name), make('td', {}, h.value)))));
+      const resHeadersTitle = 'Response Headers × ' + (entry.responseHeaders?.length || 0);
+      const resHeadersTable = make('table', {}, make('tbody', {}, ...(entry.responseHeaders || []).map(h =>
+        make('tr', {}, make('td', {}, h.name), make('td', {}, h.value)))));
+      const headersPanel = make('div', { role: 'tabpanel', 'aria-label': 'Headers' },
+        sectionToggle('general', 'General', generalBody),
+        sectionToggle('req-headers', reqHeadersTitle, reqHeadersTable),
+        sectionToggle('res-headers', resHeadersTitle, resHeadersTable),
+      );
+
+      const payloadPanel = make('div', { role: 'tabpanel', 'aria-label': 'Payload' });
+      if (entry.queryString?.length) {
+        const qTitle = 'Query String Parameters × ' + entry.queryString.length;
+        const qTable = make('table', {}, make('tbody', {}, ...entry.queryString.map(p =>
+          make('tr', {}, make('td', {}, p.name), make('td', {}, p.value)))));
+        payloadPanel.append(sectionToggle('query', qTitle, qTable));
+      }
+      if (entry.postData?.text) {
+        const res = prettyBody(entry.postData.text, entry.postData.mimeType);
+        const prettyBtn = make('button', {
+          type: 'button',
+          'aria-pressed': String(uiState.netPretty),
+          onclick: () => { uiState.netPretty = !uiState.netPretty; renderNetworkDetail(entry); },
+        }, 'Pretty print');
+        const badge = make('span', { class: 'pretty-error', title: 'Formatting failed' }, '!');
+        badge.hidden = !uiState.netPretty || res.ok;
+        payloadPanel.append(prettyBtn, badge, codeMirrorView(uiState.netPretty ? res.formatted : entry.postData.text));
+      }
+
+      const responsePanel = make('div', { role: 'tabpanel', 'aria-label': 'Response' });
+      if (entry.responseBinary) {
+        responsePanel.textContent = 'Binary response (' + entry.responseSize + ' bytes)';
+      } else {
+        const res = prettyBody(entry.responseBody || '', entry.mimeType);
+        const prettyBtn = make('button', {
+          type: 'button',
+          'aria-pressed': String(uiState.netPretty),
+          onclick: () => { uiState.netPretty = !uiState.netPretty; renderNetworkDetail(entry); },
+        }, 'Pretty print');
+        const badge = make('span', { class: 'pretty-error', title: 'Formatting failed' }, '!');
+        badge.hidden = !uiState.netPretty || res.ok;
+        responsePanel.append(prettyBtn, badge, codeMirrorView(uiState.netPretty ? res.formatted : (entry.responseBody || '')));
+      }
+
+      const subPanes = { headers: headersPanel, payload: payloadPanel, response: responsePanel };
+      function showSub(name) {
+        uiState.netDetailTab = name;
+        for (const [k, p] of Object.entries(subPanes)) p.hidden = k !== name;
+      }
+      showSub(uiState.netDetailTab);
+      const subTabs = make('div', { role: 'tablist', style: 'display:flex;gap:4px;margin-bottom:6px;align-items:center' },
+        make('button', { role: 'tab', onclick: () => showSub('headers') }, 'Headers'),
+        make('button', { role: 'tab', onclick: () => showSub('payload') }, 'Payload'),
+        make('button', { role: 'tab', onclick: () => showSub('response') }, 'Response'),
+        copyWrap,
+        closeBtn,
+      );
+      detailBox.replaceChildren(subTabs, headersPanel, payloadPanel, responsePanel);
+    }
+
+    function renderNetwork() {
+      typeButtons.replaceChildren(...typeNames.map(name => {
+        const active = name === 'All' ? uiState.netTypes.size === 0 : uiState.netTypes.has(name);
+        return make('button', {
+          type: 'button',
+          class: active ? 'active' : '',
+          onclick: event => {
+            if (name === 'All') {
+              uiState.netTypes.clear();
+            } else if (event.ctrlKey || event.metaKey) {
+              if (uiState.netTypes.has(name)) uiState.netTypes.delete(name);
+              else uiState.netTypes.add(name);
+            } else {
+              uiState.netTypes = new Set([name]);
+            }
+            renderNetwork();
+          },
+        }, name);
+      }));
+
+      const q = uiState.netFilter.trim().toLowerCase();
+      const filtered = netEntries.filter(entry => {
+        if (uiState.netTypes.size && !uiState.netTypes.has(entry.resourceType)) return false;
+        if (q && !entry.url.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      listBox.replaceChildren(...filtered.map((entry, idx) => {
+        const selected = uiState.netSelectedUrl === entry.url && uiState.netSelectedIndex === idx;
+        return make('div', {
+          role: 'option',
+          class: 'net-row',
+          'aria-selected': String(selected),
+          onclick: () => {
+            uiState.netSelectedIndex = idx;
+            uiState.netSelectedUrl = entry.url;
+            renderNetwork();
+          },
+        },
+        make('span', {}, String(entry.status || '')),
+        make('span', {}, entry.method),
+        make('span', { style: 'flex:1;overflow:hidden;text-overflow:ellipsis' }, shortUrl(entry.url)),
+        ...(entry.source ? [make('span', { style: 'color:#667085' }, entry.source)] : []));
+      }));
+      const selEntry = uiState.netSelectedIndex >= 0 ? filtered[uiState.netSelectedIndex] : null;
+      renderNetworkDetail(selEntry && selEntry.url === uiState.netSelectedUrl ? selEntry : null);
+    }
+    renderNetwork();
+
+    const panes = { annotations, source, attachments, console: output, errors: errorsPanel, network: netPanel };
+    function show(name) {
+      uiState.tab = panes[name] ? name : 'source';
+      for (const [key, pane] of Object.entries(panes)) pane.hidden = key !== uiState.tab;
+    }
+    show(uiState.tab);
+    const tabs = make('section', { role: 'tablist', style: 'display:flex;gap:6px;flex-wrap:wrap' },
+      make('button', { role: 'tab', onclick: () => show('annotations') }, 'Annotations'),
+      make('button', { role: 'tab', onclick: () => show('source') }, test?.diagnostic ? make('span', {}, 'Source', make('sup', {}, '1')) : 'Source'),
+      make('button', { role: 'tab', onclick: () => show('attachments') }, 'Attachments'),
+      make('button', { role: 'tab', onclick: () => show('console') }, 'Console'),
+      make('button', { role: 'tab', onclick: () => show('errors') }, 'Errors'),
+      make('button', { role: 'tab', onclick: () => show('network') }, 'Network'),
+    );
+    doc.body.replaceChildren(strip, runStatus, actions, snapshotPanel, tabs, source, annotations, attachments, output, errorsPanel, netPanel);
+  }
+
+  return { render };
+}
+
+function traceViewerClient() {
+  const cfg = JSON.parse(document.getElementById('trace-config').textContent);
+  const renderer = createTraceRenderer(document, {
+    open: location => window.parent.postMessage({ type: 'open', location }, cfg.uiOrigin),
+  });
+  window.addEventListener('message', event => {
+    if (event.origin !== cfg.uiOrigin) return;
+    if (event.data?.type === 'render') renderer.render(event.data.payload);
+  });
+  window.addEventListener('keydown', event => {
+    if (event.key === 'F5' || (event.ctrlKey && event.code === 'Backquote')) {
+      event.preventDefault();
+      window.parent.postMessage({ type: 'keydown', key: event.key, shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, code: event.code }, cfg.uiOrigin);
+    }
+  });
+  window.parent.postMessage({ type: 'ready' }, cfg.uiOrigin);
+}
+
 function client() {
+  const cfgNode = document.getElementById('ui-config');
+  const cfg = cfgNode ? JSON.parse(cfgNode.textContent) : {};
+  const remoteTrace = Boolean(cfg.traceViewerUrl && cfg.traceOrigin);
+  const api = path => cfg.wsPath ? new URL('../' + path.replace(/^\//, ''), location.href).href : path;
   const $ = id => document.getElementById(id);
   const make = (tag, props = {}, ...children) => {
     const node = document.createElement(tag);
@@ -80,17 +957,83 @@ function client() {
   const statuses = ['passed', 'failed', 'skipped'];
   const state = {
     tests: [], projects: [], configs: [], enabled: new Set(), results: new Map(), running: new Set(),
-    expanded: new Map(), selected: null, selectedTest: null, revealed: new Set(), tab: 'source', status: new Set(), busy: false, merge: false,
+    expanded: new Map(), selected: null, selectedTest: null, revealed: new Set(), status: new Set(), busy: false, merge: false,
     summary: '', output: '',
   };
   const watched = new Set();
+  const traceCache = new Map();
   let changed = false;
   let sources = {}, fixtureOrigin;
   let visible = [];
   let rows = [];
+  let traceReady = false;
+  let pendingPayload = null;
+  let ws = null;
+  const intentionalClose = new WeakSet();
+  let unloading = false;
 
   const plain = text => String(text).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '');
   const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  const localRenderer = remoteTrace ? null : createTraceRenderer($('trace').contentDocument, {
+    open: location => window.__logForTest?.({ method: 'open', params: { location } }),
+  });
+
+  function sendTrace(payload) {
+    if (remoteTrace) {
+      pendingPayload = payload;
+      if (traceReady) $('trace').contentWindow?.postMessage({ type: 'render', payload }, cfg.traceOrigin);
+    } else {
+      localRenderer.render(payload);
+    }
+  }
+
+  function connectWS() {
+    if (!cfg.wsPath) return;
+    if (ws) {
+      intentionalClose.add(ws);
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+    $('disconnected').hidden = true;
+    const url = new URL('../ws', location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(url.href);
+    ws = socket;
+    socket.addEventListener('message', event => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg?.type === 'projectchange') refresh({ detail: msg.files || [] });
+      } catch {}
+    });
+    socket.addEventListener('close', () => {
+      if (ws === socket) ws = null;
+      if (!intentionalClose.has(socket) && !unloading) {
+        $('reload-link').href = location.href;
+        $('disconnected').hidden = false;
+      }
+    });
+  }
+
+  window.addEventListener('beforeunload', () => {
+    unloading = true;
+    if (ws) { intentionalClose.add(ws); try { ws.close(); } catch {} }
+  });
+
+  if (remoteTrace) {
+    window.addEventListener('message', event => {
+      if (event.origin !== cfg.traceOrigin) return;
+      const msg = event.data;
+      if (msg?.type === 'ready') {
+        traceReady = true;
+        if (pendingPayload) $('trace').contentWindow?.postMessage({ type: 'render', payload: pendingPayload }, cfg.traceOrigin);
+      } else if (msg?.type === 'open') {
+        window.__logForTest?.({ method: 'open', params: { location: msg.location } });
+      } else if (msg?.type === 'keydown') {
+        shortcut(msg);
+      }
+    });
+  }
 
   function collect(report) {
     const config = report.config || {};
@@ -108,7 +1051,7 @@ function client() {
           const titles = [...parents, { title: spec.title, line: spec.line || 0 }];
           tests.push({
             id: JSON.stringify([project, path, titles.map(t => t.title), spec.line, test.repeatEachIndex]),
-            project, projectIndex:projects.findIndex(p => p.id === test.projectId), path, location:{file:dir + '/' + spec.file, line:spec.line, column:spec.column}, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
+            project, projectIndex: projects.findIndex(p => p.id === test.projectId), path, location: { file: dir + '/' + spec.file, line: spec.line, column: spec.column }, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
           });
         }
       }
@@ -120,12 +1063,12 @@ function client() {
       const file = Object.keys(sources).find(name => error.message.includes('/' + name + ':'));
       if (!file) continue;
       const line = Number(error.message.split('/' + file + ':').at(-1).match(/^\d+/)?.[0]);
-      const location = error.location || {file:root + '/' + file, line, column:1};
+      const location = error.location || { file: root + '/' + file, line, column: 1 };
       const syntax = error.message.match(/Expected '([^']+)', got '([^']+)'/);
       const message = syntax ? 'Expected "' + syntax[1] + '" but found "' + syntax[2] + '"' : error.message.split('\n')[0];
       const related = tests.filter(t => t.path === file);
-      if (related.length) for (const test of related) test.diagnostic = {location, message};
-      else tests.push({id:file, path:file, file, project:'', titles:[], tags:[], test:{}, location, diagnostic:{location, message}});
+      if (related.length) for (const test of related) test.diagnostic = { location, message };
+      else tests.push({ id: file, path: file, file, project: '', titles: [], tags: [], test: {}, location, diagnostic: { location, message } });
     }
     return tests;
   }
@@ -137,13 +1080,22 @@ function client() {
     const last = results[results.length - 1];
     if (last.status === 'interrupted') return null;
     const status = test.status === 'unexpected' ? 'failed' : test.status === 'skipped' ? 'skipped' : 'passed';
-    return { status, duration: last.duration, stdout:last.stdout, stderr:last.stderr, steps:last.steps, attachments:last.attachments, annotations:last.annotations ?? test.annotations };
+    return {
+      status,
+      duration: last.duration,
+      stdout: last.stdout,
+      stderr: last.stderr,
+      steps: last.steps,
+      attachments: last.attachments,
+      annotations: last.annotations ?? test.annotations,
+      errors: last.errors ?? (last.error ? [last.error] : []),
+      traceData: last.traceData ?? null,
+    };
   }
 
   const statusOf = test => state.results.get(test.id)?.status;
 
   function matches(test) {
-    // No checked project means no project filter.
     if (state.enabled.size && !state.enabled.has(test.project)) return false;
     if (state.running.has(test.id)) return true;
     if (state.status.size && !state.status.has(statusOf(test))) return false;
@@ -188,13 +1140,11 @@ function client() {
         leaves.add(node);
       }
     }
-    // A test which belongs to one project needs no project level.
     for (const node of leaves) {
       if (node.children.size === 1) node.children.clear();
       else node.perProject = true;
     }
     let roots = [...top.children.values()];
-    // Folders shared by every file carry no information.
     while (roots.length === 1 && roots[0].dir) roots = [...roots[0].children.values()];
     return roots;
   }
@@ -224,131 +1174,19 @@ function client() {
   }
 
   function details(node) {
-    const doc = $('trace').contentDocument;
     const test = node?.tests[0];
-    if (!doc?.body) return;
     const result = test && state.results.get(test.id);
-    const style = doc.createElement('style');
-    style.textContent = [
-      'body{margin:0;color:#242830;font:13px system-ui}',
-      'button{float:right;border:1px solid #ccd3de;border-radius:4px;background:white;padding:4px 7px;color:#234669;cursor:pointer}',
-      'section,[role=tree]{padding:14px 16px;border-bottom:1px solid #dde3eb}',
-      '[role=tree]{color:#5e6876;background:#f7f9fc}',
-      'pre{font:13px/1.8 ui-monospace,monospace;overflow:auto}',
-      'pre span{display:inline-block;color:#667085;min-width:3ch;text-align:right;padding-right:14px;user-select:none}',
-      '.source-line-running{background:#e5f1ff}',
-    ].join('');
-    doc.head.replaceChildren(style);
-    const open = make('button', { title:'Open in VS Code', onclick:() => window.__logForTest?.({method:'open', params:{location:test.location}}) }, 'Open in VS Code');
-    open.hidden = !window.__logForTest || !test;
-    const actions = make('div', {'data-testid':'actions-tree', role:'tree'});
-    if (!result) actions.textContent = test ? 'Did not run' : 'Select a test to view its actions';
-    actions.tabIndex = 0;
-    const runStatus = make('div', {'data-testid':'workbench-run-status'},
-      !result ? '' : result.status === 'passed' ? 'Passed' : result.status === 'skipped' ? 'Skipped' : 'Failed');
-    runStatus.hidden = !result;
-    const attachments = make('section', {class:'tab-attachments attachments-tab', role:'tabpanel', 'aria-label':'Attachments'});
-    const strip = make('div', {});
-    const controls = new Map();
-    function linked(text) {
-      const row = make('span', {});
-      const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s]+)/g;
-      let start = 0;
-      for (const match of text.matchAll(pattern)) {
-        const href = match[2] || match[3];
-        const link = make('a', {href, target:'_blank', rel:'noopener noreferrer'}, match[1] || href);
-        link.onclick = event => {
-          event.preventDefault();
-          event.stopPropagation();
-          const url = URL.parse(href);
-          if (!url || url.origin !== fixtureOrigin || url.username || url.password) return;
-          const popup = window.open('about:blank', '_blank');
-          if (popup) {
-            popup.opener = null;
-            popup.location.replace(url.href);
-          }
-        };
-        row.append(text.slice(start, match.index), link);
-        start = match.index + match[0].length;
-      }
-      row.append(text.slice(start));
-      return row;
-    }
-    for (const item of result?.attachments ?? []) {
-      if (item.name === 'screenshot' && item.contentType === 'image/png' && item.body) {
-        strip.append(make('img', {class:'film-strip-frame', width:150, alt:item.name, src:'data:image/png;base64,' + item.body}));
-        continue;
-      }
-      const body = make('pre', {});
-      body.hidden = true;
-      const button = make('button', {'aria-label':item.name, onclick:() => body.hidden = !body.hidden}, linked(item.name));
-      controls.set(item.name, button);
-      const title = make('div', {class:'expandable-title', style:'display:flex;gap:8px;padding:4px'}, button);
-      if (item.body !== undefined) {
-        title.append(make('a', {download:item.name, href:'data:application/octet-stream;base64,' + item.body}, 'download'));
-        if (item.contentType.startsWith('text/')) {
-          const bytes = Uint8Array.from(atob(item.body), c => c.charCodeAt(0));
-          body.append(linked(new TextDecoder().decode(bytes)));
-        }
-      }
-      attachments.append(title, body);
-    }
-    function addSteps(steps) {
-      for (const step of steps ?? []) {
-        const row = make('div', {role:'treeitem'}, step.title + (step.duration ?? 0) + 'ms');
-        for (const index of step.attachmentIndices ?? []) {
-          const name = result.attachments[index]?.name;
-          if (!controls.has(name)) continue;
-          row.append(make('button', {'aria-label':'Open Attachment', onclick:() => {
-            show(attachments);
-            controls.get(name).scrollIntoView({block:'center'});
-          }}, '↗'));
-        }
-        actions.append(row);
-        addSteps(step.steps);
-      }
-    }
-    addSteps(result?.steps);
-    const filename = make('strong', {class:'source-tab-file-name'}, test?.file ?? '');
-    const code = make('pre', {class:'CodeMirror CodeMirror-code', 'data-testid':'source-code-mirror'});
-    const location = test?.diagnostic?.location ?? test?.location;
-    const source_text = test && (sources[test.path] ?? sources[test.file]);
-    const lines = source_text ? source_text.split('\n') : [];
-    lines.forEach((text, i) => code.append(make('div', {class:i+1 === location.line ? 'source-line-running' : ''}, make('span', {'aria-hidden':'true'}, String(i+1)), text)));
-    if (test?.diagnostic) code.append(make('div', {class:'CodeMirror-linewidget'}, test.diagnostic.message));
-    const annotations = make('section', {class:'annotations-tab'});
-    annotations.hidden = true;
-    for (const {type, description} of result?.annotations ?? test?.test.annotations ?? []) {
-      const row = make('p', {class:'annotation-item'}, make('strong', {}, type), ' ');
-      for (const piece of (description ?? '').split(/(https?:\/\/[^\s]+)/g)) {
-        const link = /^https?:\/\//.test(piece);
-        row.append(link ? make('a', {href:piece, rel:'noreferrer', target:'_blank'}, piece) : piece);
-      }
-      annotations.append(row);
-    }
-    const source = make('section', {'data-testid':'source-code'}, filename, ' ', open, code);
-    // The inline runner reports only the test process streams, not page messages.
-    const messages = make('div', {role:'listbox'});
-    for (const stream of [result?.stdout, result?.stderr]) for (const entry of stream ?? []) {
-      const text = entry.text ?? new TextDecoder().decode(Uint8Array.from(atob(entry.buffer ?? ''), c => c.charCodeAt(0)));
-      messages.append(make('div', {role:'option'}, make('span', {class:'console-source'}, 'test'), ' ',
-        make('span', {class:'console-line-message'}, plain(text).replace(/\n$/, ''))));
-    }
-    const output = make('section', {class:'console-tab', role:'tabpanel', 'aria-label':'Console'}, messages);
-    const panes = {annotations, source, attachments, console:output};
-    function show(tab) {
-      state.tab = Object.keys(panes).find(name => panes[name] === tab);
-      for (const pane of Object.values(panes)) pane.hidden = pane !== tab;
-    }
-    show(panes[state.tab]);
-    const tabs = make('section', {role:'tablist'},
-      make('button', {role:'tab', onclick:() => show(annotations)}, 'Annotations'),
-      make('button', {role:'tab', onclick:() => show(source)}, test?.diagnostic ? make('span', {}, 'Source', make('sup', {}, '1')) : 'Source'),
-      make('button', {role:'tab', onclick:() => show(attachments)}, 'Attachments'),
-      make('button', {role:'tab', onclick:() => show(output)}, 'Console'));
-    tabs.style.display = 'flex';
-    tabs.style.gap = '6px';
-    doc.body.replaceChildren(strip, runStatus, actions, tabs, source, annotations, attachments, output);
+    const sourceText = test && (sources[test.path] ?? sources[test.file]);
+    const traceData = result?.traceData ?? (test && traceCache.get(test.id)) ?? null;
+    sendTrace({
+      test: test ? { id: test.id, file: test.file, location: test.location, diagnostic: test.diagnostic, test: { annotations: test.test?.annotations } } : null,
+      result: result ? { status: result.status, duration: result.duration, stdout: result.stdout, stderr: result.stderr, steps: result.steps, attachments: result.attachments, annotations: result.annotations, errors: result.errors } : null,
+      running: Boolean(test && state.running.has(test.id)),
+      sourceText: sourceText || '',
+      fixtureOrigin,
+      canOpen: Boolean(window.__logForTest),
+      traceData,
+    });
   }
 
   function select(node) {
@@ -390,14 +1228,16 @@ function client() {
     const run = button('Run', '▶', { onclick: event => { event.stopPropagation(); select(node); runTests(node.tests); } });
     run.disabled = state.busy;
     const actions = make('span', { class: 'actions', ondblclick: event => event.stopPropagation() }, run,
-      button('Show source', '↗', { onclick:event => {event.stopPropagation(); select(node);} }),
-      button('Watch', make('span', {class:'codicon-eye'}, '◉'), { class:'toolbar-button eye' + (watched.has(node.id) ? ' toggled' : ''),
-        onclick:event => {
+      button('Show source', '↗', { onclick: event => { event.stopPropagation(); select(node); } }),
+      button('Watch', make('span', { class: 'codicon-eye' }, '◉'), {
+        class: 'toolbar-button eye' + (watched.has(node.id) ? ' toggled' : ''),
+        onclick: event => {
           event.stopPropagation();
           if (watched.has(node.id)) watched.delete(node.id);
           else watched.add(node.id);
           select(node);
-        } }));
+        },
+      }));
 
     const header = make('div', {
       class: 'tree-view-entry', title: node.title,
@@ -457,7 +1297,6 @@ function client() {
     $('output-text').textContent = $('output').hidden ? '' : state.output;
   }
 
-  // Selects exactly the requested tests. An empty request means the whole suite.
   function request(targets) {
     const ids = new Set(targets.map(t => t.id));
     if (state.tests.every(t => ids.has(t.id))) return { files: [] };
@@ -471,7 +1310,6 @@ function client() {
     return body;
   }
 
-  // Unchecked dependencies and teardowns of checked projects do not run.
   function projectSelection() {
     const projects = state.projects.filter(name => state.enabled.has(name));
     if (!projects.length) return {};
@@ -479,21 +1317,20 @@ function client() {
       const config = state.configs.find(p => p.name === name);
       return [...config?.dependencies ?? [], config?.teardown].some(dep => state.projects.includes(dep) && !state.enabled.has(dep));
     });
-    return {projects, ...noDeps && {noDeps}};
+    return { projects, ...noDeps && { noDeps } };
   }
 
   async function json(url, options) {
-    const response = await fetch(url, options);
+    const response = await fetch(api(url), options);
     if (!response.ok) throw Error(url + ' failed with HTTP ' + response.status + ': ' + await response.text());
     return response.json();
   }
 
-  // Node and Playwright's compiler word this parse error differently.
   const errorsOf = report => (report.errors || []).map(e => plain(e.message || e.stack || '')
     .replace("await isn't allowed in non-async function", '"await" can only be used inside an "async" function')).join('\n');
 
   function summarize(results, total) {
-    const parts = statuses.map(s => [s, results.filter(r => r.status === s).length]).filter(([,n]) => n).map(([s,n]) => n + ' ' + s);
+    const parts = statuses.map(s => [s, results.filter(r => r.status === s).length]).filter(([, n]) => n).map(([s, n]) => n + ' ' + s);
     return results.length + '/' + total + ' (' + Math.floor(results.length * 100 / total) + '%)' +
       (parts.length ? ' — ' + parts.join(', ') : '');
   }
@@ -502,14 +1339,14 @@ function client() {
     if (state.busy || !targets.length) return;
     targets = targets.filter(t => t.titles.length);
     if (!targets.length) return;
-    const body = {...request(targets), ...projectSelection(), ...$('max-failures').checked && {maxFailures:1}};
+    const body = { ...request(targets), ...projectSelection(), ...$('max-failures').checked && { maxFailures: 1 } };
     state.busy = true;
     state.running = new Set(targets.map(t => t.id));
-    for (const id of state.running) state.results.delete(id);
+    for (const id of state.running) { state.results.delete(id); traceCache.delete(id); }
     state.summary = 'Running…';
     render();
     try {
-      await window.__logForTest?.({method:'runTests', params:body});
+      await window.__logForTest?.({ method: 'runTests', params: body });
       await json('/run', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
@@ -525,28 +1362,28 @@ function client() {
         for (const event of data.progress) {
           const target = find(event);
           if (!target) continue;
-          if (event.status === 'running') state.active = target.id;
-          else if (state.running.delete(target.id)) {
-            state.results.set(target.id, {...event, status:statusFor(event.status)});
-            if (state.selectedTest === target.id) details({tests:[target]});
+          if (event.status === 'running') {
+            state.active = target.id;
+            if (state.selectedTest === target.id) details({ tests: [target] });
+          } else if (state.running.delete(target.id)) {
+            state.results.set(target.id, { ...event, status: statusFor(event.status) });
+            if (state.selectedTest === target.id) details({ tests: [target] });
           }
         }
         const completed = data.progress.filter(e => e.status !== 'running').length;
         const summary = statuses.map(s => [s, data.progress.filter(v => v.status !== 'running' && statusFor(v.status) === s).length])
-          .filter(([,n]) => n).map(([s,n]) => n + ' ' + s);
+          .filter(([, n]) => n).map(([s, n]) => n + ' ' + s);
         state.summary = 'Running ' + completed + '/' + targets.length + ' (' + Math.floor(100 * completed / targets.length) + '%)' +
           (summary.length ? ' — ' + summary.join(', ') : '');
         render();
       }
       if (data.stopped) {
-        // Tests which were in flight count as skipped. The rest did not run.
         for (const event of data.progress) {
           const target = find(event);
-          if (target && event.status !== 'running') state.results.set(target.id, {...event, status:statusFor(event.status)});
+          if (target && event.status !== 'running') state.results.set(target.id, { ...event, status: statusFor(event.status) });
         }
-        // The status line counts an interrupted test as skipped. The tree keeps it unrun.
         const results = [...targets.map(t => state.results.get(t.id)).filter(Boolean),
-          ...data.progress.filter(e => e.status === 'running' && find(e)).map(() => ({status:'skipped'}))];
+          ...data.progress.filter(e => e.status === 'running' && find(e)).map(() => ({ status: 'skipped' }))];
         state.summary = summarize(results, targets.length);
       } else {
         const { report, output } = data;
@@ -556,6 +1393,7 @@ function client() {
           const result = resultOf(entry.test);
           if (!result) continue;
           state.results.set(entry.id, result);
+          if (result.traceData) traceCache.set(entry.id, result.traceData);
           results.push(result);
         }
         state.summary = ran.length ? summarize(results, ran.length) : 'No tests were run';
@@ -575,7 +1413,6 @@ function client() {
     render();
     const selected = rows.find(row => row.node.id === state.selected)?.node;
     details(selected);
-    // A selection which is not one test or group moves to the first failure.
     if (!selected || selected.perProject) {
       const failed = firstFailed(sorted(buildTree()));
       if (failed) select(failed);
@@ -583,7 +1420,20 @@ function client() {
     if (changed) await refresh();
   }
 
-  function projectFilters() {
+  function renderFiltersPanel() {
+    if ($('filters').hidden) {
+      $('status-filters').replaceChildren();
+      $('project-filters').replaceChildren();
+      return;
+    }
+    $('status-filters').replaceChildren(...statuses.map(name => {
+      const box = make('input', {
+        type: 'checkbox',
+        onchange: () => { state.status[box.checked ? 'add' : 'delete'](name); render(); },
+      });
+      box.checked = state.status.has(name);
+      return make('label', { class: 'filter-entry' }, box, name);
+    }));
     $('project-filters').replaceChildren(make('ul', {}, ...state.projects.map(name => {
       const box = make('input', {
         type: 'checkbox',
@@ -594,14 +1444,18 @@ function client() {
     })));
   }
 
+  function projectFilters() {
+    renderFiltersPanel();
+  }
+
   async function load() {
     state.busy = true;
     state.results.clear();
+    traceCache.clear();
     state.summary = '';
     state.output = '';
     render();
     try {
-      // Accept a whole report, a {report} wrapper or a bare suites array.
       const data = await json($('changed').checked ? '/list?changed' : '/list');
       const report = Array.isArray(data) ? { suites: data } : data.report || data;
       sources = data.sources || {};
@@ -612,8 +1466,9 @@ function client() {
       state.projects = [...new Set(names)].filter(Boolean);
       for (const name of state.enabled) if (!state.projects.includes(name)) state.enabled.delete(name);
       if (!state.enabled.size && state.projects.length) state.enabled.add(state.projects[0]);
-      state.output = errorsOf(report);
-      if (state.output) state.output += '\n';
+      const errors = errorsOf(report);
+      const serverOut = plain(data.output || '');
+      state.output = serverOut + (errors && !serverOut.includes(errors) ? (serverOut ? '\n' : '') + errors + '\n' : '');
     } catch (error) {
       state.tests = [];
       state.output = error.message + '\n';
@@ -624,16 +1479,11 @@ function client() {
     render();
   }
 
-  $('status-filters').replaceChildren(...statuses.map(name => {
-    const box = make('input', {
-      type: 'checkbox',
-      onchange: () => { state.status[box.checked ? 'add' : 'delete'](name); render(); },
-    });
-    return make('label', { class: 'filter-entry' }, box, name);
-  }));
+  renderFiltersPanel();
   $('summary').onclick = () => {
     $('filters').hidden = !$('filters').hidden;
     $('summary').setAttribute('aria-expanded', String(!$('filters').hidden));
+    renderFiltersPanel();
   };
   $('filter').oninput = render;
   $('run-all').onclick = () => runTests(visible);
@@ -643,7 +1493,7 @@ function client() {
     watchAll = !watchAll;
     $('watch-all').setAttribute('aria-pressed', String(watchAll));
   };
-  $('stop').onclick = () => json('/stop', {method:'POST'});
+  $('stop').onclick = () => json('/stop', { method: 'POST' });
   async function refresh(event) {
     for (const path of event?.detail ?? []) changes.add(path);
     if (state.busy) { changed = true; return; }
@@ -656,7 +1506,7 @@ function client() {
   }
   window.addEventListener('projectchange', refresh);
   $('changed').onchange = load;
-  $('reload').onclick = load;
+  $('reload').onclick = () => { connectWS(); load(); };
   $('collapse').onclick = () => { state.selected = state.selectedTest = null; for (const root of buildTree()) setExpanded(root, false, true); render(); };
   $('expand').onclick = () => { for (const root of buildTree()) setExpanded(root, true, true); render(); };
   $('toggle-output').onclick = () => { $('output').hidden = !$('output').hidden; render(); };
@@ -686,25 +1536,53 @@ function client() {
   };
   function shortcut(event) {
     if (event.key === 'F5') {
-      event.preventDefault();
+      event.preventDefault?.();
       $(event.shiftKey ? 'stop' : 'run-all').click();
     } else if (event.ctrlKey && event.code === 'Backquote') {
-      event.preventDefault();
+      event.preventDefault?.();
       $('toggle-output').click();
     }
   }
   window.addEventListener('keydown', shortcut);
-  $('trace').contentWindow.addEventListener('keydown', shortcut);
+  if (!remoteTrace) $('trace').contentWindow.addEventListener('keydown', shortcut);
   details();
+  connectWS();
   load();
 }
 
-export function uiHTML() {
+function safeJson(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
+export function traceViewerHTML({ uiOrigin, traceOrigin } = {}) {
+  const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'";
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<title>Trace Viewer</title>
+</head>
+<body>
+<script type="application/json" id="trace-config">${safeJson({ uiOrigin, traceOrigin })}</script>
+<script>
+${createTraceRenderer}
+(${traceViewerClient})();
+</script>
+</body>
+</html>`;
+}
+
+export function uiHTML(options = {}) {
+  const frameSrc = options.traceOrigin ? options.traceOrigin : "'self'";
+  const connectSrc = options.wsPath ? "'self' ws: wss:" : "'self'";
+  const csp = `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src ${connectSrc}; frame-src ${frameSrc}`;
+  const iframeAttrs = options.traceViewerUrl ? ` src="${options.traceViewerUrl}"` : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>Playwright Test</title>
 <style>${styles}</style>
 </head>
@@ -747,10 +1625,19 @@ export function uiHTML() {
 </aside>
 <main>
   <div id="status" data-testid="status-line" role="status" hidden></div>
-  <iframe id="trace" name="trace-viewer" title="Test details" style="border:none;flex:1"></iframe>
+  <iframe id="trace" name="trace-viewer" title="Test details" allow="clipboard-read; clipboard-write"${iframeAttrs} style="border:none;flex:1"></iframe>
   <div id="output" data-testid="output" hidden><pre id="output-text" role="textbox" aria-readonly="true" aria-multiline="true" aria-label="Terminal input" tabindex="0"></pre></div>
 </main>
-<script>(${client})();</script>
+<div id="disconnected" hidden><div class="card"><span>UI Mode disconnected</span><a id="reload-link" href="">Reload the page</a></div></div>
+<script type="application/json" id="ui-config">${safeJson({
+  traceOrigin: options.traceOrigin,
+  traceViewerUrl: options.traceViewerUrl,
+  wsPath: options.wsPath,
+})}</script>
+<script>
+${createTraceRenderer}
+(${client})();
+</script>
 </body>
 </html>`;
 }

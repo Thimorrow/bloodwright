@@ -2,7 +2,7 @@
 // exports, builtins and installed dependencies to Node.
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
-import { dirname, extname, join, resolve, sep } from 'node:path';
+import { dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformModule } from './module-transform.mjs';
 
@@ -51,17 +51,16 @@ const dependencies = new Map(['typescript/lib/typescript.js', 'json5'].map(name 
 const dependency = name => require(dependencies.get(name));
 
 export function loadProjectModule(url, context, next) {
-  if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:tsx|jsx|mts|ts)$/.test(url))
+  if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:[cm]?ts|tsx|jsx?|css|less|scss)$/.test(url))
     return next(url, context);
-  if (url.endsWith('.ts') && !/[\r\n]/.test(fileURLToPath(url))) {
-    let dir = dirname(fileURLToPath(url));
-    while (!file(join(dir, 'package.json')) && dirname(dir) !== dir) dir = dirname(dir);
-    const pkg = join(dir, 'package.json');
-    if (!file(pkg) || JSON.parse(readFileSync(pkg, 'utf8')).type !== 'module') return next(url, context);
+  if (process.env.BLOOD_BUILD_EXTERNAL) {
+    const filePath = fileURLToPath(url);
+    const patterns = JSON.parse(process.env.BLOOD_BUILD_EXTERNAL);
+    if (patterns.some(p => matchesGlob(filePath, p)))
+      return {source:readFileSync(new URL(url), 'utf8'), format:'commonjs', shortCircuit:true};
   }
-  // Node's type stripping retains imports that are only used in type
-  // positions. ESM linking then fails if the imported symbol is an interface.
-  return transformModule(dependency('typescript/lib/typescript.js'), url, readFileSync(new URL(url), 'utf8'));
+  return transformModule(dependency('typescript/lib/typescript.js'), url,
+    readFileSync(new URL(url), 'utf8'), context) ?? next(url, context);
 }
 
 function readOptions(path, references = true) {
@@ -123,6 +122,11 @@ export function projectResolver(tsconfig, configFile) {
   }
   function resolveModule(name, context, next) {
     const parent = context.parentURL;
+    // Absolute "./x.js" imports of a ".ts" source. An existing file needs no help.
+    if (parent?.startsWith('file:') && name.startsWith('/') && !file(name)) {
+      const path = fileCandidate(name);
+      if (path) return next(context.conditions.includes('require') ? path : pathToFileURL(path).href, context);
+    }
     if (!parent?.startsWith('file:') || isBuiltin(name) || /^(?:[\w+.-]+:|#|\/)/.test(name))
       return next(name, context);
     const from = fileURLToPath(parent);
@@ -144,7 +148,15 @@ export function projectResolver(tsconfig, configFile) {
         }
       }
     }
-    return next(name, context);
+    // Playwright registers ".ts" with require(), so package subpaths resolve without it.
+    try { return next(name, context); }
+    catch (error) {
+      for (let dir = dirname(from); dir !== dirname(dir); dir = dirname(dir)) {
+        const path = fileCandidate(join(dir, 'node_modules', name));
+        if (path) return resolved(path);
+      }
+      throw error;
+    }
   }
   return Object.assign(resolveModule, { validate });
 }

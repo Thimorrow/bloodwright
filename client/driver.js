@@ -158,6 +158,10 @@ export class Driver {
     if (child.stderr) {
       const stderr = createInterface({input:child.stderr, crlfDelay:Infinity});
       stderr.on('line', line => {
+        const sig = line.match(/Browser error: \w+ ended by signal (\d+)/);
+        if (sig) this._browserSignal = Number(sig[1]);
+        const code = line.match(/Browser error: \w+ exit code (\d+)/);
+        if (code) this._browserExitCode = Number(code[1]);
         if (!line.includes(':INFO:CONSOLE:') || !line.includes(this.#contentPrefix))
           process.stderr.write(line + '\n');
       });

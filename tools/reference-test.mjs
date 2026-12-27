@@ -1,8 +1,12 @@
 // The pinned pageTest and browserTest entry points use the Blood fixtures.
 import { test as clientTest, expect as baseExpect } from '../client/test.js';
 import { commonFixtures } from '../.reference/playwright/tests/config/commonFixtures.ts';
+import { createStartRemoteServerFixture } from './reference-remote-server.mjs';
 export * from '../client/test.js';
-export const test = clientTest.extend(commonFixtures);
+const withCommon = clientTest.extend(commonFixtures);
+export const test = withCommon.extend({
+  startRemoteServer: createStartRemoteServerFixture(withCommon),
+});
 export { test as baseTest, test as browserTest, test as contextTest, test as playwrightTest };
 
 // Match pageTest's indentation rules, preserving every nonblank line.

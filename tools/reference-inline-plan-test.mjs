@@ -694,3 +694,56 @@ test('reporter preprocessing prevents skipped bodies and preserves test identity
   assert.equal(result.skipped, 1);
   assert.deepEqual(result.outputLines, ['true:skipped', 'false:passed']);
 });
+
+const stepReporter = `
+  import { Reporter } from '@playwright/test/reporter';
+  export default class implements Reporter {
+    onStepEnd(test, result, step) {
+      if (step.category !== 'test.step' && step.category !== 'expect') return;
+      console.log('%%' + step.title + ' ' + (step.location?.line ?? '-') + (step.error ? ' failed' : ''));
+    }
+  }`;
+
+test('reporters see step locations, soft failures and expect titles', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default {reporter:'./reporter.ts'}",
+    'reporter.ts': stepReporter,
+    'a.spec.ts': preamble + `test('steps', async () => {
+      await test.step('outer', async () => {
+        await test.step('inner', async () => {});
+        expect.soft(1).not.toBe(1);
+      });
+      await test.step.skip('omitted', async () => {});
+    });`,
+  }, {workers:1});
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.outputLines,
+    ['inner 4', 'Expect "soft not toBe" 5 failed', 'outer 3 failed', 'omitted 7']);
+});
+
+test('--last-failed reruns failures and tests which did not run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-plan-'));
+  const info = {outputPath: () => dir};
+  const files = {'a.spec.ts': preamble + "test('good', () => {}); test('bad', () => expect(1).toBe(2));"};
+  const again = () => runInlineTest(info, files, {workers:1}, {}, {additionalArgs:['--last-failed']});
+  try {
+    const first = await again();
+    assert.equal(first.passed + first.failed, 2, first.output);
+    const second = await again();
+    assert.equal(second.passed, 0, second.output);
+    assert.equal(second.failed, 1, second.output);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('configuration and option mistakes use Playwright messages', async () => {
+  const files = {
+    'playwright.config.ts': "export default {projects:[{name:'one'}]}",
+    'a.spec.ts': preamble + "test('x', () => {});",
+  };
+  assert.match((await run(files, {project:'two'})).output, /Project\(s\) "two" not found\. Available projects: "one"/);
+  assert.match((await run(files, {'--project':['z*']})).output, /No projects matched/);
+  assert.match((await run(files, {retries:'abc'})).output, /--retries must be a non-negative number/);
+  assert.match((await run(files, {tsconfig:'missing.json'})).output, /--tsconfig "missing.json" does not exist/);
+  const duplicate = await run({'a.spec.ts': preamble + "test('x', () => {});\ntest('x', () => {});"});
+  assert.match(duplicate.output, /duplicate test title "x", first declared in a\.spec\.ts:2/);
+});

@@ -220,3 +220,45 @@ test('custom matcher messages run only when the assertion fails', async () => {
   await assert.rejects(assertion(true).not.toBeReadyLater(), /not yet/);
   assert.equal(messages, 2);
 });
+
+test('extend() registers asymmetric matchers without replacing built-ins', () => {
+  const extended = expect.extend({
+    isEvenNumber: value => ({pass:value % 2 === 0, message:() => 'odd'}),
+    toBe: () => ({pass:true, message:() => ''}),
+  });
+  extended({a:2}).toEqual({a:extended.isEvenNumber()});
+  expect({a:3}).toEqual({a:expect.not.isEvenNumber()});
+  extended(1).toBe(2);
+  assert.throws(() => expect(1).toBe(2));
+});
+
+test('a missing property equals undefined, also for asymmetric matchers', () => {
+  const extended = expect.extend({isMissing: value => ({pass:value === undefined, message:() => ''})});
+  extended({a:1}).toEqual({a:1, b:extended.isMissing()});
+  assert.throws(() => expect({a:1}).toEqual({a:1, b:expect.anything()}));
+  assert.throws(() => expect({}).toEqual({constructor:Object}));
+});
+
+test('failed structures are shown as a diff with matcher names', () => {
+  assert.throws(() => expect({a:'x'}).toEqual({a:expect.any(Number)}), error =>
+    error.message.includes('-   "a": Any<Number>,\n+   "a": "x",'));
+  assert.throws(() => expect([1, '2']).toEqual(expect.arrayOf(Number)), /ArrayOf Any<Number>/);
+});
+
+test('matcher headers and promise failures use Playwright wording', async () => {
+  assert.throws(() => expect(false).toBeTruthy(), /toBeTruthy\(\)\n\nReceived: false/);
+  await assert.rejects(expect(Promise.resolve(1)).rejects.toThrow(),
+    /rejects\.toThrow\(\)\n\nReceived promise resolved instead of rejected\nResolved to value: 1/);
+  await assert.rejects(expect(Promise.reject(Error('no'))).resolves.not.toBe(1),
+    /resolves\.not\.toBe\(\)\n\nReceived promise rejected instead of resolved\nRejected to value: \[Error: no\]/);
+  await assert.rejects(async () => expect(1).resolves.toBe(1), /must be a promise/);
+});
+
+test('custom matchers see the timeout and reject equals()', () => {
+  const extended = expect.extend({
+    toSeeTimeout(_, value) { return {pass:this.timeout === value, message:() => String(this.timeout)}; },
+    toCompare() { this.equals(1, 1); },
+  });
+  extended.configure({timeout:1234})(null).toSeeTimeout(1234);
+  assert.throws(() => extended(null).toCompare(), /not compatible with Playwright/);
+});

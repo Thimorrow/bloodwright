@@ -4,7 +4,7 @@ import { testId as projectTestId } from './project-results.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, writeFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, extname, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 // The installed CLI declares playwright-core. In a source checkout it
@@ -22,13 +22,16 @@ export function* cases(report) {
   for (const suite of report.suites) yield* visit(suite, []);
 }
 
-export async function writeBlob(file, report, local) {
+export async function writeBlob(file, report, local, run) {
+  // Shards write equal attachment paths. A salt keeps their entries apart.
+  const salt = randomUUID();
   const zip = new (codecs().yazl.ZipFile)();
   const messages = [], resources = new Set(), ids = new Map();
   const emit = (method, params) => messages.push(JSON.stringify({method, params}));
   const {rootDir, workers, projects} = report.config;
-  emit('onBlobReportMetadata', {version:2, userAgent:'Bloodwright', pathSeparator:sep});
-  emit('onConfigure', {config:{rootDir, workers, metadata:{}, tags:[], globalTimeout:0, maxFailures:0}});
+  emit('onBlobReportMetadata', {version:2, userAgent:'Bloodwright', pathSeparator:sep, shard:run?.shard ?? undefined});
+  // Merging adds up the workers which really ran, not the configured limit.
+  emit('onConfigure', {config:{rootDir, workers:run?.workers || workers, metadata:{}, tags:[], globalTimeout:0, maxFailures:0}});
   for (const project of projects) {
     function suiteJSON(suite, parents) {
       const entries = [];
@@ -99,7 +102,7 @@ export async function writeBlob(file, report, local) {
         const attachments = result.attachments.map(({body, path, ...data}) => {
           if (!path) return {...data, base64:body};
           const source = local(path);
-          const resource = 'resources/' + digest(source) + extname(source);
+          const resource = 'resources/' + digest(source + salt) + extname(source);
           if (!resources.has(resource) && statSync(source, {throwIfNoEntry:false})?.isFile()) {
             zip.addBuffer(readFileSync(source), resource);
             resources.add(resource);
@@ -152,39 +155,55 @@ async function archive(file) {
   return entries;
 }
 
-export async function mergeBlobs(files, outputDir) {
+// A "rootDir" option relocates reports recorded under different folders.
+export async function mergeBlobs(files, outputDir, {rootDir:override} = {}) {
   if (!files.length) throw Error('No blob reports');
   const projects = new Map(), suites = [], errors = [], seen = new Set();
   const stats = {expected:0, unexpected:0, flaky:0, skipped:0};
   const streams = {stdout:[], stderr:[]};
-  let start = Infinity, duration = 0, attemptOrder = 0, workers = 0, rootDir;
+  let start = Infinity, end = -Infinity, attemptOrder = 0, workers = 0, workerIndexes = 0, rootDir;
   for (const file of files) {
     const entries = await archive(file);
     const events = entries.get('report.jsonl').toString().trimEnd().split('\n').map(line => JSON.parse(line));
     const [meta, config] = events;
+    if (meta.method === 'onBlobReportMetadata' && meta.params.version > 2)
+      throw Error('Blob report ' + basename(file) + ' was created with a newer version of Playwright.');
     if (meta.method !== 'onBlobReportMetadata' || meta.params.version !== 2 ||
         config?.method !== 'onConfigure' || events.at(-1)?.method !== 'onEnd')
       throw Error('Incomplete or unsupported blob report');
     const settings = config.params.config;
-    rootDir ??= settings.rootDir;
-    if (rootDir !== settings.rootDir) throw Error('Incompatible blob root directories');
+    rootDir ??= override ?? settings.rootDir;
+    if (!override && rootDir !== settings.rootDir)
+      throw Error('Blob reports being merged were recorded with different test directories. ' +
+        'Specify a merge config file with "-c" and set "testDir" in it.');
     workers += settings.workers;
-    const tests = new Map(), active = new Map(), steps = new Map();
+    const tests = new Map(), active = new Map(), steps = new Map(), local = new Set();
+    // Each report numbers its workers from zero.
+    const firstWorker = workerIndexes;
+    // A relocated report uses this platform's separators.
+    const foreign = override && meta.params.pathSeparator && meta.params.pathSeparator !== sep && meta.params.pathSeparator;
+    const native = path => foreign ? path.replaceAll(foreign, sep) : path;
     function collect(nodes, parent, project) {
       for (const entry of nodes) {
-        const {file, line, column} = entry.location;
+        const {line, column} = entry.location;
+        const file = native(entry.location.file);
         if (entry.entries) {
           const list = parent?.suites ?? suites;
           let suite = list.find(s => s.title === entry.title && s.file === file && s.line === line && s.column === column);
           if (!suite) list.push(suite = {title:entry.title, file, line, column, specs:[], suites:[]});
           collect(entry.entries, suite, project);
         } else {
-          if (!entry.testId || seen.has(entry.testId)) throw Error('Duplicate or missing blob test id');
-          seen.add(entry.testId);
+          if (!entry.testId || local.has(entry.testId)) throw Error('Duplicate or missing blob test id');
+          local.add(entry.testId);
+          // Shards repeat setup projects, and runs may share a name. Like
+          // Playwright, give a later report's equal test its own id.
+          let id = entry.testId;
+          for (let n = 1; seen.has(id); ++n) id = entry.testId + '-' + n;
+          seen.add(id);
           let spec = parent.specs.find(s => s.title === entry.title && s.line === line && s.column === column);
-          if (!spec) parent.specs.push(spec = {id:entry.testId, title:entry.title, file, line, column,
+          if (!spec) parent.specs.push(spec = {id, title:entry.title, file, line, column,
             parallel:entry.parallel, tags:entry.tags.map(tag => tag.replace(/^@/, '')), tests:[], ok:true});
-          const test = {id:entry.testId, timeout:project.timeout, projectId:project.id, projectName:project.name,
+          const test = {id, timeout:project.timeout, projectId:project.id, projectName:project.name,
             repeatEachIndex:entry.repeatEachIndex, annotations:entry.annotations, results:[]};
           spec.tests.push(test);
           tests.set(entry.testId, test);
@@ -196,8 +215,8 @@ export async function mergeBlobs(files, outputDir) {
       if (method === 'onProject' && !begun) {
         const {suites, ...project} = p.project;
         project.id ??= project.name;
-        project.testDir = resolve(rootDir, project.testDir);
-        project.outputDir = resolve(rootDir, project.outputDir);
+        project.testDir = resolve(rootDir, native(project.testDir));
+        project.outputDir = resolve(rootDir, native(project.outputDir));
         projects.set(project.id, project);
         collect(suites, null, project);
       } else if (method === 'onBegin' && !begun) begun = true;
@@ -208,6 +227,10 @@ export async function mergeBlobs(files, outputDir) {
         const {id, startTime, ...rest} = p.result;
         const test = tests.get(p.testId);
         if (!test || active.has(id) || rest.retry !== test.results.length) throw Error('Invalid blob attempt');
+        if (rest.workerIndex >= 0) {
+          rest.workerIndex += firstWorker;
+          workerIndexes = Math.max(workerIndexes, rest.workerIndex + 1);
+        }
         const result = {...rest, order:attemptOrder++, startTime:new Date(startTime).toISOString(), attachments:[], stdout:[], stderr:[]};
         test.results.push(result);
         active.set(id, {test, result});
@@ -234,7 +257,11 @@ export async function mergeBlobs(files, outputDir) {
               if (!/^resources\/[a-f0-9]{40}(?:\.[\w-]+)?$/.test(path)) throw Error('Invalid attachment path');
               const target = resolve(outputDir, path);
               mkdirSync(dirname(target), {recursive:true});
-              writeFileSync(target, resource, {flag:'wx'});
+              // Reports may share an entry. Never replace different content.
+              try { writeFileSync(target, resource, {flag:'wx'}); }
+              catch (error) {
+                if (error.code !== 'EEXIST' || !readFileSync(target).equals(resource)) throw error;
+              }
               result.attachments.push({...data, path:target});
             } else {
               // Keep archived resources in memory in the public CLI. Never
@@ -260,10 +287,11 @@ export async function mergeBlobs(files, outputDir) {
     if (!begun || active.size || steps.size) throw Error('Incomplete blob events');
     const run = events.at(-1).params.result;
     start = Math.min(start, run.startTime);
-    duration = Math.max(duration, run.duration);
+    // Shards may run one after another. Report the whole span.
+    end = Math.max(end, run.startTime + run.duration);
   }
   const report = {config:{rootDir, workers, projects:[...projects.values()]}, suites, errors, ...streams,
-    stats:{...stats, startTime:new Date(start).toISOString(), duration}};
+    stats:{...stats, startTime:new Date(start).toISOString(), duration:end - start}};
   for (const {spec, test} of cases(report)) {
     if (test.results.some(r => r.status === 'interrupted')) {
       test.status = 'unexpected';

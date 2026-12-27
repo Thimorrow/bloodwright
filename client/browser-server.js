@@ -9,11 +9,13 @@
 // Run as a script, this file is the driver's transport helper for connect().
 // It is like cdp-transport.mjs, but it reports a refused handshake and can
 // reach a Unix socket.
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
+import { readFileSync, rmSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
+import { constants as osConstants, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkEndpoint, isLoopback } from './cdp-endpoint.js';
@@ -398,6 +400,127 @@ export async function unbind(browser) {
 
 // --------------------------------------------------------- launchServer()
 
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const activeServers = new Set();
+const installedHandlers = new Set();
+let sigintHandlerCalled = false;
+
+function killBrowserProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  try {
+    if (process.platform === 'win32') process.kill(pid, 'SIGKILL');
+    else process.kill(-pid, 'SIGKILL');
+  } catch {}
+}
+
+function readUserDataDir(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    if (process.platform === 'linux') {
+      const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      const arg = raw.split('\0').find(part => part.startsWith('--user-data-dir='));
+      return arg ? arg.slice('--user-data-dir='.length) : undefined;
+    }
+    if (process.platform !== 'win32') {
+      const cmd = execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+      const match = cmd.match(/(?:^|\s)--user-data-dir=(.*?)(?=\s+--|$)/);
+      return match?.[1] || undefined;
+    }
+  } catch {}
+  return undefined;
+}
+
+function removeDirSync(dir) {
+  if (!dir) return;
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch {}
+}
+
+function exitWithCode130() {
+  if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+    // Allow stdout pipes to flush close events before exiting.
+    setTimeout(() => process.exit(130), 100);
+  } else {
+    process.exit(130);
+  }
+}
+
+async function gracefullyCloseAll() {
+  await Promise.all([...activeServers].map(entry => entry.gracefullyClose().catch(() => {})));
+}
+
+function exitHandler() {
+  for (const entry of [...activeServers]) entry.kill();
+}
+
+function sigintHandler() {
+  if (sigintHandlerCalled) {
+    process.off('SIGINT', sigintHandler);
+    installedHandlers.delete('SIGINT');
+    for (const entry of [...activeServers]) entry.kill();
+    exitWithCode130();
+  } else {
+    sigintHandlerCalled = true;
+    gracefullyCloseAll().then(() => exitWithCode130());
+  }
+}
+
+function sigtermHandler() {
+  void gracefullyCloseAll();
+}
+
+function sighupHandler() {
+  void gracefullyCloseAll();
+}
+
+const processHandlers = {
+  exit: exitHandler,
+  SIGINT: sigintHandler,
+  SIGTERM: sigtermHandler,
+  SIGHUP: sighupHandler,
+};
+
+function syncProcessHandlers() {
+  const needed = new Set();
+  if (activeServers.size) {
+    needed.add('exit');
+    for (const entry of activeServers) {
+      for (const signal of SIGNALS) {
+        if (entry.signals[signal]) needed.add(signal);
+      }
+    }
+  }
+  for (const name of needed) {
+    if (!installedHandlers.has(name)) {
+      installedHandlers.add(name);
+      process.on(name, processHandlers[name]);
+    }
+  }
+  for (const name of [...installedHandlers]) {
+    if (!needed.has(name)) {
+      installedHandlers.delete(name);
+      process.off(name, processHandlers[name]);
+    }
+  }
+  if (!activeServers.size) sigintHandlerCalled = false;
+}
+
+export function registerServerLifecycle({ gracefullyClose, kill, signals = {} }) {
+  const entry = {
+    gracefullyClose,
+    kill,
+    signals: {
+      SIGINT: signals.SIGINT !== false,
+      SIGTERM: signals.SIGTERM !== false,
+      SIGHUP: signals.SIGHUP !== false,
+    },
+  };
+  activeServers.add(entry);
+  syncProcessHandlers();
+  return () => {
+    if (activeServers.delete(entry)) syncProcessHandlers();
+  };
+}
+
 function processHandle(pid) {
   const handle = new EventEmitter();
   Object.assign(handle, {pid, exitCode:null, signalCode:null});
@@ -413,26 +536,109 @@ class BrowserServer extends EventEmitter {
   #server;
   #process;
   #closed;
+  #resolveClosed;
+  #unregister;
+  #tempDir;
+  #closeHook;
+  #closeHookTimeout;
+  #closeHookTimer;
+  #closeHookPromise;
   #killed = false;
   #closing = false;
+  #gracefullyClosing = false;
+  #finished = false;
 
-  constructor(browser, server, pid) {
+  constructor(browser, server, pid, {
+    handleSIGINT = true,
+    handleSIGTERM = true,
+    handleSIGHUP = true,
+    tempDir,
+    closeHook,
+    closeHookTimeout = 30000,
+  } = {}) {
     super();
     this.#browser = browser;
     this.#server = server;
+    this.#tempDir = tempDir;
+    this._userDataDirForTest = tempDir;
+    this.#closeHook = closeHook;
+    this.#closeHookTimeout = closeHookTimeout;
     this.#process = processHandle(pid);
-    this.#closed = new Promise(resolve => {
-      browser.on('disconnected', async () => {
-        await server.close().catch(() => {});
-        const child = this.#process;
-        child.signalCode = this.#killed ? 'SIGKILL' : null;
-        child.exitCode = !this.#killed && this.#closing ? 0 : null;
-        child.emit('exit', child.exitCode, child.signalCode);
-        child.emit('close', child.exitCode, child.signalCode);
-        this.emit('close', child.exitCode, child.signalCode);
-        resolve();
-      });
+    this.#closed = new Promise(resolve => { this.#resolveClosed = resolve; });
+    this.#unregister = registerServerLifecycle({
+      signals: { SIGINT: handleSIGINT, SIGTERM: handleSIGTERM, SIGHUP: handleSIGHUP },
+      gracefullyClose: () => this.#gracefullyClose(),
+      kill: () => this.#forceKill(),
     });
+    browser.on('disconnected', async () => {
+      await server.close().catch(() => {});
+      await new Promise(resolve => setTimeout(resolve, 50));
+      let signalCode = this.#killed ? 'SIGKILL' : null;
+      let exitCode = !this.#killed && this.#closing ? 0 : null;
+      const sigNum = browser._driver?._browserSignal;
+      if (!signalCode && Number.isInteger(sigNum)) {
+        signalCode = Object.entries(osConstants.signals).find(([, n]) => n === sigNum)?.[0] ?? null;
+        exitCode = null;
+      } else if (exitCode === null && !signalCode && Number.isInteger(browser._driver?._browserExitCode)) {
+        exitCode = browser._driver._browserExitCode;
+      }
+      this.#finish(exitCode, signalCode);
+    });
+  }
+
+  #finish(exitCode, signalCode) {
+    if (this.#finished) return;
+    this.#finished = true;
+    clearTimeout(this.#closeHookTimer);
+    this.#closeHookTimer = undefined;
+    this.#unregister();
+    const child = this.#process;
+    child.exitCode = exitCode;
+    child.signalCode = signalCode;
+    child.emit('exit', exitCode, signalCode);
+    child.emit('close', exitCode, signalCode);
+    this.emit('close', exitCode, signalCode);
+    this.#resolveClosed();
+  }
+
+  #forceKill() {
+    this.#killed = true;
+    clearTimeout(this.#closeHookTimer);
+    this.#closeHookTimer = undefined;
+    this.#unregister();
+    if (!this.#finished) {
+      killBrowserProcess(this.#process.pid);
+      removeDirSync(this.#tempDir);
+      this.#browser._driver?.abort(Error('Browser forcefully killed'));
+      void this.#server.close().catch(() => {});
+      this.#finish(null, 'SIGKILL');
+    }
+  }
+
+  async #runCloseHook() {
+    if (!this.#closeHook) return false;
+    this.#closeHookPromise ??= new Promise(resolve => {
+      this.#closeHookTimer = setTimeout(() => resolve(true), this.#closeHookTimeout);
+      this.#closeHookTimer.unref?.();
+      Promise.resolve().then(() => this.#closeHook()).then(
+        () => resolve(false),
+        () => resolve(true),
+      );
+    }).finally(() => {
+      clearTimeout(this.#closeHookTimer);
+      this.#closeHookTimer = undefined;
+    });
+    return this.#closeHookPromise;
+  }
+
+  async #gracefullyClose() {
+    if (this.#gracefullyClosing) {
+      this.#forceKill();
+      await this.#closed;
+      return;
+    }
+    this.#gracefullyClosing = true;
+    await this.close();
   }
 
   wsEndpoint() { return this.#server.endpoint; }
@@ -441,18 +647,33 @@ class BrowserServer extends EventEmitter {
   process() { return this.#process; }
 
   async close() {
+    if (this.#finished) return;
     this.#closing = true;
+    const abort = await this.#runCloseHook();
+    if (this.#killed || this.#finished) {
+      await this.#closed;
+      return;
+    }
     await this.#server.close();
-    await this.#browser.close().catch(error => { if (!this.#killed) throw error; });
+    const closePromise = abort && this.#browser._driver
+      ? this.#browser._driver.close({ abort: true })
+      : this.#browser.close();
+    await closePromise.catch(error => { if (!this.#killed) throw error; });
     await this.#closed;
   }
 
   async kill() {
-    if (this.#browser.isConnected()) {
+    if (!this.#finished) {
       this.#killed = true;
+      clearTimeout(this.#closeHookTimer);
+      this.#closeHookTimer = undefined;
+      this.#unregister();
       await this.#server.close();
-      this.#process.kill('SIGKILL');
-      await this.#browser.close().catch(() => {});
+      killBrowserProcess(this.#process.pid);
+      removeDirSync(this.#tempDir);
+      if (this.#browser._driver) this.#browser._driver.abort(Error('Browser forcefully killed'));
+      else await this.#browser.close().catch(() => {});
+      this.#finish(null, 'SIGKILL');
     }
     await this.#closed;
   }
@@ -466,7 +687,15 @@ export async function launchServer(type, options = {}) {
   if (options.channel !== undefined && typeof options.channel !== 'string')
     throw TypeError('channel: expected string, got ' + typeof options.channel);
   checkServerOptions(options);
-  const {host, port, wsPath, allowedHosts, timeout:limit, args = [], ...launch} = options;
+  const {
+    host, port, wsPath, allowedHosts, timeout:limit, args = [],
+    handleSIGINT = true, handleSIGTERM = true, handleSIGHUP = true,
+    __testHookGracefullyClose, __testHookBrowserCloseTimeout,
+    ...launch
+  } = options;
+  const reference = process.env.BLOOD_UPSTREAM_REFERENCE === '1';
+  const closeHook = reference && typeof __testHookGracefullyClose === 'function' ? __testHookGracefullyClose : undefined;
+  const closeHookTimeout = reference && typeof __testHookBrowserCloseTimeout === 'number' ? __testHookBrowserCloseTimeout : 30000;
   const timeout = checkTimeout(limit);
   if (!Array.isArray(args)) throw TypeError('args must be an array of strings');
   const debugging = args.some(arg => typeof arg === 'string' && arg.startsWith('--remote-debugging-port='));
@@ -481,9 +710,13 @@ export async function launchServer(type, options = {}) {
       if (options.logger?.isEnabled?.('protocol', 'verbose'))
         options.logger.log('protocol', 'verbose', '◀ RECV {"result":{"processInfo":[]}}', [], {});
       await session.detach();
+      const pid = processInfo.find(item => item.type === 'browser').id;
+      const tempDir = readUserDataDir(pid);
       const server = await listen(socketUpstream(browser._cdp), {host, port, wsPath, allowedHosts});
       if (expired) await server.close();
-      const result = new BrowserServer(browser, server, processInfo.find(item => item.type === 'browser').id);
+      const result = new BrowserServer(browser, server, pid, {
+        handleSIGINT, handleSIGTERM, handleSIGHUP, tempDir, closeHook, closeHookTimeout,
+      });
       if (expired) await result.close();
       return result;
     } catch (error) {

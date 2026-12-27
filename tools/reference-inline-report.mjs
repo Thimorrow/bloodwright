@@ -7,7 +7,8 @@ export function reportProject(project) {
   const {name, id, metadata, timeout, repeatEach, testDir, outputDir, dependencies, teardown} = project;
   const retries = project.retries.length === 1 && !project.retries[0].condition ?
     project.retries[0].count : project.retries;
-  return {name, id, metadata, timeout, repeatEach, testDir, outputDir, dependencies, teardown, retries};
+  const {workers} = project;
+  return {name, id, metadata, timeout, repeatEach, testDir, outputDir, dependencies, teardown, retries, workers};
 }
 
 export function reportTargets(params, config, cwd, configDir, env) {

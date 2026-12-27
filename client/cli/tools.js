@@ -1,4 +1,5 @@
 // Command handlers. Each receives (session, tab, params, response).
+import { accessSync, constants, readdirSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { inspect } from 'node:util';
@@ -7,6 +8,23 @@ import { ZipArchive } from '../har-zip.js';
 import { media, UsageError } from './commands.js';
 import { quote } from './response.js';
 import { resolveTarget } from './targets.js';
+
+function checkFfmpeg() {
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  if (!browsersPath) return;
+  const binary = process.platform === 'darwin' ? 'ffmpeg-mac' : 'ffmpeg-linux';
+  let found = false;
+  try {
+    for (const entry of readdirSync(browsersPath)) {
+      if (!entry.startsWith('ffmpeg-')) continue;
+      try { accessSync(join(browsersPath, entry, binary), constants.X_OK); found = true; break; } catch {}
+    }
+  } catch {}
+  if (!found) {
+    const expected = join(browsersPath, 'ffmpeg-1013', binary);
+    throw Error(`FFmpeg is not installed (expected executable at ${expected}). Run:\n  playwright-cli install-browser ffmpeg`);
+  }
+}
 
 // Playwright CLI leaves the trace unpacked, so put those files beside the zip.
 async function unpackTrace(file) {
@@ -223,8 +241,9 @@ async function requests(session, tab, params, response) {
     const reply = request.existingResponse();
     if (!params.static && !['fetch', 'xhr'].includes(request.resourceType()) && reply && reply.status() < 400) { hidden++; return; }
     if (filter && !filter.test(request.url())) return;
-    lines.push(`${index + 1}. ${requestLine(request)} ${reply ? `=> [${reply.status()}] ${reply.statusText()}`
-      : request.failure() ? `=> [FAILED] ${request.failure().errorText}` : ''}`.trimEnd());
+    const suffix = request.isServiceWorker ? ' (service worker)' : '';
+    lines.push(`${index + 1}. ${requestLine(request)} ${reply ? `=> [${reply.status()}] ${reply.statusText()}${suffix}`
+      : request.failure() ? `=> [FAILED] ${request.failure().errorText}${suffix}` : suffix}`.trimEnd());
   });
   if (hidden) lines.push(`\nNote: ${hidden} static request${hidden === 1 ? '' : 's'} not shown, run with --static option to see ${hidden === 1 ? 'it' : 'them'}.`);
   response.text(lines.join('\n'));
@@ -308,13 +327,13 @@ export const tools = {
   async highlight(session, tab, {target, hide, style}, response) {
     if (!target && hide) {
       await tab.page.hideHighlight();
-      return response.result('Hid page highlight');
+      return response.text('Hid page highlight');
     }
     if (!target) throw new UsageError('Expected a target or --hide');
     const {locator} = await resolveTarget(tab.page, target);
     if (hide) await locator.hideHighlight();
     else await locator.highlight({style});
-    return response.result((hide ? 'Hid highlight for ' : 'Highlighted ') + locator);
+    return response.text((hide ? 'Hid highlight for ' : 'Highlighted ') + locator);
   },
   hover:act('hover'), check:act('check'), uncheck:act('uncheck'),
   select:act('selectOption', ({val}) => [[val]], ({val}) => `[${quote(val)}]`),
@@ -393,6 +412,7 @@ export const tools = {
   async 'tab-close'(session, tab, {index}, response) {
     const closed = index === undefined ? tab : session.tabs[index];
     if (!closed) throw Error(`Tab ${index ?? ''} not found`);
+    await session.stopVideoForTab(closed);
     await closed.page.close();
     session.forget(closed);
     session.takeEvents(response);
@@ -469,6 +489,69 @@ export const tools = {
     const lines = [`Total messages: ${all.length} (Errors: ${tab.count('error', params.all)}, Warnings: ${tab.count('warning', params.all)})`];
     if (shown.length !== all.length) lines.push(`Returning ${shown.length} messages for level "${level}"`);
     response.text([...lines, '', ...shown.map(message => message.text)].join('\n'));
+  },
+  async 'recording-start'(session, tab, params, response) {
+    if (session.recording) throw Error('Recording is already in progress.');
+    session.recording = true;
+    session.recordedActions = [];
+    response.text('Recording started. Run recording-stop to retrieve the recorded actions.');
+  },
+  async 'recording-stop'(session, tab, params, response) {
+    if (!session.recording) return response.text('No recording in progress, use recording-start to start one.');
+    const actions = session.recordedActions.splice(0);
+    session.recording = false;
+    response.text(`Recording stopped. Recorded actions:\n\n\`\`\`js\n${actions.join('\n')}\n\`\`\``);
+  },
+  async 'video-start'(session, tab, {filename, size, fps, cursor}, response) {
+    if (session.video) throw Error('Video recording is already started.');
+    checkFfmpeg();
+    let parsedSize;
+    if (size !== undefined) {
+      const match = /^(\d+)x(\d+)$/i.exec(size.trim());
+      if (!match) throw Error(`Invalid video size "${size}". Expected WxH, for example 800x600.`);
+      parsedSize = {width:Number(match[1]), height:Number(match[2])};
+    }
+    const basePath = filename
+      ? resolve(response.cwd, filename)
+      : join(session.outputDir, `video-${Date.now()}.webm`);
+    try {
+      await session.startVideo({basePath, size:parsedSize, fps, cursor:!!cursor});
+    } catch (error) {
+      if (/ffmpeg|Executable doesn't exist at/i.test(error?.message ?? '')) {
+        const expected = /Executable doesn't exist at ([^\s.]+)/.exec(error.message)?.[1] ?? 'ffmpeg';
+        throw Error(`FFmpeg is not installed (expected executable at ${expected}). Run:\n  playwright-cli install-browser ffmpeg`);
+      }
+      throw error;
+    }
+    response.text('Video recording started.');
+  },
+  async 'video-stop'(session, tab, params, response) {
+    if (!session.video) return response.text('No video recording in progress.');
+    const files = await session.stopVideo();
+    response.text(files.map(file => `- [Video](${response.link(file)})`).join('\n'));
+  },
+  async 'video-chapter'(session, tab, {title, description, duration}, response) {
+    await tab.page.screencast.showChapter(title, {
+      ...(description !== undefined ? {description} : {}),
+      ...(duration !== undefined ? {duration} : {}),
+    });
+    response.text(`Chapter '${title}' added.`);
+  },
+  async 'video-show-actions'(session, tab, {duration, position, 'font-size':fontSize, cursor}, response) {
+    const options = {
+      ...(duration !== undefined ? {duration} : {}),
+      ...(position !== undefined ? {position} : {}),
+      ...(fontSize !== undefined ? {fontSize} : {}),
+      ...(cursor !== undefined ? {cursor} : {}),
+    };
+    session.videoActions = options;
+    for (const item of session.tabs) await item.page.screencast.showActions(options);
+    response.text('Action annotations enabled.');
+  },
+  async 'video-hide-actions'(session, tab, params, response) {
+    session.videoActions = undefined;
+    for (const item of session.tabs) await item.page.screencast.hideActions();
+    response.text('Action annotations disabled.');
   },
   async 'tracing-start'(session, tab, params, response) {
     if (session.traced) throw Error('Tracing is already started');

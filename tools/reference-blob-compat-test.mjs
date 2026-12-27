@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { test } from 'node:test';
 import core from '../bench/node_modules/playwright-core/lib/coreBundle.js';
 import { ZipFile } from './reference-zip.mjs';
-import { cases, mergeBlobs, writeBlob } from './reference-blob.mjs';
+import { cases, mergeArguments, mergeBlobs, takeBlobEnv, writeBlob } from './reference-blob.mjs';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'blood-blob-test-'));
@@ -62,11 +62,45 @@ test('legacy suites replay in place and unknown versions remain rejected', async
     const done = pipeline(zip.outputStream, createWriteStream(file));
     zip.end();
     await done;
-    if (version === 3) await assert.rejects(mergeBlobs([file]), /unsupported/);
+    if (version === 3) await assert.rejects(mergeBlobs([file]), /3\.zip was created with a newer version/);
     else {
       const report = await mergeBlobs([file]);
       assert.equal(report.stats.expected, 1);
       assert.deepEqual([...cases(report)][0].parents, ['group']);
     }
   }
+});
+
+test('archive names follow the shard, filters and output variables', async t => {
+  const dir = await fixture(t);
+  const report = {config:{projects:[], rootDir:dir, workers:4}, suites:[], errors:[],
+    stats:{startTime:new Date().toISOString(), duration:1}};
+  const folder = join(dir, 'blob-report');
+  const local = name => resolve(dir, name);
+  const write = (run, file = 'report.zip') => writeBlob(join(folder, file), report, local, {clean:true, ...run});
+  await write({shard:'1/10'});
+  assert.deepEqual(await readdir(folder), ['report-01.zip']);
+  // Same values as Playwright's command hash. A new run empties the folder.
+  await write({shard:'1/2', params:{project:['foo','b*r'], grep:'smoke'}});
+  assert.deepEqual(await readdir(folder), ['report-foo-b-r-c29b5fa-1.zip']);
+  await write({tags:'@first'});
+  assert.deepEqual(await readdir(folder), ['report-1b98925.zip']);
+  await write({}, 'named.zip');
+  assert.deepEqual((await readdir(folder)).sort(), ['named.zip', 'report-1b98925.zip']);
+  await write({env:takeBlobEnv({PLAYWRIGHT_BLOB_OUTPUT_DIR:'other', PLAYWRIGHT_BLOB_OUTPUT_NAME:'n.zip'})});
+  assert.deepEqual(await readdir(join(dir, 'other')), ['n.zip']);
+});
+
+test('merge arguments and unreadable input are reported', async t => {
+  assert.deepEqual(mergeArguments(['--reporter', 'dot', '-c', 'm.ts']), {reporter:'dot', config:'m.ts'});
+  assert.throws(() => mergeArguments(['--workers', '2']), /Unsupported merge/);
+  const dir = await fixture(t);
+  const file = join(dir, 'new.zip');
+  const zip = new ZipFile();
+  zip.addBuffer(Buffer.from(JSON.stringify({method:'onBlobReportMetadata', params:{version:3}})), 'report.jsonl');
+  const done = pipeline(zip.outputStream, createWriteStream(file));
+  zip.end();
+  await done;
+  const report = await mergeBlobs([file], dir);
+  assert.deepEqual(report.errors, [{message:'Blob report new.zip was created with a newer version of Playwright.'}]);
 });

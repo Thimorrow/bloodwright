@@ -18,6 +18,7 @@ import {
   resetRegistry,
   SkipSignal,
   runWithTestContext,
+  getActiveTestContext,
   getEffectivePool,
   getScopePool,
   getDeclaredSkip,
@@ -106,7 +107,7 @@ function failures(errors) {
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (inlineSuite && !process.permission && specifier === '../../packages/playwright-core/lib/coreBundle' &&
+    if (!process.permission && specifier === '../../packages/playwright-core/lib/coreBundle' &&
         context.parentURL?.endsWith('/.reference/playwright/tests/config/utils.ts'))
       return {url:new URL('../tools/reference-trace-parser.mjs', import.meta.url).href,shortCircuit:true};
     if (inlineSuite && !process.permission && context.parentURL === specURL && specifier === './ui-mode-fixtures')
@@ -201,10 +202,12 @@ registerHooks({
       }
       if (specifier === 'formidable')
         return next('formidable', {...context,parentURL:new URL('../bench/package.json',import.meta.url).href});
+      if (specifier.startsWith('@modelcontextprotocol/sdk/') && context.parentURL.includes('/tests/mcp/'))
+        return next(specifier, {...context,parentURL:new URL('../tools/reference-deps/package.json',import.meta.url).href});
       if (specifier === 'ws')
         return {url:new URL('../tools/reference-ws.mjs',import.meta.url).href,shortCircuit:true};
-      if (/(^|\/packages\/)playwright-core\/lib\/(coreBundle|utilsBundle)$/.test(source || specifier)) {
-        const name = specifier.split('/').pop();
+      if (/(^|\/packages\/)playwright-core\/lib\/(coreBundle|utilsBundle)(?:\.js)?$/.test(source || specifier)) {
+        const name = specifier.split('/').pop().replace(/\.js$/, '');
         return {url:new URL('../bench/node_modules/playwright-core/lib/' + name + '.js',import.meta.url).href,shortCircuit:true};
       }
     }
@@ -355,8 +358,9 @@ class WorkerSession {
     if (!this.browserLaunchPromise) {
       const launcher = engines[this.engineName];
       if (!launcher) throw new Error(`Unknown browser engine: ${this.engineName}`);
-      const fixture = this.attemptInfo?._reportStep?.('fixture', 'Fixture "browser"');
-      const launch = fixture && this.attemptInfo._reportStep('pw:api', 'Launch browser', fixture.record);
+      const fixture = this.attemptInfo?._reportStep?.('fixture', 'Fixture "browser"',
+        getActiveTestContext()?.activeStep ?? this.attemptInfo._phase);
+      const launch = fixture && this.attemptInfo._reportStep('pw:api', 'Launch browser', fixture.record, null);
       this.browserLaunchPromise = (async () => {
         if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
           this.proxy ??= await (await import('../tools/reference-egress.mjs')).referenceProxy(specFile);
@@ -365,7 +369,7 @@ class WorkerSession {
             throw TypeError('Reference launchOptions must be an object');
           options = {...options};
           for (const key of Object.keys(options)) {
-            if (!['args', 'ignoreDefaultArgs', 'slowMo'].includes(key))
+            if (!['args', 'ignoreDefaultArgs', 'slowMo', 'firefoxUserPrefs', 'env'].includes(key))
               throw Error('Unsupported reference launchOptions.' + key);
           }
           // Keep the blocking proxy authoritative even for fixture overrides.
@@ -402,13 +406,16 @@ class WorkerSession {
           if (name === 'page' || name === 'context')
             throw Error('"' + kind + '" hook cannot depend on test-scoped fixture "' + name + '"');
         }
-        await this.fixtureRunner.setupTestAuto(pool, info, true);
-        const {args} = await this.fixtureRunner.resolveArguments(pool, hook.deps, {hookName:kind, info});
-        const step = info._reportStep?.('hook', kind + ' hook');
+        const step = info._reportStep?.('hook', kind + ' hook', undefined, hook.location);
+        // Fixtures of the hook belong to its step.
+        const within = callback => step ?
+          runWithTestContext({info, steps:[], activeStep:step.record}, callback) : callback();
         try {
-          await runCallback(info, kind, () => step ?
-            runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(args, info)) :
-            hook.fn(args, info), hook.location);
+          const args = await within(async () => {
+            await this.fixtureRunner.setupTestAuto(pool, info, true);
+            return (await this.fixtureRunner.resolveArguments(pool, hook.deps, {hookName:kind, info})).args;
+          });
+          await runCallback(info, kind, () => within(() => hook.fn(args, info)), hook.location);
         } catch (error) { step?.end(error); throw error; }
         finally { step?.end(); }
       } catch (error) {
@@ -461,9 +468,12 @@ class WorkerSession {
     errors.push(...await this.fixtureRunner.teardownScope('worker'));
     if (info?._clock) errors.push(...info._clock.lateErrors.splice(0));
     if (this.browser) {
+      const step = info?._phase && info._reportStep?.('fixture', 'Fixture "browser"');
       try {
         await this.browser.close();
+        step?.end();
       } catch (error) {
+        step?.end(error);
         errors.push(error);
       }
       this.browser = null;
@@ -555,6 +565,7 @@ class WorkerSession {
     inline?.configure(info, entry);
     if (inline || project) {
       Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
+      Object.defineProperty(info, '_pendingAssertions', {value:new Set()});
       this.lastInfo = info;
     }
     // Allocate on first use. Each worker and retry owns a unique directory.
@@ -623,6 +634,7 @@ class WorkerSession {
     const teardownErrors = [];
     let blocked = 0;
     let bodyError = null;
+    const interrupted = [];
     let skipped = false;
     let ranBeforeEachOrBody = false;
 
@@ -676,7 +688,7 @@ class WorkerSession {
     }
 
     const runCtx = { info, steps: [] };
-    const before = info._reportStep?.('hook', 'Before Hooks');
+    const before = info._reportStep?.('hook', 'Before Hooks', undefined, null);
     if (before) info._phase = before.record;
     try {
       await runWithTestContext(runCtx, async () => {
@@ -791,7 +803,7 @@ class WorkerSession {
                     return;
                   }
                   try {
-                    const step = info._reportStep?.('hook', 'beforeEach hook');
+                    const step = info._reportStep?.('hook', 'beforeEach hook', undefined, hook.location);
                     try {
                       await runCallback(info, 'beforeEach', () => step ?
                         runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(hookArgs, info)) :
@@ -831,6 +843,9 @@ class WorkerSession {
                   skipped = true;
                 } else {
                   bodyError = error || Error(String(error));
+                  // Collect these before teardown closes the page.
+                  if (info.status === 'timedOut')
+                    interrupted.push(...[...info._pendingAssertions ?? []].map(report => report()));
                 }
               }
             });
@@ -855,7 +870,7 @@ class WorkerSession {
     } finally {
       before?.end(setupErrors[0]);
       if (before) info._phase = undefined;
-      const after = info._reportStep?.('hook', 'After Hooks');
+      const after = info._reportStep?.('hook', 'After Hooks', undefined, null);
       if (after) info._phase = after.record;
       // Teardown sees the real body status and gets a fresh test budget.
       if (info._clock) {
@@ -893,7 +908,13 @@ class WorkerSession {
                       hookName: 'afterEach',
                       info,
                     })).args;
-                    await runCallback(info, 'afterEach', () => hook.fn(hookArgs, info), hook.location);
+                    const step = info._reportStep?.('hook', 'afterEach hook', undefined, hook.location);
+                    try {
+                      await runCallback(info, 'afterEach', () => step ?
+                        runWithTestContext({info, steps:[], activeStep:step.record}, () => hook.fn(hookArgs, info)) :
+                        hook.fn(hookArgs, info), hook.location);
+                    } catch (error) { step?.end(error); throw error; }
+                    finally { step?.end(); }
                   } catch (error) {
                     if (!(error instanceof SkipSignal)) {
                       teardownErrors.push(error);
@@ -961,7 +982,8 @@ class WorkerSession {
       bodyError ??= unhandled;
     }
     if (info.status === 'timedOut') {
-      const errors = [...setupErrors, ...(bodyError ? [bodyError] : []), ...teardownErrors];
+      const errors = [...setupErrors, ...(bodyError ? [bodyError] : []), ...interrupted, ...teardownErrors];
+      info.errors.push(...interrupted.map(error => info._reportError?.(error) ?? error));
       return {ok:false, status:'timedOut', errors, blocked};
     }
 
@@ -1109,10 +1131,12 @@ async function serve() {
     closing = true;
     const tail = { stdout: '', stderr: '' };
     activeOutput = inline ? tail : undefined;
-    const cleanup = session.lastInfo?.status === 'failed' ?
-      session.lastInfo._reportStep?.('hook', 'Worker Cleanup') : undefined;
+    const cleanup = session.lastInfo?.status === 'failed' || session.lastInfo?.status === 'timedOut' ?
+      session.lastInfo._reportStep?.('hook', 'Worker Cleanup', undefined, null) : undefined;
+    if (cleanup) session.lastInfo._phase = cleanup.record;
     const shutdownErrors = inline ? await logs.run(tail, () => session.shutdown()) : await session.shutdown();
     cleanup?.end(shutdownErrors[0]);
+    if (cleanup) session.lastInfo._phase = undefined;
     if (inline) {
       await new Promise(resolve => setImmediate(resolve));
       stopCapture();

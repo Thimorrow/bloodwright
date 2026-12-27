@@ -57,7 +57,11 @@ async function run(session, {command:name, positional, options, cwd, raw, json})
     const modal = tab?.modal;
     if (clears[name] && modal?.type !== clears[name]) response.error(`${name} requires an open ${modalNames[clears[name]]}.`);
     else if (modal && !clears[name]) response.error(`${name} is blocked by an open ${modal.description}; run ${modal.clearedBy} first.`);
-    else await tools[name](session, tab, params, response);
+    else {
+      await tools[name](session, tab, params, response);
+      if (session.recording && !response.errors.length && name !== 'recording-start' && name !== 'recording-stop' && response.code.length)
+        session.recordedActions.push(...response.code);
+    }
   } catch (error) {
     // A failed command reports only its error, not code that did not complete.
     response.results = [];

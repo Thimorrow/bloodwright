@@ -55,6 +55,11 @@ const pendingSuites = [];
 // Observe rejections immediately and report them as discovery failures.
 export async function finishDiscovery() {
   checkRegistrationErrors();
+  if (duplicates.length) {
+    const error = Error('duplicate test title');
+    error.duplicates = duplicates.splice(0);
+    throw error;
+  }
   while (pendingSuites.length) {
     const results = await Promise.all(pendingSuites.splice(0));
     const failed = results.find(result => result.status === 'rejected');
@@ -62,6 +67,7 @@ export async function finishDiscovery() {
   }
 }
 export const registry = new Map();
+const duplicates = [];
 
 export class SkipSignal extends Error {
   constructor(kind = 'skip', description = undefined) {
@@ -92,6 +98,7 @@ export function getActiveTestContext() {
 
 export function resetRegistry() {
   registry.clear();
+  duplicates.length = 0;
   rootScope = createScope('');
   pendingSuites.length = 0;
 }
@@ -238,12 +245,18 @@ export function markSlow(info) {
   info._notifySlow?.();
 }
 
+function shortURL(value) {
+  if (value.startsWith('data:')) return 'data:';
+  const url = /^https?:/.test(value) && URL.parse(value);
+  return url ? url.host + url.pathname + url.search : value;
+}
+
 // Keep fixture setup and teardown separate: use() spans the entire test.
 async function fixtureOperation(name, action, invoke) {
   const info = getActiveTestContext()?.info;
   if (!info?._reportStep) return invoke();
   const fixture = info._reportStep('fixture', 'Fixture "' + name + '"');
-  const api = action && info._reportStep('pw:api', action, fixture.record);
+  const api = action && info._reportStep('pw:api', action, fixture.record, null);
   try { return await invoke(); }
   catch (error) { api?.end(error); fixture.end(error); throw error; }
   finally { api?.end(); fixture.end(); }
@@ -291,7 +304,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     },
     _combinedContextOptions: {
       box: true,
-      scope: 'test', auto: captureContexts ? 'all-hooks-included' : false,
+      scope: 'test', auto: managedBrowser ? 'all-hooks-included' : false,
       fn: async ({
         contextOptions, acceptDownloads, baseURL, extraHTTPHeaders, ignoreHTTPSErrors, locateOnlyVisible,
         javaScriptEnabled, permissions, geolocation, storageState, hasTouch, offline, serviceWorkers, httpCredentials, locale, timezoneId,
@@ -304,12 +317,12 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           viewport, screen, deviceScaleFactor, isMobile,
           colorScheme, reducedMotion, contrast, forcedColors, proxy,
         };
-        if (captureContexts) info._contextDefaults = {
+        if (managedBrowser) info._contextDefaults = {
           options, actionTimeout, navigationTimeout,
           capture: context => info._captures?.start(context, trace, screenshot),
         };
         try { await use(options); }
-        finally { if (captureContexts) delete info._contextDefaults; }
+        finally { if (managedBrowser) delete info._contextDefaults; }
       },
     },
     context: {
@@ -340,6 +353,12 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           page._apiStep = async (title, params, invoke) => {
             const step = info._reportStep('pw:api', title, activeRun.getStore()?.activeStep);
             if (params) step.record.params = params;
+            // The target of an action is shown as its subtitle.
+            const target = params?.locator ?? params?.url;
+            if (target && title.endsWith(' ' + target)) {
+              step.record.title = title.slice(0, -target.length - 1);
+              step.record.subtitle = params.url ? shortURL(target) : target;
+            }
             try { return await invoke(); }
             catch (error) { step.end(error); throw error; }
             finally { step.end(); }
@@ -387,7 +406,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       try {
         await use(async options => {
           if (context) throw Error('can only launch one persistent context');
-          context = await browserType.launchPersistentContext(await createUserDataDir(), {...options});
+          const defaults = getActiveTestContext()?.info?._contextDefaults?.options;
+          context = await browserType.launchPersistentContext(await createUserDataDir(), {...defaults, ...options});
           return {context, page:context.pages()[0]};
         });
       } finally { await context?.close(); }
@@ -504,8 +524,13 @@ function createTestType(pool, groups = []) {
       allowMissingCallback: Boolean(flags.skip || flags.fixme),
     });
     const fullTitle = [...scopes().map(s => s.title), parsed.title].filter(Boolean).join(' › ');
+    if (process.env.BLOOD_INLINE_CONFIG) throw Error('Playwright Test did not expect test() to be called here');
     if (registry.has(fullTitle)) {
-      throw new Error('Empty, invalid or duplicate test: ' + fullTitle);
+      if (!process.env.BLOOD_INLINE_PROJECT || process.env.BLOOD_INLINE_UI_LIST)
+        throw new Error('Empty, invalid or duplicate test: ' + fullTitle);
+      // Keep loading, so that every duplicate is reported together.
+      duplicates.push({title:fullTitle, first:registry.get(fullTitle).location, second:registrationSite()});
+      return;
     }
     let deps;
     try { deps = parseFixtureDependencies(parsed.callback, { allowPlaceholder: true }); }
@@ -715,12 +740,16 @@ function createTestType(pool, groups = []) {
     const ctx = activeRun.getStore();
     const stepStack = ctx?.steps ?? [];
     const now = performance.now();
-    const boxedStack = options.box && ctx?.info?._boxError ? new Error().stack : undefined;
-    const record = ctx?.info?._steps && {title, ...(options.params && {params:options.params})};
+    const boxes = options.box && ctx?.info?._boxError;
+    let boxedStack;
+    const record = ctx?.info?._steps && {title, ...(options.params && {params:options.params}),
+      ...(options.subtitle !== undefined && {subtitle:options.subtitle})};
+    const softBefore = ctx?.info?.errors?.length ?? 0;
     if (record) {
       const parent = ctx.activeStep ?? ctx.info._phase;
       const children = parent ? parent.steps ??= [] : ctx.info._steps;
-      if (ctx.info._captures) Object.assign(record, {startTime:new Date(), location:modifierLocation()});
+      if (ctx.info._captures) Object.assign(record, {startTime:new Date(),
+        location:ctx.info._userLocation?.() ?? modifierLocation()});
       children.push(record);
       ctx.info._stepBoundary?.(record, 'begin');
     }
@@ -738,37 +767,57 @@ function createTestType(pool, groups = []) {
     };
     let timer;
     try {
-      // Parallel steps must not become one another's parents.
-      const work = Promise.resolve().then(() => ctx ?
-        activeRun.run({...ctx, steps:[...stepStack, title], activeStep:record}, () => body(stepInfo)) : body(stepInfo));
+      // Yield first: the stack then names the callers which await this step,
+      // and parallel steps do not become one another's parents.
+      const work = (async () => {
+        await null;
+        const stack = (boxes || record?.location && ctx.info._userLocation) && new Error().stack;
+        // A boxed step reports the caller of the function which declared it.
+        if (record && options.location) record.location = options.location;
+        else if (record?.location && stack)
+          record.location = ctx.info._userLocation?.(stack, options.box ? 1 : 0) ?? record.location;
+        if (boxes) boxedStack = stack;
+        // Awaiting here keeps this step in the async stacks of nested steps.
+        return await (ctx ? activeRun.run({...ctx, steps:[...stepStack, title], activeStep:record,
+          boxedStack:boxedStack ?? ctx.boxedStack}, () => body(stepInfo)) : body(stepInfo));
+      })();
       if (options.timeout && options.timeout > 0) {
         const timeoutPromise = new Promise((_, reject) => {
           timer = setTimeout(() => {
-            reject(new Error(`Step "${title}" timed out after ${options.timeout}ms`));
+            const error = new Error(`Step timeout of ${options.timeout}ms exceeded.`);
+            error.name = 'TimeoutError';
+            reject(error);
           }, options.timeout);
         });
         return await Promise.race([work, timeoutPromise]);
       }
       return await work;
     } catch (error) {
-      if (error instanceof StepSkipSignal) return undefined;
+      if (error instanceof StepSkipSignal) {
+        stepInfo.annotations.push({type:'skip', ...(error.description !== undefined && {description:error.description})});
+        return undefined;
+      }
       if (boxedStack) ctx.info._boxError(error, boxedStack);
       if (record) record.error = ctx.info._reportError?.(error) ?? {message:String(error)};
       throw error;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       if (record) {
+        // Soft assertions fail every step which encloses them.
+        const soft = ctx.info.errors?.[softBefore];
+        if (soft && boxedStack) ctx.info._boxError(soft, boxedStack);
+        if (soft && !record.error) record.error = ctx.info._reportError?.(soft) ?? {message:String(soft)};
         if (stepInfo.annotations.length) record.annotations = stepInfo.annotations;
         record.duration = Math.ceil(performance.now() - now);
         ctx.info._stepBoundary?.(record, 'end');
       }
     }
   };
-  step.skip = async (title, body) => {
+  step.skip = async (title, body, options = {}) => {
     if (typeof title !== 'string' || typeof body !== 'function') {
       throw new TypeError('test.step.skip(title, body) expects a string title and function body');
     }
-    return undefined;
+    await step(title, info => info.skip(), options);
   };
   testFn.step = step;
 

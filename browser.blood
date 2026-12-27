@@ -220,7 +220,15 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
     if abort_on_close { return }
     let method = if engine == "webkit" { "Playwright.close" } else { "Browser.close" }
     // Only disconnect from a browser which this driver did not start.
-    if !attachment.connected { process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")? }
+    if !attachment.connected {
+        let wrote = try {
+            process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = wrote
+    }
     if engine == "firefox" || attachment.connected { process.close_stdin() }
     let status = process.wait_within(8000000000)?
     if status is .Some(.Code(code)) {

@@ -73,6 +73,11 @@ export function resolveConfig({cwd, workspace, options}) {
   if (!browser.isolated && browser.browserName !== 'chromium')
     throw Error('Persistent profiles are only supported in Chromium.');
   browser.launchOptions.channel = browser.browserName === 'chromium' ? 'chrome-for-testing' : undefined;
+  if (browser.launchOptions.executablePath && browser.browserName === 'chromium' &&
+      /chromium-\d+/.test(browser.launchOptions.executablePath) && !existsSync(browser.launchOptions.executablePath) &&
+      env.CHROMIUM && existsSync(env.CHROMIUM)) {
+    browser.launchOptions.executablePath = env.CHROMIUM;
+  }
   browser.launchOptions.executablePath ??= env[browser.browserName.toUpperCase()];
   return config;
 }
