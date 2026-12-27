@@ -1,13 +1,15 @@
 // Browsers with a default context: persistent profiles and CDP connections.
 // Launch options shared with ordinary and server launches are checked here.
+import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { arch, release, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PLAYWRIGHT_VERSION } from './api.js';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, versionURL } from './cdp-endpoint.js';
 import { driverProxy, launchProxy } from './proxy.js';
@@ -313,6 +315,26 @@ async function discover(endpoint, headers, timeout) {
   return checkEndpoint(JSON.parse(response.body).webSocketDebuggerUrl, ['ws:', 'wss:']).href;
 }
 
+let ownUserAgent;
+function defaultUserAgent() {
+  if (ownUserAgent) return ownUserAgent;
+  let system = 'unknown unknown';
+  try {
+    if (process.platform === 'linux') {
+      const fields = Object.fromEntries(readFileSync('/etc/os-release', 'utf8').split('\n')
+        .map(line => line.match(/^(\w+)="?(.*?)"?$/)?.slice(1)).filter(Boolean));
+      system = `${fields.ID || 'linux'} ${fields.VERSION_ID || 'unknown'}`;
+    } else if (process.platform === 'darwin') {
+      const version = execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' });
+      system = `macOS ${version.trim().split('.').slice(0, 2).join('.')}`;
+    } else if (process.platform === 'win32') {
+      system = `windows ${release().split('.').slice(0, 2).join('.')}`;
+    }
+  } catch {}
+  const node = process.versions.node.split('.').slice(0, 2).join('.');
+  return ownUserAgent = `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
+}
+
 export async function connect(Browser, type, endpoint, options = {}) {
   const engine = type.name();
   if (engine !== 'chromium') throw Error('Connecting over CDP is only supported in Chromium.');
@@ -323,9 +345,11 @@ export async function connect(Browser, type, endpoint, options = {}) {
   }
   if (typeof endpoint !== 'string') throw TypeError('connectOverCDP requires an endpoint URL');
   if (options.proxy !== undefined) throw Error('connectOverCDP does not support a proxy. Pass it to launch() or newContext()');
+  if (options.isLocal !== undefined && typeof options.isLocal !== 'boolean')
+    throw TypeError('isLocal: expected boolean, got ' + typeof options.isLocal);
   const timeout = checkTimeout(options.timeout);
   const maxPageAttachTime = checkTimeout(options.maxPageAttachTime ?? 5000);
-  const headers = {'User-Agent':'Playwright-Blood/0.1'};
+  const headers = {'User-Agent':defaultUserAgent()};
   for (const [name, value] of Object.entries(options.headers ?? {})) {
     if (typeof value !== 'string') throw TypeError('Expected a string value for header ' + name);
     if (name.toLowerCase() === 'user-agent') delete headers['User-Agent'];
@@ -333,22 +357,43 @@ export async function connect(Browser, type, endpoint, options = {}) {
   }
   const started = performance.now();
   const socket = await discover(endpoint, headers, timeout);
-  const browser = new Browser(type, {
-    driverPath:options.driverPath, artifactsDir:options.artifactsDir, logger:options.logger, engine,
-    setup:{endpoint:socket, headers, timeout, node:process.execPath, transport:fileURLToPath(new URL('./cdp-transport.mjs', import.meta.url))},
-  });
-  browser._connected = true;
-  browser._cdp = {endpoint:socket, headers};
-  // The helper applies the timeout to the handshake once it is running.
-  await within(browser, timeout && timeout + 5000, 'connectOverCDP', async () => {
-    await browser._driver.ready();
-    await browser._driver.run(() => browser._driver.send('browser.connect'));
-  }, timeout);
-  const remaining = timeout && Math.max(1, timeout - (performance.now() - started));
-  await within(browser, remaining, 'connectOverCDP', async () => {
-    const context = await browser._attachContext({}, {noDefaults:options.noDefaults === true, maxPageAttachTime});
-    adoptPages(browser, context);
-  }, timeout);
-  await watchBrowser(browser);
-  return browser;
+  let ownedArtifactsDir;
+  let artifactsDir = options.artifactsDir;
+  if (!artifactsDir) {
+    ownedArtifactsDir = mkdtempSync(join(tmpdir(), 'playwright-artifacts-'));
+    artifactsDir = ownedArtifactsDir;
+  }
+  const tracesDir = options.tracesDir || artifactsDir;
+  let cleaned = false;
+  const cleanupArtifacts = () => {
+    if (cleaned || !ownedArtifactsDir) return;
+    cleaned = true;
+    try { rmSync(ownedArtifactsDir, {recursive:true, force:true, maxRetries:5}); } catch {}
+  };
+  try {
+    const browser = new Browser(type, {
+      driverPath:options.driverPath, artifactsDir, logger:options.logger, engine,
+      setup:{endpoint:socket, headers, timeout, node:process.execPath, transport:fileURLToPath(new URL('./cdp-transport.mjs', import.meta.url))},
+    });
+    browser._connected = true;
+    browser._cdp = {endpoint:socket, headers};
+    browser._isBrowserCollocatedWithServer = options.isLocal === true;
+    browser.options = {artifactsDir, tracesDir};
+    browser.on('disconnected', cleanupArtifacts);
+    // The helper applies the timeout to the handshake once it is running.
+    await within(browser, timeout && timeout + 5000, 'connectOverCDP', async () => {
+      await browser._driver.ready();
+      await browser._driver.run(() => browser._driver.send('browser.connect'));
+    }, timeout);
+    const remaining = timeout && Math.max(1, timeout - (performance.now() - started));
+    await within(browser, remaining, 'connectOverCDP', async () => {
+      const context = await browser._attachContext({}, {noDefaults:options.noDefaults === true, maxPageAttachTime});
+      adoptPages(browser, context);
+    }, timeout);
+    await watchBrowser(browser);
+    return browser;
+  } catch (error) {
+    cleanupArtifacts();
+    throw error;
+  }
 }

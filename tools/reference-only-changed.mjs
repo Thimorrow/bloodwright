@@ -1,8 +1,8 @@
 // --only-changed for the trusted inline fixtures. Git only ever sees the
 // disposable fixture repository: discovery stops before the enclosing checkout.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, relative, resolve, sep } from 'node:path';
 
 export function changedFiles(fixture, cwd, ref) {
   const root = realpathSync(fixture);
@@ -44,6 +44,50 @@ export function affected(file, changed, root, seen = new Set()) {
   }
   return false;
 }
+
+export function collectDependencies(file, root, seen = new Set()) {
+  const real = realpathSync(file);
+  if (seen.has(real)) return [];
+  seen.add(real);
+  const deps = new Set();
+  const source = readFileSync(real, 'utf8');
+  const imports = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(['"])(\.{1,2}(?:\/[^'"\n]*)?)\1/g;
+  for (const [, , specifier] of source.matchAll(imports)) {
+    const target = resolve(dirname(real), specifier);
+    const stem = target.replace(/\.[cm]?jsx?$/, '');
+    const candidates = [target, ...extensions.flatMap(ext => [target + ext, stem + ext, resolve(target, 'index' + ext)])];
+    const found = candidates.find(path => statSync(path, {throwIfNoEntry:false})?.isFile());
+    if (!found) continue;
+    const realFound = realpathSync(found);
+    if (!realFound.startsWith(root + sep)) continue;
+    deps.add(realFound);
+    for (const nested of collectDependencies(realFound, root, seen)) deps.add(nested);
+  }
+  return [...deps];
+}
+
+export const cc = {
+  fileDependenciesForTest() {
+    if (process.env.TEST_WORKER_INDEX !== undefined) return {};
+    const root = realpathSync(process.cwd());
+    const result = {};
+    const walk = dir => {
+      for (const entry of readdirSync(dir, {withFileTypes:true})) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'test-results') continue;
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry.name)) {
+          const deps = collectDependencies(full, root)
+            .map(d => relative(root, d).split(sep).join('/'))
+            .sort();
+          if (deps.length) result[relative(root, full).split(sep).join('/')] = deps;
+        }
+      }
+    };
+    walk(root);
+    return result;
+  },
+};
 
 // This helper creates commits only in a fresh disposable fixture repository.
 export function gitFixture(dir) {

@@ -123,6 +123,8 @@ export async function writeBlob(file, report, local, run) {
     await encode(source, report, local, run);
     await rewrite(source, target, events => {
       events[0].params.userAgent = require('playwright-core/lib/coreBundle').getUserAgent();
+      if (events[1]?.method === 'onConfigure' && !events[1].params.config.version)
+        events[1].params.config.version = require('playwright-core/package.json').version;
       return true;
     });
     await rename(target, file);

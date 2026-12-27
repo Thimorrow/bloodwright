@@ -82,7 +82,8 @@ export class CDPSession {
   _active() { return this.#pending.size > 0 || this._eventNames().length > 0; }
 
   _fail(error) {
-    for (const call of [...this.#pending.values()]) call.reject(Error(error.message));
+    const message = /closed the debugging pipe|has been closed/.test(error.message) ? CLOSED : error.message;
+    for (const call of [...this.#pending.values()]) call.reject(Error(message));
     if (this._page) this._page._eventFailure = error;
   }
 

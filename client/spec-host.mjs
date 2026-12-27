@@ -228,6 +228,8 @@ registerHooks({
       return { url: new URL('./test.js', import.meta.url).href, shortCircuit: true };
     if (specifier === 'playwright' || specifier === 'playwright-core')
       return { url: new URL('./index.js', import.meta.url).href, shortCircuit: true };
+    if (specifier === 'playwright/lib/common')
+      return { url: new URL('../tools/reference-only-changed.mjs', import.meta.url).href, shortCircuit: true };
     // The locked upstream catalog already has a resolver for its pinned
     // packages. Looking up project tsconfigs here would both shadow that
     // resolver and probe paths outside the read-only discovery boundary.

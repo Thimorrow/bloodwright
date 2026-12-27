@@ -5,6 +5,7 @@ import { affected, changedFiles, gitFixture } from './reference-only-changed.mjs
 // normal spec, a config or helper is executable Node code. This is not a sandbox.
 import { followAttempts } from '../client/report-live.mjs';
 import { interactive, interactiveProcess } from './reference-live.mjs';
+import { initialWatchOptions, runWatchLoop } from './reference-watch.mjs';
 import { failureOutput, failureReport, flag, htmlArchive, onlyFailures } from '../client/report-filter.mjs';
 import { perfettoPath, writePerfetto } from '../client/report-perfetto.mjs';
 import { htmlReport } from '../client/project-output.mjs';
@@ -15,7 +16,7 @@ import { Console } from 'node:console';
 import { appendFileSync, closeSync, openSync, readdirSync, readSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { cpus, tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getCallSites, inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
 import { CallbackTimeout } from '../client/test-clock.js';
@@ -690,12 +691,15 @@ async function replayReporter(reporter, {report, result, teardownOutput}, planne
     for (const {parents, spec, test} of cases(report)) {
       if (test.projectId !== project.id) continue;
       let parent = group;
+      const joinPath = report.config.pathSeparator === '\\'
+        ? (base, rel) => win32.normalize(win32.join(base, rel))
+        : (base, rel) => resolve(base, rel);
       for (const title of [spec.file, ...parents]) {
         parent = parent.suites.find(s => s.title === title) ??
           makeSuite(title, parent === group ? 'file' : 'describe', parent, project);
-        if (parent.type === 'file') parent.location = {file:resolve(project.testDir, spec.file), line:0, column:0};
+        if (parent.type === 'file') parent.location = {file:joinPath(project.testDir, spec.file), line:0, column:0};
       }
-      const location = {file:resolve(project.testDir, spec.file), line:spec.line, column:spec.column};
+      const location = {file:joinPath(project.testDir, spec.file), line:spec.line, column:spec.column};
       const id = test.id ?? testId(project, location.file, [...parents, spec.title], test.repeatEachIndex);
       parent.tests.push(Object.assign(planned.get(id) ?? {}, test, {id, parent, title:spec.title, location, tags:spec.tags.map(t => '@' + t),
         timeout:project.timeout, retries:project.retries, titlePath:() => [...parent.titlePath(), spec.title],
@@ -787,6 +791,8 @@ function hookFixtureModules(resolveProject) {
         return {url:new URL('../client/test.js', import.meta.url).href, shortCircuit:true};
       if (specifier === 'playwright/lib/runner')
         return {url:new URL('./reference-web-server.mjs', import.meta.url).href, shortCircuit:true};
+      if (specifier === 'playwright/lib/common')
+        return {url:new URL('./reference-only-changed.mjs', import.meta.url).href, shortCircuit:true};
       return resolveProject(specifier, context, next);
     },
   });
@@ -1118,6 +1124,53 @@ async function serveReporters() {
 // Defer interactive CLI entry until all module-level helpers are initialized.
 async function runInteractiveMain() {
   const job = JSON.parse(readFileSync(process.argv[3], 'utf8'));
+  if (job.params?.watch) {
+    const { watch: _w, ...baseParams } = job.params;
+    const cwd = local(job.dir, job.options.cwd ?? '.');
+    const initOpts = initialWatchOptions(baseParams, job.options.additionalArgs ?? []);
+    const listFiles = async (filterOpts = {}) => {
+      const listParams = { ...baseParams, list:true };
+      if (filterOpts.projects?.length) listParams.project = filterOpts.projects;
+      else delete listParams.project;
+      if (filterOpts.grep) listParams.grep = filterOpts.grep;
+      else delete listParams.grep;
+      const listArgs = filterOpts.files?.length ? filterOpts.files : [];
+      const res = await execute(job.runtime, job.dir, listParams, listArgs,
+        job.weights, job.fixtureEnv, cwd, { ...job.reportEnv });
+      const rootDir = res.report?.config?.rootDir || cwd;
+      const projects = (res.report?.config?.projects ?? []).map(p => p.name).filter(Boolean);
+      const files = new Set();
+      for (const {spec} of cases(res.report)) if (spec.file) files.add(resolve(rootDir, spec.file));
+      return { rootDir, projects, files: [...files] };
+    };
+    const meta = await listFiles();
+    const watchRes = await runWatchLoop({
+      cwd,
+      rootDir: meta.rootDir,
+      initialOptions: initOpts,
+      projectNames: meta.projects,
+      listTestFiles: async (filterOpts) => (await listFiles(filterOpts)).files,
+      runTests: async ({ projects, files, grep, targetFiles, signal }) => {
+        const runParams = { ...baseParams };
+        if (projects?.length) runParams.project = projects;
+        else delete runParams.project;
+        if (grep) runParams.grep = grep;
+        else delete runParams.grep;
+        const args = targetFiles?.length
+          ? targetFiles.map(f => RegExp.escape(relative(meta.rootDir, f)) + '$')
+          : (files?.length ? files : []);
+        const runSigint = { count:0, firstAt:0, inOnExit:false, interrupted:false, forceExit:false, signal, activeCleanup:null };
+        signal?.addEventListener('abort', () => { runSigint.interrupted = true; }, { once:true });
+        const r = await execute(job.runtime, job.dir, runParams, args,
+          job.weights, job.fixtureEnv, cwd, { ...job.reportEnv, interactive:true, signal, sigint:runSigint });
+        return { exitCode: r.exitCode, rawOutput: r.rawOutput || r.output, report: r.report, interrupted: runSigint.interrupted, streamed: r.streamed };
+      },
+      stdin: process.stdin,
+      stdout: process.stdout,
+    });
+    await Promise.all([process.stdout, process.stderr].map(stream => new Promise(done => stream.write('', done))));
+    process.exit(watchRes.exitCode);
+  }
   const controller = new AbortController();
   const sigint = {
     count: 0,
@@ -1669,7 +1722,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
     const project = {
       dir, cwd, argv, name: options.name ?? '', id: options.name ?? '', events, debug:Boolean(params.debug), preserveOutput,
       rootDir: rootPath, interactive: Boolean(reportEnv.interactive),
-      uiList:Boolean(reportEnv.ui && params.list), globalTimeout, reportSteps:reportEnv.reportSteps || targets.custom.length + targets.perfetto.length > 0,
+      uiList:Boolean(reportEnv.ui && params.list), globalTimeout, reportSteps:reportEnv.reportSteps || targets.custom.length + targets.perfetto.length + targets.blob.length > 0,
       quiet:params.quiet ?? config.quiet ?? false,
       workers: override.workers === undefined ? undefined : workerCount(override.workers),
       declaredWorkers: override.workers === undefined ? undefined : workerCount(override.workers),
@@ -1778,7 +1831,20 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
         if (configError) throw configError;
         const folder = local(dir, resolve(cwd, reportEnv.folder));
         const inputs = readdirSync(folder).filter(name => name.endsWith('.zip')).sort().map(name => local(dir, join(folder,name)));
-        report = await mergeBlobs(inputs, folder, config.testDir && {rootDir:resolve(configDir, config.testDir)});
+        const printStatus = !targets.terminal.length && !targets.custom.length && !targets.github.length
+          ? message => { configOutput += message + '\n'; stdout += message + '\n'; rawOutput += message + '\n'; }
+          : undefined;
+        const reportConfig = {
+          ...(config.reportSlowTests !== undefined && {reportSlowTests:config.reportSlowTests}),
+          ...(config.quiet !== undefined && {quiet:config.quiet}),
+          ...(configPath && {configFile:configPath}),
+          ...(config.reporter !== undefined && {reporter:typeof config.reporter === 'string' ? [[config.reporter]] : config.reporter}),
+        };
+        report = await mergeBlobs(inputs, folder, {
+          ...(config.testDir && {rootDir:resolve(configDir, config.testDir)}),
+          onStatus:printStatus,
+          reportConfig,
+        });
         results = [...cases(report)].flatMap(({test}) => test.results);
         total = [...cases(report)].length;
         width = report.config.workers;

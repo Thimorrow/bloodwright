@@ -40,7 +40,7 @@ export function interactiveProcess(script, args, {cwd, env, cleanup} = {}) {
   let output = '', ended = false;
   const pending = new Set();
   const child = spawn(process.execPath, [script, ...args], {
-    cwd, env, detached:process.platform !== 'win32', stdio:['ignore', 'pipe', 'pipe'],
+    cwd, env, detached:process.platform !== 'win32', stdio:['pipe', 'pipe', 'pipe'],
   });
   function wake() {
     for (const waiter of pending) {
@@ -81,6 +81,11 @@ export function interactiveProcess(script, args, {cwd, env, cleanup} = {}) {
     process: child,
     exited,
     get output() { return output; },
+    outputLines() {
+      return output.split('\n').filter(line => line.startsWith('%%')).map(line => line.slice(2).trim());
+    },
+    write(data) { child.stdin?.write(data); },
+    clearOutput() { output = ''; },
     waitForOutput(text, count = 1) {
       const waiter = {...Promise.withResolvers(), text, count};
       pending.add(waiter);
