@@ -247,7 +247,7 @@ export function installCloseHook(browser, options) {
 
 export async function launchPersistent(Browser, type, userDataDir, options = {}) {
   const engine = type.name();
-  if (engine !== 'chromium') throw Error('launchPersistentContext is only supported in Chromium');
+  if (engine !== 'chromium' && engine !== 'firefox') throw Error('launchPersistentContext is only supported in Chromium and Firefox');
   checkLaunchOnly(options);
   if (typeof userDataDir !== 'string')
     throw TypeError("userDataDir: expected string, got " + typeof userDataDir +

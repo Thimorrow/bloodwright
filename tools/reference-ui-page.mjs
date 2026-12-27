@@ -95,10 +95,95 @@ function createTraceRenderer(doc, callbacks) {
     netSections: new Map(),
     snapshotPhase: 'after',
     selectedStepByTest: new Map(),
+    manualStepByTest: new Map(),
     expandedStepsByTest: new Map(),
     filteredStepByTest: new Map(),
+    actionFilters: { network: false, getters: false, config: false },
+    actionFiltersOpen: false,
     lastTestId: null,
   };
+
+  const chromiumDiag = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING|INFO):[^\]\n]+\] [^\n]*$/;
+  const bloodSentinel = /^__blood_content_[0-9a-f-]+_\d+$/;
+
+  function sanitizeConsoleStyle(raw) {
+    const out = [];
+    for (const part of String(raw || '').split(';')) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim();
+      if (!val || /url\s*\(|expression\s*\(/i.test(val)) continue;
+      if (prop === 'color' || prop === 'font-weight' || prop === 'font-style' || prop === 'background-color') {
+        out.push(prop + ':' + val);
+      } else if (prop === 'text-decoration') {
+        const tokens = val.split(/\s+/);
+        for (const tok of tokens) {
+          if (/^(solid|double|dotted|dashed|wavy)$/.test(tok)) out.push('text-decoration-style:' + tok);
+          else if (/^[a-z]+$|^#[0-9a-f]{3,8}$|^rgb/i.test(tok) && tok !== 'underline' && tok !== 'none' && tok !== 'overline' && tok !== 'line-through')
+            out.push('text-decoration-color:' + tok);
+        }
+        out.push('text-decoration-line:none');
+      }
+    }
+    return out.join(';');
+  }
+
+  function appendConsoleText(container, raw, allowPercentC) {
+    const text = String(raw).replace(/\n$/, '');
+    if (!allowPercentC || !text.includes('%c')) {
+      appendAnsi(container, text);
+      return;
+    }
+    // Extract trailing style tokens from CDP-joined string when present.
+    const parts = text.split('%c');
+    const styleCount = parts.length - 1;
+    let tail = parts[parts.length - 1];
+    const stylesList = [];
+    // Simple match for style chunks separated by spaces at the end (matches common DevTools strings).
+    const styleMatch = /^(.*?)\s+((?:(?:font-weight|color|outline|background-color|text-decoration)[^]*))$/.exec(tail);
+    if (styleCount > 0 && styleMatch) {
+      parts[parts.length - 1] = styleMatch[1];
+      const rawStyles = styleMatch[2];
+      // Split on transitions between style specs when double-space marks empty style slot.
+      for (const seg of rawStyles.split(/\s{2,}/)) stylesList.push(seg.trim());
+    }
+    container.append(parts[0]);
+    for (let i = 1; i < parts.length; i++) {
+      const css = sanitizeConsoleStyle(stylesList[i - 1] || '');
+      container.append(css ? make('span', { style: css }, parts[i]) : parts[i]);
+    }
+  }
+
+  function stripAnsi(raw) {
+    return String(raw).replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\n$/, '');
+  }
+
+  function stepMatchesAction(stepTitle, action) {
+    if (!stepTitle || !action) return false;
+    const t = String(stepTitle);
+    const m = String(action.method || '');
+    if (t === 'Click' && m === 'click') return true;
+    if (t === 'Double click' && m === 'dblclick') return true;
+    if (t === 'Fill' && m === 'fill') return true;
+    if (t === 'Navigate' && m === 'goto') return true;
+    if (t === 'Type' && m === 'type') return true;
+    if (t === 'Press' && m === 'press') return true;
+    if (t === 'Check' && m === 'check') return true;
+    if (t === 'Uncheck' && m === 'uncheck') return true;
+    if (t === 'Hover' && m === 'hover') return true;
+    if (t === 'Select option' && m === 'selectOption') return true;
+    if (t === 'Set content' && m === 'setContent') return true;
+    if (t === 'Evaluate' && (m === 'evaluateExpression' || m === 'evaluate')) return true;
+    if (t.startsWith('Expect "') && (m === 'expect' || action.params?.selector) &&
+        !/^Expect "(?:not )?(?:toBe|toEqual|toStrictEqual|toContain|toMatch|toBeTruthy|toBeFalsy|toBeNull|toBeUndefined|toHaveLength|toBeGreaterThan|toBeLessThan)"/.test(t))
+      return true;
+    return false;
+  }
+
+  function formatSingleLineTitle(title) {
+    return String(title || '').replace(/\r?\n/g, '\\n');
+  }
 
   const ansiColors = {
     30: 'rgb(0, 0, 0)',
@@ -358,6 +443,10 @@ function createTraceRenderer(doc, callbacks) {
       '.codicon{display:inline-block;width:14px;flex:none;text-align:center;font-style:normal;cursor:pointer}',
       '.codicon-chevron-right::before{content:"\\25BA";font-size:9px}',
       '.codicon-chevron-down::before{content:"\\25BC";font-size:9px}',
+      '.codicon-loading::before{content:"\\21BB"}',
+      '.action-skipped{display:inline-block;margin-left:4px;color:#667085;font-size:11px}',
+      '.action-filters{display:flex;gap:8px;flex-wrap:wrap;padding:6px 12px;border-bottom:1px solid #dde3eb;background:#f7f9fc}',
+      '.setting{display:inline-flex;align-items:center;gap:4px;cursor:pointer}',
       '.action-row{display:flex;align-items:center;gap:4px;padding:2px 4px;cursor:pointer}',
       '[role=treeitem][aria-selected=true] > .action-row{background:#cce5ff;font-weight:500}',
       '[role=group]{padding-left:16px}',
@@ -365,15 +454,18 @@ function createTraceRenderer(doc, callbacks) {
       '.net-bar input{flex:1;min-width:120px;border:1px solid #ccd3de;border-radius:4px;padding:4px 7px}',
       '.net-row{display:flex;gap:8px;padding:4px 6px;cursor:pointer;border-bottom:1px solid #eef1f5;font:12px ui-monospace,monospace}',
       '.net-row[aria-selected=true]{background:#cce5ff}',
-      '.net-detail{margin-top:8px;border:1px solid #dde3eb;border-radius:4px;padding:8px}',
+      '.net-detail{margin-top:8px;border:1px solid #dde3eb;border-radius:4px;padding:8px;padding-bottom:96px}',
       '.net-section-btn{display:block;width:100%;text-align:left;font-weight:600;margin-top:4px}',
       '.net-copy-wrap{position:relative;display:inline-block}',
-      '.net-copy-menu{display:none;position:absolute;top:100%;left:0;background:white;border:1px solid #ccd3de;border-radius:4px;z-index:10;min-width:150px}',
-      '.net-copy-wrap:hover .net-copy-menu,.net-copy-wrap:focus-within .net-copy-menu{display:flex;flex-direction:column}',
+      '.net-copy-menu{display:none;position:absolute;top:100%;left:0;z-index:10;min-width:150px}',
+      '.net-copy-menu-inner{display:flex;flex-direction:column;background:white;border:1px solid #ccd3de;border-radius:4px}',
+      '.net-copy-wrap:hover .net-copy-menu,.net-copy-wrap:focus-within .net-copy-menu,.net-copy-wrap.open .net-copy-menu{display:block}',
       '.CodeMirror-code{font:12px/1.5 ui-monospace,monospace;white-space:pre;overflow:auto;background:#f7f9fc;padding:8px;border-radius:4px}',
       '.CodeMirror-line{min-height:1.5em}',
       '.pretty-error{display:inline-block;margin-left:6px;padding:1px 5px;background:#d33;color:white;border-radius:3px;font-size:11px}',
       '.console-source{display:inline-block;min-width:5ch;color:#667085}',
+      '.console-line-count{display:inline-block;min-width:16px;padding:0 4px;margin-right:4px;border-radius:8px;background:#e2e8f0;color:#242830;font-size:11px;text-align:center}',
+      '.console-location{margin-right:6px;color:#667085;font-size:11px}',
       '.tab-errors{white-space:pre-wrap;font:12px/1.6 ui-monospace,monospace}',
     ].join('');
     doc.head.replaceChildren(style);
@@ -472,6 +564,34 @@ function createTraceRenderer(doc, callbacks) {
     }
 
     const snapshots = traceData?.snapshots ?? [];
+    const traceActions = traceData?.actions ?? [];
+    const stepCallIds = new Map();
+    const stepDisplayTitles = new Map();
+    {
+      let actionCursor = 0;
+      const walkSteps = (steps, prefix) => {
+        for (let i = 0; i < (steps?.length ?? 0); i++) {
+          const step = steps[i];
+          const key = prefix ? prefix + '.' + i : String(i);
+          let title = formatSingleLineTitle(step.title);
+          if (traceActions.length) {
+            for (let j = actionCursor; j < traceActions.length; j++) {
+              const act = traceActions[j];
+              if (stepMatchesAction(step.title, act)) {
+                actionCursor = j + 1;
+                if (act.callId) stepCallIds.set(key, act.callId);
+                if (act.suffix && !title.includes(act.suffix.trim())) title += act.suffix;
+                break;
+              }
+            }
+          }
+          stepDisplayTitles.set(key, title);
+          if (step.steps?.length) walkSteps(step.steps, key);
+        }
+      };
+      walkSteps(result?.steps ?? [], '');
+    }
+
     const snapshotPanel = make('section', { class: 'snapshot-panel' });
     const snapshotBar = make('div', { style: 'display:flex;gap:4px;margin-bottom:6px' });
     const snapshotFrame = make('iframe', {
@@ -492,7 +612,10 @@ function createTraceRenderer(doc, callbacks) {
       const topStepsList = result?.steps ?? [];
       const curKey = uiState.selectedStepByTest.get(testKey);
       let pool = snapshots;
-      if (curKey !== undefined && snapshotCallIds.length) {
+      if (curKey !== undefined && stepCallIds.has(curKey)) {
+        const matched = snapshots.filter(s => s.callId === stepCallIds.get(curKey));
+        if (matched.length) pool = matched;
+      } else if (curKey !== undefined && snapshotCallIds.length) {
         // Map selected top-level non-hook step index to its matching callId when available.
         const topIdx = Number(String(curKey).split('.')[0]);
         const nonHookIndices = topStepsList.map((s, i) => [s, i]).filter(([s]) => !/^(Before|After) Hooks$/.test(s.title)).map(([, i]) => i);
@@ -517,24 +640,24 @@ function createTraceRenderer(doc, callbacks) {
     uiState.expandedStepsByTest.set(testKey, expandedSteps);
     const topSteps = result?.steps ?? [];
     let selectedStepKey = uiState.selectedStepByTest.get(testKey);
-    if (selectedStepKey === undefined && topSteps.length) {
+    if ((selectedStepKey === undefined || (running && !uiState.manualStepByTest.has(testKey))) && topSteps.length) {
       const nonHook = topSteps.map((s, i) => [s, String(i)]).filter(([s]) => !/^(Before|After) Hooks$/.test(s.title));
       selectedStepKey = nonHook.length ? nonHook.at(-1)[1] : String(topSteps.length - 1);
       uiState.selectedStepByTest.set(testKey, selectedStepKey);
     }
-    const filteredStepKey = uiState.filteredStepByTest.get(testKey) ?? null;
 
-    function buildStepItems(steps, prefix) {
+    function buildStepItems(steps, prefix, explicitKeys) {
       const nodes = [];
       for (let i = 0; i < (steps?.length ?? 0); i++) {
         const step = steps[i];
-        const key = prefix ? prefix + '.' + i : String(i);
+        const key = explicitKeys?.[i] ?? (prefix ? prefix + '.' + i : String(i));
         const children = step.steps ?? [];
         const hasChildren = children.length > 0;
         const expanded = hasChildren && expandedSteps.has(key);
         const selected = key === selectedStepKey;
+        const isPending = running && step.duration === undefined && !hasChildren;
         const chevron = make('i', {
-          class: 'codicon ' + (hasChildren ? (expanded ? 'codicon-chevron-down' : 'codicon-chevron-right') : 'codicon-blank'),
+          class: 'codicon ' + (hasChildren ? (expanded ? 'codicon-chevron-down' : 'codicon-chevron-right') : (isPending ? 'codicon-loading' : 'codicon-blank')),
           onclick: event => {
             if (!hasChildren) return;
             event.stopPropagation();
@@ -543,12 +666,16 @@ function createTraceRenderer(doc, callbacks) {
             renderActionsTree();
           },
         });
-        const label = make('span', {}, step.title + (step.duration ?? 0) + 'ms');
+        const displayTitle = stepDisplayTitles.get(key) ?? formatSingleLineTitle(step.title);
+        const labelChildren = [displayTitle + (step.duration ?? 0) + 'ms'];
+        if (step.skipped) labelChildren.push(make('span', { class: 'action-skipped', role: 'img', 'aria-label': 'skipped', title: 'skipped' }, '⊘'));
+        const label = make('span', {}, ...labelChildren);
         const row = make('div', {
           class: 'action-row',
           onclick: () => {
             selectedStepKey = key;
             uiState.selectedStepByTest.set(testKey, key);
+            uiState.manualStepByTest.set(testKey, key);
             if (step.location?.line) { activeLine = step.location.line; renderSourceLines(); }
             renderActionsTree();
             renderSnapshot();
@@ -582,6 +709,31 @@ function createTraceRenderer(doc, callbacks) {
       return nodes;
     }
 
+    const actionFilterPanel = make('div', { class: 'action-filters' });
+    const renderActionFilterPanel = () => {
+      actionFilterPanel.hidden = !uiState.actionFiltersOpen;
+      const items = [
+        ['network', 'Network routes'],
+        ['getters', 'Getters'],
+        ['config', 'Configuration'],
+      ];
+      actionFilterPanel.replaceChildren(...items.map(([key, label]) => {
+        const box = make('input', {
+          type: 'checkbox',
+          onchange: () => { uiState.actionFilters[key] = box.checked; renderActionsTree(); },
+        });
+        box.checked = Boolean(uiState.actionFilters[key]);
+        return make('label', { class: 'setting' }, box, label);
+      }));
+    };
+    const actionFilterBtn = make('button', {
+      type: 'button',
+      'aria-label': 'Filter actions',
+      style: 'float:right;margin:4px 8px',
+      onclick: () => { uiState.actionFiltersOpen = !uiState.actionFiltersOpen; renderActionFilterPanel(); },
+    }, 'Filter actions');
+    renderActionFilterPanel();
+
     function findStepByKey(steps, targetKey, prefix = '') {
       for (let i = 0; i < (steps?.length ?? 0); i++) {
         const key = prefix ? prefix + '.' + i : String(i);
@@ -614,10 +766,11 @@ function createTraceRenderer(doc, callbacks) {
         return;
       }
       const activeFilter = uiState.filteredStepByTest.get(testKey);
-      const list = activeFilter
-        ? (() => { const s = findStepByKey(topSteps, activeFilter); return s ? [s] : topSteps; })()
+      const filteredStep = activeFilter ? findStepByKey(topSteps, activeFilter) : null;
+      const list = filteredStep
+        ? [filteredStep]
         : [...topSteps, ...hoistedHookAttachments(topSteps).filter(h => !topSteps.includes(h))];
-      actions.replaceChildren(...buildStepItems(list, activeFilter ? activeFilter + 'f' : ''));
+      actions.replaceChildren(...buildStepItems(list, '', filteredStep ? [activeFilter] : undefined));
     }
 
     actions.onkeydown = event => {
@@ -639,7 +792,8 @@ function createTraceRenderer(doc, callbacks) {
     const code = make('pre', { class: 'CodeMirror CodeMirror-code', 'data-testid': 'source-code-mirror' });
     const location = test?.diagnostic?.location ?? test?.location;
     const lines = sourceText ? sourceText.split('\n') : [];
-    let activeLine = location?.line || 0;
+    const selectedStepObj = selectedStepKey !== undefined ? findStepByKey(topSteps, selectedStepKey) : null;
+    let activeLine = test?.diagnostic?.location?.line || selectedStepObj?.location?.line || location?.line || 0;
     function renderSourceLines() {
       code.replaceChildren();
       lines.forEach((text, i) => code.append(make('div', { class: i + 1 === activeLine ? 'source-line-running' : '' },
@@ -660,16 +814,55 @@ function createTraceRenderer(doc, callbacks) {
     }
 
     const messages = make('div', { role: 'listbox' });
+    const distinctSources = new Set([
+      ...(traceData?.console ?? []).map(m => m.source),
+      ...(traceData?.network ?? []).map(n => n.source),
+    ].filter(Boolean));
+    const showIndexedSource = distinctSources.size > 1;
+    const rawConsoleEntries = [];
     for (const msg of traceData?.console ?? []) {
-      const msgSpan = make('span', { class: 'console-line-message' });
-      appendAnsi(msgSpan, msg.text);
-      messages.append(make('div', { role: 'option' }, make('span', { class: 'console-source' }, msg.source || 'page'), ' ', msgSpan));
+      const text = String(msg.text ?? '');
+      if (bloodSentinel.test(text)) continue;
+      rawConsoleEntries.push({
+        source: showIndexedSource ? (msg.source || 'page') : 'page',
+        text,
+        plain: stripAnsi(text),
+        location: msg.location || null,
+        fromPage: true,
+      });
     }
     for (const stream of [result?.stdout, result?.stderr]) for (const entry of stream ?? []) {
-      const text = entry.text ?? new TextDecoder().decode(Uint8Array.from(atob(entry.buffer ?? ''), c => c.charCodeAt(0)));
+      const raw = entry.text ?? new TextDecoder().decode(Uint8Array.from(atob(entry.buffer ?? ''), c => c.charCodeAt(0)));
+      const linesList = String(raw).replace(/\r?\n$/, '').split(/\r?\n/);
+      for (const line of linesList) {
+        if (chromiumDiag.test(line)) continue;
+        rawConsoleEntries.push({
+          source: 'test',
+          text: line,
+          plain: stripAnsi(line),
+          location: null,
+          fromPage: false,
+        });
+      }
+    }
+    const collapsedConsole = [];
+    for (const entry of rawConsoleEntries) {
+      const prev = collapsedConsole.at(-1);
+      if (prev && prev.source === entry.source && prev.plain === entry.plain && prev.fromPage === entry.fromPage) {
+        prev.count++;
+      } else {
+        collapsedConsole.push({ ...entry, count: 1 });
+      }
+    }
+    for (const msg of collapsedConsole) {
       const msgSpan = make('span', { class: 'console-line-message' });
-      appendAnsi(msgSpan, text);
-      messages.append(make('div', { role: 'option' }, make('span', { class: 'console-source' }, 'test'), ' ', msgSpan));
+      appendConsoleText(msgSpan, msg.text, msg.fromPage);
+      const optionChildren = [make('span', { class: 'console-source' }, msg.source), ' '];
+      if (msg.count > 1) optionChildren.push(make('span', { class: 'console-line-count' }, String(msg.count)), ' ');
+      if (msg.location && !msg.location.url && msg.location.lineNumber > 0)
+        optionChildren.push(make('span', { class: 'console-location' }, '<anonymous>:' + msg.location.lineNumber));
+      optionChildren.push(msgSpan);
+      messages.append(make('div', { role: 'option' }, ...optionChildren));
     }
     const output = make('section', { class: 'console-tab', role: 'tabpanel', 'aria-label': 'Console' }, messages);
 
@@ -711,7 +904,7 @@ function createTraceRenderer(doc, callbacks) {
               parts.push(framed);
             }
           }
-          navigator.clipboard?.writeText?.(parts.join('\n\n'));
+          (doc.defaultView?.navigator || navigator).clipboard?.writeText?.(parts.join('\n\n'));
         },
       }, 'Copy prompt');
       errorsPanel.append(copyPrompt);
@@ -777,12 +970,19 @@ function createTraceRenderer(doc, callbacks) {
         onclick: () => { uiState.netSelectedIndex = -1; uiState.netSelectedUrl = null; renderNetwork(); },
       }, 'Close');
       const copyMenu = make('div', { class: 'net-copy-menu' },
-        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asCurl(entry)) }, 'Copy as cURL'),
-        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asFetch(entry)) }, 'Copy as Fetch'),
-        make('button', { type: 'button', onclick: () => navigator.clipboard?.writeText?.(asPlaywright(entry)) }, 'Copy as Playwright'),
+        make('div', { class: 'net-copy-menu-inner' },
+          make('button', { type: 'button', onclick: () => { copyWrap.classList.remove('open'); (doc.defaultView?.navigator || navigator).clipboard?.writeText?.(asCurl(entry)); } }, 'Copy as cURL'),
+          make('button', { type: 'button', onclick: () => { copyWrap.classList.remove('open'); (doc.defaultView?.navigator || navigator).clipboard?.writeText?.(asFetch(entry)); } }, 'Copy as Fetch'),
+          make('button', { type: 'button', onclick: () => { copyWrap.classList.remove('open'); (doc.defaultView?.navigator || navigator).clipboard?.writeText?.(asPlaywright(entry)); } }, 'Copy as Playwright'),
+        ),
       );
-      const copyWrap = make('div', { class: 'net-copy-wrap' },
-        make('button', { type: 'button' }, 'Copy request'),
+      let copyCloseTimer = null;
+      const copyWrap = make('div', {
+        class: 'net-copy-wrap',
+        onpointerenter: () => { if (copyCloseTimer) { clearTimeout(copyCloseTimer); copyCloseTimer = null; } copyWrap.classList.add('open'); },
+        onmouseleave: () => { copyCloseTimer = setTimeout(() => { copyWrap.classList.remove('open'); copyCloseTimer = null; }, 250); },
+      },
+        make('button', { type: 'button', onclick: () => copyWrap.classList.toggle('open') }, 'Copy request'),
         copyMenu,
       );
 
@@ -902,9 +1102,11 @@ function createTraceRenderer(doc, callbacks) {
     renderNetwork();
 
     const panes = { annotations, source, attachments, console: output, errors: errorsPanel, network: netPanel };
+    const tabContent = make('div', { class: 'tab-content' });
     function show(name) {
       uiState.tab = panes[name] ? name : 'source';
       for (const [key, pane] of Object.entries(panes)) pane.hidden = key !== uiState.tab;
+      tabContent.replaceChildren(panes[uiState.tab]);
     }
     show(uiState.tab);
     const tabs = make('section', { role: 'tablist', style: 'display:flex;gap:6px;flex-wrap:wrap' },
@@ -915,7 +1117,7 @@ function createTraceRenderer(doc, callbacks) {
       make('button', { role: 'tab', onclick: () => show('errors') }, 'Errors'),
       make('button', { role: 'tab', onclick: () => show('network') }, 'Network'),
     );
-    doc.body.replaceChildren(strip, runStatus, actions, snapshotPanel, tabs, source, annotations, attachments, output, errorsPanel, netPanel);
+    doc.body.replaceChildren(strip, runStatus, actionFilterBtn, actionFilterPanel, actions, snapshotPanel, tabs, tabContent);
   }
 
   return { render };

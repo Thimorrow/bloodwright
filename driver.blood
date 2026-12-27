@@ -123,6 +123,9 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("cdp.") { return p.inspector_command(c.method, c.selector, c.value)? }
     if c.method == "userAgent" { return p.default_user_agent()? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method.starts_with("sw.") {
+        return p.sw_command(c.context, ServiceWorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
+    }
     if c.method == "removeContextScript" { p.remove_context_script(c.context, c.value)?; return "" }
     if c.method == "setHTTPCredentials" { p.set_http_credentials(c.context, c.value)?; return "" }
     if c.method == "setContextHeaders" { p.set_context_headers(c.context, c.value)?; return "" }

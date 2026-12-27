@@ -8,6 +8,7 @@ pub struct Page {
     priv utility_worlds: Map<str, str>
     priv workers: Map<str, WorkerTarget>
     priv service_workers: Map<str, str>
+    priv sw: ServiceWorkerStore
     priv worker_runs: Map<u64, WorkerRun>
     priv worker_replies: Map<u64, WorkerReply>
     priv wait_for_worker_script: bool = true
@@ -135,9 +136,10 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
+    let ff_profile = if engine == "firefox" && setup.persistent && !setup.profile.is_empty() { setup.profile.clone() } else { dir.path().clone() }
     if engine == "firefox" {
         cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP BLOOD_FIREFOX_PREFS; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
-            "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
+            "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", ff_profile.clone(), "-juggler-pipe", "-silent"]
     } else if engine == "webkit" {
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
@@ -160,7 +162,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         }
     }
     if engine == "firefox" {
-        try { write_firefox_user_prefs(dir.path())? } catch {
+        try { write_firefox_user_prefs(ff_profile)? } catch {
             e => {
                 dir.close_quiet()
                 fail e
@@ -182,6 +184,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
         service_workers: Map.new<str, str>(),
+        sw: ServiceWorkerStore.new(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
         tracing: TraceStore.new(), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
@@ -278,6 +281,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return p.popup_tree(source, msg)?
     }
     if p.worker_reply(msg)? { return }
+    if p.sw_reply(msg)? { return }
     if p.mcp_console && p.observe_mcp_worker(source, method, msg)? { return }
     if p.observe_inspector(source, method, msg)? { return }
     if p.video_message(source, msg)? { return }
@@ -288,21 +292,21 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     if p.observe_transport(method, msg)? || p.observe_late_page(method, msg)? { return }
     if method == "Target.detachedFromTarget" {
         let detached = msg.field("params")?.str_or("sessionId", "")?
-        if p.service_workers.remove(detached) is .Some(_) { return }
+        if p.service_workers.contains(detached) { return p.sw_detach(detached)? }
         if p.is_worker(detached) { return p.remove_worker(detached)? }
         return p.detached(detached)?
     }
     if p.interactive && method == "Target.attachedToTarget" {
         let params = msg.field("params")?
         if params.field("targetInfo")?.str_or("type", "")? == "service_worker" {
-            return p.attach_service_worker(params)?
+            return p.attach_service_worker(source, params)?
         }
         if params.field("targetInfo")?.str_or("type", "")? == "worker" {
             return p.chromium_worker_attached(source, params)?
         }
         return p.observe_target(source, params)?
     }
-    if p.service_workers.contains(source) { return }
+    if p.service_workers.contains(source) { return p.sw_observe(source, msg)? }
     if p.workers.get_cloned(source) is .Some(worker) {
         if method.starts_with("Network.") { return p.relay(worker.page, msg)? }
         return p.worker_event(source, msg)?

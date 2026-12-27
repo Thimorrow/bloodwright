@@ -254,7 +254,7 @@ export function expectTestHelper({ report }) {
   };
 }
 
-const chromiumDiagnostic = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING):[^\]\n]+\] [^\n]*\n?$/;
+const chromiumDiagnostic = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING|INFO):[^\]\n]+\] [^\n]*\n?$/;
 
 // Playwright reports its own deadlines without an error class.
 function plainTimeout(data) {
@@ -1719,10 +1719,12 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   for (const override of config.projects ?? [{}]) {
     checkKeys(override, [...allowed, 'webServer']);
     const options = { ...config, ...override };
+    const use = forceTrace({...reportEnv.ui && {screenshot:'on'}, ...config.use, ...override.use}, params.trace);
+    const traceMode = typeof use.trace === 'string' ? use.trace : use.trace?.mode ?? 'off';
     const project = {
       dir, cwd, argv, name: options.name ?? '', id: options.name ?? '', events, debug:Boolean(params.debug), preserveOutput,
       rootDir: rootPath, interactive: Boolean(reportEnv.interactive),
-      uiList:Boolean(reportEnv.ui && params.list), globalTimeout, reportSteps:reportEnv.reportSteps || targets.custom.length + targets.perfetto.length + targets.blob.length > 0,
+      uiList:Boolean(reportEnv.ui && params.list), globalTimeout, reportSteps:reportEnv.reportSteps || traceMode !== 'off' || targets.custom.length + targets.perfetto.length + targets.blob.length > 0,
       quiet:params.quiet ?? config.quiet ?? false,
       workers: override.workers === undefined ? undefined : workerCount(override.workers),
       declaredWorkers: override.workers === undefined ? undefined : workerCount(override.workers),

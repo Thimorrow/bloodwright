@@ -294,7 +294,7 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     let _ = p.script_disabled.remove(context)
     let _ = p.touch_contexts.remove(context)
     let _ = p.offline_states.remove(context)
-    for session in p.context_service_workers(context) { let _ = p.service_workers.remove(session) }
+    p.sw_close_context(context)?
     let closing: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { closing.push(key.clone()) }

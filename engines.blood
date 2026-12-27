@@ -146,7 +146,10 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
-    let payload = "\"id\":$expected,\"method\":\"$method\",\"params\":$params"
+    let body = if p.engine == "firefox" {
+        params.replace("\"browserContextId\":\"default\",", "").replace(",\"browserContextId\":\"default\"", "").replace("\"browserContextId\":\"default\"", "")
+    } else { params.clone() }
+    let payload = "\"id\":$expected,\"method\":\"$method\",\"params\":$body"
     let request = if p.engine == "firefox" {
         let session = if method.starts_with("Browser.") { "" } else { ",\"sessionId\":\"${p.session}\"" }
         "{$payload$session}\0"
@@ -264,7 +267,8 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
     p.creating = context.clone()
     defer { p.creating = "" }
     p.offered = ""
-    let reply = p.send_engine(method, "{\"browserContextId\":\"$context\"}")?
+    let params = if p.engine == "firefox" && context == "default" { "{}" } else { "{\"browserContextId\":\"$context\"}" }
+    let reply = p.send_engine(method, params)?
     let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     let property = if p.engine == "firefox" { "targetId" } else { "pageProxyId" }
     let created = std.json.Cursor.new(reply).field(property)?.as_str()?

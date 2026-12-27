@@ -142,7 +142,7 @@ fn Page.needs_frame_settings(p: Page, session: str) -> bool {
 // A second setAutoAttach replaces the earlier filter. Listen to both
 // frames and workers even when this page has no emulation overrides.
 fn Page.watch_page_targets(mut p: Page, session: str) fails { std.sys.IoError } {
-    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
+    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"type":"service_worker"},{"exclude":true}]}"#)?
 }
 
 // Only accept a renderer attached to a live tab. A nested renderer can

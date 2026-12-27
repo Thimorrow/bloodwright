@@ -264,7 +264,7 @@ export class Request extends HeadersView {
   }
 }
 
-class Response extends HeadersView {
+export class Response extends HeadersView {
   constructor(request, data, read) {
     super();
     this._request = request;
@@ -323,7 +323,7 @@ class Response extends HeadersView {
 
 export function installNetwork(page, command) {
   const favicons = new Set();
-  const active = new Map(), redirects = new Map(), paused = new Map();
+  const active = new Map(), redirects = new Map(), paused = new Map(), deferredSw = new Map();
   // CDP reuses an ID across redirects and extra-info can arrive before or
   // after the next request. Pair each packet in order within this chain.
   const packets = new Map();
@@ -472,9 +472,15 @@ export function installNetwork(page, command) {
     inflight.clear();
     redirects.clear();
     paused.clear();
+    deferredSw.clear();
   };
   page._routeRequest = event => {
     const id = event.networkId;
+    const held = deferredSw.get(id);
+    if (held) {
+      deferredSw.delete(id);
+      page._networkSignal({...held, _flushed: true});
+    }
     let req = active.get(id);
     // Fetch.requestPaused can precede Network.requestWillBeSent. Give the
     // route and the eventual event the very same Request object.
@@ -496,12 +502,27 @@ export function installNetwork(page, command) {
     req._headersReady.finish(raw);
     return req;
   };
-  page._networkSignal = ({name,data,mainFrame,resource,workerSession,workerFrame,frameSession}) => {
+  page._networkSignal = ({name,data,mainFrame,resource,workerSession,workerFrame,frameSession,_flushed}) => {
     const id = data.requestId;
     if (name === 'requestheaders' || name === 'responseheaders') return track(id,null,name,data);
+    if (name !== 'request' && deferredSw.has(id)) {
+      const held = deferredSw.get(id);
+      deferredSw.delete(id);
+      page._networkSignal({...held, _flushed: true});
+    }
     let request = active.get(id);
     if (name === 'request') {
       const info = data.request || data;
+      // With context routing and an active service worker, Chromium emits the
+      // page's requestWillBeSent before the worker's Fetch.requestPaused. Wait
+      // for either the page pause or the SW-backed response to preserve order.
+      if (!_flushed && !paused.has(id) && !workerSession && !frameSession &&
+          page._driver.engine === 'chromium' && page._routing?.context &&
+          page._context._serviceWorkers?.hasAny() && !/^(data|about):/.test(info.url) &&
+          !info.url.endsWith('/favicon.ico') && resource !== 'websocket' && resource !== 'preflight') {
+        deferredSw.set(id, {name,data,mainFrame,resource,workerSession,workerFrame,frameSession});
+        return;
+      }
       // Firefox can follow a hidden favicon request to an ordinary address.
       if (info.url.endsWith('/favicon.ico') || favicons.has(data.redirectedFrom)) {
         if (favicons.size >= 100) favicons.clear();

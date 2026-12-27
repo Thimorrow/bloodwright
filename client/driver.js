@@ -83,6 +83,7 @@ function encodeFirefoxUserPrefs(prefs) {
 export class Driver {
   routes = new Map();
   pages = new Map();
+  contexts = new Map();
   sessions = new Map();
   // Set by the first context with recordVideo.
   videos;
@@ -313,6 +314,11 @@ export class Driver {
       return this.#fail(new Error('Invalid JSON from Blood driver'));
     }
     if (pending && ['signal','dialog','filechooser'].includes(response?.event)) {
+      if (response.serviceWorker && response.event === 'signal') {
+        try { this.contexts.get(response.context)?._serviceWorkers?.signal(response); }
+        catch (err) { pending.routeError = err; }
+        return;
+      }
       const page = this.pages.get(response.page);
       const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
       try {
@@ -364,7 +370,8 @@ export class Driver {
       return;
     }
     if (pending && response?.event === 'route') {
-      this.#handleRoute(response, pending).catch(error => this.#fail(error));
+      const handler = response.serviceWorker ? this.#handleSwRoute(response) : this.#handleRoute(response, pending);
+      handler.catch(error => this.#fail(error));
       return;
     }
     if (!pending || response?.id !== pending.id || typeof response.ok !== 'boolean' ||
@@ -456,6 +463,47 @@ export class Driver {
       if (page._closing || page.isClosed()) return;
       return this.send('network.resume', {context:page._context._id, page:page._id, value:JSON.stringify({id, ...result})});
     });
+  }
+
+  async #handleSwRoute(event) {
+    const context = this.contexts.get(event.context);
+    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    if (!context || !context._routes?.length) return write({action:'continue'});
+    const request = context._serviceWorkers.routeRequest(event.serviceWorker, event);
+    if (!request) return write({action:'continue'});
+    const pageAdapter = {
+      _driver: this,
+      _context: context,
+      _closing: context.isClosed(),
+      _routeRequest: () => request,
+      _routeCancellations: new Set(),
+      request: context.request,
+      _eventFailure: undefined,
+    };
+    const state = {page:pageAdapter, write, pollable:true, userAgent:() => routedUserAgent(event), cancel:result => closed.resolve(result), key:JSON.stringify([event.serviceWorker,event.id]), tail:Promise.resolve()};
+    const closed = Promise.withResolvers();
+    const resumed = Promise.withResolvers();
+    const decision = this.#inRoute.run(state, () => resolveRoute(context._routes, event, pageAdapter, resumed.promise, state));
+    let deferred = false;
+    try {
+      const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
+      if (ready) return write(ready.action === 'stall' ? {action:'defer'} : ready);
+      deferred = true;
+      write({action:'defer'});
+      const result = await Promise.race([decision, closed.promise]);
+      await state.tail;
+      if (result.action !== 'stall' && !context.isClosed()) {
+        await this.run(() => context.isClosed() ? undefined : this.send('sw.resume', {context:context._id, selector:event.serviceWorker, value:JSON.stringify({id:event.id, ...result})}));
+      }
+    } catch {
+      if (!deferred) return write({action:'abort'});
+      if (!context.isClosed()) {
+        await this.run(() => context.isClosed() ? undefined : this.send('sw.resume', {context:context._id, selector:event.serviceWorker, value:JSON.stringify({id:event.id, action:'abort'})})).catch(() => {});
+      }
+    } finally {
+      state.done = true;
+      resumed.resolve();
+    }
   }
 
   // Give up on a driver which cannot answer in time.

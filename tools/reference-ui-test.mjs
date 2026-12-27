@@ -15,6 +15,7 @@ import {
   formatRequestAsCurl,
   formatRequestAsFetch,
   formatRequestAsPlaywright,
+  formatSelectorForUI,
   formatXml,
   parseTraceZip,
 } from './reference-ui-trace.mjs';
@@ -561,4 +562,120 @@ test('Network tab filters, pretty-prints JSON/XML, toggles sections and copies r
 
   await trace.getByRole('tab', { name: 'Errors' }).click();
   assert.equal(await trace.locator('.tab-errors').textContent(), 'No errors');
+});
+
+test('filters Chromium INFO:CONSOLE and Blood sentinels, collapses repeats, and formats selectors', async t => {
+  assert.equal(formatSelectorForUI('internal:role=button'), "getByRole('button')");
+  assert.equal(formatSelectorForUI('internal:role=button[name="Submit"i]'), 'getByRole(\'button\', { name: "Submit" })');
+  assert.equal(formatSelectorForUI('css=#ok'), 'locator("#ok")');
+
+  const writer = new ZipWriter();
+  await writer.add('trace.trace', Buffer.from([
+    JSON.stringify({ type: 'console', messageType: 'log', text: '__blood_content_deadbeef-1234-5678-9abc-def012345678_1', pageId: 'page@1', time: 1 }),
+    JSON.stringify({ type: 'console', messageType: 'log', text: 'page msg', pageId: 'page@1', time: 2 }),
+    JSON.stringify({ type: 'console', messageType: 'log', text: 'page msg', pageId: 'page@1', time: 3 }),
+    JSON.stringify({ type: 'before', callId: 'call@1', method: 'click', class: 'Frame', params: { selector: 'internal:role=button' }, startTime: 4 }),
+    JSON.stringify({ type: 'after', callId: 'call@1', endTime: 6 }),
+    JSON.stringify({ type: 'before', callId: 'call@2', method: 'goto', class: 'Page', params: { url: 'http://127.0.0.1:9999/empty.html' }, startTime: 7 }),
+    JSON.stringify({ type: 'after', callId: 'call@2', endTime: 9 }),
+  ].join('\n') + '\n'));
+  const parsed = await parseTraceZip(Buffer.concat([...writer.output()]));
+  assert.equal(parsed.console.length, 2);
+  assert.equal(parsed.actions.length, 2);
+  assert.equal(parsed.actions[0].suffix, " getByRole('button')");
+  assert.equal(parsed.actions[1].suffix, ' to "/empty.html"');
+
+  const result = {
+    status: 'passed',
+    duration: 10,
+    steps: [
+      { title: 'Click', duration: 2, steps: [] },
+      { title: 'Skipped', duration: 0, steps: [], skipped: true },
+      { title: 'Navigate', duration: 2, steps: [], location: { file: '/p/a.test.ts', line: 2 } },
+    ],
+    stdout: [{ text: 'node msg\nnode msg\n' }],
+    stderr: [{ text: '[1227/032314.301152:INFO:CONSOLE:1] "page msg", source:  (1)\nreal err\n' }],
+    traceData: parsed,
+  };
+  const list = report([project('')], [['ui-polish', ['']]]);
+  const done = report([project('')], [['ui-polish', ['']]], () => [result]);
+  const { page, trace } = await open(t, { list, progress: () => ({ report: done, output: '' }), sources: { 'a.test.ts': 'line1\nawait page.goto("/empty.html");\nline3' } });
+  await page.getByTitle('Run all').click();
+  await until(() => status(page), '1/1 (100%) — 1 passed');
+  await page.getByText('ui-polish', { exact: true }).click();
+
+  const items = trace.getByTestId('actions-tree').getByRole('treeitem');
+  assert.deepEqual(await items.allTextContents(), [
+    "Click getByRole('button')2ms",
+    'Skipped0ms⊘',
+    'Navigate to "/empty.html"2ms',
+  ]);
+  assert.equal(await items.nth(1).locator('.action-skipped').getAttribute('aria-label'), 'skipped');
+  assert.match(await trace.locator('.source-line-running').textContent(), /empty\.html/);
+
+  await items.nth(2).dblclick();
+  assert.deepEqual(await items.allTextContents(), ['Navigate to "/empty.html"2ms']);
+
+  await trace.getByRole('tab', { name: 'Console' }).click();
+  assert.deepEqual(await trace.locator('.console-tab .console-line-message').allTextContents(), ['page msg', 'node msg', 'real err']);
+  assert.deepEqual(await trace.locator('.console-tab .console-line-count').allTextContents(), ['2', '2']);
+  assert.deepEqual(await trace.locator('.console-tab .console-source').allTextContents(), ['page', 'test', 'test']);
+});
+
+test('hovering Copy request keeps menu open for clicking Copy as cURL', async t => {
+  const traceData = {
+    console: [],
+    network: [{
+      url: 'http://127.0.0.1:9999/post-data-1',
+      method: 'POST',
+      status: 200,
+      statusText: 'OK',
+      mimeType: 'application/json',
+      resourceType: 'Fetch',
+      startedDateTime: '',
+      duration: 1,
+      source: 'page#1',
+      requestHeaders: [{ name: 'content-type', value: 'application/json' }],
+      responseHeaders: [],
+      queryString: [],
+      postData: { mimeType: 'application/json', text: '{"a":1}' },
+      responseBody: '',
+      responseBinary: false,
+      responseSize: 0,
+    }],
+  };
+  const result = { status: 'passed', duration: 1, steps: [], stdout: [], stderr: [], traceData };
+  const list = report([project('')], [['copy-test', ['']]]);
+  const done = report([project('')], [['copy-test', ['']]], () => [result]);
+  const { page, trace } = await open(t, { list, progress: () => ({ report: done, output: '' }), sources: { 'a.test.ts': 'test()' } });
+  await trace.locator('body').evaluate(() => {
+    window.__copied = '';
+    navigator.clipboard.writeText = async text => { window.__copied = text; };
+  });
+  await page.getByTitle('Run all').click();
+  await until(() => status(page), '1/1 (100%) — 1 passed');
+  await page.getByText('copy-test', { exact: true }).click();
+  await trace.getByRole('tab', { name: 'Network' }).click();
+  await trace.getByRole('option').first().click();
+  await trace.getByRole('button', { name: 'Copy request' }).hover();
+  await trace.getByRole('button', { name: 'Copy as cURL' }).click();
+  assert.match(await trace.locator('body').evaluate(() => window.__copied), /curl 'http:\/\/127\.0\.0\.1:9999\/post-data-1'/);
+});
+
+test('two-origin server supports same-host reverse proxy WS upgrade and parentOrigin while blocking foreign origin', async t => {
+  const srv = await startUIServers({
+    useWeb: true,
+    allowedRoots: [],
+    renderUI: uiHTML,
+    renderTraceViewer: traceViewerHTML,
+    handlers: { list: async () => ({ report: report([project('')], [['one', ['']]]), sources: {} }) },
+  });
+  t.after(() => srv.close());
+  const traceHtmlRes = await fetch(`${srv.traceOrigin}/${srv.tracePrefix}/trace/uiModeTrace.html?parentOrigin=${encodeURIComponent('http://127.0.0.1:43210')}`);
+  const traceHtml = await traceHtmlRes.text();
+  assert.match(traceHtml, /"uiOrigin":"http:\/\/127\.0\.0\.1:43210"/);
+
+  const badParentRes = await fetch(`${srv.traceOrigin}/${srv.tracePrefix}/trace/uiModeTrace.html?parentOrigin=${encodeURIComponent('https://evil.example')}`);
+  const badParentHtml = await badParentRes.text();
+  assert.match(badParentHtml, new RegExp(`"uiOrigin":"${srv.uiOrigin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
 });

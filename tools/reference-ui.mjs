@@ -26,7 +26,7 @@ async function attachTraceData(report) {
             if (!trace) continue;
             try {
               const parsed = await parseTraceZip(Buffer.from(trace.body, 'base64'));
-              result.traceData = { network: parsed.network, console: parsed.console, snapshots: parsed.snapshots };
+              result.traceData = { network: parsed.network, console: parsed.console, snapshots: parsed.snapshots, actions: parsed.actions };
             } catch {
               // Ignore unreadable trace archive.
             }
@@ -81,6 +81,27 @@ export const test = base.extend({
       });
       upstream.on('error', err => { if (!res.headersSent) res.writeHead(502); res.end(err.message); });
       req.pipe(upstream);
+    });
+    srv.on('upgrade', (req, clientSocket, head) => {
+      if (!targetPort) { clientSocket.destroy(); return; }
+      const path = removePrefix && req.url.startsWith(removePrefix) ? (req.url.slice(removePrefix.length) || '/') : req.url;
+      const upstreamReq = httpRequest({ hostname: '127.0.0.1', port: targetPort, path, method: req.method, headers: req.headers });
+      upstreamReq.on('upgrade', (upRes, upSocket, upHead) => {
+        let header = `HTTP/1.1 ${upRes.statusCode || 101} ${upRes.statusMessage || 'Switching Protocols'}\r\n`;
+        for (const [k, v] of Object.entries(upRes.headers)) {
+          if (Array.isArray(v)) for (const item of v) header += `${k}: ${item}\r\n`;
+          else if (v !== undefined) header += `${k}: ${v}\r\n`;
+        }
+        clientSocket.write(header + '\r\n');
+        if (upHead?.length) clientSocket.write(upHead);
+        if (head?.length) upSocket.write(head);
+        upSocket.pipe(clientSocket);
+        clientSocket.pipe(upSocket);
+        upSocket.on('error', () => clientSocket.destroy());
+        clientSocket.on('error', () => upSocket.destroy());
+      });
+      upstreamReq.on('error', () => clientSocket.destroy());
+      upstreamReq.end();
     });
     await new Promise(done => srv.listen(0, '127.0.0.1', done));
     const url = `http://127.0.0.1:${srv.address().port}`;

@@ -490,7 +490,9 @@ fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.s
     if p.engine == "firefox" {
         let _ = p.send_engine("Browser.setExtraHTTPHeaders", "{\"browserContextId\":${std.json.encode(context)},\"headers\":${std.json.encode(headers)}}")?
     } else {
-        p.context_headers.insert(context.clone(), "{\"headers\":${header_object(headers)}}")
+        let params = "{\"headers\":${header_object(headers)}}"
+        p.context_headers.insert(context.clone(), params.clone())
+        if p.engine == "chromium" { p.sw_set_headers(context, params)? }
     }
 }
 
@@ -553,7 +555,9 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
             let _ = p.send_engine("Browser.setCacheDisabled", "{\"browserContextId\":$id,\"cacheDisabled\":$context}")?
         }
         tab.context_routes = context
+        let tab_context = tab.context.clone()
         p.tabs.insert(p.session.clone(), tab)
+        if p.engine == "chromium" { p.sw_set_context_routes(tab_context, context)? }
     }
     if enabled == p.routing.contains(p.session) { return }
     // Match in the client. The three protocols use different glob syntaxes.
@@ -584,7 +588,7 @@ priv const ROUTE_LOOKAHEAD_BYTES: u64 = 1048576
 // CDP Fetch labels both fetch() and XMLHttpRequest as XHR. Network has the
 // actual type, but its event can be queued behind the pause. Look ahead only
 // in that case, leaving replies and events intact for the main dispatcher.
-priv fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.Clock }
+fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.Clock }
     fails { std.sys.IoError, std.json.Bad } {
     if id.is_empty() { return "xhr" }
     if p.route_types.get_cloned("$source $id") is .Some(kind) { return kind }
@@ -623,7 +627,7 @@ priv fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.
     }
 }
 
-priv fn is_cors_preflight(req: std.json.Cursor) -> bool fails { std.json.Bad } {
+fn is_cors_preflight(req: std.json.Cursor) -> bool fails { std.json.Bad } {
     let .Some(headers) = req.opt_field("headers")? else { return false }
     while headers.next_field()? is .Some(field) {
         if std.text.ascii_lower_str(field.key_str()?) == "access-control-request-method" { return true }
@@ -717,7 +721,7 @@ fn Page.resume_route(mut p: Page, source: str, payload: str)
     p.route_reply(source, target, id, reply)?
 }
 
-priv fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: std.json.Cursor)
+fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: std.json.Cursor)
     fails { std.json.Bad, std.sys.IoError } {
     let key = std.json.encode(id)
     let action = reply.field("action")?.as_str()?

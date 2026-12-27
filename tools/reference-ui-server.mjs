@@ -119,11 +119,17 @@ export async function startUIServers({
         return;
       }
       if (path === `/${uiPrefix}/trace/uiMode.html`) {
+        const reqOrigin = req.headers.host && /^(?:127\.0\.0\.1|localhost):\d+$/.test(req.headers.host)
+          ? `http://${req.headers.host}`
+          : uiOrigin;
+        const traceViewerUrl = reqOrigin === uiOrigin
+          ? `${traceOrigin}/${tracePrefix}/trace/uiModeTrace.html`
+          : `${traceOrigin}/${tracePrefix}/trace/uiModeTrace.html?parentOrigin=${encodeURIComponent(reqOrigin)}`;
         const html = renderUI({
-          uiOrigin,
+          uiOrigin: reqOrigin,
           traceOrigin,
           uiPrefix,
-          traceViewerUrl: `${traceOrigin}/${tracePrefix}/trace/uiModeTrace.html`,
+          traceViewerUrl,
           wsPath: `/${uiPrefix}/ws`,
         });
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
@@ -170,7 +176,9 @@ export async function startUIServers({
     const origin = req.headers.origin;
     const key = req.headers['sec-websocket-key'];
     const isWsPath = url.pathname === `/${uiPrefix}/ws`;
-    if (!isWsPath || !origin || origin !== uiOrigin || !key || typeof key !== 'string') {
+    const hostOrigin = req.headers.host ? `http://${req.headers.host}` : '';
+    const originAllowed = origin && (origin === uiOrigin || (hostOrigin && origin === hostOrigin));
+    if (!isWsPath || !originAllowed || !key || typeof key !== 'string') {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -226,7 +234,11 @@ export async function startUIServers({
     const url = new URL(req.url || '/', traceOrigin || 'http://127.0.0.1');
     const path = url.pathname;
     if (path === `/${tracePrefix}/trace/uiModeTrace.html`) {
-      const html = renderTraceViewer({ uiOrigin, traceOrigin });
+      const requestedParent = url.searchParams.get('parentOrigin') || '';
+      const validParent = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(requestedParent)
+        ? requestedParent
+        : uiOrigin;
+      const html = renderTraceViewer({ uiOrigin: validParent, traceOrigin });
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(html);
       return;

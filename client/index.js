@@ -23,6 +23,7 @@ import { installHar } from './har.js';
 import { installHarTracing } from './har-tracing.js';
 import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
+import { installServiceWorkers } from './service-workers.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
@@ -226,7 +227,7 @@ class Browser {
     return this._driver.run(async () => {
       const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo, this._downloadsFlat);
       const value = JSON.stringify({...settings, ...connection});
-      const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
+      const {context:id, version, pages, serviceWorkers} = JSON.parse(await this._driver.send('browser.attach', {value}));
       this._version = version;
       const context = apply(new BrowserContext(this, id, false));
       context._default = true;
@@ -244,6 +245,9 @@ class Browser {
         page.mainFrame()._url = url;
         adopted.set(id, page);
         await context._preparePage(page);
+      }
+      for (const {id, url} of serviceWorkers ?? []) {
+        context._serviceWorkers.created(id, url);
       }
       return context;
     });
@@ -392,6 +396,11 @@ class BrowserContext {
     installRoutes(this);
     installHar(this);
     installWebSocketRoutes(this);
+    this._driver.contexts.set(id, this);
+    this._serviceWorkers = installServiceWorkers(this,
+      (method, selector, value) => this._driver.run(() => this._driver.send(method, {context: this._id, selector, value})),
+      installEvents,
+      {onListen: () => { for (const page of this._pages) page._listen(); }});
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
       if (this.isClosed()) throw Error('Target page, context or browser has been closed (Context is closed)');
       return this._driver.send(method, {context:this._id, value});
@@ -568,6 +577,8 @@ class BrowserContext {
       this._driver.pages.delete(page._id);
     }
     this.debugger?._dispose();
+    this._serviceWorkers?.close();
+    this._driver.contexts.delete(this._id);
     this._emit('close',this);
   }
 }
@@ -634,6 +645,11 @@ class Page extends Queries {
     installNetwork(this, request);
     installPageEvents(this, request);
     installWebSocketRoutes(this);
+    this._driver.contexts.set(id, this);
+    this._serviceWorkers = installServiceWorkers(this,
+      (method, selector, value) => this._driver.run(() => this._driver.send(method, {context: this._id, selector, value})),
+      installEvents,
+      {onListen: () => { for (const page of this._pages) page._listen(); }});
     installActionDelay(this);
     logCalls(this, 'page', context._logger);
     installScreencastActions(this);

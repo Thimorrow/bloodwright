@@ -64,6 +64,55 @@ function decodeResource(bytes, mimeType = '') {
   return { text: new TextDecoder('utf-8', { fatal: false }).decode(bytes), binary: false };
 }
 
+const BLOOD_CONTENT_SENTINEL = /^__blood_content_[0-9a-f-]+_\d+$/;
+
+export function formatSelectorForUI(selector) {
+  if (!selector) return '';
+  const raw = String(selector);
+  if (raw.startsWith('internal:role=')) {
+    const rest = raw.slice('internal:role='.length);
+    const m = /^([a-z0-9-]+)(?:\[name=(["'])(.*?)\2([is])?\])?/.exec(rest);
+    if (m) {
+      const [, role, , name] = m;
+      return name !== undefined ? `getByRole('${role}', { name: ${JSON.stringify(name)} })` : `getByRole('${role}')`;
+    }
+  }
+  if (raw.startsWith('internal:text=')) {
+    const rest = raw.slice('internal:text='.length);
+    return `getByText(${JSON.stringify(rest.replace(/^["']|["'][is]?$/g, ''))})`;
+  }
+  if (raw.startsWith('internal:label=')) {
+    const rest = raw.slice('internal:label='.length);
+    return `getByLabel(${JSON.stringify(rest.replace(/^["']|["'][is]?$/g, ''))})`;
+  }
+  if (raw.startsWith('internal:testid=')) {
+    const rest = raw.slice('internal:testid='.length);
+    return `getByTestId(${JSON.stringify(rest.replace(/^\[data-testid=(.*)\]$/, '$1').replace(/^["']|["']$/g, ''))})`;
+  }
+  if (raw.startsWith('css=')) return `locator(${JSON.stringify(raw.slice(4))})`;
+  return `locator(${JSON.stringify(raw)})`;
+}
+
+function shortNavUrl(url) {
+  const str = String(url || '');
+  if (!str || str === 'about:blank') return str;
+  try {
+    const parsed = new URL(str);
+    return parsed.pathname + parsed.search + parsed.hash;
+  } catch {
+    return str;
+  }
+}
+
+export function formatTraceActionSuffix(action) {
+  if (!action) return '';
+  const method = action.method || '';
+  const params = action.params || {};
+  if (method === 'goto' && params.url) return ` to "${shortNavUrl(params.url)}"`;
+  if (params.selector) return ` ${formatSelectorForUI(params.selector)}`;
+  return '';
+}
+
 export async function parseTraceZip(source) {
   const archive = source instanceof Buffer || source instanceof Uint8Array
     ? new ZipArchive(source)
@@ -140,7 +189,7 @@ export async function parseTraceZip(source) {
   }
 
   const consoleMessages = traceEvents
-    .filter(e => e.type === 'console')
+    .filter(e => e.type === 'console' && !BLOOD_CONTENT_SENTINEL.test(String(e.text ?? '')))
     .map(e => ({
       messageType: e.messageType || 'log',
       text: String(e.text ?? ''),
@@ -148,6 +197,32 @@ export async function parseTraceZip(source) {
       location: e.location || null,
       time: e.time || 0,
     }));
+
+  const actionsById = new Map();
+  const actions = [];
+  for (const e of traceEvents) {
+    if (e.type === 'before' && e.callId) {
+      const action = {
+        callId: e.callId,
+        parentId: e.parentId || '',
+        method: e.method || '',
+        className: e.class || '',
+        title: e.title || '',
+        params: e.params || {},
+        pageId: e.pageId || '',
+        startTime: e.startTime || 0,
+        endTime: null,
+        error: null,
+      };
+      action.suffix = formatTraceActionSuffix(action);
+      actionsById.set(e.callId, action);
+      actions.push(action);
+    } else if (e.type === 'after' && e.callId && actionsById.has(e.callId)) {
+      const action = actionsById.get(e.callId);
+      action.endTime = e.endTime ?? null;
+      action.error = e.error ?? null;
+    }
+  }
 
   const snapshots = traceEvents
     .filter(e => e.type === 'frame-snapshot' && e.snapshot?.html)
@@ -157,7 +232,7 @@ export async function parseTraceZip(source) {
       html: e.snapshot.html,
     }));
 
-  return { network: networkEntries, console: consoleMessages, snapshots, events: traceEvents };
+  return { network: networkEntries, console: consoleMessages, snapshots, actions, events: traceEvents };
 }
 
 // Lossless JSON pretty-printer that preserves exact number tokens (bigints,
