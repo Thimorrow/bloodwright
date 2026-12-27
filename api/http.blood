@@ -962,6 +962,11 @@ priv fn send_via_curl(
     let cfg = "url = \"${escape_curl_config_value(url.href())}\"\n"
     cfg.push("request = \"${escape_curl_config_value(method)}\"\n")
     cfg.push(route.config)
+    // curl omits ALPN for HTTPS proxies unless HTTP/2 negotiation is enabled.
+    // proxy-http2 offers h2,http/1.1 and still uses HTTP/1.1 if the proxy only speaks HTTP/1.1.
+    if route.proxied && route.config.starts_with("proxy = \"https://") {
+        cfg.push("proxy-http2\n")
+    }
     for h in headers {
         if std.text.eq_ignore_ascii_case(h.name, "host") ||
             std.text.eq_ignore_ascii_case(h.name, "content-length") ||

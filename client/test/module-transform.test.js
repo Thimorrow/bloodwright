@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { transformModule } from '../module-transform.mjs';
+import { loadProjectModule } from '../project-resolver.mjs';
 
 const ts = createRequire(new URL('../../bench/package.json', import.meta.url))('typescript');
 
@@ -43,4 +44,38 @@ test('loads css imports as empty modules in esm packages', () => {
     const result = transformModule(ts, pathToFileURL(file).href, 'body { color: red; }');
     assert.deepEqual(result, { format: 'commonjs', source: '', shortCircuit: true });
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('handles BLOOD_BUILD_EXTERNAL for ESM passthrough and CJS raw TS', () => {
+  const root = mkdtempSync(join(tmpdir(), 'blood-external-'));
+  const prev = process.env.BLOOD_BUILD_EXTERNAL;
+  try {
+    const cjsFile = join(root, 'a.spec.ts');
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+    writeFileSync(cjsFile, 'let page: Page;\n');
+    const esmPkg = mkdtempSync(join(tmpdir(), 'blood-external-esm-'));
+    try {
+      writeFileSync(join(esmPkg, 'package.json'), JSON.stringify({ type: 'module' }));
+      const esmFile = join(esmPkg, 'b.test.js');
+      writeFileSync(esmFile, 'export const value = 1;\n');
+      let called = 0;
+      const sentinel = { format: 'module', source: 'export const value = 2;\n', shortCircuit: true };
+      const next = () => { called++; return sentinel; };
+
+      process.env.BLOOD_BUILD_EXTERNAL = JSON.stringify(['*']);
+      assert.equal(loadProjectModule(pathToFileURL(esmFile).href, { conditions: ['import'] }, next), sentinel);
+      assert.equal(called, 1);
+
+      process.env.BLOOD_BUILD_EXTERNAL = JSON.stringify(['**/a.spec.ts']);
+      assert.deepEqual(loadProjectModule(pathToFileURL(cjsFile).href, { conditions: ['require'] }, next),
+        { format: 'commonjs', source: 'let page: Page;\n', shortCircuit: true });
+      assert.equal(called, 1);
+    } finally {
+      rmSync(esmPkg, { recursive: true, force: true });
+    }
+  } finally {
+    if (prev === undefined) delete process.env.BLOOD_BUILD_EXTERNAL;
+    else process.env.BLOOD_BUILD_EXTERNAL = prev;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

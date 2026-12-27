@@ -125,7 +125,7 @@ export const test = base.extend({
         const page = await browser.newPage();
         const sources = {};
         updateSources(sources, files);
-        let output = '', active, result;
+        let output = '', pendingTeardown = '', active, result;
         const progress = new Map();
         const onStart = event => {
           const [project, file, title] = JSON.parse(event.key);
@@ -185,9 +185,9 @@ export const test = base.extend({
                 ...noDeps && { 'no-deps': true },
                 ...maxFailures && { 'max-failures': maxFailures },
               };
-              execute(params, files).then(async ({ report, output: text }) => {
+              execute(params, files).then(async ({ report, output: text, teardownOutput = '' }) => {
                 await attachTraceData(report);
-                output += text;
+                if (teardownOutput) pendingTeardown += teardownOutput;
                 result = { report, output: text };
               }, error => {
                 result = run.signal.aborted ? { stopped: true, progress: [...progress.values()] } : { error: error.message };
@@ -201,10 +201,16 @@ export const test = base.extend({
         });
         servers.push(uiServers);
         // A closed UI must not leave its run behind.
-        page.on('close', () => { active?.abort(); });
+        const flushTeardown = () => {
+          if (pendingTeardown) {
+            output += pendingTeardown;
+            pendingTeardown = '';
+          }
+        };
+        page.on('close', () => { active?.abort(); flushTeardown(); });
         await page.goto(uiServers.uiUrl);
         uiPages.set(page, { sources, broadcast: uiServers.broadcast });
-        const kill = () => page.close();
+        const kill = () => { flushTeardown(); return page.close(); };
         return {
           page,
           testProcess: {

@@ -205,6 +205,8 @@ registerHooks({
       // The CLI family keeps its own fixture file. Only its MCP base is replaced.
       if (specifier === './cli-fixtures' && context.parentURL.includes('/tests/mcp/'))
         return {url:new URL('./cli-fixtures.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === './trace-cli-fixtures' && context.parentURL.includes('/tests/mcp/'))
+        return {url:new URL('../tools/reference-cli.mjs?trace',import.meta.url).href,shortCircuit:true};
       if (/\/tests\/(config\/commonFixtures|library\/videoPlayer)$/.test(source))
         return {url:new URL(specifier + '.ts',context.parentURL).href,shortCircuit:true};
       if (/\/tests\/mcp\/cli-[\w-]+(?:\.spec)?\.ts$/.test(context.parentURL)) {

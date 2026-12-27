@@ -1047,11 +1047,12 @@ function client() {
           const project = test.projectName || '';
           const dir = (byId.get(test.projectId)?.testDir || root).replace(/\\/g, '/').replace(/\/$/, '');
           const prefix = root && dir.startsWith(root + '/') ? dir.slice(root.length + 1) + '/' : '';
-          const path = prefix + spec.file;
+          const path = sources[spec.file] ? spec.file : (prefix && !spec.file.startsWith(prefix) ? prefix + spec.file : spec.file);
+          const locFile = (sources[spec.file] ? root : dir) + '/' + spec.file;
           const titles = [...parents, { title: spec.title, line: spec.line || 0 }];
           tests.push({
             id: JSON.stringify([project, path, titles.map(t => t.title), spec.line, test.repeatEachIndex]),
-            project, projectIndex: projects.findIndex(p => p.id === test.projectId), path, location: { file: dir + '/' + spec.file, line: spec.line, column: spec.column }, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
+            project, projectIndex: projects.findIndex(p => p.id === test.projectId), path, location: { file: locFile, line: spec.line, column: spec.column }, file: spec.file, titles, tags: (spec.tags || []).map(t => t.replace(/^@/, '')), test,
           });
         }
       }
@@ -1065,7 +1066,9 @@ function client() {
       const line = Number(error.message.split('/' + file + ':').at(-1).match(/^\d+/)?.[0]);
       const location = error.location || { file: root + '/' + file, line, column: 1 };
       const syntax = error.message.match(/Expected '([^']+)', got '([^']+)'/);
-      const message = syntax ? 'Expected "' + syntax[1] + '" but found "' + syntax[2] + '"' : error.message.split('\n')[0];
+      const message = syntax ? 'Expected "' + syntax[1] + '" but found "' + syntax[2] + '"'
+        : /';' expected\./.test(error.message) ? 'Missing semicolon.'
+        : error.message.split('\n')[0];
       const related = tests.filter(t => t.path === file);
       if (related.length) for (const test of related) test.diagnostic = { location, message };
       else tests.push({ id: file, path: file, file, project: '', titles: [], tags: [], test: {}, location, diagnostic: { location, message } });
@@ -1327,7 +1330,8 @@ function client() {
   }
 
   const errorsOf = report => (report.errors || []).map(e => plain(e.message || e.stack || '')
-    .replace("await isn't allowed in non-async function", '"await" can only be used inside an "async" function')).join('\n');
+    .replace("await isn't allowed in non-async function", '"await" can only be used inside an "async" function')
+    .replace('await is only valid in async functions and the top level bodies of modules', '"await" can only be used inside an "async" function')).join('\n');
 
   function summarize(results, total) {
     const parts = statuses.map(s => [s, results.filter(r => r.status === s).length]).filter(([, n]) => n).map(([s, n]) => n + ' ' + s);

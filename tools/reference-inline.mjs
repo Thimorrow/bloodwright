@@ -773,7 +773,7 @@ function hookFixtureModules(resolveProject) {
         if (/^\s*(?:import|export)\b/m.test(source)) {
           const ts = require(join(bench, 'typescript'));
           process.setSourceMapsEnabled(true);
-          const {outputText} = ts.transpileModule(source, {
+          const {outputText} = ts.transpileModule(source.replace(/\bassert(?=\s*\{)/g, 'with'), {
             fileName:fileURLToPath(url),
             compilerOptions:{target:ts.ScriptTarget.ESNext, module:ts.ModuleKind.ESNext, inlineSourceMap:true, inlineSources:true},
           });
@@ -1380,7 +1380,7 @@ function discoveryError({ error, path }, dir) {
   const source = text.split('\n')[line - 1];
   // Parser error locations use a zero-based column, unlike V8 stack frames.
   const site = {file:path, line, column};
-  const snippet = '   at ' + relative(dirname(path), path) + ':' + line + '\n\n' + codeFrame(text, site);
+  const snippet = '  at ' + relative(dirname(path), path) + ':' + line + '\n\n' + codeFrame(text, site);
   return {message:error + '\n> ' + line + ' | ' + source, location:{...site, column:column - 1}, snippet};
 }
 
@@ -1629,6 +1629,8 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   checkKeys(config, [...allowed, 'tsconfig', 'shard', 'maxFailures', 'retryStrategy', 'projects', 'reporter', 'preserveOutput', 'quiet', 'reportSlowTests',
     'globalTimeout', 'globalSetup', 'globalTeardown', 'updateSnapshots', 'updateSourceMethod', 'webServer',
     'workers', 'forbidOnly', 'failOnFlakyTests', 'build']);
+  if (config.timeout !== undefined && (typeof config.timeout !== 'number' || !Number.isFinite(config.timeout) || config.timeout < 0))
+    return rejected((configPath ? relative(dir, configPath) + ': ' : '') + 'config.timeout must be a non-negative number');
   if (params.workers === undefined && config.workers !== undefined) workers = workerCount(config.workers);
   const failOnFlaky = Boolean(params['fail-on-flaky-tests'] ?? config.failOnFlakyTests);
   const updateSnapshots = params['update-snapshots'] === true ? 'changed' : params['update-snapshots'] ?? config.updateSnapshots ?? 'default';
@@ -2197,7 +2199,7 @@ async function execute(runtime, dir, params, additionalArgs, weights, fixtureEnv
   const output = stripAnsi(rawOutput);
   const outputLines = output.split('\n').filter(line => line.startsWith('%%')).map(line => line.slice(2).trim());
   return { exitCode, report, results, passed, failed, skipped, flaky, interrupted, didNotRun,
-    stdout, stderr, output, outputLines, rawOutput, streamed };
+    stdout, stderr, output, outputLines, rawOutput, teardownOutput, streamed };
 }
 
 function prepareInlineArgs(params, env, options) {

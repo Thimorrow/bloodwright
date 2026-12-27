@@ -2,9 +2,9 @@
 // exports, builtins and installed dependencies to Node.
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
-import { dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { transformModule } from './module-transform.mjs';
+import { isCommonJS, transformModule } from './module-transform.mjs';
 
 const require = createRequire(new URL('../bench/package.json', import.meta.url));
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -56,8 +56,11 @@ export function loadProjectModule(url, context, next) {
   if (process.env.BLOOD_BUILD_EXTERNAL) {
     const filePath = fileURLToPath(url);
     const patterns = JSON.parse(process.env.BLOOD_BUILD_EXTERNAL);
-    if (patterns.some(p => matchesGlob(filePath, p)))
-      return {source:readFileSync(new URL(url), 'utf8'), format:'commonjs', shortCircuit:true};
+    if (patterns.some(p => matchesGlob(filePath, p) || (!p.includes('/') && !p.includes(sep) && matchesGlob(basename(filePath), p)))) {
+      if (/\.(?:[cm]?ts|tsx)$/.test(filePath) && isCommonJS(filePath))
+        return {source:readFileSync(new URL(url), 'utf8'), format:'commonjs', shortCircuit:true};
+      return next(url, context);
+    }
   }
   return transformModule(dependency('typescript/lib/typescript.js'), url,
     readFileSync(new URL(url), 'utf8'), context) ?? next(url, context);

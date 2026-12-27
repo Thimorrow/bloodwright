@@ -619,6 +619,9 @@ export async function loadTrace(cwd = process.cwd()) {
         }
       }
     }
+    if (snap.callId && snap.phase && ACTION_PHASES.includes(snap.phase)) {
+      setCallPhase(snap.callId, snap.phase, i);
+    }
   }
   // Link explicit beforeSnapshot / inputSnapshot / afterSnapshot references from actions.
   for (const action of actionsList) {
@@ -812,7 +815,34 @@ function findChildFrameSnapshot(snapshots, parentSnap, srcUrl) {
   return bestIdx;
 }
 
-export function renderSnapshotHtml(snapshots, snapshotIndex, { callId, phase, serverOrigin = '' } = {}) {
+function sanitizeFallbackFrameHtml(html, baseUrl, serverOrigin, hasFrameResource) {
+  let out = String(html)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*\/?>/gi, '')
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  out = out.replace(/<(iframe|frame)\b([^>]*)>/gi, (full, tag, rawAttrs) => {
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(rawAttrs);
+    if (!srcMatch) return full;
+    const rawSrc = srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '';
+    let resolved;
+    try { resolved = removeHash(new URL(rawSrc, baseUrl).toString()); }
+    catch { return full; }
+    if (!hasFrameResource(resolved)) {
+      return `<${tag}${rawAttrs.replace(/\bsrc\s*=/i, '__playwright_src__=')}>`;
+    }
+    const rewritten = `${serverOrigin}/snapshot-frame?url=${encodeURIComponent(resolved)}`;
+    return `<${tag}${rawAttrs.replace(srcMatch[0], `src="${escapeAttr(rewritten)}"`)}>`;
+  });
+  if (baseUrl && /^https?:\/\//.test(baseUrl) && !/<base\b/i.test(out)) {
+    const baseTag = `<base href="${escapeAttr(baseUrl)}">`;
+    out = /<head\b[^>]*>/i.test(out)
+      ? out.replace(/<head\b[^>]*>/i, m => m + baseTag)
+      : baseTag + out;
+  }
+  return out;
+}
+
+export function renderSnapshotHtml(snapshots, snapshotIndex, { callId, phase, serverOrigin = '', hasFrameResource } = {}) {
   const snapshot = snapshots[snapshotIndex];
   if (!snapshot) return undefined;
   const parts = [];
@@ -871,6 +901,12 @@ export function renderSnapshotHtml(snapshots, snapshotIndex, { callId, phase, se
           if (childIdx !== undefined) {
             const childFrameId = snapshots[childIdx].frameId;
             childFrameSrc = `${serverOrigin}/snapshot/${encodeURIComponent(callId)}?phase=${encodeURIComponent(phase)}&frameId=${encodeURIComponent(childFrameId)}&snapIdx=${childIdx}`;
+          } else if (hasFrameResource && frameUrl) {
+            try {
+              const resolved = removeHash(new URL(value, frameUrl).toString());
+              if (hasFrameResource(resolved))
+                childFrameSrc = `${serverOrigin}/snapshot-frame?url=${encodeURIComponent(resolved)}`;
+            } catch {}
           }
         }
         key = childFrameSrc ? 'src' : '__playwright_src__';
@@ -988,9 +1024,38 @@ export async function startSnapshotServer(trace, callId, phase) {
     return undefined;
   };
 
+  const hasFrameResource = url => {
+    const match = findResource(url, 'GET');
+    if (!match || !match.resource) return false;
+    const mime = (match.resource.response?.content?.mimeType || '').toLowerCase();
+    return mime.includes('text/html') || mime.includes('application/xhtml');
+  };
+
   let serverOrigin = '';
   const server = createServer(async (req, res) => {
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+    if (parsed.pathname === '/snapshot-frame') {
+      const targetUrl = parsed.searchParams.get('url') || '';
+      const match = findResource(targetUrl, 'GET');
+      if (!match || !match.resource) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const r = match.resource;
+      const rel = resolveResourceRelPath(r.response?.content);
+      let body = rel ? await trace.readResource(rel) : undefined;
+      if (!body && r.response?.content?.text !== undefined)
+        body = Buffer.from(r.response.content.text, r.response.content.encoding === 'base64' ? 'base64' : 'utf8');
+      const rawHtml = body ? body.toString('utf8') : '';
+      const html = sanitizeFallbackFrameHtml(rawHtml, targetUrl, serverOrigin, hasFrameResource);
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': `script-src 'nonce-${nonce}'; object-src 'none'; form-action 'none'`,
+      });
+      res.end(html);
+      return;
+    }
     if (parsed.pathname === '/__pwsnapshot/sw.js') {
       res.writeHead(200, {
         'Content-Type': 'application/javascript',
@@ -1057,7 +1122,7 @@ export async function startSnapshotServer(trace, callId, phase) {
         res.end();
         return;
       }
-      const html = renderSnapshotHtml(snapshots, idx, { callId: snapCallId, phase: snapPhase, serverOrigin });
+      const html = renderSnapshotHtml(snapshots, idx, { callId: snapCallId, phase: snapPhase, serverOrigin, hasFrameResource });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': `script-src 'nonce-${nonce}'; object-src 'none'; form-action 'none'`,

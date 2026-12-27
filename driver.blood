@@ -214,7 +214,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
             fail e
         }
     }
-    if result.starts_with("~") { p.tracing.record_log(c.context, call_id, result) }
+    if result.starts_with("~") || (result.contains(" after ") && result.ends_with(" ms")) { p.tracing.record_log(c.context, call_id, result) }
     p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "" })
     // An evaluation can itself trigger navigation or wait for a route.
     // Do not block the next poll on a screenshot of the old document.

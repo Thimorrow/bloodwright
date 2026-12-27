@@ -23,6 +23,7 @@ priv struct ContextTrace {
     // An action which the client still retries, keyed by what it does.
     waiting: Map<str, str>
     waiting_seen: Map<str, f64>
+    prior_waiting: Map<str, f64>
     action_keys: Map<str, str>
     actions: u64 = 0
     frame_width: u64 = 0
@@ -387,11 +388,13 @@ priv fn reset_chunk_state(mut ctx: ContextTrace) {
 }
 
 priv fn finish_waiting(mut ctx: ContextTrace) needs { std.sys.Clock } {
+    let now = now_mono_ms()
     let keys: Vec<str> = []
     for key in ctx.waiting.keys_view() { keys.push(key.clone()) }
     for key in keys {
         if ctx.waiting.remove(key) is .Some(call_id) { emit_group_end(mut ctx, call_id) }
         let _ = ctx.waiting_seen.remove(key)
+        ctx.prior_waiting.insert(key.clone(), now)
     }
 }
 
@@ -523,6 +526,7 @@ priv fn handle_start(
         active_starts: Map.new<str, f64>(),
         waiting: Map.new<str, str>(),
         waiting_seen: Map.new<str, f64>(),
+        prior_waiting: Map.new<str, f64>(),
         action_keys: Map.new<str, str>(),
         options_json,
     }
@@ -863,6 +867,7 @@ pub struct TraceNetwork {
     pub headers_size: i64 = -1
     pub body_size: i64 = -1
     pub failure_text: str = ""
+    pub was_aborted: bool = false
     pub omit_file: bool = false
     pub request_headers_json: str = "[]"
     pub response_headers_json: str = "[]"
@@ -907,6 +912,14 @@ fn TraceStore.begin_action(
         let _ = ctx.waiting.remove(key)
         let _ = ctx.waiting_seen.remove(key)
         emit_group_end(mut ctx, pending)
+    }
+    if ctx.prior_waiting.get_cloned(key) is .Some(last_seen) {
+        if start_ms - last_seen < 2000.0 {
+            ctx.prior_waiting.insert(key, start_ms)
+            t.contexts.insert(action.context.clone(), move ctx)
+            return ""
+        }
+        let _ = ctx.prior_waiting.remove(key)
     }
     let call_id = alloc_call_id(mut t)
     let meta = action_meta(method, selector, action.value)
@@ -1127,9 +1140,86 @@ fn TraceStore.record_network(
         let status_text = http_status_text(entry.status)
         "{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$content_size,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":${entry.headers_size},\"bodySize\":$resp_body_size}"
     }
-    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$req_headers,\"queryString\":[],\"headersSize\":-1,\"bodySize\":$req_body_size$post_data_field},\"response\":$response_json,\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields,\"_monotonicTime\":$mono}}"
+    let aborted_field = if entry.was_aborted
+        || entry.failure_text == "net::ERR_FAILED"
+        || entry.failure_text == "net::ERR_ABORTED"
+        || entry.failure_text == "net::ERR_BLOCKED_BY_CLIENT" {
+        ",\"_wasAborted\":true"
+    } else {
+        ""
+    }
+    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$req_headers,\"queryString\":[],\"headersSize\":-1,\"bodySize\":$req_body_size$post_data_field},\"response\":$response_json,\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields$aborted_field,\"_monotonicTime\":$mono}}"
     emit_line(mut ctx.network_buf, line)
     t.contexts.insert(entry.context.clone(), move ctx)
+}
+
+priv fn trace_console_arg(arg: std.json.Cursor) -> str fails { std.json.Bad } {
+    if arg.opt_field("value")? is .Some(value) {
+        if value.kind()? == .Str { return value.as_str()? }
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    if arg.opt_str("unserializableValue")? is .Some(value) { return value }
+    arg.str_or("description", "undefined")?
+}
+
+fn TraceStore.record_console(
+    mut t: TraceStore,
+    context: str,
+    page_id: str,
+    method: str,
+    params: std.json.Cursor,
+) needs { std.sys.Clock } fails { std.json.Bad } {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let kind = ""
+    let text = ""
+    let url = ""
+    let line_num: u64 = 0
+    let col_num: u64 = 0
+    if method == "Runtime.consoleAPICalled" {
+        let raw_kind = params.str_or("type", "log")?
+        kind = if raw_kind == "warn" { "warning" } else { raw_kind }
+        let parts: Vec<str> = []
+        if params.opt_field("args")? is .Some(array) {
+            let args = array
+            while args.next_elem()? is .Some(arg) { parts.push(trace_console_arg(arg)?) }
+        }
+        text = std.text.join(parts, " ")
+        if params.opt_field("stackTrace")? is .Some(trace) {
+            let frames = trace.field("callFrames")?
+            if frames.next_elem()? is .Some(frame) {
+                url = frame.str_or("url", "")?
+                line_num = frame.u64_or("lineNumber", 0)?
+                col_num = frame.u64_or("columnNumber", 0)?
+            }
+        }
+    } else if method == "Console.messageAdded" {
+        if params.opt_field("message")? is .Some(message) {
+            let raw_kind = message.str_or("level", "log")?
+            kind = if raw_kind == "warn" { "warning" } else { raw_kind }
+            text = message.str_or("text", "")?
+            url = message.str_or("url", "")?
+            line_num = message.u64_or("line", 0)?
+            col_num = message.u64_or("column", 0)?
+        }
+    } else {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let ts = fmt_ms(now_mono_ms())
+    let page_field = if page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(page_id)}" }
+    let line = "{\"type\":\"console\",\"time\":$ts$page_field,\"messageType\":${std.json.encode(kind)},\"text\":${std.json.encode(text)},\"location\":{\"url\":${std.json.encode(url)},\"lineNumber\":$line_num,\"columnNumber\":$col_num}}"
+    emit_line(mut ctx.trace_buf, line)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn Page.trace_console_event(mut p: Page, source: str, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    let .Some(tab) = p.tabs.get_view(source) else { return }
+    p.tracing.record_console(tab.context.clone(), source, method, params)?
 }
 
 fn TraceStore.record_log(
@@ -1144,8 +1234,10 @@ fn TraceStore.record_log(
         t.contexts.insert(context.clone(), move ctx)
         return
     }
-    // A "~reason" reply asks the client to try the same action again.
-    if message.starts_with("~") && ctx.action_keys.get_cloned(call_id) is .Some(key) {
+    // A "~reason" reply (or an action_step retry slice) asks the client to try
+    // the same action again.
+    if (message.starts_with("~") || (message.contains(" after ") && message.ends_with(" ms")))
+        && ctx.action_keys.get_cloned(call_id) is .Some(key) {
         ctx.waiting.insert(key.clone(), call_id.clone())
         ctx.waiting_seen.insert(key, -1.0)
     }

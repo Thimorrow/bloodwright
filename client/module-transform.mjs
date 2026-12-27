@@ -12,7 +12,7 @@ const own = new URL('.', import.meta.url);
 const styles = new Set(['.css', '.less', '.scss']);
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
 
-function isCommonJS(fileName) {
+export function isCommonJS(fileName) {
   const extension = extname(fileName);
   if (extension === '.cts' || extension === '.cjs') return true;
   if (extension === '.mts' || extension === '.mjs') return false;

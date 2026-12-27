@@ -626,3 +626,92 @@ test('trace open rejects zip entries with path traversal', async () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('trace snapshot indexes Blood phase field and falls back to sanitized iframe HTML resources', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bw-trace-blood-'));
+  const cwd = join(tmp, 'cwd');
+  mkdirSync(cwd, { recursive: true });
+  try {
+    const zip = new ZipWriter();
+    const iframeHtml = Buffer.from('<html><body><script>window.__bad=1</script><p onclick="alert(1)">Outer</p><iframe src="/inner"></iframe></body></html>');
+    const innerHtml = Buffer.from('<html><body><p>Innermost</p></body></html>');
+    const traceEvents = [
+      { type: 'context-options', version: 10, browserName: 'chromium', platform: 'linux', options: {}, monotonicTime: 0 },
+      { type: 'before', callId: 'call@1', pageId: 'p1', class: 'Frame', method: 'click', params: { selector: 'a' }, startTime: 10 },
+      { type: 'after', callId: 'call@1', endTime: 20 },
+      {
+        type: 'frame-snapshot',
+        snapshot: {
+          callId: 'call@1',
+          phase: 'after',
+          pageId: 'p1',
+          frameId: 'f-main',
+          frameUrl: 'http://127.0.0.1:4567/page2',
+          timestamp: 20,
+          isMainFrame: true,
+          html: ['HTML', {}, ['BODY', {}, ['IFRAME', { id: 'frame1', src: '/iframe' }]]],
+        },
+      },
+    ];
+    const networkEvents = [
+      {
+        type: 'resource-snapshot',
+        snapshot: {
+          _monotonicTime: 12,
+          time: 5,
+          request: { method: 'GET', url: 'http://127.0.0.1:4567/iframe', headers: [] },
+          response: { status: 200, statusText: 'OK', headers: [{ name: 'content-type', value: 'text/html' }], content: { mimeType: 'text/html', _file: 'resources/iframe.html' }, bodySize: iframeHtml.length },
+        },
+      },
+      {
+        type: 'resource-snapshot',
+        snapshot: {
+          _monotonicTime: 14,
+          time: 5,
+          request: { method: 'GET', url: 'http://127.0.0.1:4567/inner', headers: [] },
+          response: { status: 200, statusText: 'OK', headers: [{ name: 'content-type', value: 'text/html' }], content: { mimeType: 'text/html', _file: 'resources/inner.html' }, bodySize: innerHtml.length },
+        },
+      },
+    ];
+    await zip.add('trace.trace', Buffer.from(traceEvents.map(e => JSON.stringify(e)).join('\n')));
+    await zip.add('trace.network', Buffer.from(networkEvents.map(e => JSON.stringify(e)).join('\n')));
+    await zip.add('resources/iframe.html', iframeHtml);
+    await zip.add('resources/inner.html', innerHtml);
+    const chunks = [];
+    for (const chunk of zip.output()) chunks.push(chunk);
+    const zipPath = join(tmp, 'blood.zip');
+    writeFileSync(zipPath, Buffer.concat(chunks));
+
+    await openTrace(zipPath, cwd);
+    const detail = runCli(['action', '1'], cwd);
+    assert.equal(detail.exitCode, 0, detail.stderr);
+    assert.match(detail.stdout, /Snapshots/);
+    assert.match(detail.stdout, /available: after/);
+
+    const trace = await loadTrace(cwd);
+    const server = await startSnapshotServer(trace, 'call@1', 'after');
+    try {
+      const mainHtml = await (await fetch(`${server.url}/snapshot/call%401?phase=after`)).text();
+      const frameMatch = mainHtml.match(/<IFRAME[^>]+src="([^"]+)"/i);
+      assert.ok(frameMatch, mainHtml);
+      const frameUrl = frameMatch[1].replaceAll('&amp;', '&');
+      assert.ok(frameUrl.startsWith(server.url + '/snapshot-frame?'), frameUrl);
+
+      const outerHtml = await (await fetch(frameUrl)).text();
+      assert.doesNotMatch(outerHtml, /<script/i);
+      assert.doesNotMatch(outerHtml, /onclick=/i);
+      assert.match(outerHtml, /Outer/);
+
+      const innerMatch = outerHtml.match(/<iframe[^>]+src="([^"]+)"/i);
+      assert.ok(innerMatch, outerHtml);
+      const innerUrl = innerMatch[1].replaceAll('&amp;', '&');
+      const innerResHtml = await (await fetch(innerUrl)).text();
+      assert.match(innerResHtml, /Innermost/);
+    } finally {
+      await server.stop();
+    }
+    await closeTrace(cwd);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
