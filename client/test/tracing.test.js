@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { writeFile, mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { Tracing, installTracing } from '../tracing.js';
 
 function createRecorder(handler = async () => '') {
@@ -341,4 +344,39 @@ test('mock BrowserContext integration preserves sequential queue order and closu
 
   context._closed = true;
   await assert.rejects(() => context.tracing.start(), /Context is closed/);
+});
+
+test('sources are sent only with an exported chunk of a trace which asked for them', async () => {
+  const { calls, request } = createRecorder();
+  const tracing = new Tracing(request);
+  const self = fileURLToPath(import.meta.url);
+
+  await tracing.start({ sources: true });
+  await tracing.stopChunk();
+  assert.deepEqual(calls.at(-1), ['trace.stopChunk', {}]);
+  await tracing.startChunk();
+  await tracing.stop({ path: 'out.zip' });
+  const sources = calls.at(-1)[1].sources;
+  assert.deepEqual(sources.map(source => source.file), [self]);
+  assert.match(sources[0].content, /sources are sent only/);
+
+  await tracing.start();
+  await tracing.stop({ path: 'out.zip' });
+  assert.deepEqual(calls.at(-1), ['trace.stop', { path: path.resolve('out.zip') }]);
+});
+
+test('stop and stopChunk report filesystem error codes', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'blood-tracing-'));
+  try {
+    const blocker = path.join(directory, 'blocker');
+    await writeFile(blocker, '');
+    const { request } = createRecorder(async method => {
+      throw new Error(`${method}: I/O error: File exists: ${blocker}`);
+    });
+    const tracing = new Tracing(request);
+    await assert.rejects(() => tracing.stop({ path: path.join(blocker, 'a.zip') }), { code: 'EEXIST', message: /^EEXIST: trace\.stop:/ });
+    await assert.rejects(() => tracing.stopChunk({ path: path.join(blocker, 'a.zip') }), { code: 'EEXIST' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

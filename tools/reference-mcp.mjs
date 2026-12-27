@@ -2,7 +2,8 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, writeFileSync, mkdirSync, lstatSync, constants, closeSync, openSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, writeFileSync, mkdirSync, lstatSync, readdirSync, unlinkSync, constants, closeSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as base, expect as baseExpect } from '../client/test.js';
 import { chromium } from '../client/index.js';
@@ -17,7 +18,7 @@ export async function writeFiles(files, {update = false} = {}) {
 // Log paths in server output are untrusted. Keep reads inside this test.
 export async function consoleEntries(response) {
   const name = response.events?.match(/New console entries: ([^\r\n#]+\.log)(?:#L\d+)?/)?.[1];
-  if (!name || !/^[\w.-]+\.log$/.test(name)) throw Error('Invalid console log path');
+  if (!name || !/^(?:\.playwright-mcp\/)?[\w.-]+\.log$/.test(name)) throw Error('Invalid console log path');
   const fd = openSync(test.info().outputPath(name), constants.O_RDONLY | constants.O_NOFOLLOW);
   try { return readFileSync(fd, 'utf8'); } finally { closeSync(fd); }
 }
@@ -47,8 +48,27 @@ function sessionEntry(params, response, cwd) {
   return ['### Tool call: ' + name, '- Args', block(args), '- Result', block(data), '', ''].join('\n');
 }
 
-function connect(browser, cwd, config) {
-  const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, BLOOD_ENGINE: browser,
+function evictOutput(cwd, limit) {
+  if (!(limit > 0)) return;
+  let files = [];
+  for (const entry of readdirSync(cwd, {withFileTypes:true})) {
+    if (!entry.isFile() || entry.name.startsWith('.')) continue;
+    const full = join(cwd, entry.name);
+    try {
+      const st = lstatSync(full, {bigint:true});
+      if (st.isFile()) files.push({full, size:Number(st.size), mtime:st.mtimeNs});
+    } catch {}
+  }
+  files.sort((a, b) => (a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : a.full.localeCompare(b.full)));
+  let total = files.reduce((sum, f) => sum + f.size, 0);
+  while (total > limit && files.length > 1) {
+    const oldest = files.shift();
+    try { unlinkSync(oldest.full); total -= oldest.size; } catch {}
+  }
+}
+
+function connect(browser, cwd, config, tmpDir = cwd) {
+  const env = { PATH: process.env.PATH, HOME: tmpDir, TMPDIR: tmpDir, BLOOD_ENGINE: browser,
     BLOOD_AGENT: 'mcp', BLOOD_MCP_REFERENCE: JSON.stringify(config) };
   if (!['chromium','firefox','webkit'].includes(browser)) throw Error('Unsupported MCP browser');
   const key = browser.toUpperCase();
@@ -100,6 +120,7 @@ function connect(browser, cwd, config) {
     async callTool(params) {
       const result = await rpc('tools/call', params);
       responseRoots.set(result, cwd);
+      if (config.outputMaxSize) evictOutput(cwd, config.outputMaxSize);
       if (log) {
         try {
           const entry = sessionEntry(params, result, cwd);
@@ -170,16 +191,25 @@ export const test = serverTest.extend({
       await use(async (options = {}) => {
         const {browser, config, outputDir, cwd: clientCwd, roots} = resolveConfig(options, {origin:server.PREFIX, cwd:info.outputPath(),
           browser:mcpBrowser, args:mcpArgs, caps:mcpCaps});
-        const cwd = outputDir ? info.outputPath(outputDir) : (clientCwd ?? info.outputPath());
+        const parsedRoots = !config.ignoreRoots && roots?.length
+          ? roots.map(r => { try { return r.uri.startsWith('file://') ? fileURLToPath(r.uri) : null; } catch { return null; } }).filter(Boolean)
+          : [];
+        const existingRoot = parsedRoots.find(p => lstatSync(p, {throwIfNoEntry:false})?.isDirectory());
+        const cwd = outputDir ? info.outputPath(outputDir) : (existingRoot ?? clientCwd ?? info.outputPath());
         config.absoluteCwd = cwd;
-        config.baseDir = clientCwd ?? info.outputPath();
-        if (roots?.length) config.roots = roots.map(r => r.uri.startsWith('file://') ? fileURLToPath(r.uri) : r.uri);
+        config.baseDir = existingRoot ?? clientCwd ?? info.outputPath();
+        if (parsedRoots.length) config.roots = parsedRoots;
         else if (clientCwd) config.roots = [clientCwd];
+        if (!config.isolated && !outputDir) {
+          const hash = parsedRoots[0] ? '-' + createHash('sha256').update(parsedRoots[0]).digest('hex').slice(0, 7) : '';
+          mkdirSync(join(info.outputPath('ms-playwright'), `mcp-${browser}${hash}`), {recursive:true, mode:0o700});
+        }
         if (outputDir) {
           try { mkdirSync(cwd, {mode:0o700}); }
           catch (error) { if (error.code !== 'EEXIST' || !lstatSync(cwd).isDirectory()) throw error; }
         }
-        const session = connect(browser, cwd, config);
+        const tmpDir = outputDir ? info.outputPath() : cwd;
+        const session = connect(browser, cwd, config, tmpDir);
         clients.push(session.client);
         await session.initialize(options.clientName);
         return {client:session.client, stderr:session.stderr};
@@ -209,7 +239,7 @@ export function parseResponse(response, cwd) {
   let snapshot, inlineSnapshot;
   if (link && cwd) {
     cwd = responseRoots.get(response) ?? cwd;
-    if (!/^[\w.-]+\.yml$/.test(link[1])) throw Error('Invalid snapshot path');
+    if (!/^(?:\.playwright-mcp\/)?[\w.-]+\.yml$/.test(link[1])) throw Error('Invalid snapshot path');
     const fd = openSync(join(cwd, link[1]), constants.O_RDONLY | constants.O_NOFOLLOW);
     try { snapshot = readFileSync(fd, 'utf8'); } finally { closeSync(fd); }
   } else if (raw && !link) inlineSnapshot = raw.replace(/^```yaml\n?/, '').replace(/\n?```$/, '');

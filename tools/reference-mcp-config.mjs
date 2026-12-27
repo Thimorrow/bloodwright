@@ -138,6 +138,7 @@ const oneLevel = oneOf('error', 'warning', 'info', 'debug');
 
 const SCHEMA = {
   capabilities,
+  allowUnrestrictedFileAccess: bool,
   saveSession: bool,
   saveTrace: bool,
   saveVideo: video,
@@ -217,6 +218,9 @@ const RECORDED = [
   ...['javaScriptEnabled', 'acceptDownloads', 'offline', 'serviceWorkers', 'extraHTTPHeaders', 'geolocation']
     .map(key => [key, ['browser.contextOptions.' + key]]),
 ];
+
+// Recorded settings that the driver does apply.
+const ENFORCED = ['secrets', 'redactUrlParams', 'codegen'];
 
 // The command line or environment replaces the file's proxy as a whole.
 function proxySettings(out) {
@@ -440,6 +444,7 @@ export function resolveConfig(options, {origin, cwd, browser, args = [], caps = 
   const active = replaced ? enabled : out.capabilities ?? [];
 
   const config = {origin, timeout:out['timeouts.action']};
+  if (out.allowUnrestrictedFileAccess) config.allowUnrestrictedFileAccess = true;
   if (out.saveSession) config.saveSession = true;
   if (out['timeouts.navigation']) config.navigationTimeout = out['timeouts.navigation'];
   if (out['snapshot.boxes'] !== undefined) config.boxes = out['snapshot.boxes'];
@@ -456,7 +461,7 @@ export function resolveConfig(options, {origin, cwd, browser, args = [], caps = 
     const value = sources.map(source => out[source]).find(item => item !== undefined);
     if (value === undefined || value === unremarkable) continue;
     config[field] = value;
-    unenforced.push(field);
+    if (!ENFORCED.includes(field)) unenforced.push(field);
   }
 
   const pick = keys => Object.fromEntries(Object.keys(keys)

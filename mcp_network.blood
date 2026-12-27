@@ -111,7 +111,7 @@ priv fn NetworkLogStore.observe(mut s: NetworkLogStore, session: str, owner: str
             s.entries[i].redirected = true
         }
         let request = params.field("request")?
-        let url = "${request.str_or("url", "")?}${request.str_or("urlFragment", "")?}"
+        let url = request.str_or("url", "")?
         let kind = params.str_or("type", "Other")?.lower()
         // Playwright never reports the browser's own favicon request.
         if kind == "other" && url.ends_with("/favicon.ico") { return }

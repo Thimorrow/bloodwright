@@ -88,7 +88,7 @@ try {
     [{env:{PW_LANG_NAME:'ruby'}}, /PW_LANG_NAME/], [{env:{PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION:'bad'}}, /navigation/],
     [{config:{timeouts:{navigation:-1}}}, /timeouts\.navigation/], [{config:{outputDir:'../outside'}}, /outside the test directory/],
     [{config:{outputDir:'.'}}, /outputDir/], [{config:{outputDir:'dir/out'}}, /outside the test directory/],
-    [{config:{allowUnrestrictedFileAccess:true}}, /allowUnrestrictedFileAccess/],
+    [{config:{allowUnrestrictedFileAccess:'yes'}}, /allowUnrestrictedFileAccess/],
     [{config:{browser:{cdpEndpoint:'x'}}}, /cdpEndpoint/], [{config:{browser:{remoteEndpoint:'x'}}}, /remoteEndpoint/],
     [{config:{browser:{launchOptions:{env:{}}}}}, /launchOptions\.env/], [{config:{browser:{launchOptions:{args:'x'}}}}, /launchOptions\.args/],
     [{config:{browser:{contextOptions:{recordHar:{}}}}}, /contextOptions\.recordHar/],
@@ -135,7 +135,8 @@ try {
   ]) {
     const {rest, unenforced} = extra({args});
     assert.deepEqual(rest, expected, args.join(' '));
-    assert.deepEqual(unenforced, Object.keys(expected).length ? Object.keys(expected) : ['proxy.bypass'], args.join(' '));
+    const enforced = ['secrets', 'redactUrlParams', 'codegen'];
+    assert.deepEqual(unenforced, Object.keys(expected).length ? Object.keys(expected).filter(key => !enforced.includes(key)) : ['proxy.bypass'], args.join(' '));
   }
   assert.equal(run({args:['--snapshot-mode=none']}).config.snapshot, 'none');
 
@@ -164,6 +165,9 @@ try {
     [6789, 2, false, false, false]);
   assert.deepEqual(nested.initScript, [script('a.js')]);
   assert.equal(nested.headed, true);
+
+  assert.equal(run({config:{allowUnrestrictedFileAccess:true}}).config.allowUnrestrictedFileAccess, true);
+  assert.equal(run({config:{allowUnrestrictedFileAccess:false}}).config.allowUnrestrictedFileAccess, undefined);
 
   // Client options.
   const client = run({cwd:'scripts', roots:[{name:'r', uri:'file:///r'}], rootsResponseDelay:5, args:['--init-script=a.js'],

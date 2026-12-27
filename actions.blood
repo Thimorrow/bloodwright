@@ -20,6 +20,7 @@ pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
     while !p.loaded.contains(loader) {
         let frame = p.receive(deadline)?
         p.observe(std.json.Cursor.new(frame))?
+        if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() { return }
     }
 }
 

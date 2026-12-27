@@ -74,7 +74,7 @@ fn Page.renderer_crashed(mut p: Page, session: str) needs { std.sys.Stdio } fail
 fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = false)
     needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, BrowserError } {
     let method = msg.str_or("method", "")?
-    if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
+    if (p.interactive || p.downloads.mcp_mode) && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
         return p.download_event(method, msg.field("params")?)?
     }
     // Firefox sends dialogClosed from inside removeTab. Page.handleDialog

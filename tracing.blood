@@ -20,6 +20,13 @@ priv struct ContextTrace {
     cross_chunk_resources: Map<str, Vec<u8>>
     group_stack: Vec<str>
     active_starts: Map<str, f64>
+    // An action which the client still retries, keyed by what it does.
+    waiting: Map<str, str>
+    waiting_seen: Map<str, f64>
+    action_keys: Map<str, str>
+    actions: u64 = 0
+    frame_width: u64 = 0
+    frame_height: u64 = 0
 }
 
 pub struct TraceStore {
@@ -154,6 +161,25 @@ priv fn parse_png_size(png: [u8]) -> (u64, u64) {
     (read_u32_be(png, 16), read_u32_be(png, 20))
 }
 
+// Read the size from the first start-of-frame marker.
+priv fn parse_jpeg_size(data: [u8]) -> (u64, u64) {
+    let at: u64 = 2
+    while at + 8 < data.len() && data[at] == 255 {
+        let marker = data[at + 1]
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            let height = (data[at + 5].to_u64() << 8) | data[at + 6].to_u64()
+            let width = (data[at + 7].to_u64() << 8) | data[at + 8].to_u64()
+            return (width, height)
+        }
+        at += 2 + ((data[at + 2].to_u64() << 8) | data[at + 3].to_u64())
+    }
+    (0, 0)
+}
+
+priv fn is_jpeg(data: [u8]) -> bool {
+    data.len() > 3 && data[0] == 255 && data[1] == 216
+}
+
 priv fn mime_extension(mime_type: str) -> str {
     let base = if (try std.text.split_once(mime_type, ";")).ok() is .Some(pair) {
         pair.before.trim()
@@ -266,7 +292,43 @@ priv fn reset_chunk_state(mut ctx: ContextTrace) {
     ctx.chunk_resources = Map.new<str, Vec<u8>>()
     ctx.group_stack = []
     ctx.active_starts = Map.new<str, f64>()
+    ctx.waiting = Map.new<str, str>()
+    ctx.waiting_seen = Map.new<str, f64>()
+    ctx.action_keys = Map.new<str, str>()
+    ctx.actions = 0
     ctx.recording = false
+}
+
+priv fn finish_waiting(mut ctx: ContextTrace) needs { std.sys.Clock } {
+    let keys: Vec<str> = []
+    for key in ctx.waiting.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        if ctx.waiting.remove(key) is .Some(call_id) { emit_group_end(mut ctx, call_id) }
+        let _ = ctx.waiting_seen.remove(key)
+    }
+}
+
+priv fn source_extension(file: str) -> str {
+    for ext in [".ts", ".tsx", ".mts", ".cts", ".jsx", ".mjs", ".cjs"] {
+        if file.ends_with(ext) { return ext.clone() }
+    }
+    ".js"
+}
+
+// Sources of the files which called the tracing API. A chunk without actions
+// has no call sites to show.
+priv fn add_sources(mut ctx: ContextTrace, stop: std.json.Cursor) fails { std.json.Bad } {
+    if !ctx.sources || ctx.actions == 0 { return }
+    let .Some(sources) = stop.opt_field("sources")? else { return }
+    let index: u64 = 0
+    while index < 64 {
+        let entry = try { sources.index(index)? } catch { std.json.Bad { .. } => break }
+        let file = entry.field("file")?.as_str()?
+        let content = entry.field("content")?.as_str()?
+        let name = "src/${sha1_hex(std.bytes.of_str(file))}${source_extension(file)}"
+        ctx.chunk_resources.insert(name, std.bytes.of_str(content))
+        index += 1
+    }
 }
 
 priv fn write_chunk_zip(ctx: ContextTrace, path: str) needs { std.sys.Fs }
@@ -370,6 +432,9 @@ priv fn handle_start(
         cross_chunk_resources: Map.new<str, Vec<u8>>(),
         group_stack: [],
         active_starts: Map.new<str, f64>(),
+        waiting: Map.new<str, str>(),
+        waiting_seen: Map.new<str, f64>(),
+        action_keys: Map.new<str, str>(),
     }
     start_new_chunk(mut ctx, open_pages)
     t.contexts.insert(context.clone(), move ctx)
@@ -427,9 +492,11 @@ priv fn handle_stop_chunk(
         if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
         return
     }
+    finish_waiting(mut ctx)
     close_all_groups(mut ctx)
     let result = if !path.is_empty() {
         add_coverage(mut ctx, c)?
+        add_sources(mut ctx, c)?
         try {
             write_chunk_zip(ctx, path)?
             ""
@@ -465,9 +532,11 @@ priv fn handle_stop(
         if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
         return
     }
+    finish_waiting(mut ctx)
     close_all_groups(mut ctx)
     if !path.is_empty() {
         add_coverage(mut ctx, c)?
+        add_sources(mut ctx, c)?
         write_chunk_zip(ctx, path)?
     }
 }
@@ -579,77 +648,92 @@ fn TraceStore.clear(mut t: TraceStore) {
     t.contexts.clear()
 }
 
-priv fn action_meta(method: str, selector: str, value: str) -> (str, str, str) {
-    if method == "goto" {
-        return ("Page", "goto", "{\"url\":${std.json.encode(value)}}")
+// Class and method as in Playwright's protocol, which trace readers use to
+// name an action. A title is only needed where those have no entry.
+priv struct ActionMeta {
+    cls: str
+    method: str
+    params: str
+    title: str = ""
+}
+
+priv fn selector_params(selector: str) -> str {
+    "{\"selector\":${std.json.encode(selector)}}"
+}
+
+priv fn frame_call(method: str, params: str) -> ActionMeta {
+    ActionMeta { cls: "Frame", method: method.clone(), params: params.clone() }
+}
+
+priv fn page_call(method: str, params: str) -> ActionMeta {
+    ActionMeta { cls: "Page", method: method.clone(), params: params.clone() }
+}
+
+// Commands which the client sends for its own bookkeeping.
+priv fn is_internal_action(method: str) -> bool {
+    method == "handle.dispose" || method == "handle.releaseAll" || method == "handle.adopt" ||
+    method == "page.poll" || method == "page.discard" || method == "page.rawEvaluate" ||
+    method == "page.utilityEvaluate" || method == "url" || method == "events" || method == "requestGC"
+}
+
+priv fn action_meta(method: str, selector: str, value: str) -> ActionMeta {
+    if method == "goto" || method == "frame.goto" || method == "frame.gotoWithReferer" {
+        return ActionMeta { cls: "Page", method: "goto", params: "{\"url\":${std.json.encode(value)}}", title: "Navigate {url}" }
     }
-    if method == "click" || method == "dblclick" || method == "hover"
-        || method == "focus" || method == "blur" || method == "check" || method == "uncheck" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
+    if method == "reload" || method == "goBack" || method == "goForward" { return page_call(method, "{}") }
+    if method == "setContent" { return frame_call("setContent", "{\"html\":${std.json.encode(value)}}") }
+    if method == "evaluate" || method == "handle.evaluate" || method == "handle.evaluateHandle" || method == "handle.callHandle" {
+        return frame_call("evaluateExpression", "{\"expression\":${std.json.encode(value)}}")
     }
-    if method == "fill" {
-        return ("Page", "fill", "{\"selector\":${std.json.encode(selector)},\"value\":${std.json.encode(value)}}")
+    if method == "evalOnSelector" || method == "evalOnSelectorAll" || method.starts_with("handle.locatorEvaluate") ||
+        method.starts_with("handle.evalOnElement") {
+        let kind = if method.ends_with("All") { "evalOnSelectorAll" } else { "evalOnSelector" }
+        return frame_call(kind, "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(value)}}")
     }
-    if method == "press" {
-        return ("Page", "press", "{\"selector\":${std.json.encode(selector)},\"key\":${std.json.encode(value)}}")
+    if method == "handle.elementHandle" { return frame_call("querySelector", selector_params(selector)) }
+    if method == "handle.elementHandles" { return frame_call("querySelectorAll", selector_params(selector)) }
+    if method == "upload.setInputFiles" { return frame_call("setInputFiles", if selector.is_empty() { "{}" } else { selector_params(selector) }) }
+    if method == "input.mouse.move" { return page_call("mouseMove", "{}") }
+    if method == "input.mouse.click" { return page_call("mouseClick", "{}") }
+    if method == "input.mouse.dblclick" { return frame_call("dblclick", "{}") }
+    if method == "input.keyboard.insertText" { return page_call("keyboardInsertText", "{\"text\":${std.json.encode(value)}}") }
+    if method == "setRoutes" { return page_call("setNetworkInterceptionPatterns", "{\"patterns\":${std.json.encode(value)}}") }
+    if method == "closePage" { return page_call("close", "{}") }
+    if method == "newPage" || method == "closeContext" {
+        return ActionMeta { cls: "BrowserContext", method: if method == "newPage" { "newPage" } else { "close" }, params: "{}" }
     }
     if method == "screenshot" {
-        if value.is_empty() { return ("Page", "screenshot", "{}") }
-        return ("Page", "screenshot", "{\"path\":${std.json.encode(value)}}")
+        return page_call("screenshot", if value.is_empty() { "{}" } else { "{\"path\":${std.json.encode(value)}}" })
     }
-    if method == "setContent" {
-        return ("Page", "setContent", "{\"html\":${std.json.encode(value)}}")
+    if method == "expect" || method == "expectText" || method.starts_with("assert.") {
+        return frame_call("expect", "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(method)},\"expected\":${std.json.encode(value)}}")
     }
-    if method == "title" || method == "url" || method == "content" || method == "snapshot" {
-        return ("Page", method.clone(), "{}")
+    if method == "count" { return frame_call("queryCount", selector_params(selector)) }
+    if method == "title" || method == "content" { return frame_call(method, "{}") }
+    if method == "fill" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"value\":${std.json.encode(value)}}") }
+    if method == "press" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"key\":${std.json.encode(value)}}") }
+    if method == "getAttribute" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"name\":${std.json.encode(value)}}") }
+    if method == "click" || method == "dblclick" || method == "hover" || method == "tap" || method == "focus" ||
+        method == "blur" || method == "check" || method == "uncheck" || method == "textContent" ||
+        method == "inputValue" || method == "innerHTML" || method == "innerText" || method == "isVisible" ||
+        method == "isChecked" || method == "isEnabled" || method == "isDisabled" || method == "isEditable" {
+        return frame_call(method, selector_params(selector))
     }
-    if method == "evaluate" {
-        return ("Page", "evaluate", "{\"expression\":${std.json.encode(value)}}")
+    let fields: Vec<str> = []
+    if !selector.is_empty() { fields.push("\"selector\":${std.json.encode(selector)}") }
+    if !value.is_empty() { fields.push("\"value\":${std.json.encode(value)}") }
+    page_call(method, "{${std.text.join(fields, ",")}}")
+}
+
+// A command for a child frame wraps the method and selector it runs there.
+priv fn unwrap_frame_action(method: str, selector: str) -> (str, str) {
+    if method != "handle.inFrame" { return (method.clone(), selector.clone()) }
+    try {
+        let scope = std.json.Cursor.new(selector)
+        (scope.field("method")?.as_str()?, scope.str_or("selector", "")?)
+    } catch {
+        std.json.Bad { .. } => (method.clone(), "")
     }
-    if method == "evalOnSelector" || method == "evalOnSelectorAll" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(value)}}")
-    }
-    if method == "getAttribute" {
-        return ("Page", "getAttribute", "{\"selector\":${std.json.encode(selector)},\"name\":${std.json.encode(value)}}")
-    }
-    if method == "setRoutes" {
-        return ("Page", "setRoutes", "{\"patterns\":${std.json.encode(value)}}")
-    }
-    if method == "expectText" {
-        return ("Locator", "expectText", "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
-    }
-    if method == "newPage" {
-        return ("BrowserContext", "newPage", "{}")
-    }
-    if method == "closePage" {
-        return ("Page", "close", "{}")
-    }
-    if method == "closeContext" {
-        return ("BrowserContext", "close", "{}")
-    }
-    if method == "textContent" || method == "inputValue" || method == "innerHTML"
-        || method == "innerText" || method == "allInnerTexts" || method == "allTextContents"
-        || method == "boundingBox" || method == "isVisible" || method == "isChecked"
-        || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
-        || method == "count" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
-    }
-    if method.starts_with("assert.") {
-        return ("Expect", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
-    }
-    let b = std.text.Builder.new()
-    b.push_byte(123)
-    let first = true
-    if !selector.is_empty() {
-        b.push_str("\"selector\":${std.json.encode(selector)}")
-        first = false
-    }
-    if !value.is_empty() {
-        if !first { b.push_byte(44) }
-        b.push_str("\"value\":${std.json.encode(value)}")
-    }
-    b.push_byte(125)
-    ("Page", method.clone(), b.finish())
 }
 
 pub struct TraceAction {
@@ -692,16 +776,34 @@ fn TraceStore.begin_action(
         t.contexts.insert(action.context.clone(), move ctx)
         return ""
     }
-    let call_id = alloc_call_id(mut t)
+    let (method, selector) = unwrap_frame_action(action.method, action.selector)
+    if is_internal_action(method) {
+        t.contexts.insert(action.context.clone(), move ctx)
+        return ""
+    }
     let start_ms = now_mono_ms()
-    let (cls, mapped_method, params_json) = action_meta(action.method, action.selector, action.value)
+    let key = "${action.page_id} $method $selector"
+    if ctx.waiting.get_cloned(key) is .Some(pending) {
+        if start_ms - (ctx.waiting_seen.get_cloned(key) ?? start_ms) < 2000.0 {
+            t.contexts.insert(action.context.clone(), move ctx)
+            return pending
+        }
+        // The client gave up on that attempt. This is a new action.
+        let _ = ctx.waiting.remove(key)
+        let _ = ctx.waiting_seen.remove(key)
+        emit_group_end(mut ctx, pending)
+    }
+    let call_id = alloc_call_id(mut t)
+    let meta = action_meta(method, selector, action.value)
     let parent = current_parent(ctx)
     let parent_json = if parent.is_empty() { "" } else { ",\"parentId\":${std.json.encode(parent)}" }
     let page_json = if action.page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(action.page_id)}" }
-    let title = "$cls.$mapped_method"
-    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)},\"title\":${std.json.encode(title)},\"class\":${std.json.encode(cls)},\"method\":${std.json.encode(mapped_method)},\"params\":$params_json$page_json$parent_json}"
+    let title = if meta.title.is_empty() { "" } else { ",\"title\":${std.json.encode(meta.title)}" }
+    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)}$title,\"class\":${std.json.encode(meta.cls)},\"method\":${std.json.encode(meta.method)},\"params\":${meta.params}$page_json$parent_json}"
     emit_line(mut ctx.trace_buf, line)
     ctx.active_starts.insert(call_id.clone(), start_ms)
+    ctx.action_keys.insert(call_id.clone(), key)
+    ctx.actions += 1
     t.contexts.insert(action.context.clone(), move ctx)
     call_id
 }
@@ -717,6 +819,20 @@ fn TraceStore.end_action(
         return
     }
     let now = now_mono_ms()
+    // An unfinished attempt stays open until a retry succeeds or fails.
+    if ctx.action_keys.get_cloned(outcome.call_id) is .Some(key) {
+        if ctx.waiting.get_cloned(key) == .Some(outcome.call_id.clone()) {
+            if ctx.waiting_seen.get_cloned(key) == .Some(-1.0) {
+                ctx.waiting_seen.insert(key.clone(), now)
+                if outcome.error_message.is_empty() {
+                    t.contexts.insert(outcome.context.clone(), move ctx)
+                    return
+                }
+            }
+            let _ = ctx.waiting.remove(key)
+            let _ = ctx.waiting_seen.remove(key)
+        }
+    }
     let start = ctx.active_starts.remove(outcome.call_id) ?? now
     let end_ms = if now < start { start } else { now }
     let err_json = if outcome.error_message.is_empty() {
@@ -747,36 +863,43 @@ fn TraceStore.record_screenshot(
     }
     let now = now_mono_ms()
     let wall = now_wall_ms()
-    let is_action = shot.phase == "before" || shot.phase == "action" || shot.phase == "after"
+    let jpeg = is_jpeg(png_bytes)
+    let is_action = !jpeg && !shot.call_id.is_empty() &&
+        (shot.phase == "before" || shot.phase == "action" || shot.phase == "after")
+    let extension = if jpeg { "jpeg" } else { "png" }
     let page_prefix = if shot.page_id.is_empty() { "page" } else { shot.page_id }
-    if is_action {
-        let file = if !shot.call_id.is_empty() {
-            "screenshots/${shot.call_id}-${shot.phase}.png"
-        } else {
-            ctx.screenshot_seq += 1
-            "screenshots/$page_prefix-${ctx.screenshot_seq}.png"
-        }
-        if !ctx.chunk_resources.contains_str(file) {
-            ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
-        }
-        let line = "{\"type\":\"screenshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now)},\"file\":${std.json.encode(file)}}"
-        emit_line(mut ctx.trace_buf, line)
-        if ctx.want_screenshots {
-            let (w, h) = parse_png_size(png_bytes)
-            let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
-            emit_line(mut ctx.trace_buf, frame_line)
-        }
+    let file = if is_action {
+        "screenshots/${shot.call_id}-${shot.phase}.png"
     } else {
         ctx.screenshot_seq += 1
-        let file = "screencast/$page_prefix-${ctx.screenshot_seq}.png"
-        if !ctx.chunk_resources.contains_str(file) {
-            ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
-        }
-        let (w, h) = parse_png_size(png_bytes)
-        let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
+        "screencast/$page_prefix-${ctx.screenshot_seq}.$extension"
+    }
+    // Retries of one action capture it again. Keep the first image of a phase.
+    if ctx.chunk_resources.contains_str(file) {
+        t.contexts.insert(shot.context.clone(), move ctx)
+        return
+    }
+    ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
+    if is_action {
+        let line = "{\"type\":\"screenshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now)},\"file\":${std.json.encode(file)}}"
+        emit_line(mut ctx.trace_buf, line)
+    }
+    if !is_action || ctx.want_screenshots {
+        let (w, h) = if jpeg { parse_jpeg_size(png_bytes) } else { parse_png_size(png_bytes) }
+        // A scaled frame still reports the size of the page it shows.
+        let width = if jpeg && ctx.frame_width > 0 { ctx.frame_width } else { w }
+        let height = if jpeg && ctx.frame_height > 0 { ctx.frame_height } else { h }
+        let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$width,\"height\":$height,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
         emit_line(mut ctx.trace_buf, frame_line)
     }
     t.contexts.insert(shot.context.clone(), move ctx)
+}
+
+fn TraceStore.set_frame_size(mut t: TraceStore, context: str, width: u64, height: u64) {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    ctx.frame_width = width
+    ctx.frame_height = height
+    t.contexts.insert(context.clone(), move ctx)
 }
 
 fn TraceStore.record_network(
@@ -832,19 +955,87 @@ fn TraceStore.record_log(
         t.contexts.insert(context.clone(), move ctx)
         return
     }
+    // A "~reason" reply asks the client to try the same action again.
+    if message.starts_with("~") && ctx.action_keys.get_cloned(call_id) is .Some(key) {
+        ctx.waiting.insert(key.clone(), call_id.clone())
+        ctx.waiting_seen.insert(key, -1.0)
+    }
     let ts = fmt_ms(now_mono_ms())
     let line = "{\"type\":\"log\",\"callId\":${std.json.encode(call_id)},\"time\":$ts,\"message\":${std.json.encode(message)}}"
     emit_line(mut ctx.trace_buf, line)
     t.contexts.insert(context.clone(), move ctx)
 }
 
+// Where the viewport is scrolled to, as a clip for a screenshot needs it. An
+// open dialog blocks the answer, so give up quickly.
+priv fn Page.trace_scroll_offset(mut p: Page) -> Option<(f64, f64)> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let active = p.session.clone()
+    p.process.write_all("{\"id\":$expected,\"method\":\"Page.getLayoutMetrics\",\"params\":{},\"sessionId\":${std.json.encode(active)}}\0")?
+    let deadline = std.sys.Clock.now() + 500000000
+    loop {
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { .. } => { let _ = p.quiet.insert(expected); return .None },
+            std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return .None },
+            e => { fail e }
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            if msg.opt_field("error")?.is_some() { return .None }
+            let viewport = msg.field("result")?.field("cssVisualViewport")?
+            return .Some((viewport.field("pageX")?.as_f64()?, viewport.field("pageY")?.as_f64()?))
+        }
+        p.observe(msg)?
+        if active != p.session {
+            let _ = p.quiet.insert(expected)
+            return .None
+        }
+    }
+}
+
+// Screencast frames are JPEG, scaled to fit 800x800 like Playwright's. Action
+// screenshots stay PNG, and then serve as the frames too.
+priv fn Page.trace_capture_params(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(tab) = p.tabs.get_view(p.session) else { return r#"{"format":"png"}"# }
+    let context = tab.context.clone()
+    if p.engine != "chromium" || p.tracing.wants_action_screenshots(context) { return r#"{"format":"png"}"# }
+    let width: u64 = 0
+    let height: u64 = 0
+    let density = 1.0
+    if p.page_sizes.get_cloned(p.session) is .Some(size) {
+        width = size.viewport.width
+        height = size.viewport.height
+    } else if p.context_emulation.get_view(context) is .Some(options) {
+        if options.viewport is .Some(viewport) {
+            width = viewport.width
+            height = viewport.height
+        }
+    }
+    if p.context_emulation.get_view(context) is .Some(options) { density = options.scale }
+    p.tracing.set_frame_size(context, width, height)
+    let longest = std.u64.to_f64(if width > height { width } else { height }) * density
+    if longest <= 800.0 { return r#"{"format":"jpeg","quality":90}"# }
+    let .Some((x, y)) = p.trace_scroll_offset()? else { return r#"{"format":"jpeg","quality":90}"# }
+    let scale = ""
+    std.text.push_f64_trimmed(mut scale, 800.0 / longest, 6)
+    let left = ""
+    std.text.push_f64_trimmed(mut left, x, 3)
+    let top = ""
+    std.text.push_f64_trimmed(mut top, y, 3)
+    "{\"format\":\"jpeg\",\"quality\":90,\"clip\":{\"x\":$left,\"y\":$top,\"width\":$width,\"height\":$height,\"scale\":$scale}}"
+}
+
 fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // A click can start a navigation too. Chromium can drop the capture
     // response during the commit. A diagnostic frame must not stall input.
+    let params = p.trace_capture_params()?
     let reply = if p.engine == "chromium" {
-        p.capture_call(r#"{"format":"png"}"#, true)?
-    } else { p.call("Page.captureScreenshot", r#"{"format":"png"}"#)? }
+        p.capture_call(params, true)?
+    } else { p.call("Page.captureScreenshot", params)? }
     let data = std.json.Cursor.new(reply).field("data")?.as_str()?
     std.enc.base64_decode_vec(data, .Standard)?
 }

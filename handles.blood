@@ -879,36 +879,119 @@ priv fn validate_handle_payload(value: str) fails { BrowserError } {
 // is pending. Frame IDs come from the browser, never from a selector string.
 // A cross-site renderer may host multiple same-site child frames. Resolve
 // the target session first and the particular execution world inside it second.
+// A frame that changes processes keeps its id, so a cached session can be stale.
 fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = "${p.session} $frame"
+    let deadline = std.sys.Clock.now() + 3000000000
+    let replaced = false
+    loop {
+        if p.worlds.get_cloned(key) is .Some(world) {
+            p.world = world
+            break
+        }
+        if p.engine != "chromium" { fail BrowserError { message: "Frame was detached" } }
+        let session = p.isolated.get_cloned(key) ?? ""
+        if !session.is_empty() {
+            if p.frame_session_alive(session, key)? {
+                p.world = p.worlds.get_cloned("$session $frame") ?? ""
+                p.session = session
+                break
+            }
+            // Forget only what belonged to the retired session.
+            if p.isolated.get_cloned(key) == .Some(session.clone()) { let _ = p.isolated.remove(key) }
+            let _ = p.worlds.remove("$session $frame")
+            let _ = p.helpers.remove("$session $frame")
+            replaced = true
+            continue
+        }
+        // The replacement document announces its context or renderer shortly
+        // after the old session goes away.
+        if replaced && std.sys.Clock.now() < deadline {
+            let _ = p.pump()?
+            continue
+        }
+        let attached = try {
+            p.attach_frame(frame, key)?
+            true
+        } catch {
+            BrowserError { message } => {
+                // A frame which just moved into this process has no target of
+                // its own and may not have published its context yet.
+                if !message.contains("No target with given id") || std.sys.Clock.now() >= deadline {
+                    fail BrowserError { message }
+                }
+                false
+            },
+            _ => ?
+        }
+        if attached { break }
+        let _ = p.pump()?
+    }
+    p.scope = "${p.session} $frame"
+}
+
+priv fn Page.attach_frame(mut p: Page, frame: str, key: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    // Validate that the requested target is embedded in this page.
+    let _ = p.call("DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame)}}")?
+    // The new document can publish its world or renderer while
+    // we resolve the owner. Never attach a second time in that case.
     if p.worlds.get_cloned(key) is .Some(world) {
         p.world = world
-    } else if p.engine == "chromium" {
-        let session = p.isolated.get_cloned(key) ?? ""
-        if session.is_empty() {
-            // Validate that the requested target is embedded in this page.
-            let _ = p.call("DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame)}}")?
-            // The new document can publish its world or renderer while
-            // we resolve the owner. Never attach a second time in that case.
-            if p.worlds.get_cloned(key) is .Some(world) {
-                p.world = world
-                p.scope = key
-                return
-            }
-            session = p.isolated.get_cloned(key) ?? ""
+        return
+    }
+    let session = p.isolated.get_cloned(key) ?? ""
+    if session.is_empty() {
+        let raw = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
+        session = std.json.Cursor.new(raw).field("sessionId")?.as_str()?
+        p.isolated.insert(key.clone(), session.clone())
+        p.session = session.clone()
+        let _ = p.call("Runtime.enable", "{}")?
+    }
+    p.session = session
+    p.world = p.worlds.get_cloned("${p.session} $frame") ?? ""
+}
+
+// Chromium may never answer a command for a renderer that is being swapped
+// out. Ping it and watch for the detachment before sending the real command.
+priv fn Page.frame_session_alive(mut p: Page, session: str, key: str) -> bool
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let home = p.session.clone()
+    p.process.write_all("{\"id\":$expected,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"0\"},\"sessionId\":${std.json.encode(session)}}\0")?
+    let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 10000000000 }
+    let deadline = std.sys.Clock.now() + limit_ns
+    loop {
+        if p.isolated.get_cloned(key) != .Some(session.clone()) {
+            let _ = p.quiet.insert(expected)
+            return false
         }
-        if session.is_empty() {
-            let raw = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(frame)},\"flatten\":true}")?
-            session = std.json.Cursor.new(raw).field("sessionId")?.as_str()?
-            p.isolated.insert(key.clone(), session.clone())
-            p.session = session.clone()
-            let _ = p.call("Runtime.enable", "{}")?
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { message } => {
+                let _ = p.quiet.insert(expected)
+                fail BrowserError { message }
+            },
+            e => { fail e }
         }
-        p.session = session
-        p.world = p.worlds.get_cloned("${p.session} $frame") ?? ""
-    } else { fail BrowserError { message: "Frame was detached" } }
-    p.scope = "${p.session} $frame"
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            let .Some(err) = msg.opt_field("error")? else { return true }
+            // Other errors are left for the real command to report.
+            return !err.str_or("message", "")?.contains("Session with given id not found")
+        }
+        p.observe(msg)?
+        if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() {
+            let _ = p.quiet.insert(expected)
+            return true
+        }
+        if home != p.session {
+            let _ = p.quiet.insert(expected)
+            fail BrowserError { message: "Target page, context or browser has been closed" }
+        }
+    }
 }
 
 priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, content: bool) -> str
@@ -1025,7 +1108,28 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
     defer { p.session = home; p.world = ""; p.scope = "" }
     if scope.opt_field("chain")? is .Some(chain) { p.sync_outer_visibility(chain.decode<Vec<str>>()?)? }
     p.enter_handle_frame(frame)?
-    p.scoped_handle(scope.field("method")?.as_str()?, scope.str_or("selector", "")?, value, .Some(frame))?
+    let inner = scope.field("method")?.as_str()?
+    let target_selector = scope.str_or("selector", "")?
+    let target = p.session.clone()
+    if target == home { return p.scoped_handle(inner, target_selector, value, .Some(frame))? }
+    // The frame's renderer can be retired after it was resolved. Chromium then
+    // rejects the command or drops it, and either way the document is gone.
+    let gone = "Execution context was destroyed, most likely because of a navigation"
+    try {
+        p.scoped_handle(inner, target_selector, value, .Some(frame.clone()))?
+    } catch {
+        BrowserError { message } => {
+            if message.contains("Session with given id not found") { fail BrowserError { message: gone.clone() } }
+            fail BrowserError { message }
+        },
+        std.sys.IoError { kind: .TimedOut, .. } => {
+            if p.isolated.get_cloned("$home $frame") == .Some(target.clone()) {
+                fail BrowserError { message: "Timed out waiting for the frame to respond" }
+            }
+            fail BrowserError { message: gone.clone() }
+        },
+        _ => ?
+    }
 }
 
 priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, frame: Option<str>) -> str
