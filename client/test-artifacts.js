@@ -23,8 +23,11 @@ export function fileHash(text) {
 }
 
 export function attemptDirectory(info, project, file) {
-  const stem = relative(project.testDir, file).replace(/\.(test|spec)\.[cm]?[jt]sx?$/, '').split(sep).join('-');
-  let name = stem + '-' + fileLabel(info.titlePath.join(' '));
+  const rel = relative(project.testDir, file);
+  const stem = rel.replace(/\.(test|spec)\.[cm]?[jt]sx?$/, '').split(sep).join('-');
+  const rootRel = project.rootDir ? relative(project.rootDir, file) : rel;
+  const parts = info.titlePath[0] === rel || info.titlePath[0] === rootRel ? info.titlePath.slice(1) : info.titlePath;
+  let name = stem + '-' + fileLabel(parts.join(' '));
   // Keep the readable ends of long names and distinguish their middles.
   if (name.length > 60) name = name.slice(0, 26) + '-' + fileHash(name).slice(0, 5) + '-' + name.slice(-27);
   if (project.id) name += '-' + fileLabel(project.id);

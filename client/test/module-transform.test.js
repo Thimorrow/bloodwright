@@ -34,3 +34,13 @@ test('reports the file and position of a syntax error', () => {
   assert.throws(() => transformModule(ts, pathToFileURL(file).href, 'const a = 1;\nconst = 2;\n'),
     error => error instanceof SyntaxError && error.message.startsWith(file + ':2:7: '));
 });
+
+test('loads css imports as empty modules in esm packages', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-transform-css-'));
+  try {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+    const file = join(dir, 'index.css');
+    const result = transformModule(ts, pathToFileURL(file).href, 'body { color: red; }');
+    assert.deepEqual(result, { format: 'commonjs', source: '', shortCircuit: true });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

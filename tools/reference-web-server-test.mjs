@@ -107,3 +107,27 @@ test('cleanup kills servers that ignore the graceful signal, including children'
   for (let i = 0; i < 40 && pids.some(running); ++i) await new Promise(done => setTimeout(done, 25));
   assert.deepEqual(pids.filter(running), []);
 });
+
+test('onOutput streams stdout before server is ready and abort interrupts without timeout error', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'blood-web-live-'));
+  const port = await freePort();
+  const controller = new AbortController();
+  let live = '';
+  try {
+    const started = await beginWebServers(cwd, {}, {
+      command: `node -e "console.log('early line'); console.log('READY_MARKER'); setInterval(() => {}, 1000)"`,
+      port, cwd, stdout: 'pipe', timeout: 3000,
+    }, Infinity, {
+      signal: controller.signal,
+      onOutput(stream, chunk) {
+        live += chunk;
+        if (live.includes('READY_MARKER') && !controller.signal.aborted) controller.abort(Error('SIGINT'));
+      },
+    });
+    const stopped = await started.finish();
+    assert.match(live, /\[WebServer\] early line/);
+    assert.match(stopped.stdout, /\[WebServer\] early line/);
+    assert.doesNotMatch(stopped.output, /Timed out waiting 3000ms/);
+    assert.doesNotMatch(started.errors.map(e => e.message).join('\n'), /Timed out waiting 3000ms/);
+  } finally { rmSync(cwd, {recursive:true, force:true}); }
+});

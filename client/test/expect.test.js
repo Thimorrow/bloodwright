@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { expect, withSoftAssertions } from '../expect.js';
+import { expect, mergeExpects, withSoftAssertions } from '../expect.js';
 
 test('matcherResult is attached on toBe and toEqual failures', () => {
   const actual = { a: 1 };
@@ -261,4 +261,46 @@ test('custom matchers see the timeout and reject equals()', () => {
   });
   extended.configure({timeout:1234})(null).toSeeTimeout(1234);
   assert.throws(() => extended(null).toCompare(), /not compatible with Playwright/);
+});
+
+test('toEqual failure header includes deep equality comment', () => {
+  assert.throws(
+    () => expect(2, 'one plus one should be two!').toEqual(3),
+    error => error.message === [
+      'one plus one should be two!',
+      '',
+      'expect(received).toEqual(expected) // deep equality',
+      '',
+      'Expected: 3',
+      'Received: 2',
+    ].join('\n'),
+  );
+});
+
+test('expect.getState exposes matcher state including configured timeout', () => {
+  const configured = expect.configure({ timeout: 2200 });
+  const state = configured.getState();
+  assert.equal(state.isNot, false);
+  assert.equal(state.promise, '');
+  assert.equal(state.timeout, 2200);
+  assert.equal(typeof state.utils.matcherHint, 'function');
+  assert.equal(typeof state.utils.printExpected, 'function');
+  assert.equal(typeof state.utils.printReceived, 'function');
+  assert.throws(() => state.equals(1, 1), /not compatible with Playwright/);
+});
+
+test('mergeExpects preserves builtin matcher overrides without mutating base expect', async () => {
+  const calls = [];
+  const baseLocator = { toString: () => "locator('h1')", async _assert() { calls.push('base'); } };
+  const expect1 = expect.extend({
+    async toBeVisible(locator) {
+      await expect(locator).toBeVisible();
+      calls.push('merged');
+      return { pass: true, message: () => '' };
+    },
+  });
+  const merged = mergeExpects(expect1);
+  await merged(baseLocator).toBeVisible();
+  await expect(baseLocator).toBeVisible();
+  assert.deepEqual(calls, ['base', 'merged', 'base']);
 });

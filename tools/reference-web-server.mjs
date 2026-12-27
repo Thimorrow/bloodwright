@@ -208,7 +208,7 @@ if (import.meta.main) {
   process.send({errors:failures}, () => process.exit(0));
 }
 
-export async function beginWebServers(cwd, env, servers, deadline, {label = 'config.webServer', signal} = {}) {
+export async function beginWebServers(cwd, env, servers, deadline, {label = 'config.webServer', signal, onOutput} = {}) {
   const child = fork(import.meta.filename, [], {
     cwd, execArgv:[], silent:true,
     env:{PLAYWRIGHT_TEST:'1', ...env, PATH:dirname(process.execPath), HOME:cwd, TMPDIR:cwd, NODE_NO_WARNINGS:'1'},
@@ -217,11 +217,18 @@ export async function beginWebServers(cwd, env, servers, deadline, {label = 'con
   for (const name of ['stdout', 'stderr'])
     child[name].setEncoding('utf8').on('data', chunk => {
       for (const key of ['output', name]) captured[key] = (captured[key] + chunk).slice(-outputLimit);
+      onOutput?.(name, chunk);
     });
   const closed = new Promise(done => child.once('close', done));
-  let failure;
+  let failure, interrupted = false;
   child.once('error', error => { failure = error; });
-  const interrupt = () => child.kill('SIGTERM');
+  const interrupt = () => { interrupted = true; child.kill('SIGTERM'); };
+  if (signal?.aborted) {
+    interrupted = true;
+    child.kill('SIGTERM');
+    await closed;
+    return {changes:{}, errors:[], async finish() { return {errors:[], ...captured}; }};
+  }
   signal?.addEventListener('abort', interrupt, {once:true});
   closed.then(() => signal?.removeEventListener('abort', interrupt));
   async function exchange(data, limit) {
@@ -236,13 +243,20 @@ export async function beginWebServers(cwd, env, servers, deadline, {label = 'con
       const response = once(child, 'message');
       child.send(data);
       const result = await Promise.race([response, closed.then(() => undefined)]);
-      if (!result) throw failure ?? Error(captured.output || 'webServer host exited prematurely');
+      if (!result) {
+        if (interrupted || signal?.aborted) return {changes:{}, errors:[]};
+        throw failure ?? Error(captured.output || 'webServer host exited prematurely');
+      }
       return result[0];
     } finally { clearTimeout(timer); clearTimeout(kill); }
   }
   const budget = Math.max(1, Math.round(Math.min(20000, deadline - performance.now())));
   const started = await exchange({servers, label, budget}, budget + stopLimit);
   return {...started, async finish() {
+    if (interrupted || child.exitCode !== null || child.signalCode !== null) {
+      await closed;
+      return {errors:[], ...captured};
+    }
     const stopped = await exchange('cleanup', stopLimit + 1000);
     await closed;
     return {...stopped, ...captured};

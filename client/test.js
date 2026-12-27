@@ -2,7 +2,7 @@ import { getCallSites } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { FixturePool, parseFixtureDependencies, setFixtureSite, checkRegistrationErrors } from './fixtures.js';
+import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors } from './fixtures.js';
 import { request as apiRequest } from './api.js';
 import { saveAttachment, snapshotFile } from './test-artifacts.js';
 import { expect } from './expect.js';
@@ -95,6 +95,8 @@ export function runWithTestContext(ctx, fn) {
 export function getActiveTestContext() {
   return activeRun.getStore();
 }
+
+setFixtureContextRunner(runWithTestContext, getActiveTestContext);
 
 export function resetRegistry() {
   registry.clear();
@@ -246,9 +248,324 @@ export function markSlow(info) {
 }
 
 function shortURL(value) {
+  if (typeof value !== 'string') return String(value);
   if (value.startsWith('data:')) return 'data:';
   const url = /^https?:/.test(value) && URL.parse(value);
   return url ? url.host + url.pathname + url.search : value;
+}
+
+function truncateString(value, limit = 200) {
+  return typeof value === 'string' && value.length > limit ? value.slice(0, limit) + '\u2026' : value;
+}
+
+export function _truncateStepParams(value) {
+  if (value === undefined || value === null) return value;
+  if (typeof value === 'string') return truncateString(value);
+  if (Array.isArray(value)) return value.map(_truncateStepParams);
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) out[k] = _truncateStepParams(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function formatLocatorSelector(selector) {
+  if (selector && typeof selector === 'object' && typeof selector.toString === 'function') return String(selector);
+  const text = String(selector);
+  return "locator('" + text.replaceAll('\\', '\\\\').replaceAll("'", "\\'") + "')";
+}
+
+function formatSelectOptions(values) {
+  const list = Array.isArray(values) ? values : [values];
+  return list.map(item => typeof item === 'string' ? { valueOrLabel: item } : item);
+}
+
+function pickClickParams(locator, options) {
+  const params = { locator };
+  if (options) {
+    for (const key of ['button', 'clickCount', 'modifiers', 'position']) {
+      if (options[key] !== undefined) params[key] = options[key];
+    }
+  }
+  return params;
+}
+
+function activeStepParent(ctx) {
+  const groups = ctx?.info?._tracingGroups;
+  if (groups?.length) return groups.at(-1).record;
+  return ctx?.activeStep ?? ctx?.info?._phase;
+}
+
+function stepAncestry(info, target) {
+  const roots = info?._stepTracker ?? info?._steps;
+  if (!roots || !target) return null;
+  const resolved = info?._stepMap?.get(target) ?? target;
+  function find(list, path) {
+    for (const s of list) {
+      if (s === resolved) return s.category === 'hook' ? null : [...path, s.title];
+      if (s.steps?.length) {
+        const next = s.category === 'hook' ? path : [...path, s.title];
+        const found = find(s.steps, next);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  return find(roots, []);
+}
+
+const instrumented = new WeakSet();
+
+function runApiStep(info, title, params, invoke, apiName) {
+  const ctx = activeRun.getStore();
+  if (ctx?.inApiStep || !info?._reportStep) return invoke();
+  const effectiveInfo = ctx?.info ?? info;
+  if (!effectiveInfo._reportStep) return invoke();
+  const step = effectiveInfo._reportStep('pw:api', title, activeStepParent(ctx));
+  const truncated = _truncateStepParams(params);
+  if (truncated !== undefined) step.record.params = truncated;
+  const target = params?.locator ?? params?.url;
+  if (target && title.endsWith(' ' + target)) {
+    const rawTitle = title.slice(0, -target.length - 1);
+    const fillMatch = /^Fill "(.*)"$/.exec(rawTitle);
+    step.record.title = fillMatch ? 'Fill "' + truncateString(fillMatch[1]) + '"' : rawTitle;
+    step.record.subtitle = params.url ? shortURL(target) : target;
+  }
+  const location = effectiveInfo._userLocation?.() ?? modifierLocation();
+  if (location && step.record.location === undefined) step.record.location = location;
+  const pending = effectiveInfo._pendingActions ??= new Set();
+  const pendingEntry = apiName ? { apiName, location, step, ownerStep: ctx?.activeStep } : null;
+  if (pendingEntry) pending.add(pendingEntry);
+  const nextCtx = ctx ? { ...ctx, activeStep: step.record, inApiStep: true } : { info: effectiveInfo, steps: [], activeStep: step.record, inApiStep: true };
+  return Promise.resolve()
+    .then(() => activeRun.run(nextCtx, invoke))
+    .then(value => {
+      if (pendingEntry) pending.delete(pendingEntry);
+      step.end();
+      return value;
+    }, error => {
+      if (pendingEntry) pending.delete(pendingEntry);
+      if (apiName && error instanceof Error && !error.message.startsWith(apiName + ': ') &&
+          (/Target page, context or browser has been closed/.test(error.message) || /^Timeout \d+ms exceeded\./.test(error.message))) {
+        error.message = apiName + ': ' + error.message;
+      }
+      step.end(error);
+      throw error;
+    });
+}
+
+function captureZone(ctx) {
+  if (!ctx) return undefined;
+  return { ...ctx, inApiStep: false };
+}
+
+export function _instrumentRequest(req, info) {
+  if (!req || !info?._reportStep || instrumented.has(req)) return req;
+  instrumented.add(req);
+  for (const [method, label] of [['get', 'GET'], ['post', 'POST'], ['put', 'PUT'], ['patch', 'PATCH'], ['delete', 'DELETE'], ['head', 'HEAD'], ['fetch', 'FETCH']]) {
+    if (typeof req[method] !== 'function') continue;
+    const orig = req[method].bind(req);
+    req[method] = (url, options) => {
+      const urlStr = typeof url === 'string' ? url : url?.url?.() ?? String(url);
+      const verb = method === 'fetch' ? (options?.method?.toUpperCase() ?? 'GET') : label;
+      return runApiStep(info, verb + ' ' + urlStr, { url: urlStr }, () => orig(url, options), 'apiRequestContext.' + method);
+    };
+  }
+  return req;
+}
+
+function instrumentRoute(route, info) {
+  if (!route || instrumented.has(route) || typeof route.fetch !== 'function') return route;
+  instrumented.add(route);
+  const origFetch = route.fetch.bind(route);
+  route.fetch = options => {
+    const req = route.request?.();
+    const urlStr = options?.url ?? req?.url?.() ?? '';
+    const verb = (options?.method ?? req?.method?.() ?? 'GET').toUpperCase();
+    return runApiStep(info, verb + ' ' + urlStr, { url: urlStr }, () => origFetch(options), 'route.fetch');
+  };
+  return route;
+}
+
+export function _instrumentPage(page, info, { ownsContext = false } = {}) {
+  if (!page || !info?._reportStep || instrumented.has(page)) return page;
+  instrumented.add(page);
+  const saved = new Map();
+  const wrap = (obj, key, fn) => {
+    if (!obj || typeof obj[key] !== 'function') return;
+    const orig = obj[key];
+    saved.set([obj, key], orig);
+    obj[key] = fn(orig);
+  };
+  if (!info._stepTracker) page._apiStep = (title, params, invoke) => runApiStep(info, title, params, invoke);
+  wrap(page, 'goto', orig => (url, options) =>
+    runApiStep(info, 'Navigate ' + url, { url }, () => orig.call(page, url, options), 'page.goto'));
+  wrap(page, 'setContent', orig => (...args) =>
+    runApiStep(info, 'Set content', undefined, () => orig.apply(page, args), 'page.setContent'));
+  wrap(page, 'content', orig => (...args) =>
+    runApiStep(info, 'Get content', undefined, () => orig.apply(page, args), 'page.content'));
+  wrap(page, 'click', orig => (selector, options) => {
+    const loc = formatLocatorSelector(selector);
+    return runApiStep(info, 'Click ' + loc, pickClickParams(loc, options), () => orig.call(page, selector, options), 'page.click');
+  });
+  wrap(page, 'dblclick', orig => (selector, options) => {
+    const loc = formatLocatorSelector(selector);
+    return runApiStep(info, 'Double click ' + loc, { locator: loc }, () => orig.call(page, selector, options), 'page.dblclick');
+  });
+  wrap(page, 'fill', orig => (selector, value, options) => {
+    const loc = formatLocatorSelector(selector);
+    const val = String(value);
+    return runApiStep(info, 'Fill ' + JSON.stringify(val) + ' ' + loc, { locator: loc, value: val }, () => orig.call(page, selector, value, options), 'page.fill');
+  });
+  wrap(page, 'press', orig => (selector, key, options) => {
+    const loc = formatLocatorSelector(selector);
+    const k = String(key);
+    return runApiStep(info, 'Press ' + JSON.stringify(k) + ' ' + loc, { locator: loc, key: k }, () => orig.call(page, selector, key, options), 'page.press');
+  });
+  wrap(page, 'selectOption', orig => (selector, values, options) => {
+    const loc = formatLocatorSelector(selector);
+    return runApiStep(info, 'Select option ' + loc, { locator: loc, options: formatSelectOptions(values) }, () => orig.call(page, selector, values, options), 'page.selectOption');
+  });
+  wrap(page, 'dispatchEvent', orig => (selector, type, init, options) => {
+    const loc = formatLocatorSelector(selector);
+    const t = String(type);
+    return runApiStep(info, 'Dispatch ' + JSON.stringify(t) + ' ' + loc, { locator: loc, type: t }, () => orig.call(page, selector, type, init, options), 'page.dispatchEvent');
+  });
+  wrap(page, 'dragAndDrop', orig => (source, target, options) =>
+    runApiStep(info, 'Drag and drop', { source: formatLocatorSelector(source), target: formatLocatorSelector(target) }, () => orig.call(page, source, target, options), 'page.dragAndDrop'));
+  wrap(page, 'setViewportSize', orig => (size, ...rest) =>
+    runApiStep(info, 'Set viewport size', size ? { width: size.width, height: size.height } : undefined, () => orig.call(page, size, ...rest), 'page.setViewportSize'));
+  wrap(page, 'evaluate', orig => (...args) =>
+    runApiStep(info, 'Evaluate', undefined, () => orig.apply(page, args), 'page.evaluate'));
+  wrap(page, 'waitForTimeout', orig => ms =>
+    runApiStep(info, 'Wait for timeout', undefined, () => orig.call(page, ms), 'page.waitForTimeout'));
+  wrap(page, 'waitForNavigation', orig => options =>
+    runApiStep(info, 'Wait for navigation', undefined, () => orig.call(page, options), 'page.waitForNavigation'));
+  wrap(page, 'waitForSelector', orig => (selector, options) => {
+    const loc = formatLocatorSelector(selector);
+    const params = { locator: loc, ...(options?.state !== undefined && { state: options.state }) };
+    return runApiStep(info, 'Wait for selector ' + loc, params, () => orig.call(page, selector, options), 'page.waitForSelector');
+  });
+  wrap(page, 'waitForEvent', orig => (event, optionsOrPredicate) => {
+    const captured = captureZone(activeRun.getStore());
+    const wrapped = typeof optionsOrPredicate === 'function'
+      ? (...args) => captured ? activeRun.run(captured, () => optionsOrPredicate(...args)) : optionsOrPredicate(...args)
+      : optionsOrPredicate && typeof optionsOrPredicate.predicate === 'function'
+        ? { ...optionsOrPredicate, predicate: (...args) => captured ? activeRun.run(captured, () => optionsOrPredicate.predicate(...args)) : optionsOrPredicate.predicate(...args) }
+        : optionsOrPredicate;
+    return runApiStep(info, 'Wait for event ' + JSON.stringify(String(event)), undefined, () => orig.call(page, event, wrapped), 'page.waitForEvent');
+  });
+  wrap(page, 'waitForResponse', orig => (urlOrPredicate, options) => {
+    const captured = captureZone(activeRun.getStore());
+    const wrapped = typeof urlOrPredicate === 'function'
+      ? (...args) => captured ? activeRun.run(captured, () => urlOrPredicate(...args)) : urlOrPredicate(...args)
+      : urlOrPredicate;
+    return runApiStep(info, 'Wait for event "response"', undefined, () => orig.call(page, wrapped, options), 'page.waitForResponse');
+  });
+  wrap(page, 'waitForRequest', orig => (urlOrPredicate, options) => {
+    const captured = captureZone(activeRun.getStore());
+    const wrapped = typeof urlOrPredicate === 'function'
+      ? (...args) => captured ? activeRun.run(captured, () => urlOrPredicate(...args)) : urlOrPredicate(...args)
+      : urlOrPredicate;
+    return runApiStep(info, 'Wait for event "request"', undefined, () => orig.call(page, wrapped, options), 'page.waitForRequest');
+  });
+  wrap(page, 'route', orig => (url, handler, options) => {
+    const captured = captureZone(activeRun.getStore());
+    const wrapped = typeof handler === 'function'
+      ? (route, request) => {
+          instrumentRoute(route, info);
+          return captured ? activeRun.run(captured, () => handler(route, request)) : handler(route, request);
+        }
+      : handler;
+    return orig.call(page, url, wrapped, options);
+  });
+  wrap(page, 'close', orig => options => {
+    const title = ownsContext || page._ownsContext ? 'Close context' : 'Close page';
+    return runApiStep(info, title, undefined, () => orig.call(page, options), 'page.close');
+  });
+  if (page.keyboard) {
+    wrap(page.keyboard, 'type', orig => (text, options) => {
+      const t = String(text);
+      return runApiStep(info, 'Type ' + JSON.stringify(t), { text: t }, () => orig.call(page.keyboard, text, options), 'keyboard.type');
+    });
+  }
+  if (page.mouse) {
+    wrap(page.mouse, 'move', orig => (x, y, options) =>
+      runApiStep(info, 'Mouse move', { x, y }, () => orig.call(page.mouse, x, y, options), 'mouse.move'));
+    wrap(page.mouse, 'wheel', orig => (deltaX, deltaY) =>
+      runApiStep(info, 'Mouse wheel', { deltaX, deltaY }, () => orig.call(page.mouse, deltaX, deltaY), 'mouse.wheel'));
+  }
+  if (page.request) _instrumentRequest(page.request, info);
+  page._restoreApiSteps = () => {
+    delete page._apiStep;
+    delete page._restoreApiSteps;
+    for (const [[obj, key], orig] of saved) {
+      obj[key] = orig;
+    }
+    instrumented.delete(page);
+  };
+  return page;
+}
+
+export function _instrumentContext(context, info) {
+  if (!context || !info?._reportStep || instrumented.has(context)) return context;
+  instrumented.add(context);
+  if (context.tracing) {
+    if (typeof context.tracing.group === 'function') {
+      const origGroup = context.tracing.group.bind(context.tracing);
+      context.tracing.group = async (name, options) => {
+        const ctx = activeRun.getStore();
+        const effectiveInfo = ctx?.info ?? info;
+        const step = effectiveInfo._reportStep?.('pw:api', 'Trace ' + JSON.stringify(String(name)), activeStepParent(ctx));
+        if (step) (effectiveInfo._tracingGroups ??= []).push(step);
+        return origGroup(name, options);
+      };
+    }
+    if (typeof context.tracing.groupEnd === 'function') {
+      const origGroupEnd = context.tracing.groupEnd.bind(context.tracing);
+      context.tracing.groupEnd = async () => {
+        const ctx = activeRun.getStore();
+        const effectiveInfo = ctx?.info ?? info;
+        const step = effectiveInfo._tracingGroups?.pop();
+        try { return await origGroupEnd(); }
+        finally { step?.end(); }
+      };
+    }
+  }
+  if (typeof context.newPage === 'function') {
+    const origNewPage = context.newPage.bind(context);
+    context.newPage = async (...args) => {
+      const page = await origNewPage(...args);
+      return _instrumentPage(page, getActiveTestContext()?.info ?? info, { ownsContext: false });
+    };
+  }
+  return context;
+}
+
+export function _instrumentBrowser(browser, info) {
+  if (!browser || !info?._reportStep || instrumented.has(browser)) return browser;
+  instrumented.add(browser);
+  if (typeof browser.newPage === 'function') {
+    const origNewPage = browser.newPage.bind(browser);
+    browser.newPage = async (...args) => {
+      const activeInfo = getActiveTestContext()?.info ?? info;
+      const page = await runApiStep(activeInfo, 'Create page', undefined, () => origNewPage(...args), 'browser.newPage');
+      page._ownsContext = true;
+      return _instrumentPage(page, activeInfo, { ownsContext: true });
+    };
+  }
+  if (typeof browser.newContext === 'function') {
+    const origNewContext = browser.newContext.bind(browser);
+    browser.newContext = async (...args) => {
+      const activeInfo = getActiveTestContext()?.info ?? info;
+      const context = await origNewContext(...args);
+      return _instrumentContext(context, activeInfo);
+    };
+  }
+  return browser;
 }
 
 // Keep fixture setup and teardown separate: use() spans the entire test.
@@ -272,6 +589,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         // The worker outlives individual test.use scopes. Resolve the
         // defaults of the current test at each manual context creation.
         browser._contextDefaults = () => getActiveTestContext()?.info?._contextDefaults;
+        const activeInfo = getActiveTestContext()?.info;
+        if (activeInfo?._reportStep) _instrumentBrowser(browser, activeInfo);
         try { await use(browser); }
         finally { await browser.close(); }
       },
@@ -295,11 +614,13 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     } : captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
     request: {
       scope: 'test',
-      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent }, use) => {
+      fn: async ({ baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent }, use, info) => {
         // This fixture owns a separate cookie jar and never launches a browser.
-        const request = await apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent});
+        const request = await fixtureOperation('request', 'Create request context', () =>
+          apiRequest.newContext({baseURL, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent}));
+        if (info?._reportStep) _instrumentRequest(request, info);
         try { await use(request); }
-        finally { await request.dispose(); }
+        finally { await fixtureOperation('request', undefined, () => request.dispose()); }
       },
     },
     _combinedContextOptions: {
@@ -330,6 +651,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       fn: async ({browser, _combinedContextOptions, actionTimeout, navigationTimeout, trace, screenshot, video}, use, info) => {
         const recording = info?._captures?.video(video);
         const context = await fixtureOperation('context', 'Create context', () => browser.newContext(_combinedContextOptions, recording?.options));
+        if (info?._reportStep) _instrumentContext(context, info);
         try {
           recording?.follow(context);
           await configureReferenceClock(context);
@@ -339,6 +661,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           try { await use(context); }
           finally { await stop?.(); }
         } finally {
+          while (info?._tracingGroups?.length) info._tracingGroups.pop().end();
           await fixtureOperation('context', 'Close context', () => context.close());
           await recording?.save();
         }
@@ -349,28 +672,11 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       fn: async ({ context }, use) => {
         const page = await fixtureOperation('page', 'Create page', () => context.newPage());
         const info = activeRun.getStore()?.info;
-        if (info?._reportStep) {
-          page._apiStep = async (title, params, invoke) => {
-            const step = info._reportStep('pw:api', title, activeRun.getStore()?.activeStep);
-            if (params) step.record.params = params;
-            // The target of an action is shown as its subtitle.
-            const target = params?.locator ?? params?.url;
-            if (target && title.endsWith(' ' + target)) {
-              step.record.title = title.slice(0, -target.length - 1);
-              step.record.subtitle = params.url ? shortURL(target) : target;
-            }
-            try { return await invoke(); }
-            catch (error) { step.end(error); throw error; }
-            finally { step.end(); }
-          };
-          const goto = page.goto, setContent = page.setContent;
-          page.goto = (url, options) => page._apiStep('Navigate ' + url, {url}, () => goto.call(page, url, options));
-          page.setContent = (...args) => page._apiStep('Set content', undefined, () => setContent.apply(page, args));
-        }
+        if (info?._reportStep) _instrumentPage(page, info, { ownsContext: false });
         try { await use(page); }
         finally {
           if (info?._reportStep) {
-            await fixtureOperation('page', undefined, () => { delete page._apiStep; delete page.goto; delete page.setContent; });
+            await fixtureOperation('page', undefined, () => page._restoreApiSteps?.());
           }
         }
       },
@@ -741,19 +1047,31 @@ function createTestType(pool, groups = []) {
     const stepStack = ctx?.steps ?? [];
     const now = performance.now();
     const boxes = options.box && ctx?.info?._boxError;
+    const callStack = new Error().stack;
+    const callerFrame = callStack?.split('\n').find(line =>
+      /^\s+at /.test(line) && !line.includes(import.meta.url) && !/\bnode:/.test(line));
     let boxedStack;
-    const record = ctx?.info?._steps && {title, ...(options.params && {params:options.params}),
-      ...(options.subtitle !== undefined && {subtitle:options.subtitle})};
+    const record = ctx?.info?._steps ? {title, ...(options.params && {params:options.params}),
+      ...(options.subtitle !== undefined && {subtitle:options.subtitle})} : undefined;
+    const trackedRecord = ctx?.info?._stepTracker ? { title, steps: [], _tracked: true } : undefined;
+    const activeRecord = record ?? trackedRecord;
     const softBefore = ctx?.info?.errors?.length ?? 0;
     if (record) {
-      const parent = ctx.activeStep ?? ctx.info._phase;
+      const parent = (ctx.activeStep && !ctx.activeStep._tracked ? ctx.activeStep : null) ?? ctx.info._phase;
       const children = parent ? parent.steps ??= [] : ctx.info._steps;
       if (ctx.info._captures) Object.assign(record, {startTime:new Date(),
         location:ctx.info._userLocation?.() ?? modifierLocation()});
       children.push(record);
       ctx.info._stepBoundary?.(record, 'begin');
     }
-    const titlePath = [...(ctx?.info?.titlePath || []), ...stepStack, title];
+    if (trackedRecord) {
+      if (record) ctx.info._stepMap?.set(record, trackedRecord);
+      const parent = ctx.activeStep ? (ctx.info._stepMap?.get(ctx.activeStep) ?? (ctx.activeStep._tracked ? ctx.activeStep : null)) : null;
+      const children = parent ? parent.steps ??= [] : ctx.info._stepTracker;
+      children.push(trackedRecord);
+    }
+    const ancestry = stepAncestry(ctx?.info, ctx?.activeStep);
+    const titlePath = [...(ctx?.info?.titlePath || []), ...(ancestry ?? stepStack), title];
     const stepInfo = {
       titlePath,
       annotations:[],
@@ -778,7 +1096,7 @@ function createTestType(pool, groups = []) {
           record.location = ctx.info._userLocation?.(stack, options.box ? 1 : 0) ?? record.location;
         if (boxes) boxedStack = stack;
         // Awaiting here keeps this step in the async stacks of nested steps.
-        return await (ctx ? activeRun.run({...ctx, steps:[...stepStack, title], activeStep:record,
+        return await (ctx ? activeRun.run({...ctx, steps:[...stepStack, title], activeStep:activeRecord,
           boxedStack:boxedStack ?? ctx.boxedStack}, () => body(stepInfo)) : body(stepInfo));
       })();
       if (options.timeout && options.timeout > 0) {
@@ -786,6 +1104,19 @@ function createTestType(pool, groups = []) {
           timer = setTimeout(() => {
             const error = new Error(`Step timeout of ${options.timeout}ms exceeded.`);
             error.name = 'TimeoutError';
+            if (callerFrame) error.stack = error.toString() + '\n' + callerFrame;
+            const pending = ctx?.info?._pendingActions;
+            if (pending?.size) {
+              for (const entry of [...pending]) {
+                pending.delete(entry);
+                const interrupted = new Error(entry.apiName + ': Test ended.');
+                if (entry.location) {
+                  interrupted.stack = interrupted.toString() + '\n    at ' + entry.location.file + ':' + entry.location.line + ':' + entry.location.column;
+                }
+                entry.step.end(interrupted);
+                (ctx.info._interruptedStepErrors ??= []).push(interrupted);
+              }
+            }
             reject(error);
           }, options.timeout);
         });
@@ -798,6 +1129,10 @@ function createTestType(pool, groups = []) {
         return undefined;
       }
       if (boxedStack) ctx.info._boxError(error, boxedStack);
+      else if (!ctx?.boxedStack && callerFrame && error instanceof Error && typeof error.stack === 'string') {
+        const site = /([^/\\()\s]+:\d+):\d+\)?$/.exec(callerFrame.trim())?.[1];
+        if (!site || !error.stack.includes(site + ':')) error.stack += '\n' + callerFrame;
+      }
       if (record) record.error = ctx.info._reportError?.(error) ?? {message:String(error)};
       throw error;
     } finally {

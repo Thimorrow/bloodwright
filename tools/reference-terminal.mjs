@@ -162,7 +162,10 @@ export function terminalOutput(report, format, options, env) {
       for (const error of result.errors) {
         // With a separate diagnostic stream keep the compact stack, otherwise
         // source lines can look like another copy of a write to stderr.
-        diagnostics.push(diagnosticText(error, !!result.stderr.length));
+        const text = diagnosticText(error, !!result.stderr.length);
+        diagnostics.push(text.split('\n').map(line =>
+          !line || line.startsWith('    ') ? line : '    ' + line
+        ).join('\n'));
       }
       if (result.status === 'passed') diagnostics.push('Expected to fail, but passed.');
       const attachments = result.attachments.filter(a => a.name !== 'error-context');
@@ -181,7 +184,7 @@ export function terminalOutput(report, format, options, env) {
       lines.push('Slow test file: ' + file + ' (' + elapsed(ms) + ')');
     if (slow.length) lines.push('Consider running tests from slow files in parallel.');
   }
-  for (const error of report.errors) lines.push(error.message);
+  for (const error of report.errors) lines.push(error.snippet ? diagnosticText(error) : error.message);
   if (count && report.errors.length) lines.push((report.errors.length === 1 ? '1 error was' : report.errors.length + ' errors were') +
     ' not a part of any test, see above for details');
   const {expected, unexpected, skipped, flaky} = report.stats;

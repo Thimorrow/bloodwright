@@ -132,7 +132,10 @@ export class Locator extends Queries {
       if (!isText) this._check(value, key);
       this._selector += ' >> internal:' + op + '=' + (isText ? textValue(value, false) : JSON.stringify(value._selector));
     }
-    if (options.visible !== undefined) this._selector += ' >> visible=' + Boolean(options.visible);
+    if (options.visible !== undefined) {
+      this._selector += ' >> visible=' + Boolean(options.visible);
+      if (options.visible) this._display = join(this._display, 'visible()');
+    }
   }
   _query(selector, display, opts) {
     return new Locator(this._frame, child(this._selector, selector), join(this._display, display), opts);
@@ -203,11 +206,24 @@ export class Locator extends Queries {
       selector = this._frame._targetSelector(selector.slice(this._frame._prefix.length));
     }
     const invoke = () => this._page.click(selector, {...options, strict:true});
-    return this._page._apiStep ? this._page._apiStep('Click ' + this, {locator:String(this)}, invoke) : invoke();
+    if (!this._page._apiStep) return invoke();
+    const params = { locator: String(this) };
+    if (options) {
+      for (const key of ['button', 'clickCount', 'modifiers', 'position']) {
+        if (options[key] !== undefined) params[key] = options[key];
+      }
+    }
+    return this._page._apiStep('Click ' + this, params, invoke);
   }
-  dblclick(options) { return this._page.dblclick(this._target, {...options, strict:true}); }
+  dblclick(options) {
+    const invoke = () => this._page.dblclick(this._target, {...options, strict:true});
+    return this._page._apiStep ? this._page._apiStep('Double click ' + this, {locator:String(this)}, invoke) : invoke();
+  }
   tap(options) { return this._page.tap(this._target, { ...options, strict: true }); }
-  clear(options) { return this.fill('', options); }
+  clear(options) {
+    const invoke = () => this._page.fill(this._target, '', options);
+    return this._page._apiStep ? this._page._apiStep('Clear ' + this, {locator:String(this)}, invoke) : invoke();
+  }
   async isHidden() { return !await this.isVisible(); }
   async boundingBox(options) {
     const handle = await this._page.waitForSelector(this._target, {...options, strict:true, state:'attached'});
@@ -224,7 +240,10 @@ export class Locator extends Queries {
       throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
     }
   }
-  evaluate(fn, arg, options) { return this._evaluate('_locatorEvaluate', fn, arg, options); }
+  evaluate(fn, arg, options) {
+    const invoke = () => this._evaluate('_locatorEvaluate', fn, arg, options);
+    return this._page._apiStep ? this._page._apiStep('Evaluate ' + this, {locator:String(this)}, invoke) : invoke();
+  }
   evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._target, fn, arg); }
   evaluateHandle(fn, arg, options) { return this._evaluate('_locatorEvaluateHandle', fn, arg, options); }
   elementHandle(options) { return this._page._locatorElementHandle(this._target, options); }
@@ -252,9 +271,29 @@ export class Locator extends Queries {
   }
   waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._target, fn, arg, options); }
   async waitFor(options) {
-    await waitForSelector(this._page, this._page, this._target, {...options, strict:true}, this);
+    const invoke = () => waitForSelector(this._page, this._page, this._target, {...options, strict:true}, this);
+    if (!this._page._apiStep) return invoke();
+    const params = { locator: String(this), ...(options?.state !== undefined && { state: options.state }) };
+    return this._page._apiStep('Wait for selector ' + this, params, invoke);
   }
 }
+
+function formatSelectOptions(values) {
+  const list = Array.isArray(values) ? values : [values];
+  return list.map(item => typeof item === 'string' ? { valueOrLabel: item } : item);
+}
+
+const locatorStepMeta = {
+  fill: (self, [value]) => ({ title: 'Fill ' + JSON.stringify(String(value)) + ' ' + self, params: { locator: String(self), value: String(value) } }),
+  press: (self, [key]) => ({ title: 'Press ' + JSON.stringify(String(key)) + ' ' + self, params: { locator: String(self), key: String(key) } }),
+  type: (self, [text]) => ({ title: 'Type ' + JSON.stringify(String(text)) + ' ' + self, params: { locator: String(self), text: String(text) } }),
+  selectOption: (self, [values]) => ({ title: 'Select option ' + self, params: { locator: String(self), options: formatSelectOptions(values) } }),
+  dispatchEvent: (self, [type]) => ({ title: 'Dispatch ' + JSON.stringify(String(type)) + ' ' + self, params: { locator: String(self), type: String(type) } }),
+  count: self => ({ title: 'Query count ' + self, params: { locator: String(self) } }),
+  hover: self => ({ title: 'Hover ' + self, params: { locator: String(self) } }),
+  check: self => ({ title: 'Check ' + self, params: { locator: String(self) } }),
+  uncheck: self => ({ title: 'Uncheck ' + self, params: { locator: String(self) } }),
+};
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
@@ -262,7 +301,13 @@ for (const method of [
   'count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
-  Locator.prototype[method] = function(...args) { return this._page[method](this._target, ...args); };
+  const meta = locatorStepMeta[method];
+  Locator.prototype[method] = function(...args) {
+    const invoke = () => this._page[method](this._target, ...args);
+    if (!meta || !this._page._apiStep) return invoke();
+    const { title, params } = meta(this, args);
+    return this._page._apiStep(title, params, invoke);
+  };
 }
 
 for (const method of ['focus','blur']) {

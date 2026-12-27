@@ -57,9 +57,9 @@ test('reference overrides inherit worker options and restart the browser at scop
   ]);
 });
 
-test('reference launch rejects unsupported preferences and unsafe arguments before spawning', t => {
+test('reference launch rejects unsupported options and unsafe arguments before spawning', t => {
   for (const [engine, options, message] of [
-    ['firefox', {firefoxUserPrefs:{'dom.modelcontext.enabled':true}}, /Unsupported reference launchOptions\.firefoxUserPrefs/],
+    ['firefox', {executablePath:'/bin/sh'}, /Unsupported reference launchOptions\.executablePath/],
     ['chromium', {args:['--no-sandbox']}, /Unsupported browser argument --no-sandbox/],
   ]) {
     const {cases, commands} = runReference(t, `

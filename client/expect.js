@@ -663,7 +663,8 @@ function verify(pass, key, actual, expected, isNot, message) {
   if (Boolean(pass) !== isNot) return;
   const operator = (isNot ? 'not.' : '') + key;
   const bare = ['toBeTruthy','toBeFalsy','toBeDefined','toBeUndefined','toBeNull','toBeNaN'].includes(key);
-  const title = 'expect(received).' + operator + (bare ? '()' : '(expected)') + (key === 'toBe' ? ' // Object.is equality' : '');
+  const title = 'expect(received).' + operator + (bare ? '()' : '(expected)') +
+    (key === 'toBe' ? ' // Object.is equality' : key === 'toEqual' ? ' // deep equality' : '');
   const deep = ['toEqual', 'toStrictEqual'].includes(key);
   const detail = title + '\n\n' + (!isNot && deep && structureDiff(expected, actual) ||
     (bare ? '' : 'Expected: ' + (isNot ? 'not ' : '') + display(expected) + '\n') + 'Received: ' + display(actual));
@@ -901,10 +902,12 @@ function createExpect(defaults = {}, custom = {}, root = false) {
     [asymmetric]: actual => Boolean(custom[name].call(matcherContext(inverted, '', 5000), actual, ...args).pass) !== inverted,
     toString: () => (inverted ? 'not.' : '') + name + '<' + args.map(arg => display(arg)).join(', ') + '>',
   });
+  const resolveTimeout = opts => opts.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? 5000;
   const result = Object.assign(api, {
     soft,
     poll: pollOf(defaults.soft),
     configure: opts => createExpect({...defaults, ...opts}, custom),
+    getState: () => matcherContext(Boolean(defaults.isNot), '', resolveTimeout(defaults)),
     // As in Playwright, extend() on the root expect also registers there, for
     // callers which ignore the result. Derived expects stay isolated, and
     // overrides of built-in matchers apply only to the returned expect.

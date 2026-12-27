@@ -54,6 +54,17 @@ const inlineSuite = process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
 const inline = process.env.BLOOD_INLINE_PROJECT
   ? (await import('../tools/reference-inline.mjs')).installInlineHost(specFile)
   : undefined;
+const inlineDiscovery = process.env.BLOOD_INLINE_PROJECT && action === 'project-list'
+  ? JSON.parse(readFileSync(process.env.BLOOD_INLINE_PROJECT, 'utf8'))
+  : undefined;
+const safeRealpath = file => { try { return realpathSync(file); } catch { return resolvePath(file); } };
+const inlineTestFiles = new Map();
+if (inlineDiscovery?.files) {
+  for (const file of inlineDiscovery.files) {
+    inlineTestFiles.set(safeRealpath(file), file);
+  }
+}
+let loadingTestFile;
 // Upstream CommonJS specs also use these when checking the user's stack frame.
 if (process.env.BLOOD_UPSTREAM_REFERENCE && specFile) {
   globalThis.__filename = specFile;
@@ -220,7 +231,19 @@ registerHooks({
     // resolver and probe paths outside the read-only discovery boundary.
     if (action === 'list' && process.permission && process.env.BLOOD_UPSTREAM_REFERENCE === '1')
       return next(specifier, context);
-    return resolveProject(specifier, context, next);
+    const result = resolveProject(specifier, context, next);
+    if (loadingTestFile && inlineTestFiles.size && result?.url?.startsWith('file:')) {
+      const target = safeRealpath(fileURLToPath(result.url.split('?')[0]));
+      const current = safeRealpath(loadingTestFile);
+      const importee = inlineTestFiles.get(target);
+      if (importee && target !== current && context.parentURL?.startsWith('file:') &&
+          !fileURLToPath(context.parentURL).includes(sep + 'node_modules' + sep)) {
+        const importer = relative(inlineDiscovery.testDir, loadingTestFile);
+        const imported = relative(inlineDiscovery.testDir, importee);
+        throw Error('test file "' + importer + '" should not import test file "' + imported + '"');
+      }
+    }
+    return result;
   },
   load(url, context, next) {
     if (inlineSuite && !process.permission && url.endsWith('/tests/playwright-test/ui-mode-fixtures.ts')) {
@@ -563,6 +586,29 @@ class WorkerSession {
     }
     if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     inline?.configure(info, entry);
+    if (inline) {
+      const rel = info.project?.testDir ? relative(info.project.testDir, specFile) : '';
+      if (rel && info.titlePath[0] !== rel) info.titlePath.unshift(rel);
+      if (!info._reportStep) {
+        // Lightweight non-emitted step tree so step.titlePath sees enclosing
+        // expect() and test.step() titles even without a custom reporter.
+        // Skip built-in web-first matchers so expect.js keeps their direct
+        // caller stack frame instead of capturing runWithTestContext.
+        const webMatcher = /^Expect "(?:not |soft |poll )*(?:toBeVisible|toBeHidden|toBeEnabled|toBeDisabled|toBeEditable|toBeChecked|toBeFocused|toBeEmpty|toBeAttached|toBeInViewport|toHaveText|toContainText|toHaveValue|toHaveValues|toHaveAttribute|toHaveClass|toContainClass|toHaveCSS|toHaveId|toHaveCount|toHaveJSProperty|toHaveAccessibleName|toHaveAccessibleDescription|toHaveAccessibleErrorMessage|toHaveRole|toHaveTitle|toHaveURL|toMatchAriaSnapshot)"$/;
+        Object.defineProperty(info, '_stepTracker', { value: [] });
+        Object.defineProperty(info, '_stepMap', { value: new WeakMap() });
+        Object.defineProperty(info, '_reportStep', {
+          value(category, title, parent) {
+            if (category === 'expect' && webMatcher.test(title)) return { record: null, end() {} };
+            const trackedParent = parent ? (info._stepMap.get(parent) ?? (parent._tracked ? parent : null)) : null;
+            const record = { category, title, steps: [], _tracked: true };
+            const children = trackedParent ? (trackedParent.steps ??= []) : info._stepTracker;
+            children.push(record);
+            return { record, end() {} };
+          },
+        });
+      }
+    }
     if (inline || project) {
       Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
       Object.defineProperty(info, '_pendingAssertions', {value:new Set()});
@@ -1027,12 +1073,13 @@ class WorkerSession {
 
     if (bodyError) {
       info.status = 'failed';
-      if (!info.errors.length) info.errors = [bodyError];
+      const stepInterrupted = info._interruptedStepErrors ?? [];
+      if (!info.errors.length) info.errors = [bodyError, ...stepInterrupted];
       info.error = info.errors[0];
       for (const serialScope of getSerialScopes(entry)) {
         this.failedSerialScopes.add(serialScope.id);
       }
-      return { ok: false, errors: [bodyError] };
+      return { ok: false, errors: [bodyError, ...stepInterrupted] };
     }
 
     info.status = 'passed';
@@ -1180,7 +1227,9 @@ async function listProject() {
     inline?.selectFile(path);
     specFile = path;
     try {
-      await loadSpec();
+      loadingTestFile = path;
+      try { await loadSpec(); }
+      finally { loadingTestFile = undefined; }
       if (inline) {
         results.push({path, titles:inline.titles(registry), error:''});
       } else {

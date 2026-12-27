@@ -179,7 +179,15 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
         if count == 0 {
             let diagnostic = std.bytes.Bytes.new()
             let _ = worker.read_stderr_within(mut diagnostic, 10000000) ?? 0
-            return WarmAttempt {retry, error: "Test host disconnected: worker process exited unexpectedly",
+            let exit = worker.wait_within(1000000000) ?? .None
+            let detail = if exit is .Some(status) {
+                match status {
+                    .Code { code } => " (code=$code, signal=null)",
+                    .Signal { number } => " (code=null, signal=$number)",
+                    .Unknown => "",
+                }
+            } else { "" }
+            return WarmAttempt {retry, error: "Test host disconnected: worker process exited unexpectedly$detail",
                 stderr: diagnostic.to_str() ?? ""}
         }
         if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }

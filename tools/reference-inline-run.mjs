@@ -1,7 +1,7 @@
 // Adapt project metadata to the native scheduler. No callbacks are run here.
 import { observeWorkers } from './reference-worker.mjs';
 import { interruptRunner } from '../client/project-server.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -50,9 +50,33 @@ function shuffleKey(seed, {project, specs}) {
   return hash(seed + '\x1e' + id);
 }
 
+const MISSING_TEST_ERROR = 'Test not found in the worker process. Make sure test title does not change.';
+const normalizeChangedError = text => typeof text === 'string' && text.includes('Test changed since discovery: ') ?
+  'Error: ' + MISSING_TEST_ERROR : text;
+
+function workerPids(child) {
+  if (!child.pid || child.exitCode !== null) return [];
+  try {
+    const table = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], {encoding:'utf8', timeout:2000});
+    if (table.status !== 0) return [];
+    const pids = [];
+    for (const row of table.stdout.trim().split('\n')) {
+      const [pid, parent, group] = row.trim().split(/\s+/).map(Number);
+      if (parent === child.pid && group === pid) pids.push(pid);
+    }
+    return pids;
+  } catch { return []; }
+}
+
+const alive = pid => {
+  try { process.kill(pid, 0); return true; }
+  catch { return false; }
+};
+
 // Keep the event loop free for loopback fixtures, and terminate only our
 // own children if a generated project outlives the fixture command limit.
-function runNative(runtime, plan, deadline, signal) {
+function runNative(runtime, plan, deadline, signal, workerPreload) {
+  if (signal?.aborted && signal.reason?.message === 'SIGINT') return Promise.resolve({interrupted:true});
   signal?.throwIfAborted();
   const path = join(runtime, 'groups.json');
   writeFileSync(path, JSON.stringify(plan));
@@ -61,11 +85,12 @@ function runNative(runtime, plan, deadline, signal) {
       PATH: dirname(process.execPath), HOME: runtime, TMPDIR: runtime, NODE_NO_WARNINGS: '1',
       BLOOD_SUITE_PLAN: path, BLOOD_DRIVER: join(root, 'form-test'),
     };
+    if (workerPreload) env.NODE_OPTIONS = '--require ' + JSON.stringify(workerPreload);
     if (process.env.CHROMIUM) env.CHROMIUM = process.env.CHROMIUM;
     const child = spawn(join(root, 'runner/runner'), ['--json', '--reuse-browser'], {
       env, cwd:runtime, detached:process.platform !== 'win32', stdio:['ignore', 'pipe', 'pipe'],
     });
-    let stdout = '', stderr = '', failure;
+    let stdout = '', stderr = '', failure, interrupted = false, interruptPoll, interruptKillTimer;
     function stop(message) {
       if (failure) return;
       failure = Error(message);
@@ -76,13 +101,45 @@ function runNative(runtime, plan, deadline, signal) {
         } catch (error) { if (error.code !== 'ESRCH') failure = error; }
       }
     }
-    const abort = () => stop('Interactive fixture disposed');
+    const finishInterrupt = () => {
+      clearInterval(interruptPoll);
+      clearTimeout(interruptKillTimer);
+      if (child.pid && child.exitCode === null) {
+        try {
+          if (process.platform !== 'win32') interruptRunner(child);
+          else child.kill();
+        } catch {}
+      }
+    };
+    const abort = () => {
+      if (signal.reason?.message === 'SIGINT') {
+        if (interrupted) return;
+        interrupted = true;
+        if (process.platform !== 'win32') {
+          // Freeze the native scheduler FIRST so no replacement worker can start
+          // for skipped tests while active workers run their SIGINT teardown.
+          try { child.kill('SIGSTOP'); } catch {}
+          const pids = workerPids(child);
+          for (const pid of pids) { try { process.kill(pid, 'SIGINT'); } catch {} }
+          if (!pids.length) return finishInterrupt();
+          interruptPoll = setInterval(() => {
+            if (!pids.some(alive)) finishInterrupt();
+          }, 25);
+          interruptKillTimer = setTimeout(finishInterrupt, 1500);
+        } else {
+          child.kill('SIGINT');
+          interruptKillTimer = setTimeout(finishInterrupt, 1500);
+        }
+        return;
+      }
+      stop('Interactive fixture disposed');
+    };
     signal?.addEventListener('abort', abort, {once:true});
     const remaining = deadline - performance.now();
     const timer = setTimeout(() => stop('Inline test group deadline exceeded'), 20000);
     let expired = false;
     const globalTimer = Number.isFinite(remaining) && setTimeout(() => {
-      if (failure || child.exitCode !== null) return;
+      if (failure || interrupted || child.exitCode !== null) return;
       expired = true;
       stop('Global timeout');
     }, Math.max(1, remaining));
@@ -95,7 +152,10 @@ function runNative(runtime, plan, deadline, signal) {
     child.on('close', code => {
       clearTimeout(timer);
       clearTimeout(globalTimer);
+      clearInterval(interruptPoll);
+      clearTimeout(interruptKillTimer);
       signal?.removeEventListener('abort', abort);
+      if (interrupted) return resolve({interrupted:true});
       if (expired) return resolve(null);
       if (failure) return reject(failure);
       if (code !== 0 && code !== 1) return reject(Error(stderr || 'Native runner terminated abnormally'));
@@ -120,9 +180,9 @@ function collectEvents(events) {
   return {byKey, streams, environments};
 }
 
-// A global timeout stops the entire owned process group before it can
+// A global timeout or SIGINT stops the owned process group before it can
 // flush a final native report. Keep only callbacks attested by its journal.
-function interruptedPhase(groups, events, workers, next_worker) {
+function interruptedPhase(groups, events, workers, next_worker, {interrupted = false} = {}) {
   const {byKey, streams, environments} = collectEvents(events);
   const entries = [];
   for (const {project, specs} of groups) {
@@ -131,7 +191,12 @@ function interruptedPhase(groups, events, workers, next_worker) {
       for (let retry = 0; retry <= 10; ++retry) {
         const record = byKey.get(JSON.stringify([project.index, item.path, item.title, retry]));
         if (!record) continue;
-        attempts.push({...record, retry, status:record.finished ? record.status : 'interrupted'});
+        const status = interrupted && record.status === 'interrupted' ? 'interrupted' :
+          record.finished ? record.status : 'interrupted';
+        const details = record.details?.length ? record.details :
+          status === 'interrupted' ? [{message:'Test was interrupted.'}] : undefined;
+        attempts.push({...record, retry, status, details,
+          error:details?.[0]?.message ?? (status === 'interrupted' ? 'Test was interrupted.' : undefined)});
       }
       const last = attempts.at(-1);
       const outcome = !last ? 'didNotRun' : last.status === 'interrupted' ? 'interrupted' :
@@ -140,7 +205,7 @@ function interruptedPhase(groups, events, workers, next_worker) {
       entries.push({item, project, attempts, outcome});
     }
   }
-  return {expired:true, entries, workers, next_worker, streams, environments};
+  return {expired:!interrupted, interrupted, entries, workers, next_worker, streams, environments};
 }
 
 export async function executePhase(runtime, phase, settings) {
@@ -180,11 +245,13 @@ export async function executePhase(runtime, phase, settings) {
   };
   if (!groups.length) return {workers:0, next_worker:firstWorker, entries:[], streams:[]};
   const finish = observeWorkers(runtime, outputs, firstWorker, settings.operate, settings.stopMs);
-  const report = await runNative(runtime, plan, settings.deadline, settings.signal).finally(finish);
-  if (!report) return interruptedPhase(groups, events, workers, firstWorker);
+  const report = await runNative(runtime, plan, settings.deadline, settings.signal, settings.workerPreload).finally(finish);
+  if (!report || report.interrupted)
+    return interruptedPhase(groups, events, workers, firstWorker, {interrupted:Boolean(report?.interrupted)});
   if (report.groups.length !== groups.length) throw Error('Native runner dropped a group');
   const {byKey, streams, environments} = collectEvents(events);
   const entries = [], workerErrors = [];
+  const fileLoadCrashes = new Set();
   const order = new Map([...byKey.keys()].map((key,i) => [key,i]));
   for (const [g, results] of report.groups.entries()) {
     const {project, specs} = groups[g];
@@ -192,7 +259,10 @@ export async function executePhase(runtime, phase, settings) {
     for (const [i, result] of results.entries()) {
       const item = specs[i];
       if (result.title !== item.title) throw Error('Native runner returned a different test');
-      const attempts = result.attempts.map(({attempt, group, at, worker, slot, blocked, interrupted, worker_error, stop_timeout}) => {
+      const fileKey = project.index + '\0' + item.path;
+      let skippedAfterLoadCrash = false;
+      let didNotRunAfterLoadCrash = false;
+      const attempts = result.attempts.flatMap(({attempt, group, at, worker, slot, blocked, interrupted, worker_error, stop_timeout}) => {
         if (at !== i || group !== g) throw Error('Native attempt belongs to a different test');
         const key = JSON.stringify([project.index, item.path, item.title, attempt.retry]);
         const record = byKey.get(key);
@@ -200,23 +270,37 @@ export async function executePhase(runtime, phase, settings) {
         if (['passed','expectedFailure'].includes(status) && !record)
           throw Error('Missing callback metadata for ' + item.title);
         if (status === 'timedOut' && record?.pending) attempt.error = record.pending;
+        if (attempt.error) attempt.error = normalizeChangedError(attempt.error);
+        if (attempt.stderr) attempt.stderr = normalizeChangedError(attempt.stderr);
+        const details = record?.details?.map(detail => detail.message ? {...detail, message:normalizeChangedError(detail.message)} : detail);
         if (worker_error) {
           const errors = record?.tail?.workerErrors;
           const failures = [...(errors ?? [])];
           if (stop_timeout) failures.push('Error: worker process did not exit within ' + settings.stopMs + 'ms after stop, force-killed it');
           workerErrors.push({worker, errors:failures.length ? failures : ['Error: worker process exited unexpectedly']});
         }
-        return {...attempt, status, order:order.get(key), workerIndex:record?.beforeTestError ? -1 : worker,
+        if (attempt.error?.includes('worker process exited unexpectedly') && !record) {
+          if (fileLoadCrashes.has(fileKey)) {
+            if (settings.workerPreload) {
+              didNotRunAfterLoadCrash = true;
+              return [];
+            }
+            skippedAfterLoadCrash = true;
+            return [{retry:attempt.retry, status:'skipped', duration:0, workerIndex:-1, parallelIndex:-1}];
+          }
+          fileLoadCrashes.add(fileKey);
+        }
+        return [{...attempt, status, order:order.get(key), workerIndex:record?.beforeTestError ? -1 : worker,
           parallelIndex:record?.beforeTestError ? -1 : slot, blocked,
           duration:record?.duration ?? attempt.duration, attachments:record?.attachments ?? [], stdio:record?.stdio,
-          startTime:record?.startTime, steps:record?.steps, details:record?.details,
+          startTime:record?.startTime, steps:record?.steps, details,
           annotations:record?.annotations, expectedStatus:record?.expectedStatus,
           stdout:(attempt.stdout ?? '') + (record?.tail?.stdout ?? ''),
-          stderr:(attempt.stderr ?? '') + (record?.tail?.stderr ?? '')};
+          stderr:(attempt.stderr ?? '') + (record?.tail?.stderr ?? '')}];
       });
       if (!attempts.length && result.outcome === 'skipped' && item.expectedStatus === 'skipped')
         attempts.push({retry:0, status:'skipped', duration:0, workerIndex:-1, parallelIndex:-1});
-      if (!attempts.length && (result.outcome !== 'didNotRun' || (!report.failed && !report.flaky)))
+      if (!attempts.length && !didNotRunAfterLoadCrash && (result.outcome !== 'didNotRun' || (!report.failed && !report.flaky)))
         throw Error('Missing native attempts');
       // A failure in a serial group prevents its remaining callbacks from
       // running on that attempt. Keep the scheduler's attempts untouched.
@@ -233,7 +317,7 @@ export async function executePhase(runtime, phase, settings) {
           }
         }
       }
-      entries.push({project, item, outcome:result.outcome, attempts, blockedRetries});
+      entries.push({project, item, outcome:didNotRunAfterLoadCrash ? 'didNotRun' : skippedAfterLoadCrash ? 'skipped' : result.outcome, attempts, blockedRetries});
     }
   }
   if (workerErrors.length !== report.worker_errors) throw Error('Inconsistent worker teardown report');
