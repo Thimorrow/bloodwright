@@ -22,7 +22,7 @@ function getState(context) {
 
 function assertOpen(context) {
   if (typeof context.isClosed === 'function' && context.isClosed())
-    throw new Error('Context is closed');
+    throw new Error('Target page, context or browser has been closed (Context is closed)');
 }
 
 function normalizeOrigin(origin) {

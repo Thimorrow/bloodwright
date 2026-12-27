@@ -1,0 +1,385 @@
+namespace playwright
+
+// Network log for the reference harness. URLs, headers and bodies are
+// page-controlled data. Both the entry count and each stored field are bounded.
+
+const NETWORK_LIMIT: u64 = 1000
+const NETWORK_URL_LIMIT: u64 = 8192
+const NETWORK_HEADER_LIMIT: u64 = 32768
+
+struct NetworkEntry {
+    // The tab which lists the request, and the session which owns its data.
+    session: str
+    owner: str
+    index: u64
+    id: str
+    method: str
+    url: str
+    kind: str
+    headers: str
+    post: bool = false
+    status: u64 = 0
+    status_text: str = ""
+    response_headers: str = ""
+    failure: str = ""
+    worker: bool = false
+    // A redirect reuses the request id for the next hop.
+    redirected: bool = false
+    // Position across all tabs, for dropping the oldest entry.
+    serial: u64 = 0
+}
+
+@derive(Copy)
+struct NetworkTab {
+    count: u64 = 0
+    // Highest index before the current document.
+    mark: u64 = 0
+}
+
+pub struct NetworkLogStore {
+    priv entries: Vec<NetworkEntry> = []
+    priv added: u64 = 0
+    priv tabs: Map<str, NetworkTab> = Map.new<str, NetworkTab>()
+}
+
+priv fn NetworkLogStore.tab(s: NetworkLogStore, session: str) -> NetworkTab {
+    s.tabs.get_cloned(session) ?? NetworkTab {}
+}
+
+priv fn NetworkLogStore.navigating(mut s: NetworkLogStore, session: str) {
+    let tab = s.tab(session)
+    tab.mark = tab.count
+    s.tabs.insert(session.clone(), tab)
+}
+
+priv fn NetworkLogStore.add(mut s: NetworkLogStore, move entry: NetworkEntry) {
+    let tab = s.tab(entry.session)
+    tab.count += 1
+    entry.index = tab.count
+    s.tabs.insert(entry.session.clone(), tab)
+    entry.serial = s.added
+    s.added += 1
+    s.entries.push(entry)
+    if s.entries.len() > NETWORK_LIMIT {
+        let oldest = s.added - NETWORK_LIMIT
+        s.entries.retain { kept => kept.serial >= oldest }
+    }
+}
+
+priv fn NetworkLogStore.find(s: NetworkLogStore, session: str, owner: str, id: str) -> Option<u64> {
+    for offset in 0..s.entries.len() {
+        let i = s.entries.len() - 1 - offset
+        let entry = s.entries[i]
+        if entry.id == id && entry.session == session && entry.owner == owner && !entry.redirected { return .Some(i) }
+    }
+    .None
+}
+
+priv fn NetworkLogStore.respond(mut s: NetworkLogStore, i: u64, response: std.json.Cursor) fails { std.json.Bad } {
+    s.entries[i].status = response.u64_or("status", 0)?
+    s.entries[i].status_text = response.str_or("statusText", "")?
+    s.entries[i].response_headers = cdp_header_object(response)?
+}
+
+priv fn cdp_header_object(message: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(headers) = message.opt_field("headers")? else { return "{}" }
+    let raw = std.text.from_utf8_lossy(headers.raw()?)
+    if raw.len() > NETWORK_HEADER_LIMIT { "{}" } else { raw }
+}
+
+fn Page.observe_network(mut p: Page, source: str, method: str, params: std.json.Cursor) fails { std.json.Bad } {
+    if !p.mcp_console || !method.starts_with("Network.") { return }
+    if method == "Network.requestWillBeSent" && params.str_or("type", "")? == "Document" && params.opt_field("redirectResponse")?.is_none() {
+        if p.tabs.get_view(source) is .Some(tab) && params.str_or("frameId", "")? == tab.target &&
+            params.str_or("requestId", "")? == params.str_or("loaderId", "")? {
+            p.network_log.navigating(source)
+            p.console_store.navigating(source)
+        }
+    }
+    p.observe_network_event(source, source, false, method, params)?
+}
+
+fn Page.observe_network_event(mut p: Page, session: str, owner: str, worker: bool, method: str, params: std.json.Cursor) fails { std.json.Bad } {
+    p.network_log.observe(session, owner, worker, method, params)?
+}
+
+priv fn NetworkLogStore.observe(mut s: NetworkLogStore, session: str, owner: str, worker: bool, method: str, params: std.json.Cursor) fails { std.json.Bad } {
+    if method == "Network.requestWillBeSent" {
+        let id = params.field("requestId")?.as_str()?
+        if params.opt_field("redirectResponse")? is .Some(response) && s.find(session, owner, id) is .Some(i) {
+            s.respond(i, response)?
+            s.entries[i].redirected = true
+        }
+        let request = params.field("request")?
+        let url = "${request.str_or("url", "")?}${request.str_or("urlFragment", "")?}"
+        let kind = params.str_or("type", "Other")?.lower()
+        // Playwright never reports the browser's own favicon request.
+        if kind == "other" && url.ends_with("/favicon.ico") { return }
+        s.add(NetworkEntry {
+            session: session.clone(), owner: owner.clone(), index: 0, id, method: request.str_or("method", "GET")?,
+            url: console_bounded(url, NETWORK_URL_LIMIT), kind, headers: cdp_header_object(request)?,
+            post: request.bool_or("hasPostData", false)?, worker,
+        })
+        return
+    }
+    if method != "Network.responseReceived" && method != "Network.loadingFailed" { return }
+    let .Some(i) = s.find(session, owner, params.field("requestId")?.as_str()?) else { return }
+    if method == "Network.responseReceived" { return s.respond(i, params.field("response")?)? }
+    s.entries[i].failure = params.str_or("errorText", "Unknown error")?
+}
+
+priv fn network_line(entry: NetworkEntry) -> str {
+    let url = if entry.url.starts_with("data:") && entry.url.len() > 128 { "${console_bounded(entry.url, 128)}..." } else { entry.url.clone() }
+    let line = "[${entry.method.upper()}] $url"
+    if entry.status != 0 { line.push(" => [${entry.status}] ${entry.status_text}") }
+    else if !entry.failure.is_empty() { line.push(" => [FAILED] ${entry.failure}") }
+    if entry.worker { line.push(" (service worker)") }
+    line
+}
+
+priv fn network_is_static(entry: NetworkEntry) -> bool {
+    entry.kind != "fetch" && entry.kind != "xhr" && entry.failure.is_empty() && entry.status != 0 && entry.status < 400
+}
+
+priv fn NetworkLogStore.selected(s: NetworkLogStore, session: str, all: bool) -> Vec<NetworkEntry> {
+    let mark = if all { 0 } else { s.tab(session).mark }
+    let found: Vec<NetworkEntry> = []
+    for entry in s.entries {
+        if entry.session == session && entry.index > mark { found.push(entry.clone()) }
+    }
+    found
+}
+
+priv fn network_listing(entries: Vec<NetworkEntry>, include_static: bool, matches: Vec<bool>) -> str {
+    let lines: Vec<str> = []
+    let hidden: u64 = 0
+    for i in 0..entries.len() {
+        if !include_static && network_is_static(entries[i]) {
+            hidden += 1
+            continue
+        }
+        if !matches.is_empty() && !(matches.get_cloned(i) ?? false) { continue }
+        lines.push("${entries[i].index}. ${network_line(entries[i])}")
+    }
+    if hidden > 0 {
+        let noun = if hidden == 1 { "request" } else { "requests" }
+        let pronoun = if hidden == 1 { "it" } else { "them" }
+        lines.push("\nNote: $hidden static $noun not shown, run with \"static\" option to see $pronoun.")
+    }
+    std.text.join(lines, "\n")
+}
+
+// The browser compiles the pattern. It and the URLs travel as JSON data.
+priv fn Page.network_matches(mut p: Page, pattern: str, entries: Vec<NetworkEntry>) -> Vec<bool>
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let urls: Vec<str> = []
+    for entry in entries { urls.push(entry.url.clone()) }
+    let bits = p.eval_string("((pattern,urls)=>{const re=new RegExp(pattern);return urls.map(url=>re.test(url)?'1':'0').join('')})(${std.json.encode(pattern)},${std.json.encode(urls)})")?
+    let matches: Vec<bool> = []
+    for ch in std.text.chars(bits) { matches.push(ch == 49) }
+    matches
+}
+
+fn Page.network_requests(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.require_capture()?
+    // Flush events the renderer already queued on this pipe.
+    let _ = p.eval_string("''")?
+    let entries = p.network_log.selected(p.session, args.bool_or("all", false)?)
+    let pattern = args.str_or("filter", "")?
+    let matches: Vec<bool> = []
+    if !pattern.is_empty() { matches = p.network_matches(pattern, entries)? }
+    let include_static = args.bool_or("static", false)? || args.bool_or("includeStatic", false)?
+    let text = network_listing(entries, include_static, matches)
+    if args.bool_or("clear", false)? {
+        let session = p.session.clone()
+        p.network_log.entries.retain { entry => entry.session != session }
+    }
+    mcp_result("Network", text, args)?
+}
+
+// CDP header object to "name: value" lines with lowercase names.
+priv fn header_lines(raw: str, indent: str) -> Vec<str> fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    if raw.is_empty() { return lines }
+    let headers = std.json.Cursor.new(raw)
+    while headers.next_field()? is .Some(field) {
+        lines.push("$indent${field.key_str()?.lower()}: ${field.value.as_str()?}")
+    }
+    lines
+}
+
+priv fn header_value(raw: str, name: str) -> str fails { std.json.Bad } {
+    let prefix = "$name: "
+    for line in header_lines(raw, "")? {
+        if line.starts_with(prefix) { return line[prefix.len()..line.len()].clone() }
+    }
+    ""
+}
+
+priv fn media_type(content_type: str) -> str {
+    (content_type.split(";").get_cloned(0) ?? "").trim().lower()
+}
+
+priv fn textual_media_type(media: str) -> bool {
+    if media.starts_with("text/") || media.ends_with("+json") || media.ends_with("+xml") { return true }
+    for name in ["application/json", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "application/ecmascript"] {
+        if media == name { return true }
+    }
+    false
+}
+
+priv fn media_extension(media: str) -> str {
+    for (name, extension) in [("image/png", "png"), ("image/jpeg", "jpeg"), ("image/gif", "gif"), ("image/webp", "webp"),
+        ("application/pdf", "pdf"), ("application/zip", "zip"), ("font/woff2", "woff2")] {
+        if media == name { return extension.clone() }
+    }
+    "bin"
+}
+
+priv fn has_response_body(status: u64) -> bool {
+    status >= 200 && status != 204 && status != 304
+}
+
+priv fn network_details(entry: NetworkEntry) -> str fails { std.json.Bad } {
+    let lines: Vec<str> = ["#${entry.index} [${entry.method.upper()}] ${entry.url}", "", "  General"]
+    if entry.status != 0 { lines.push("    status:    [${entry.status}] ${entry.status_text}") }
+    else if !entry.failure.is_empty() { lines.push("    status:    [FAILED] ${entry.failure}") }
+    lines.push("    type:      ${entry.kind}")
+    let media = media_type(header_value(entry.response_headers, "content-type")?)
+    if !media.is_empty() { lines.push("    mimeType:  $media") }
+    for (title, raw) in [("Request headers", entry.headers.clone()), ("Response headers", entry.response_headers.clone())] {
+        let headers = header_lines(raw, "    ")?
+        if headers.is_empty() { continue }
+        lines.push("")
+        lines.push("  $title")
+        for line in headers { lines.push(line.clone()) }
+    }
+    let hints: Vec<str> = []
+    if entry.post { hints.push("Call browser_network_request with part=\"request-body\" to read the request body.") }
+    if has_response_body(entry.status) { hints.push("Call browser_network_request with part=\"response-body\" to read the response body.") }
+    if !hints.is_empty() {
+        lines.push("")
+        for hint in hints { lines.push(hint.clone()) }
+    }
+    std.text.join(lines, "\n")
+}
+
+// Bodies stay in the browser until asked for, on the session which saw them.
+priv fn Page.network_body(mut p: Page, entry: NetworkEntry, method: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let previous = p.session.clone()
+    p.session = entry.owner.clone()
+    defer { p.session = previous.clone() }
+    p.call(method, "{\"requestId\":${std.json.encode(entry.id)}}")?
+}
+
+priv fn Page.network_part(mut p: Page, entry: NetworkEntry, part: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if part == "request-headers" {
+        return mcp_result("Request headers", std.text.join(header_lines(entry.headers, "")?, "\n"), args)?
+    }
+    if part == "request-body" {
+        if !entry.post { return "" }
+        let reply = std.json.Cursor.new(p.network_body(entry, "Network.getRequestPostData")?)
+        return mcp_result("Request body", reply.field("postData")?.as_str()?, args)?
+    }
+    if part == "response-headers" {
+        if entry.status == 0 { return "" }
+        return mcp_result("Response headers", std.text.join(header_lines(entry.response_headers, "")?, "\n"), args)?
+    }
+    if part != "response-body" { fail BrowserError { message: "Invalid request part \"$part\"" } }
+    if !has_response_body(entry.status) { return "" }
+    let reply = std.json.Cursor.new(p.network_body(entry, "Network.getResponseBody")?)
+    let body = reply.field("body")?.as_str()?
+    let bytes = if reply.bool_or("base64Encoded", false)? { std.enc.base64_decode_vec(body, .Standard)? }
+        else { std.bytes.of_str(body) }
+    let media = media_type(header_value(entry.response_headers, "content-type")?)
+    if textual_media_type(media) { return mcp_result("Response body", std.text.from_utf8_lossy(bytes), args)? }
+    if bytes.is_empty() { return "" }
+    let name = args.str_or("filename", "")?
+    if name.is_empty() { name = "response-${std.sys.Clock.now()}.${media_extension(media)}" }
+    mcp_new_file(name, bytes)?
+    "### Result\n$name"
+}
+
+fn Page.network_request(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.require_capture()?
+    let index = args.field("index")?.as_u64()?
+    let entries = p.network_log.selected(p.session, true)
+    for entry in entries {
+        if entry.index != index { continue }
+        let part = args.str_or("part", "")?
+        if !part.is_empty() { return p.network_part(entry, part, args)? }
+        return mcp_result("Request", network_details(entry)?, args)?
+    }
+    fail BrowserError { message: "Request #$index not found. Run browser_network_requests to see available numbers." }
+}
+
+// The console and network tools, for one dispatch branch.
+fn Page.mcp_capture_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if name == "browser_console_messages" { return p.console_messages(args)? }
+    if name == "browser_network_requests" { return p.network_requests(args)? }
+    if name == "browser_network_request" { return p.network_request(args)? }
+    fail BrowserError { message: "Tool \"$name\" not found" }
+}
+
+fn reference_network_tools() -> str {
+    let list = r#"{"name":"browser_network_requests","inputSchema":{"type":"object","properties":{"static":{"type":"boolean"},"includeStatic":{"type":"boolean"},"filter":{"type":"string"},"all":{"type":"boolean"},"clear":{"type":"boolean"},"filename":{"type":"string"}}}},"#
+    list.push(r#"{"name":"browser_network_request","inputSchema":{"type":"object","properties":{"index":{"type":"integer"},"part":{"enum":["request-headers","request-body","response-headers","response-body"]},"filename":{"type":"string"}},"required":["index"]}}"#)
+    list
+}
+
+test "network log keeps stable numbers, follows redirects and hides static successes" {
+    let log = NetworkLogStore {}
+    let sent = r#"{"requestId":"1","type":"Document","request":{"url":"http://h/","method":"GET","headers":{"X-A":"b"}}}"#
+    log.observe("a", "a", false, "Network.requestWillBeSent", std.json.Cursor.new(sent))?
+    let moved = r#"{"requestId":"1","type":"Document","redirectResponse":{"status":302,"statusText":"Found","headers":{}},"request":{"url":"http://h/next","method":"GET","headers":{}}}"#
+    log.observe("a", "a", false, "Network.requestWillBeSent", std.json.Cursor.new(moved))?
+    let done = r#"{"requestId":"1","response":{"status":200,"statusText":"OK","headers":{"Content-Type":"text/html; charset=utf-8"}}}"#
+    log.observe("a", "a", false, "Network.responseReceived", std.json.Cursor.new(done))?
+    assert log.entries.len() == 2
+    assert network_line(log.entries[0]) == "[GET] http://h/ => [302] Found"
+    assert network_line(log.entries[1]) == "[GET] http://h/next => [200] OK"
+    let listed = network_listing(log.selected("a", false), false, [])
+    assert listed.starts_with("1. [GET] http://h/ => [302]") == false
+    assert listed.contains("Note: 2 static requests not shown")
+    assert network_listing(log.selected("a", false), true, []).starts_with("1. [GET] http://h/")
+    let details = network_details(log.entries[1])?
+    assert details.contains("#2 [GET] http://h/next")
+    assert details.contains("    mimeType:  text/html")
+    assert details.contains("    content-type: text/html; charset=utf-8")
+    log.navigating("a")
+    let image = r#"{"requestId":"2","type":"Image","request":{"url":"http://x.invalid/a","method":"GET","headers":{}}}"#
+    log.observe("a", "a", false, "Network.requestWillBeSent", std.json.Cursor.new(image))?
+    log.observe("a", "a", false, "Network.loadingFailed", std.json.Cursor.new(r#"{"requestId":"2","errorText":"net::ERR"}"#))?
+    assert network_listing(log.selected("a", false), false, []) == "3. [GET] http://x.invalid/a => [FAILED] net::ERR"
+    assert log.selected("a", true).len() == 3
+    assert log.selected("b", true).is_empty()
+}
+
+test "network log is bounded and ignores the favicon" {
+    let log = NetworkLogStore {}
+    let icon = r#"{"requestId":"0","type":"Other","request":{"url":"http://h/favicon.ico","method":"GET"}}"#
+    log.observe("a", "a", false, "Network.requestWillBeSent", std.json.Cursor.new(icon))?
+    assert log.entries.is_empty()
+    let sent = r#"{"requestId":"1","type":"Fetch","request":{"url":"http://h/api","method":"GET"}}"#
+    for _ in 0..1003 { log.observe("a", "a", true, "Network.requestWillBeSent", std.json.Cursor.new(sent))? }
+    assert log.entries.len() == NETWORK_LIMIT
+    assert log.entries[0].index == 4
+    assert network_line(log.entries[0]) == "[GET] http://h/api (service worker)"
+}
+
+test "response bodies are text or files by media type" {
+    assert textual_media_type("application/json")
+    assert textual_media_type("image/svg+xml")
+    assert !textual_media_type("image/png")
+    assert media_extension("image/png") == "png"
+    assert media_type("Text/HTML ; charset=utf-8") == "text/html"
+}

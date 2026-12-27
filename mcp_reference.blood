@@ -37,7 +37,7 @@ fn reference_tools(config: str) -> str fails { std.json.Bad } {
     if !opts.bool_or("inlineOnly", false)? {
         list.push(reference_form_tools())
         list.push(reference_extra_tools(opts.bool_or("vision", false)?))
-        list.push(r#",{"name":"browser_console_messages","inputSchema":{"type":"object","properties":{}}}"#)
+        list.push(",${reference_console_tools()},${reference_network_tools()}")
         list.push(r#",{"name":"browser_handle_dialog","inputSchema":{"type":"object","properties":{"accept":{"type":"boolean"},"promptText":{"type":"string"}},"required":["accept"]}}"#)
         list.push(r#",{"name":"browser_drag","inputSchema":{"type":"object","properties":{"startElement":{"type":"string"},"startTarget":{"type":"string"},"endElement":{"type":"string"},"endTarget":{"type":"string"}},"required":["startTarget","endTarget"]}}"#)
         if opts.bool_or("pdf", false)? {
@@ -85,6 +85,7 @@ fn reference_call(mut p: Page, mut state: AgentState, params: std.json.Cursor) -
             return p.reference_screenshot(settings, std.json.Cursor.new(args))?
         }
         let text = p.reference_tool(mut state, std.json.Cursor.new(config), params.field("name")?.as_str()?, std.json.Cursor.new(args))?
+        text.push(p.console_flush(std.json.Cursor.new(state.reference))?)
         reference_result(text, false)
     } catch {
         BrowserError { message } => reference_result("### Error\n$message", true),
@@ -120,6 +121,10 @@ priv fn Page.reference_start(mut p: Page, mut state: AgentState) needs { std.sys
     if config.opt_field("media")? is .Some(media) { state.media = std.text.from_utf8_slice(media.raw()?)? }
     if !config.bool_or("inlineOnly", false)? {
         p.mcp_dialogs = true
+        p.reference_intercept_files()?
+        if config.opt_field("context")?.is_none() {
+            let _ = p.capture_command("capture.setViewportSize", "", "{\"width\":1280,\"height\":720}")?
+        }
         let _ = p.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => false });")?
         if config.opt_field("grantPermissions")? is .Some(perms) {
             let raw_perms = std.text.from_utf8_slice(perms.raw()?)?
@@ -446,8 +451,9 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
     if local && args.opt_field("filename")?.is_some() {
         fail BrowserError { message: "File output is disabled. Read the inline result instead." }
     }
-    if !local && !p.mcp_modal_kind.is_empty() && name != "browser_handle_dialog" {
-        return "### Modal state\n- [\"${p.mcp_modal_kind}\" dialog with message \"${p.mcp_modal_message}\"]: can be handled by browser_handle_dialog"
+    if !local { p.reference_chooser_gate(name, p.mcp_chooser)? }
+    if !local && !p.mcp_modal_kind.is_empty() && name != "browser_handle_dialog" && name != "browser_close" {
+        return "${p.reference_modal_section(p.mcp_chooser)}"
     }
     if !local && name == "browser_pdf_save" && config.bool_or("pdf", false)? { return p.reference_pdf(args)? }
     if !local && name == "browser_tabs" { return p.reference_tabs(mut session, config, args)? }
@@ -484,6 +490,14 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
             p.mouse_up("left", 1)?
         }
         code = "await page.$start_disp.dragTo(page.$end_disp);"
+    } else if !local && name == "browser_file_upload" {
+        code = p.reference_file_upload(config, args, p.mcp_chooser.clone())?
+        p.mcp_chooser = ""
+    } else if !local && name == "browser_drop" {
+        code = p.reference_drop(config, args)?
+    } else if !local && name == "browser_close" {
+        p.mcp_chooser = ""
+        return p.reference_close(mut session)?
     } else if name == "browser_navigate" {
         let field = args.opt_field("url")?
         if field.is_none() || field is .Some(v) && v.kind()? != .Str {
@@ -515,7 +529,7 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
     } else if name == "browser_emulate_media" {
         code = p.reference_media(mut session, args)?
     } else if name == "browser_select_option" {
-        code = p.reference_select(args)?
+        code = p.reference_select(config, args)?
     } else if name == "browser_click" {
         code = p.reference_click(config, args)?
     } else if name == "browser_hover" {
@@ -535,8 +549,8 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
         fail BrowserError { message: "Running Playwright code is not supported: this server has no script runtime. Use browser_evaluate for page script." }
     } else if !local && reference_pointer_name(name) && config.bool_or("vision", false)? {
         code = p.reference_pointer(name, args)?
-    } else if !local && name == "browser_console_messages" {
-        return p.console_report()?
+    } else if !local && (name == "browser_console_messages" || name == "browser_network_requests" || name == "browser_network_request") {
+        return p.mcp_capture_tool(name, args)?
     } else if !local && name == "browser_get_config" && config.bool_or("config", false)? {
         let raw = std.text.from_utf8_slice(config.field("resolvedConfig")?.raw()?)?
         return "### Result\n$raw"
@@ -603,9 +617,9 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
     } else if !inline {
         fail BrowserError { message: "Tool \"$name\" not found" }
     }
-    if !local && !p.mcp_modal_kind.is_empty() {
+    if !local && (!p.mcp_modal_kind.is_empty() || !p.mcp_chooser.is_empty()) {
         let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```js\n$code\n```\n" }
-        return "${out}### Modal state\n- [\"${p.mcp_modal_kind}\" dialog with message \"${p.mcp_modal_message}\"]: can be handled by browser_handle_dialog"
+        return "${out}${p.reference_modal_section(p.mcp_chooser)}"
     }
     let page = p.eval_string("'- Page URL: '+location.href+(document.title?'\\n- Page Title: '+document.title:'')")?
     let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```js\n$code\n```\n" }
@@ -799,11 +813,9 @@ priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.
     "await page.emulateMedia({ ${std.text.join(changed, ", ")} });"
 }
 
-priv fn Page.reference_select(mut p: Page, args: std.json.Cursor) -> str
+priv fn Page.reference_select(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let target = args.field("target")?.as_str()?
-    let selector = "aria-ref=$target"
-    let locator = p.reference_locator(selector)?
+    let (selector, locator) = p.reference_target(config, args)?
     let values = args.field("values")?
     let labels: Vec<str> = []
     let entries: Vec<str> = []
@@ -814,5 +826,6 @@ priv fn Page.reference_select(mut p: Page, args: std.json.Cursor) -> str
     }
     let result = p.control_step(selector, "selectOption", "[${std.text.join(entries, ",")}]", false)?
     if result.starts_with("~") { fail BrowserError { message: result } }
-    "await page.$locator.selectOption([${std.text.join(labels, ", ")}]);"
+    let arg_code = if labels.len() == 1 { labels[0].clone() } else { "[${std.text.join(labels, ", ")}]" }
+    "await page.$locator.selectOption($arg_code);"
 }

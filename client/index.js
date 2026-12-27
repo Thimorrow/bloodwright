@@ -25,7 +25,7 @@ import { installWebSocketRoutes } from './websocket-routes.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { TimeoutError } from './errors.js';
 import { browserRequests } from './api.js';
-import { installCloseHook, launchOptions, checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { installCloseHook, launchOptions, checkLaunchArgs, checkLaunchOnly, ignoredDefaults, connect as connectCDP, launchPersistent, requireFreePort, runBeforeLaunch, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
@@ -35,6 +35,7 @@ import { installScreencastActions } from './screencast-actions.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 import { WebMCP } from './webmcp.js';
 import { logCalls } from './logger.js';
+import { bind, connect, launchServer, unbind } from './browser-server.js';
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -59,26 +60,52 @@ function browserType(engine) {
     executablePath: () => browserExecutablePath(engine),
     async launch(options = {}) {
       options = launchOptions(type, options);
+      checkLaunchOnly(options);
+      if (options.userDataDir !== undefined)
+        throw Error('userDataDir option is not supported in `browserType.launch`. Use `browserType.launchPersistentContext` instead');
       const args = checkLaunchArgs(engine, options.args);
-      const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+      const ignored = ignoredDefaults(engine, options.ignoreDefaultArgs);
       const proxy = launchProxy(options.proxy);
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      const browser = new Browser(type, { ...options, proxy, engine,
-        setup: args || visible || proxy ? {args, showScrollbars:visible, proxy:driverProxy(proxy)} : undefined });
-      await browser._driver.ready();
-      if (args) await watchBrowser(browser, args);
-      installCloseHook(browser, options);
-      return browser;
+      return runBeforeLaunch(options, async () => {
+        // The driver reads the environment while it is constructed.
+        const browser = withEnvironment(options.env, () => new Browser(type, { ...options, proxy, engine,
+          setup: args || Object.keys(ignored).length || proxy ? {args, ...ignored, proxy:driverProxy(proxy)} : undefined }));
+        await browser._driver.ready();
+        if (args) await watchBrowser(browser, args);
+        installCloseHook(browser, options);
+        return browser;
+      }, options.executablePath || browserExecutablePath(engine));
     },
     async launchPersistentContext(userDataDir, options) {
       return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));
     },
-    connectOverCDP: (endpoint, options) => connect(Browser, type, endpoint, options),
+    connectOverCDP: (endpoint, options) => connectCDP(Browser, type, endpoint, options),
+    connect: (endpoint, options) => connect(Browser, type, endpoint, options),
+    launchServer: options => launchServer(type, launchOptions(type, options)),
   };
-  if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+  if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
     type._playwright = {_defaultLaunchOptions:{headless:true}};
+    type.defaultArgs = () => [];
+  }
   return type;
+}
+
+// Overlay the caller's variables for one synchronous spawn, then restore them.
+function withEnvironment(env, spawn) {
+  if (!env || env === process.env) return spawn();
+  const saved = Object.keys(env).map(name => [name, process.env[name]]);
+  const set = (name, value) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = String(value);
+  };
+  try {
+    for (const [name] of saved) set(name, env[name]);
+    return spawn();
+  } finally {
+    for (const [name, value] of saved) set(name, value);
+  }
 }
 
 export const chromium = browserType('chromium');
@@ -301,6 +328,10 @@ class Browser {
   }
 
   newBrowserCDPSession() { return attachBrowser(this._driver); }
+  bind(title, options) { return bind(this, title, options); }
+  unbind() { return unbind(this); }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
 
   #tracePath;
   async startTracing(page, {path, screenshots = false, categories} = {}) {
@@ -360,7 +391,7 @@ class BrowserContext {
     installHar(this);
     installWebSocketRoutes(this);
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
-      if (this.isClosed()) throw Error('Context is closed');
+      if (this.isClosed()) throw Error('Target page, context or browser has been closed (Context is closed)');
       return this._driver.send(method, {context:this._id, value});
     }));
     this.credentials = createCredentials(this);
@@ -369,6 +400,8 @@ class BrowserContext {
   }
 
   browser() { return this._browser; }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
   pages() { return [...this._pages].filter(page => !page._pendingPage); }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
@@ -603,6 +636,8 @@ class Page extends Queries {
 
   get webmcp() { return this.mainFrame().webmcp; }
   context() { return this._context; }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
   async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
   video() { return this._video ?? null; }

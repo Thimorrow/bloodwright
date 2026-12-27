@@ -14,7 +14,6 @@ test('launch defaults pass through validation for ordinary and persistent browse
   defaults.args = ['--no-sandbox'];
   await assert.rejects(chromium.launch(), /Unsupported browser argument/);
   await assert.rejects(chromium.launchPersistentContext(''), /Unsupported browser argument/);
-  await assert.rejects(chromium.launch({args:['--disable-web-security']}), /Unsupported browser argument --disable-web-security/);
   assert.deepEqual(defaults.args, ['--no-sandbox']);
 });
 

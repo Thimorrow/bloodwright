@@ -27,10 +27,12 @@ pub struct Page {
     priv call_timeout_ms: u64 = 0
     priv mcp_dialogs: bool = false
     priv mcp_modal_kind: str = ""
+    priv mcp_chooser: str = ""
     priv mcp_modal_message: str = ""
     priv mcp_modal_source: str = ""
     priv mcp_modal_dialog_id: str = ""
-    priv console_log: Vec<str> = []
+    priv console_store: ConsoleStore = ConsoleStore {}
+    priv network_log: NetworkLogStore = NetworkLogStore {}
     priv under_test: bool = false
     priv abort_on_close: bool = false
     priv docs: Map<str, Document>
@@ -260,6 +262,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return p.popup_tree(source, msg)?
     }
     if p.worker_reply(msg)? { return }
+    if p.mcp_console && p.observe_mcp_worker(source, method, msg)? { return }
     if p.observe_inspector(source, method, msg)? { return }
     if p.video_message(source, msg)? { return }
     if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
@@ -334,6 +337,9 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
 fn Page.call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { return p.other_call(method, params)? }
+    if p.mcp_console && (method == "Runtime.enable" || method == "Page.setLifecycleEventsEnabled") {
+        p.mcp_capture_enable(method == "Page.setLifecycleEventsEnabled")?
+    }
     p.id += 1
     let expected = p.id
     let active = p.session.clone()

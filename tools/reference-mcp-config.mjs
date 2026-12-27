@@ -510,6 +510,8 @@ export function resolveConfig(options, {origin, cwd, browser, args = [], caps = 
     config.resolvedConfig = resolved;
   }
   if (unenforced.length) config.unenforced = unenforced;
+  if (out['console.level']) config.consoleLevel = out['console.level'];
+  if (out.outputDir) config.outputDir = out.outputDir;
   return {browser:engine, config, ...(out.outputDir && {outputDir:out.outputDir}), ...client,
     ...(env.debug !== undefined && {debug:env.debug})};
 }

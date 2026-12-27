@@ -168,9 +168,13 @@ export const test = serverTest.extend({
     const clients = [];
     try {
       await use(async (options = {}) => {
-        const {browser, config, outputDir} = resolveConfig(options, {origin:server.PREFIX, cwd:info.outputPath(),
+        const {browser, config, outputDir, cwd: clientCwd, roots} = resolveConfig(options, {origin:server.PREFIX, cwd:info.outputPath(),
           browser:mcpBrowser, args:mcpArgs, caps:mcpCaps});
-        const cwd = outputDir ? info.outputPath(outputDir) : info.outputPath();
+        const cwd = outputDir ? info.outputPath(outputDir) : (clientCwd ?? info.outputPath());
+        config.absoluteCwd = cwd;
+        config.baseDir = clientCwd ?? info.outputPath();
+        if (roots?.length) config.roots = roots.map(r => r.uri.startsWith('file://') ? fileURLToPath(r.uri) : r.uri);
+        else if (clientCwd) config.roots = [clientCwd];
         if (outputDir) {
           try { mkdirSync(cwd, {mode:0o700}); }
           catch (error) { if (error.code !== 'EEXIST' || !lstatSync(cwd).isDirectory()) throw error; }

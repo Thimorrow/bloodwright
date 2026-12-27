@@ -49,7 +49,7 @@ async function eventually(check) {
 }
 
 test('launch args reject arbitrary feature switches and unsafe flags', async () => {
-  for (const arg of ['--no-sandbox', '--disable-setuid-sandbox', '--disable-web-security', '--remote-debugging-address=0.0.0.0',
+  for (const arg of ['--no-sandbox', '--disable-setuid-sandbox', '--remote-debugging-address=0.0.0.0',
     '--remote-debugging-port', '--remote-debugging-port=', '--remote-debugging-port=65536', '--remote-debugging-port=1 --no-sandbox',
     '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other']) {
     await assert.rejects(chromium.launch({args:[arg]}), /Unsupported browser argument/, arg);
@@ -57,11 +57,9 @@ test('launch args reject arbitrary feature switches and unsafe flags', async () 
   for (const rule of ['MAP * 127.0.0.1', 'MAP app.test 192.0.2.1', 'MAP example.com 127.0.0.1',
     'MAP .test 127.0.0.1', 'MAP host.test 127.0.0.1, EXCLUDE real.test', 'MAP a.test 127.0.0.1 --no-sandbox'])
     await assert.rejects(chromium.launch({args:['--host-resolver-rules=' + rule]}), /Unsupported browser argument/);
-  for (const ignoreDefaultArgs of [true, ['--enable-automation'], ['--hide-scrollbars','--no-sandbox']])
-    await assert.rejects(chromium.launch({ignoreDefaultArgs}), /ignoreDefaultArgs/);
   await assert.rejects(firefox.launch({ignoreDefaultArgs:['--hide-scrollbars']}), /ignoreDefaultArgs/);
   await assert.rejects(chromium.launch({args:['http://127.0.0.1/']}), /can not specify page/);
-  await assert.rejects(chromium.launch({args:['--user-data-dir=/tmp/x']}), /Pass the userDataDir parameter/);
+  await assert.rejects(chromium.launch({args:['--user-data-dir=/tmp/x']}), /Pass userDataDir parameter/);
   await assert.rejects(chromium.launch({args:'--site-per-process'}), /array of strings/);
   await assert.rejects(firefox.launch({args:['--site-per-process']}), /only supported in Chromium/);
   await assert.rejects(webkit.connectOverCDP('http://127.0.0.1:1'), /only supported in Chromium/);

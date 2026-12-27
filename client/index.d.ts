@@ -79,7 +79,8 @@ export interface LaunchOptions {
    * and explicit .test or .example host resolver mappings to 127.0.0.1. */
   args?: readonly string[];
   /** Only Chromium's headless scrollbar default can be omitted. */
-  ignoreDefaultArgs?: false | readonly '--hide-scrollbars'[];
+  /** Chromium only. The driver currently removes only --hide-scrollbars. */
+  ignoreDefaultArgs?: boolean | readonly string[];
 }
 export interface PersistentContextOptions extends BrowserContextOptions, LaunchOptions {
   /** Maximum startup time in milliseconds. Defaults to 30000. Use 0 to disable it. */
@@ -98,12 +99,66 @@ export interface ConnectOverCDPOptions {
   timeout?: number;
 }
 
+export interface LaunchServerOptions extends LaunchOptions {
+  /** Defaults to 127.0.0.1. Any other address exposes the browser to that network. */
+  host?: string;
+  /** Defaults to an ephemeral port. */
+  port?: number;
+  /** The secret path of the endpoint. Defaults to 32 random hexadecimal characters. */
+  wsPath?: string;
+  /** Accepted Host headers. Replaces the loopback default. */
+  allowedHosts?: string[];
+  timeout?: number;
+}
+
+export interface BrowserServerProcess extends NodeJS.EventEmitter {
+  readonly pid: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface BrowserServer {
+  wsEndpoint(): string;
+  /** A handle with the browser's pid. It has no stdio streams. */
+  process(): BrowserServerProcess;
+  close(): Promise<void>;
+  kill(): Promise<void>;
+  on(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  once(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  off(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
+}
+
+export interface ConnectOptions {
+  headers?: Record<string, string>;
+  timeout?: number;
+  slowMo?: number;
+  logger?: Logger;
+  artifactsDir?: string;
+}
+
+export interface BindOptions {
+  /** With neither host nor port, the server listens on a local pipe. */
+  host?: string;
+  port?: number;
+  wsPath?: string;
+  workspaceDir?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface BrowserType {
   name(): string;
   executablePath(): string;
   launch(options?: LaunchOptions): Promise<Browser>;
   /** Chromium only. The profile must be inside the temporary directory. An empty path uses a new one. */
   launchPersistentContext(userDataDir: string, options?: PersistentContextOptions): Promise<BrowserContext>;
+  /** Chromium only. */
+  launchServer(options?: LaunchServerOptions): Promise<BrowserServer>;
+  /** Chromium only. Connects to a Bloodwright BrowserServer or bound browser on this machine. */
+  connect(wsEndpoint: string, options?: ConnectOptions): Promise<Browser>;
+  connect(options: ConnectOptions & { wsEndpoint: string }): Promise<Browser>;
   /** Chromium only. The endpoint must be a loopback address with an explicit port. */
   connectOverCDP(endpointURL: string, options?: ConnectOverCDPOptions): Promise<Browser>;
   connectOverCDP(options: ConnectOverCDPOptions & ({ endpointURL: string } | { wsEndpoint: string })): Promise<Browser>;
@@ -223,6 +278,11 @@ export interface Browser extends ListenerMethods<BrowserEvents> {
   stopTracing(): Promise<Buffer>;
   isConnected(): boolean;
   isClosed(): boolean;
+  /** Chromium with a CDP endpoint only, for example --remote-debugging-port=0. */
+  bind(title: string, options?: BindOptions): Promise<{ endpoint: string }>;
+  unbind(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   on(event: 'disconnected', listener: (browser: Browser) => unknown): this;
   once(event: 'disconnected', listener: (browser: Browser) => unknown): this;
   off(event: 'disconnected', listener: (browser: Browser) => unknown): this;
@@ -267,6 +327,8 @@ interface ListenerMethods<Events> {
   removeAllListeners(event?: keyof Events, options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;
 }
 export interface BrowserContext extends ContextStorageMethods, RouteMethods, Bindings, ListenerMethods<ContextEvents> {
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   readonly clock: Clock;
   readonly request: APIRequestContext;
   setDefaultTimeout(ms: number): void;
@@ -566,6 +628,8 @@ export interface GotoOptions extends NavigationOptions { referer?: string }
 type WaitOptions = {timeout?: number; signal?: AbortSignal};
 type WaitEvent<T> = EventPredicate<T> | (WaitOptions & {predicate?: EventPredicate<T>});
 export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<PageEvents>, PageHandles, Omit<CaptureMethods, '_locatorScreenshot'> {
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   readonly clock: Clock;
   readonly screencast: Screencast;
   /** Chromium only. */

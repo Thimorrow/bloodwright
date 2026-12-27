@@ -102,7 +102,8 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
         return
     }
     let .Some(params) = msg.opt_field("params")? else { return }
-    p.observe_console(method, params)?
+    p.observe_console(source, method, params)?
+    p.observe_network(source, method, params)?
     if method == "Page.javascriptDialogClosed" || method == "Page.dialogClosed" || method == "Dialog.javascriptDialogClosed" {
         if p.mcp_dialogs && !p.interactive {
             p.mcp_modal_kind = ""
@@ -113,6 +114,9 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     }
     if method == "Page.javascriptDialogOpening" || method == "Page.dialogOpened" || method == "Dialog.javascriptDialogOpening" {
         return p.dialog(source, params)?
+    }
+    if p.mcp_dialogs && !p.interactive && method == "Page.fileChooserOpened" {
+        p.mcp_chooser = reference_chooser_target(p.engine, params)?
     }
     if !p.interactive || !p.tabs.contains(source) { return }
     if method.starts_with("Network.webSocket") || method.starts_with("Page.webSocket") {

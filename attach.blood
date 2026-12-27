@@ -5,6 +5,8 @@ namespace playwright
 // private browser, whose only connection is the debugging pipe.
 struct BrowserSetup {
     args: Vec<str>
+    ignore_default_args: Vec<str> = []
+    ignore_all_default_args: bool = false
     show_scrollbars: bool = false
     profile: str = ""
     persistent: bool = false
@@ -67,7 +69,7 @@ priv fn local_resolver_rules(arg: str) -> bool {
 // Only switches which leave the sandbox and web security alone. Everything
 // else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
-    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS { return true }
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
     if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
         || arg == "--test-third-party-cookie-phaseout" || local_resolver_rules(arg) { return true }
     if !arg.starts_with(PORT_FLAG) { return false }
@@ -95,8 +97,16 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
                 args.push(arg.clone())
             }
         }
+        let ignore_default_args: Vec<str> = []
+        if options.opt_field("ignoreDefaultArgs")? is .Some(list) {
+            for arg in list.decode<Vec<str>>()? {
+                ignore_default_args.push(arg.clone())
+            }
+        }
         BrowserSetup {
             args,
+            ignore_default_args,
+            ignore_all_default_args: options.bool_or("ignoreAllDefaultArgs", false)?,
             show_scrollbars: options.bool_or("showScrollbars", false)?,
             profile: options.str_or("profile", "")?,
             persistent: options.bool_or("persistent", false)?,
@@ -130,9 +140,13 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     }
     let profile = if setup.profile.is_empty() { private_profile.clone() } else { setup.profile.clone() }
     let args: Vec<str> = []
-    for arg in cmd.args {
+    for i in 0..cmd.args.len() {
+        let arg = cmd.args[i].clone()
+        if i < 4 { args.push(arg); continue }
         if setup.persistent && arg == "--no-startup-window" { continue }
         if setup.show_scrollbars && arg == "--hide-scrollbars" { continue }
+        if setup.ignore_default_args.contains(arg) { continue }
+        if setup.ignore_all_default_args && arg != "--remote-debugging-pipe" && !arg.starts_with("--headless") && !arg.starts_with("--user-data-dir=") { continue }
         // Chromium only honors the last switch of each kind. Preserve
         // the defaults when enabling or disabling additional features.
         if arg.starts_with("--enable-features=") && setup.args.contains("--enable-features=WebMCP") {
@@ -140,7 +154,7 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         } else if arg.starts_with("--disable-features=") && setup.args.contains(CLASSIC_SCROLLBARS) {
             args.push("$arg,OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars")
         } else if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
-        else { args.push(arg.clone()) }
+        else { args.push(arg) }
     }
     for arg in setup.args {
         if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS

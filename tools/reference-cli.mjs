@@ -36,6 +36,9 @@ export const test = baseTest.extend({
   mcpBrowser:async ({browserName}, use) => { await use(browserName); },
   mcpHeadless:async ({headless}, use) => { await use(headless); },
   mcpBrowserNormalized:async ({mcpBrowser}, use) => { await use(mcpBrowser.replace('chromium', 'chrome-for-testing')); },
-  // Attaching to another browser needs an endpoint that Blood does not expose.
-  wsEndpoint:async ({}, use) => { throw Error('Blood does not expose a browser endpoint'); },
+  wsEndpoint:async ({}, use) => {
+    const server = await engines.chromium.launchServer();
+    try { await use(server.wsEndpoint()); }
+    finally { await server.close(); }
+  },
 });

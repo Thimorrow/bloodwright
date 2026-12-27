@@ -6,7 +6,7 @@ priv const EXTRA_TOOLS: str = r#",
 {"name":"browser_evaluate","inputSchema":{"type":"object","properties":{"function":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"ref":{"type":"string"},"filename":{"type":"string"},"format":{"enum":["json","string","default"]}},"required":["function"]}},
 {"name":"browser_navigate_back","inputSchema":{"type":"object","properties":{}}},
 {"name":"browser_run_code_unsafe","description":"Not supported: this server has no Playwright script runtime. Use browser_evaluate for page script.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"filename":{"type":"string"}}}},
-{"name":"browser_take_screenshot","inputSchema":{"type":"object","properties":{"type":{"enum":["png","jpeg"]},"filename":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"ref":{"type":"string"},"fullPage":{"type":"boolean"}}}}"#
+{"name":"browser_take_screenshot","inputSchema":{"type":"object","properties":{"type":{"enum":["png","jpeg","webp"]},"quality":{"type":"integer","minimum":0,"maximum":100},"filename":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"ref":{"type":"string"},"fullPage":{"type":"boolean"},"scale":{"enum":["css","device"],"default":"css"},"omitBackground":{"type":"boolean"},"raw":{"type":"boolean"},"clip":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}},"required":["x","y","width","height"]}}}}"#
 
 priv const VISION_TOOLS: str = r#",
 {"name":"browser_mouse_move_xy","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
@@ -24,6 +24,7 @@ fn reference_extra_tools(vision: bool) -> str {
         )
         list.push(VISION_TOOLS.replace("\n", ""))
     }
+    list.push(reference_file_tools())
     list
 }
 
@@ -251,22 +252,51 @@ fn reference_pointer_name(name: str) -> bool {
     names.contains(name)
 }
 
-// Returns a whole MCP reply, because a screenshot carries an image block.
+priv fn reference_padded(value: i64, width: u64) -> str {
+    let text = "$value"
+    while text.len() < width { text = "0$text" }
+    text
+}
+
+// The UTC time as an ISO 8601 string that is also a file name.
+priv fn reference_stamp(wall_ns: i64) -> str {
+    let total = if wall_ns < 0 { 0 } else { wall_ns / 1000000 }
+    let seconds = total / 1000
+    let date = std.time.civil_from_days(seconds / 86400)
+    let day = "${reference_padded(date.year.to_i64(), 4)}-${reference_padded(date.month.to_i64(), 2)}-${reference_padded(date.day.to_i64(), 2)}"
+    let time = "${reference_padded(seconds / 3600 % 24, 2)}-${reference_padded(seconds / 60 % 60, 2)}-${reference_padded(seconds % 60, 2)}"
+    "${day}T$time-${reference_padded(total % 1000, 3)}Z"
+}
+
+priv fn reference_image_type(name: str) -> str {
+    let lower = name.lower()
+    if lower.ends_with(".png") { return "png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "jpeg" }
+    if lower.ends_with(".webp") { return "webp" }
+    ""
+}
+
+// Returns a whole MCP reply, because a screenshot can carry an image block. As
+// upstream, only a screenshot without a filename is attached to the reply.
 fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = reference_element(args)?
+    let element = args.str_or("element", "")?
     let full = args.bool_or("fullPage", false)?
-    if full && (!target.is_empty() || !args.str_or("element", "")?.is_empty()) {
+    if full && (!target.is_empty() || !element.is_empty()) {
         fail BrowserError { message: "fullPage cannot be used with element screenshots." }
     }
-    let kind = args.str_or("type", "png")?
-    if kind != "png" && kind != "jpeg" { fail BrowserError { message: "Invalid screenshot type" } }
-    let name = args.str_or("filename", "page-${std.sys.Clock.now()}.$kind")?
-    reference_filename(name)?
-    if !(name.ends_with(".png") || name.ends_with(".jpeg") || name.ends_with(".jpg")) {
-        fail BrowserError { message: "Expected a local .png or .jpeg filename" }
+    let filename = args.str_or("filename", "")?
+    if !filename.is_empty() && reference_image_type(filename).is_empty() {
+        fail BrowserError { message: "Expected a .png, .jpeg or .webp filename" }
     }
+    let kind = args.str_or("type", "")?
+    if kind.is_empty() { kind = if filename.is_empty() { "png" } else { reference_image_type(filename) } }
+    if kind != "png" && kind != "jpeg" && kind != "webp" { fail BrowserError { message: "Invalid screenshot type" } }
+    let scale = args.str_or("scale", "css")?
+    let raw = args.bool_or("raw", false)?
+
     let selector = ""
     let subject = "page"
     if !target.is_empty() {
@@ -274,24 +304,103 @@ fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.jso
         selector = found
         subject = "page.$display"
     }
-    let options = "{\"type\":\"$kind\",\"scale\":\"css\",\"fullPage\":$full}"
+
+    // The options go to the driver, the same ones appear in the code, sorted.
+    let options: Vec<str> = ["\"type\":\"$kind\"", "\"scale\":${std.json.encode(scale)}"]
+    let shown: Vec<str> = []
+    if args.opt_field("clip")? is .Some(clip) {
+        options.push("\"clip\":${std.text.from_utf8_slice(clip.raw()?)?}")
+        let sides: Vec<str> = []
+        for side in ["height", "width", "x", "y"] {
+            sides.push("  $side: ${std.text.from_utf8_slice(clip.field(side)?.raw()?)?}")
+        }
+        shown.push("clip: {\n${std.text.join(sides, ",\n")}\n}")
+    }
+    if args.opt_field("fullPage")?.is_some() {
+        options.push("\"fullPage\":$full")
+        shown.push("fullPage: $full")
+    }
+    if args.opt_field("omitBackground")?.is_some() {
+        let omit = args.field("omitBackground")?.as_bool()?
+        options.push("\"omitBackground\":$omit")
+        shown.push("omitBackground: $omit")
+    }
+    let quality = if args.opt_field("quality")? is .Some(value) { std.text.from_utf8_slice(value.raw()?)? }
+        else if kind == "jpeg" { "90" }
+        else { "" }
+    if !quality.is_empty() { options.push("\"quality\":$quality") }
+
+    let prefix = if target.is_empty() { "page" } else { "element" }
+    let name = filename.clone()
+    if name.is_empty() {
+        let stamp = reference_stamp(std.sys.Clock.wall().ns)
+        name = "$prefix-$stamp.$kind"
+        let attempt: u64 = 0
+        while std.sys.Fs.exists(name)? {
+            attempt += 1
+            name = "$prefix-$stamp-$attempt.$kind"
+        }
+    }
+    let (path, link) = reference_output_path(config, name)?
+    let use_base = !filename.is_empty() && !config.str_or("baseDir", "")?.is_empty()
+    let base_path = if use_base { std.path.normalize(std.path.join(config.str_or("baseDir", "")?, filename.clone())) } else { "" }
+    if std.sys.Fs.exists(path)? { fail BrowserError { message: "File already exists: $link" } }
+
+    let payload = "{${std.text.join(options, ",")}}"
     let deadline = std.sys.Clock.now() + config.u64_or("timeout", 10000)? * 1000000
-    let image = p.capture_command("capture.screenshot", selector, options)?
+    let image = p.capture_command("capture.screenshot", selector, payload)?
     while image.starts_with("~") {
         if std.sys.Clock.now() >= deadline {
-            let _ = p.capture_command("capture.screenshot.cancel", selector, options)?
+            let _ = p.capture_command("capture.screenshot.cancel", selector, payload)?
             fail BrowserError { message: "Screenshot timeout exceeded. ${image[1..image.len()].clone()}" }
         }
         let _ = p.pump()?
-        image = p.capture_command("capture.screenshot.wait", selector, options)?
+        image = p.capture_command("capture.screenshot.wait", selector, payload)?
     }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.enc.base64_decode_vec(image, .Standard)?)?
-    let full_option = if full { "  fullPage: true,\n" } else { "" }
-    let code = "await $subject.screenshot({\n$full_option  path: ${reference_quote(name)},\n  scale: 'css',\n  type: '$kind'\n});"
-    let text = reference_code("- [Screenshot]($name)", code)
-    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}},{\"type\":\"image\",\"data\":${std.json.encode(image)},\"mimeType\":\"image/$kind\"}]}"
+    let decoded = std.enc.base64_decode_vec(image, .Standard)?
+    let wrote_base = false
+    if use_base && base_path != path && !filename.contains("/") {
+        try {
+            let bfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(base_path), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move bfd)
+            std.sys.Fs.write_all(bfd, decoded)?
+            wrote_base = true
+            if config.str_or("filePaths", "relative")? == "absolute" { link = base_path.clone() }
+        } catch {
+            std.sys.IoError { .. } => {},
+            _ => ?
+        }
+    }
+    if !wrote_base {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, decoded)?
+    }
+
+    shown.push("path: ${reference_quote(link)}")
+    if !quality.is_empty() { shown.push("quality: $quality") }
+    shown.push("scale: ${reference_quote(scale)}")
+    shown.push("type: '$kind'")
+    let label = if !target.is_empty() { if element.is_empty() { "element" } else { element.replace("\n", " ").replace("\r", " ") } }
+        else if full { "full page" }
+        else { "viewport" }
+    let result = "- [Screenshot of $label]($link)"
+    let code = "// Screenshot $label and save it as $link\nawait $subject.screenshot({\n  ${std.text.join(shown, ",\n  ")}\n});"
+    // "raw" drops the section headers and the code, like the CLI output.
+    let text = if raw { result } else { reference_code(result, code) }
+    let text_block = "{\"type\":\"text\",\"text\":${std.json.encode(text)}}"
+    let responses = config.str_or("imageResponses", "allow")?
+    if !filename.is_empty() || responses == "omit" { return "{\"content\":[$text_block]}" }
+    let image_block = "{\"type\":\"image\",\"data\":${std.json.encode(image)},\"mimeType\":\"image/$kind\"}"
+    if responses == "only" { return "{\"content\":[$image_block]}" }
+    "{\"content\":[$text_block,$image_block]}"
+}
+
+test "screenshot names use the UTC time and reveal their type" {
+    assert reference_stamp(0) == "1970-01-01T00-00-00-000Z"
+    assert reference_stamp(1700000000123000000) == "2023-11-14T22-13-20-123Z"
+    assert reference_image_type("a/b.JPG") == "jpeg"
+    assert reference_image_type("a.txt") == ""
 }
 
 test "only local documents pass the reference navigation policy" {

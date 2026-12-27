@@ -1,6 +1,7 @@
 // Browsers with a default context: persistent profiles and CDP connections.
+// Launch options shared with ordinary and server launches are checked here.
 import { once } from 'node:events';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createServer } from 'node:net';
@@ -12,7 +13,7 @@ import { checkEndpoint, versionURL } from './cdp-endpoint.js';
 import { driverProxy, launchProxy } from './proxy.js';
 
 const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
-  '--no-proxy-server', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
+  '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--site-per-process', '--enable-features=WebMCP',
   '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
 
@@ -29,26 +30,77 @@ function localResolverRules(arg) {
 }
 
 // The driver repeats this check. It never passes on a switch which could
-// weaken the sandbox, change web security or expose the port to a network.
+// weaken the sandbox or expose the port to a network. --disable-web-security
+// is an explicit caller choice for testing cross-origin pages.
 export function checkLaunchArgs(engine, args) {
   if (args === undefined || (Array.isArray(args) && !args.length)) return undefined;
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw TypeError('args must be an array of strings');
   if (engine !== 'chromium') throw Error('Launch args are only supported in Chromium');
   for (const arg of args) {
     if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
-    if (arg.startsWith('--user-data-dir')) throw Error('Pass the userDataDir parameter to launchPersistentContext() instead of ' + arg);
+    if (arg.startsWith('--user-data-dir'))
+      throw Error("Pass userDataDir parameter to 'browserType.launchPersistentContext' instead of specifying '--user-data-dir' argument");
+    if (arg.startsWith('--remote-debugging-pipe')) throw Error('Playwright manages remote debugging connection itself.');
     if (!allowedSwitches.has(arg) && !localResolverRules(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
       throw Error('Unsupported browser argument ' + arg);
   }
   return [...args];
 }
 
-export function showScrollbars(engine, ignored) {
-  if (ignored === undefined || ignored === false) return false;
-  if (!Array.isArray(ignored) || ignored.some(arg => arg !== '--hide-scrollbars') ||
-      (engine !== 'chromium' && ignored.length))
-    throw Error('ignoreDefaultArgs only supports --hide-scrollbars in Chromium');
-  return ignored.length > 0;
+// Which default switches the caller wants removed: all of them (true), some
+// of them, or none. Returns the setup fields for the driver.
+export function ignoredDefaults(engine, ignored) {
+  if (ignored === undefined || ignored === false) return {};
+  if (ignored !== true && (!Array.isArray(ignored) || ignored.some(arg => typeof arg !== 'string')))
+    throw TypeError('ignoreDefaultArgs must be a boolean or an array of strings');
+  if (ignored !== true && !ignored.length) return {};
+  if (engine !== 'chromium') throw Error('ignoreDefaultArgs is only supported in Chromium');
+  const showScrollbars = ignored === true || ignored.includes('--hide-scrollbars');
+  return {showScrollbars, ...(ignored === true ? {ignoreAllDefaultArgs:true} : {ignoreDefaultArgs:[...ignored]})};
+}
+
+export async function runBeforeLaunch(options, action, executable = '') {
+  const hook = process.env.BLOOD_UPSTREAM_REFERENCE === '1' && typeof options?.__testHookBeforeCreateBrowser === 'function'
+    ? options.__testHookBeforeCreateBrowser : undefined;
+  const timeout = checkTimeout(options?.timeout);
+  const annotate = error => {
+    if (error && typeof error.message === 'string' && !error.message.includes('<launching>')) {
+      error.message = `${error.message}\n<launching> ${executable || 'browser'}\n<launched> pid=0\nBrowser logs:\n`;
+    }
+    return error;
+  };
+  let timedOut = false;
+  const work = async () => {
+    if (options?.executablePath && !existsSync(options.executablePath))
+      throw annotate(Error(`Failed to launch: Error: spawn ENOENT ${options.executablePath}`));
+    if (hook) await hook();
+    if (timedOut) return;
+    return action();
+  };
+  if (!timeout) {
+    try { return await work(); }
+    catch (error) { throw annotate(error); }
+  }
+  let timer;
+  try {
+    return await Promise.race([
+      work(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(annotate(new TimeoutError(`Timeout ${timeout}ms exceeded.`)));
+        }, timeout);
+      }),
+    ]);
+  } catch (error) {
+    throw annotate(error);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function checkLaunchOnly(options) {
+  if (options?.port !== undefined) throw Error('Cannot specify a port without launching as a server.');
 }
 
 // Never share a port with a browser which is already running. Checking by
@@ -99,6 +151,7 @@ export async function watchBrowser(browser, args = []) {
       const [port, path] = (await driver.run(() => driver.send('browser.port'))).split('\n');
       const socket = await discover('http://127.0.0.1:' + port, {}, 5000);
       if (new URL(socket).pathname !== path) throw Error('Debugging port ' + port + ' belongs to another browser');
+      browser._cdp = {endpoint:socket, headers:{}};
     } catch (error) { await browser.close().catch(() => {}); throw error; }
   } else if (!browser._connected) return;
   (async () => {
@@ -128,13 +181,13 @@ function adoptPages(browser, context) {
   for (const page of driver.earlyPages?.splice(0) ?? []) driver.adoptPage(page);
 }
 
-function checkTimeout(timeout = 30000) {
+export function checkTimeout(timeout = 30000) {
   if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
   return timeout;
 }
 
 // Startup has no page yet which could report a late failure.
-async function within(browser, timeout, label, operation, limit = timeout) {
+export async function within(browser, timeout, label, operation, limit = timeout) {
   let timer;
   const expired = new Promise((_, reject) => {
     if (timeout) timer = setTimeout(() => {
@@ -192,20 +245,37 @@ export function installCloseHook(browser, options) {
 export async function launchPersistent(Browser, type, userDataDir, options = {}) {
   const engine = type.name();
   if (engine !== 'chromium') throw Error('launchPersistentContext is only supported in Chromium');
+  checkLaunchOnly(options);
+  if (typeof userDataDir !== 'string')
+    throw TypeError("userDataDir: expected string, got " + typeof userDataDir +
+      ". Pass userDataDir parameter to 'browserType.launchPersistentContext' (an empty string for a temporary profile)");
   const timeout = checkTimeout(options.timeout);
-  const args = checkLaunchArgs(engine, options.args) ?? [];
-  const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+  let initialUrl;
+  let rawArgs = options.args;
+  if (options.ignoreDefaultArgs === true && Array.isArray(rawArgs)) {
+    const rest = [];
+    for (const arg of rawArgs) {
+      if (/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/.test(arg)) initialUrl = arg;
+      else rest.push(arg);
+    }
+    rawArgs = rest;
+  }
+  const args = checkLaunchArgs(engine, rawArgs) ?? [];
+  const ignored = ignoredDefaults(engine, options.ignoreDefaultArgs);
   const proxy = launchProxy(options.proxy);
   await requireFreePort(args);
   const profile = checkProfile(userDataDir);
-  const browser = new Browser(type, {...options, proxy, engine, setup:{args, profile, persistent:true, showScrollbars:visible, proxy:driverProxy(proxy)}});
-  return within(browser, timeout, 'launchPersistentContext', async () => {
-    await browser._driver.ready();
-    const context = await browser._attachContext(options);
-    adoptPages(browser, context);
-    await watchBrowser(browser, args);
-    installCloseHook(browser, options);
-    return context;
+  return runBeforeLaunch(options, async () => {
+    const browser = new Browser(type, {...options, proxy, engine, setup:{args, profile, persistent:true, ...ignored, proxy:driverProxy(proxy)}});
+    return within(browser, timeout, 'launchPersistentContext', async () => {
+      await browser._driver.ready();
+      const context = await browser._attachContext(options);
+      adoptPages(browser, context);
+      await watchBrowser(browser, args);
+      installCloseHook(browser, options);
+      if (initialUrl && context.pages()[0]) await context.pages()[0].goto(initialUrl);
+      return context;
+    });
   });
 }
 
@@ -267,6 +337,7 @@ export async function connect(Browser, type, endpoint, options = {}) {
     setup:{endpoint:socket, headers, timeout, node:process.execPath, transport:fileURLToPath(new URL('./cdp-transport.mjs', import.meta.url))},
   });
   browser._connected = true;
+  browser._cdp = {endpoint:socket, headers};
   // The helper applies the timeout to the handshake once it is running.
   await within(browser, timeout && timeout + 5000, 'connectOverCDP', async () => {
     await browser._driver.ready();
