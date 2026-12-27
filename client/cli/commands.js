@@ -149,7 +149,17 @@ add('devtools', 'highlight', 'Highlight matching elements', {target:['string?', 
 });
 add('devtools', 'generate-locator', 'Generate a locator for the given element', {target:['string', TARGET]});
 add('install', 'install', 'Initialize workspace', {}, {
-  skills:['string?', 'Install agent skills (not supported yet)'], global:['boolean?', 'Install skills into the home directory (alias: -g)'],
+  skills:['flag?', 'Install agent skills (claude or agents)'], global:['boolean?', 'Install skills into the home directory (alias: -g)'],
+});
+add('install', 'install-browser', 'Inspect or dry-run browser installations', {browser:['string?', 'Browser name']}, {
+  list:['boolean?', 'List available browser builds'],
+  'dry-run':['boolean?', 'Show what would be installed without downloading'],
+  shell:['boolean?', 'Include headless shell build (use --no-shell to exclude)'],
+});
+add('devtools', 'webmcp-list', 'List WebMCP tools registered on the current page');
+add('devtools', 'webmcp-call', 'Call a WebMCP tool registered on the page', {name:['string', 'WebMCP tool name']}, {
+  params:['string?', 'JSON object with tool parameters'],
+  frame:['string?', 'Frame URL or selector to disambiguate'],
 });
 add('config', 'config-print', 'Print the resolved configuration', {}, {}, {hidden:true});
 add('browsers', 'list', 'List browser sessions', {}, {all:['boolean?', 'Include all workspaces']});
@@ -157,9 +167,9 @@ add('browsers', 'close-all', 'Close all browser sessions in this workspace');
 add('browsers', 'kill-all', 'Close all registered sessions');
 
 export {commands};
-export const unsupported = new Set(['attach', 'detach', 'show', 'install-browser', 'tray', 'recording-start', 'recording-stop',
+export const unsupported = new Set(['attach', 'detach', 'show', 'tray', 'recording-start', 'recording-stop',
   'video-start', 'video-stop', 'video-chapter', 'video-show-actions', 'video-hide-actions',
-  'pause-at', 'resume', 'step-over', 'webmcp-list', 'webmcp-call']);
+  'pause-at', 'resume', 'step-over']);
 
 const globals = new Set(['json', 'raw', 'session', 'help', 'version']);
 const booleans = new Set(['json', 'raw', 'help', 'version']);

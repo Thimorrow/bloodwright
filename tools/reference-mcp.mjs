@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, writeFileSync, mkdirSync, lstatSync, constants, closeSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as base, expect as baseExpect } from '../client/test.js';
+import { chromium } from '../client/index.js';
+import { commonFixtures } from '../.reference/playwright/tests/config/commonFixtures.ts';
 import { resolveConfig } from './reference-mcp-config.mjs';
 
 export async function writeFiles(files, {update = false} = {}) {
@@ -129,12 +131,39 @@ function connect(browser, cwd, config) {
   };
 }
 
-export const test = base.extend({
+export const serverTest = base.extend(commonFixtures);
+
+export const test = serverTest.extend({
   mcpArgs: [undefined, {option:true}],
   mcpCaps: [undefined, {option:true}],
+  mcpServerType: ['mcp', {option:true}],
   mcpBrowser: async ({browserName}, use) => use(browserName),
   mcpHeadless: async ({headless}, use) => use(headless),
   mcpBrowserNormalized: async ({mcpBrowser}, use) => use(mcpBrowser === 'chromium' ? 'chrome-for-testing' : mcpBrowser),
+  wsEndpoint: async ({}, use) => {
+    const browserServer = await chromium.launchServer();
+    try { await use(browserServer.wsEndpoint()); }
+    finally { await browserServer.close(); }
+  },
+  cdpServer: async ({mcpBrowser}, use, testInfo) => {
+    test.skip(!['chrome', 'msedge', 'chromium'].includes(mcpBrowser), 'CDP is not supported for non-Chromium browsers');
+    let browserContext;
+    const port = 9100 + (testInfo.workerIndex || 0);
+    try {
+      await use({
+        endpoint: `http://localhost:${port}`,
+        start: async () => {
+          if (browserContext && browserContext.browser()?.isConnected())
+            throw new Error('CDP server already exists');
+          browserContext = await chromium.launchPersistentContext(testInfo.outputPath('cdp-user-data-dir'), {
+            headless: true,
+            args: [`--remote-debugging-port=${port}`],
+          });
+          return browserContext;
+        },
+      });
+    } finally { await browserContext?.close().catch(() => {}); }
+  },
   startClient: async ({server, mcpBrowser, mcpArgs, mcpCaps}, use, info) => {
     const clients = [];
     try {
@@ -199,11 +228,4 @@ export const expect = baseExpect.extend({
   },
 });
 
-// Require a string even in negative substring assertions, so a missing field fails.
-expect.not = {
-  stringMatching: pattern => {
-    const re = new RegExp(pattern);
-    return baseExpect.stringMatching(new RegExp('^(?![\\s\\S]*(?:' + re.source + '))', re.flags));
-  },
-  stringContaining: text => baseExpect.stringMatching(new RegExp('^(?![\\s\\S]*' + RegExp.escape(text) + ')')),
-};
+expect.not = baseExpect.not;

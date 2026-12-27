@@ -6,6 +6,7 @@ import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, seri
 import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
 import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
+import { createCredentials } from './credentials.js';
 import { Queries, Locator, selectors, customEngines, testIdAttribute } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
@@ -138,6 +139,7 @@ function contextSettings(options, downloadsPath, recordVideo) {
     context._video = video?.key;
     context._viewport = metrics.viewport ?? null;
     context._media = media;
+    context._isMobile = !!metrics.isMobile;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
     context._headers = headers;
     context._scriptsDisabled = options.javaScriptEnabled === false;
@@ -361,6 +363,7 @@ class BrowserContext {
       if (this.isClosed()) throw Error('Context is closed');
       return this._driver.send(method, {context:this._id, value});
     }));
+    this.credentials = createCredentials(this);
     installTraceCoverage(this, (method, value) => this._driver.run(() => this._driver.send(method, {context:this._id, value})));
     installHarTracing(this);
   }

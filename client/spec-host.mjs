@@ -243,7 +243,18 @@ registerHooks({
       return {format:'module', source:outputText, shortCircuit:true};
     }
     if (inline || project || /\.[jt]sx$/.test(url)) return loadProjectModule(url, context, next);
-    return next(url, context);
+    try {
+      return next(url, context);
+    } catch (error) {
+      if (process.env.BLOOD_UPSTREAM_URL && url.endsWith('.ts') && error?.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+        const ts = createRequire(new URL('../bench/package.json', import.meta.url))('typescript');
+        const {outputText} = ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
+          compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.ESNext},
+        });
+        return {format:'module', source:outputText, shortCircuit:true};
+      }
+      throw error;
+    }
   },
 });
 

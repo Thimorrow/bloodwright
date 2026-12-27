@@ -51,6 +51,7 @@ fn Page.reference_fill_form(mut p: Page, config: std.json.Cursor, args: std.json
             operation = "fill(${reference_quote(value)})"
         }
         code.push("await page.$display.$operation;")
+        if !p.mcp_modal_kind.is_empty() { break }
     }
     std.text.join(code, "\n")
 }

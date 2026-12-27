@@ -24,6 +24,12 @@ pub struct Page {
     priv enabled: bool = false
     priv interactive: bool = false
     priv mcp_console: bool = false
+    priv call_timeout_ms: u64 = 0
+    priv mcp_dialogs: bool = false
+    priv mcp_modal_kind: str = ""
+    priv mcp_modal_message: str = ""
+    priv mcp_modal_source: str = ""
+    priv mcp_modal_dialog_id: str = ""
     priv console_log: Vec<str> = []
     priv under_test: bool = false
     priv abort_on_close: bool = false
@@ -334,12 +340,26 @@ fn Page.call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock
     let session = if p.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":${std.json.encode(p.session)}" }
     let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$session}\0"
     p.process.write_all(request)?
-    let deadline = std.sys.Clock.now() + 10000000000
+    let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 10000000000 }
+    let deadline = std.sys.Clock.now() + limit_ns
     loop {
-        let frame = p.receive(deadline)?
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { message } => {
+                if p.call_timeout_ms > 0 {
+                    let _ = p.quiet.insert(expected)
+                    fail BrowserError { message: "Timeout ${p.call_timeout_ms}ms exceeded" }
+                }
+                fail BrowserError { message }
+            },
+            e => { fail e }
+        }
         let msg = std.json.Cursor.new(frame)
         if msg.u64_or("id", 0)? != expected {
             p.observe(msg)?
+            if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() && !method.ends_with("handleJavaScriptDialog") && !method.ends_with("handleDialog") {
+                let _ = p.quiet.insert(expected)
+                return "{}"
+            }
             if !session.is_empty() && p.has_crashed(active) {
                 let _ = p.quiet.insert(expected)
                 fail BrowserError { message: "Page crashed" }

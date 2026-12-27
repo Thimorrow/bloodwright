@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -243,3 +243,28 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     }
   });
 }
+
+test('a Chromium viewport screenshot is clipped to the viewport, not to a wider mobile layout', async t => {
+  const clips = [];
+  const request = async (method, selector, value) => { clips.push([method, JSON.parse(method === 'screenshot' ? '{}' : value).clip]); return 'aW1n'; };
+  const viewport = {width:320, height:480};
+  const full = {x:0, y:0, ...viewport};
+  const page = installCapture({_driver:{engine:'chromium'}}, request, viewport);
+  await page.screenshot();
+  await page.screenshot({fullPage:true});
+  await page.screenshot({clip:{x:10, y:10, width:100, height:150}});
+  await page._locatorScreenshot('p');
+  await installCapture({_driver:{engine:'webkit'}}, request, viewport).screenshot();
+  await installCapture({_driver:{engine:'chromium'}}, request, null).screenshot();
+  assert.deepEqual(clips.map(([, clip]) => clip), [full, undefined, {x:10, y:10, width:100, height:150}, undefined, undefined, undefined]);
+
+  // Only a mobile page gives up the short command for a path.
+  const directory = mkdtempSync(join(tmpdir(), 'blood-shot-'));
+  t.after(() => rmSync(directory, {recursive:true, force:true}));
+  const path = join(directory, 'a.png');
+  writeFileSync(path, 'image');
+  clips.length = 0;
+  await installCapture({_driver:{engine:'chromium'}}, request, viewport).screenshot({path});
+  await installCapture({_driver:{engine:'chromium'}, _context:{_isMobile:true}}, request, viewport).screenshot({path});
+  assert.deepEqual(clips, [['screenshot', undefined], ['capture.screenshot', full]]);
+});

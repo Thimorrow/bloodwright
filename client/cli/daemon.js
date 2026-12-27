@@ -13,9 +13,9 @@ import { clears, modalNames, tools, withoutPage } from './tools.js';
 const {name, cwd, workspace, options} = JSON.parse(process.argv[2]);
 
 async function launch(config) {
-  const {browserName, launchOptions:{executablePath}} = config.browser;
+  const {browserName, launchOptions:{executablePath, args}} = config.browser;
   if (executablePath && !existsSync(executablePath)) throw Error(`Failed to launch ${browserName}: executable doesn't exist at ${executablePath}`);
-  const launch = {executablePath, driverPath:process.env.BLOOD_DRIVER || join(root, 'form-test')};
+  const launch = {executablePath, ...(args ? {args} : {}), driverPath:process.env.BLOOD_DRIVER || join(root, 'form-test')};
   if (!config.browser.isolated) {
     config.browser.userDataDir ??= managedProfile(workspace, name, true);
     const context = await engines[browserName].launchPersistentContext(config.browser.userDataDir,

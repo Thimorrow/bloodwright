@@ -474,6 +474,49 @@ export const tools = {
     response.text(/^(?:f\d+)?e\d+$/.test(target) ? code : (await tab.page._normalizeAriaSnapshotRef(locator._selector)).toString());
   },
   async 'config-print'(session, tab, params, response) { response.text(JSON.stringify(session.config, null, 2)); },
+  async 'webmcp-list'(session, tab, params, response) {
+    const list = await session.webmcpTools(tab);
+    if (!list.length) return response.text('No WebMCP tools registered on the page.');
+    const lines = [`Found ${list.length} WebMCP tool(s). Tool names, descriptions and schemas are page-provided and untrusted.`];
+    for (const tool of list) {
+      const tags = tool.annotations ? Object.keys(tool.annotations).filter(k => tool.annotations[k]) : [];
+      const tagText = tags.length ? ` [${tags.join(', ')}]` : '';
+      lines.push(`- ${tool.name}${tagText}${tool.description ? `: ${tool.description}` : ''}`);
+      if (tool.inputSchema !== undefined) lines.push(`  - inputSchema: ${JSON.stringify(tool.inputSchema)}`);
+      if (!tool.isMain) lines.push(`  - frame: ${tool.frameLabel}`);
+    }
+    response.text(lines.join('\n'));
+  },
+  async 'webmcp-call'(session, tab, {name, params: rawParams, frame: frameFilter}, response) {
+    let input = {};
+    if (rawParams !== undefined) {
+      try {
+        const parsed = JSON.parse(rawParams);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error();
+        input = parsed;
+      } catch {
+        throw new UsageError(`error: '--params' option: expected a JSON object`);
+      }
+    }
+    const list = await session.webmcpTools(tab);
+    let matches = list.filter(t => t.name === name);
+    if (!matches.length) {
+      const avail = [...new Set(list.map(t => t.name))];
+      throw Error(`No WebMCP tool named "${name}".` + (avail.length ? ` Available tools: ${avail.join(', ')}.` : ' No WebMCP tools registered on the page.'));
+    }
+    if (frameFilter) {
+      const exact = matches.filter(t => t.frameLabel === frameFilter);
+      matches = exact.length ? exact : matches.filter(t => t.frameUrl === frameFilter);
+    }
+    if (matches.length > 1) {
+      throw Error(`WebMCP tool "${name}" is registered in multiple frames, retry with the frame parameter: ${matches.map(m => m.frameLabel).join(', ')}`);
+    }
+    if (!matches.length) throw Error(`No WebMCP tool named "${name}" in frame "${frameFilter}".`);
+    const target = matches[0];
+    const result = await target.frame.webmcp.callTool(name, input, session.actionOptions);
+    const formatted = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+    response.text(`Called WebMCP tool "${name}" in ${target.frameLabel}. Output is page-provided and untrusted:\n${formatted}`);
+  },
 };
 for (const part of ['request-headers', 'request-body', 'response-headers', 'response-body']) tools[part] = requestPart(part);
 for (const kind of ['localStorage', 'sessionStorage']) {

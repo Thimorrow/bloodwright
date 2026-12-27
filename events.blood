@@ -5,6 +5,13 @@ namespace playwright
 fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, BrowserError } {
     let kind = params.str_or("type", "alert")?
+    if p.mcp_dialogs && !p.interactive {
+        p.mcp_modal_kind = kind
+        p.mcp_modal_message = params.str_or("message", "")?
+        p.mcp_modal_source = source.clone()
+        p.mcp_modal_dialog_id = if p.engine == "firefox" { params.str_or("dialogId", "")? } else { "" }
+        return
+    }
     let accept = kind == "beforeunload"
     let prompt = ""
     if p.interactive {
@@ -96,6 +103,14 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     }
     let .Some(params) = msg.opt_field("params")? else { return }
     p.observe_console(method, params)?
+    if method == "Page.javascriptDialogClosed" || method == "Page.dialogClosed" || method == "Dialog.javascriptDialogClosed" {
+        if p.mcp_dialogs && !p.interactive {
+            p.mcp_modal_kind = ""
+            p.mcp_modal_message = ""
+            p.mcp_modal_source = ""
+            p.mcp_modal_dialog_id = ""
+        }
+    }
     if method == "Page.javascriptDialogOpening" || method == "Page.dialogOpened" || method == "Dialog.javascriptDialogOpening" {
         return p.dialog(source, params)?
     }

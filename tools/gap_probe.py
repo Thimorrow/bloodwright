@@ -104,8 +104,10 @@ def main():
     parser.add_argument('files', nargs='*', help='Exact candidate paths relative to tests/')
     parser.add_argument('--run', action='store_true', help='Execute trusted specs after one build')
     parser.add_argument('--shard', default='1/1', help='Balanced part I/N for separate checkouts')
-    parser.add_argument('--jobs', default=1, type=int, choices=range(1, 6),
+    parser.add_argument('--jobs', default=1, type=int, choices=range(1, 11),
                         help='Parallel file processes. One runner worker per file.')
+    parser.add_argument('--skip-build', action='store_true',
+                        help='Skip ./pw build when binaries are already up to date')
     parser.add_argument('--seconds', default=120, type=int, help='Wall limit per file and engine')
     parser.add_argument('--browser', choices=['chromium', 'all'],
                         help='all adds Firefox and WebKit for library files')
@@ -138,7 +140,8 @@ def main():
         tasks.extend((path, engine) for engine in engines)
     if not tasks:
         parser.error('No matching engines')
-    subprocess.run(['./pw', 'build'], check=True)
+    if not args.skip_build:
+        subprocess.run(['./pw', 'build'], check=True)
     prefix = 'probe-' + uuid.uuid4().hex[:12]
     output = ROOT / (prefix + '.json')
     rows = []

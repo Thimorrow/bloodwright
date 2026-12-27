@@ -367,7 +367,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
   if (process.env.BLOOD_INLINE_PROJECT)
     defs.bypassCSP = {configurable:true, fn:({contextOptions}, use) => use(contextOptions.bypassCSP)};
   if (reference) {
-    for (const key of ['toImpl','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
+    for (const key of ['toImpl','toImplInWorkerScope','allowsThirdParty','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
     for (const key of ['httpsServer','proxyServer','socksPort','mode','nodeVersion','isFrozenWebkit','loopback']) defs[key] = {scope:'worker',external:true};
     defs.createUserDataDir = {scope:'test',external:true};
@@ -429,6 +429,8 @@ export function buildUpstreamFixtures(engine) {
   return {
     video: 'off',
     toImpl: object => object,
+    toImplInWorkerScope: object => object,
+    allowsThirdParty: engine === 'firefox',
     asset: name => decodeURIComponent(new URL('../.reference/playwright/tests/assets/' + name,import.meta.url).pathname),
     browserVersion, browserMajorVersion: parseInt(browserVersion || '0'),
     get macVersion() { return process.platform === 'darwin' ? parseInt(execFileSync('/usr/bin/sw_vers',['-productVersion'],{encoding:'utf8'})) : 0; },

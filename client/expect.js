@@ -548,8 +548,8 @@ const predicates = {
     if (typeof b !== 'string' && !(b instanceof RegExp)) throw TypeError('Expected value must be a string or regular expression');
     return typeof b === 'string' ? a.includes(b) : regexpMatches(a, b);
   },
-  toContain: (a, b) => typeof a === 'string' ? a.includes(b) : Array.from(a).includes(b),
-  toContainEqual: (a, b) => Array.from(a).some(v => matches(v, b)),
+  toContain: (a, b) => typeof a === 'string' ? a.includes(b) : (a != null && typeof a[Symbol.iterator] === 'function' ? Array.from(a).includes(b) : false),
+  toContainEqual: (a, b) => a != null && typeof a[Symbol.iterator] === 'function' ? Array.from(a).some(v => matches(v, b)) : false,
   toHaveProperty(a, path, ...v) {
     if (a == null) return false;
     for (const k of Array.isArray(path) ? path : path.replace(/\[(\d+)\]/g, '.$1').split('.')) {
@@ -828,6 +828,16 @@ function createExpect(defaults = {}, custom = {}) {
     closeTo: (v, n) => {
       if (typeof v !== 'number') throw new Error('Expected is not a Number');
       return {[asymmetric]: actual => predicates.toBeCloseTo(actual, v, n)};
+    },
+    not: {
+      objectContaining: obj => {
+        if (typeof obj !== 'object' || obj === null)
+          throw new Error("You must provide an object to ObjectContaining, not '" + (obj === null ? 'null' : typeof obj) + "'.");
+        return {[asymmetric]: v => !(v != null && typeof v === 'object' && matches(v, obj, true))};
+      },
+      arrayContaining: arr => ({[asymmetric]: v => !(Array.isArray(v) && arr.every(item => v.some(x => matches(x, item))))}),
+      stringContaining: s => ({[asymmetric]: v => typeof v !== 'string' || !v.includes(s)}),
+      stringMatching: re => ({[asymmetric]: v => typeof v !== 'string' || !new RegExp(re).test(v)}),
     },
   });
 }

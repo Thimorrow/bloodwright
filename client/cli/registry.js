@@ -26,7 +26,8 @@ export function findWorkspace(cwd) {
 export function sessionFiles(workspace, name) {
   if (/[/\\\0]/.test(name) || name === '.' || name === '..') throw Error('Invalid session name: ' + name);
   const dir = join(sessionsRoot(), hash(workspace ?? root));
-  return {dir, file:join(dir, name + '.session'), log:join(dir, name + '.err')};
+  const safe = Buffer.byteLength(name) > 100 ? 's-' + hash(name) : name;
+  return {dir, file:join(dir, safe + '.session'), log:join(dir, safe + '.err')};
 }
 
 // Managed profiles use an exact session name and a private directory. Never
@@ -35,7 +36,8 @@ export function managedProfile(workspace, name, create) {
   const {dir} = sessionFiles(workspace, name);
   const parent = process.env.PWTEST_DAEMON_SESSION_DIR ? dir :
     join(tmpdir(), 'pwb-' + process.getuid(), 'profiles', hash(dir));
-  const profile = join(parent, 'ud-' + name + '-chrome-for-testing');
+  const safe = Buffer.byteLength(name) > 80 ? hash(name) : name;
+  const profile = join(parent, 'ud-' + safe + '-chrome-for-testing');
   if (!create && !existsSync(profile)) return;
   if (create) mkdirSync(parent, {recursive:true, mode:0o700});
   const stat = lstatSync(parent);
@@ -61,12 +63,19 @@ export function eraseProfile(workspace, name) {
 }
 // Unix socket paths are short, so neither the workspace nor the session name is part of it.
 export function socketPath(file) {
-  const dir = process.env.PWTEST_SOCKETS_DIR || join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'pwb-' + process.getuid());
+  const shortDir = join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'pwb-' + process.getuid());
+  const requested = process.env.PWTEST_SOCKETS_DIR;
+  let dir = requested || shortDir;
+  let candidate = join(dir, hash(file) + '.sock');
+  if (Buffer.byteLength(candidate) >= 103) {
+    dir = shortDir;
+    candidate = join(dir, hash(file) + '.sock');
+  }
   mkdirSync(dir, {recursive:true, mode:0o700});
   const stat = lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (!process.env.PWTEST_SOCKETS_DIR && stat.mode & 0o077))
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (dir !== shortDir && !requested && stat.mode & 0o077))
     throw Error('Unsafe socket directory: ' + dir);
-  return join(dir, hash(file) + '.sock');
+  return candidate;
 }
 
 function read(file) {

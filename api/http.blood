@@ -907,6 +907,9 @@ priv fn send_via_curl(
     }
     if ignore_https_errors {
         std.sys.arg(mut cmd, "--insecure")
+        if route.proxied {
+            std.sys.arg(mut cmd, "--proxy-insecure")
+        }
     }
     if rem_ns is .Some(ns) {
         let secs = (ns + 999999999) / 1000000000

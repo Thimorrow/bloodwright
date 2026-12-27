@@ -2,10 +2,11 @@
 // Short-lived client. The daemon keeps the browser between commands.
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commandHelp, commands, globalHelp, isVariadic, parseArgv, unknownOptions, unsupported, UsageError } from './commands.js';
-import { daemonPath, eraseProfile, findWorkspace, forgetSession, isAlive, isCompatible, listSessions, readSession, request, sessionFiles, version } from './registry.js';
+import { daemonPath, eraseProfile, findWorkspace, forgetSession, isAlive, isCompatible, listSessions, readSession, request, root, sessionFiles, version } from './registry.js';
 
 const cwd = process.cwd();
 const workspace = findWorkspace(cwd);
@@ -96,23 +97,63 @@ async function killAll() {
 
 function install({skills, global}) {
   if (global && !skills) throw new Failure('Error: --global requires --skills');
-  if (skills) throw new Failure('Error: installing agent skills is not supported by Playwright in Blood yet');
-  const config = join(cwd, '.playwright', 'cli.config.json');
-  const lines = [`Workspace initialized at \`${cwd}\`.`];
-  mkdirSync(dirname(config), {recursive:true});
-  if (!existsSync(config)) {
-    writeFileSync(config, JSON.stringify({browser:{browserName:'chromium'}}, null, 2) + '\n');
-    lines.push('Created default config for chromium.');
-  }
-  const ignore = join(cwd, '.gitignore');
-  if (existsSync(join(cwd, '.git'))) {
-    const text = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '';
-    if (!text.split(/\r?\n/).some(line => /^\/?\.playwright-cli\/?$/.test(line.trim()))) {
-      appendFileSync(ignore, (text && !text.endsWith('\n') ? '\n' : '') + '# Playwright CLI output (may contain credentials)\n.playwright-cli/\n');
-      lines.push('Added `.playwright-cli/` to `.gitignore`.');
+  const lines = [];
+  if (!global) {
+    const config = join(cwd, '.playwright', 'cli.config.json');
+    lines.push(`Workspace initialized at \`${cwd}\`.`);
+    mkdirSync(dirname(config), {recursive:true});
+    if (!existsSync(config)) {
+      writeFileSync(config, JSON.stringify({browser:{browserName:'chromium'}}, null, 2) + '\n');
+      lines.push('Created default config for chromium.');
+    }
+    const ignore = join(cwd, '.gitignore');
+    if (existsSync(join(cwd, '.git'))) {
+      const text = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '';
+      if (!text.split(/\r?\n/).some(line => /^\/?\.playwright-cli\/?$/.test(line.trim()))) {
+        appendFileSync(ignore, (text && !text.endsWith('\n') ? '\n' : '') + '# Playwright CLI output (may contain credentials)\n.playwright-cli/\n');
+        lines.push('Added `.playwright-cli/` to `.gitignore`.');
+      }
     }
   }
+  if (skills) {
+    const targetRoot = skills === 'agents' ? '.agents' : '.claude';
+    const relDir = join(targetRoot, 'skills', 'playwright-cli');
+    const baseDir = global ? (process.env.HOME || process.env.USERPROFILE || homedir()) : cwd;
+    const destDir = join(baseDir, relDir);
+    const refsDir = join(destDir, 'references');
+    mkdirSync(refsDir, {recursive:true});
+    const srcSkill = readFileSync(fileURLToPath(new URL('./SKILL.md', import.meta.url)), 'utf8');
+    const allowedLine = 'allowed-tools: Bash(playwright-cli:*) Bash(npx playwright:*) Bash(npx --no-install playwright:*)';
+    const content = srcSkill.startsWith('---\n') && !srcSkill.includes('allowed-tools:')
+      ? srcSkill.replace(/^---\n/, `---\n${allowedLine}\n`)
+      : srcSkill;
+    writeFileSync(join(destDir, 'SKILL.md'), content);
+    writeFileSync(join(refsDir, 'commands.md'), globalHelp() + '\n');
+    lines.push(`Skill installed to \`${global ? destDir : relDir}\`.`);
+  }
   emit({installed:true}, lines.join('\n'));
+}
+
+function installBrowser({browser, list, 'dry-run': dryRun, shell}) {
+  const noShell = shell === false;
+  const browsersPath = join(root, 'bench', 'node_modules', 'playwright-core', 'browsers.json');
+  const catalog = existsSync(browsersPath) ? JSON.parse(readFileSync(browsersPath, 'utf8')).browsers : [
+    {name:'chromium', revision:'1260', browserVersion:'161.0.8219.4'},
+    {name:'chromium-headless-shell', revision:'1260', browserVersion:'161.0.8219.4'},
+    {name:'firefox', revision:'1589', browserVersion:'162.0.1'},
+    {name:'webkit', revision:'2413', browserVersion:'27.2'},
+  ];
+  if (list) {
+    const lines = catalog.filter(b => b.revision).map(b => `${b.name}-${b.revision} (${b.browserVersion || ''})`.trim());
+    return emit({browsers:catalog}, lines.join('\n'));
+  }
+  if (dryRun) {
+    const target = browser || 'chromium';
+    const selected = catalog.filter(b => b.name === target || (!noShell && b.name === `${target}-headless-shell`));
+    const lines = selected.map(b => `${b.name} v${b.revision || b.browserVersion}`);
+    return emit({dryRun:true, browsers:selected}, lines.join('\n'));
+  }
+  throw new Failure('Use ./pw install to download matching browser builds.');
 }
 
 async function main() {
@@ -140,6 +181,7 @@ async function main() {
   if (name === 'list') return list(params.all);
   if (name === 'kill-all') return killAll();
   if (name === 'install') return install(params);
+  if (name === 'install-browser') return installBrowser(params);
   if (name === 'close') {
     const closed = await stopSession(readSession(workspace, session));
     return emit({session, status:closed ? 'closed' : 'not-open'}, closed ? `Browser '${session}' closed\n` : `Browser '${session}' is not open.`);
@@ -165,6 +207,14 @@ async function main() {
   }
   // Global options belong to this process, not to the command.
   const {json:_json, raw, session:_session, ...rest} = options;
+  if (name === 'webmcp-call' && rest.params !== undefined) {
+    try {
+      const parsed = JSON.parse(rest.params);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error();
+    } catch {
+      throw new UsageError(`error: '--params' option: expected a JSON object`);
+    }
+  }
   console.log(await runCommand(session, {command:name, positional:args, options:rest, raw:raw || command.raw}));
 }
 

@@ -1,7 +1,9 @@
 // The pinned pageTest and browserTest entry points use the Blood fixtures.
-import { expect as baseExpect } from '../client/test.js';
+import { test as clientTest, expect as baseExpect } from '../client/test.js';
+import { commonFixtures } from '../.reference/playwright/tests/config/commonFixtures.ts';
 export * from '../client/test.js';
-export { test as baseTest, test as browserTest, test as contextTest, test as playwrightTest } from '../client/test.js';
+export const test = clientTest.extend(commonFixtures);
+export { test as baseTest, test as browserTest, test as contextTest, test as playwrightTest };
 
 // Match pageTest's indentation rules, preserving every nonblank line.
 export const expect = baseExpect.extend({

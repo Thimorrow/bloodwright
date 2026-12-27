@@ -138,7 +138,7 @@ export function normalizeClearFilter(options) {
 // These records are for synthetic test data. They stay in the context and
 // enter exported storage only when explicitly requested.
 function credentialRecord(rpId, options) {
-  const { id, userHandle, privateKey, publicKey, signCount } = options;
+  const { id, userHandle, privateKey, publicKey, signCount = 0 } = options;
   for (const [field, value] of Object.entries({ rpId, id, userHandle, privateKey, publicKey })) {
     if (typeof value !== 'string' || !value)
       throw new TypeError(`Invalid credential ${field}`);

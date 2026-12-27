@@ -584,8 +584,19 @@ fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> 
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let steps: Vec<str> = ["capture.screenshot", "capture.screenshot.wait", "capture.screenshot.prepare", "capture.screenshot.cancel"]
     if !steps.contains(method) { fail BrowserError { message: "Unsupported capture method $method" } }
-    if method == "capture.screenshot.cancel" { p.finish_capture(); return "" }
+    if method == "capture.screenshot.cancel" {
+        p.call_timeout_ms = 80
+        defer { p.call_timeout_ms = 0 }
+        p.finish_capture()
+        return ""
+    }
     let opts = parse_screenshot_options(value, !selector.is_empty(), p.engine)?
+    let step_timeout: u64 = if std.json.Cursor.new(value).opt_field("timeout")? is .Some(t) {
+        let v = t.as_f64()?
+        if v >= 1.0 && v < 10000.0 { v.to_u64() } else { 0 }
+    } else { 0 }
+    p.call_timeout_ms = step_timeout
+    defer { p.call_timeout_ms = 0 }
     let home = p.session.clone()
     let image = try {
         p.try_capture(method, selector, opts)?
@@ -597,7 +608,7 @@ fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> 
                 p.forget_capture_world()
                 return "~waiting for the navigation to finish"
             }
-            p.finish_capture()
+            if !message.contains("Timeout ") { p.finish_capture() }
             fail BrowserError { message }
         },
         e => {

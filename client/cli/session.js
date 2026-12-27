@@ -197,10 +197,43 @@ export class Session {
     const errors = tab.count('error'), warnings = tab.count('warning');
     if (errors || warnings) lines.push(`- Console: ${errors} errors, ${warnings} warnings`);
     if (tab.isolated) lines.push(`- Isolated context: ${tab.isolated}`);
+    const webmcpCount = await this.webmcpCount(tab);
+    if (webmcpCount) lines.push(`- ${webmcpCount} webmcp tool${webmcpCount === 1 ? '' : 's'} available on the page`);
     const key = JSON.stringify([lines, this.tabLines()]);
     const changed = key !== this.#header;
     this.#header = key;
     return always || changed ? lines : undefined;
+  }
+
+  async webmcpTools(tab) {
+    if (!tab?.page) return [];
+    const results = [];
+    const frames = tab.page.frames();
+    const urlCounts = new Map();
+    for (const frame of frames) {
+      try {
+        const list = await frame.webmcp.tools({timeout:2000});
+        if (list.length) {
+          const url = frame.url();
+          urlCounts.set(url, (urlCounts.get(url) ?? 0) + 1);
+          results.push({frame, url, tools:list, isMain:frame === tab.page.mainFrame()});
+        }
+      } catch {
+        // WebMCP disabled or frame navigated away.
+      }
+    }
+    const urlIndex = new Map();
+    const flat = [];
+    for (const entry of results) {
+      const idx = (urlIndex.get(entry.url) ?? 0) + 1;
+      urlIndex.set(entry.url, idx);
+      const label = (urlCounts.get(entry.url) ?? 0) > 1 ? `${entry.url} (frame ${idx})` : entry.url;
+      for (const tool of entry.tools) flat.push({...tool, frame:entry.frame, frameUrl:entry.url, frameLabel:label, isMain:entry.isMain});
+    }
+    return flat;
+  }
+  async webmcpCount(tab) {
+    return (await this.webmcpTools(tab)).length;
   }
 
   async addRoute(entry) {

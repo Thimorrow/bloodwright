@@ -148,6 +148,16 @@ export function installCapture(page, request, viewport = null, media = {}) {
   viewportState.set(page, viewport);
   mediaState.set(page, {...defaultMediaState(), ...media});
 
+  // A mobile page without a viewport meta tag lays out wider than its
+  // viewport, and the driver would capture that whole layout. Like Playwright,
+  // ask for the viewport: the driver then applies the visual viewport's scale.
+  // Only Chromium scales its clips, the others would crop.
+  const viewportClip = payload => {
+    const size = viewportState.get(page);
+    if (!size || page._driver?.engine !== 'chromium' || payload.fullPage || payload.clip) return payload;
+    return {...payload, clip:{x:0, y:0, width:size.width, height:size.height}};
+  };
+
   const timeoutOf = options => options.timeout ?? page._timeout ?? page._context?._timeout ?? 30000;
   const capture = async (options, payload, selector, hooks) => {
     const format = payload.type ?? (payload.path && extname(payload.path).slice(1).toLowerCase());
@@ -177,11 +187,14 @@ export function installCapture(page, request, viewport = null, media = {}) {
   page.screenshot = async function screenshot(options = {}) {
     if (isSimplePngPath(options)) {
       const { path } = options;
-      await takeScreenshot(page, { request, first: ['screenshot', '', path], value: JSON.stringify({ path }), timeout: timeoutOf({}) });
+      // The short path command cannot carry a clip, so only mobile pages leave it.
+      const payload = page._context?._isMobile ? viewportClip({ path }) : { path };
+      const first = payload.clip ? undefined : ['screenshot', '', path];
+      await takeScreenshot(page, { request, first, value: JSON.stringify(payload), timeout: timeoutOf({}) });
       return readFile(path);
     }
     const { rest, hooks } = splitTestHooks(options);
-    return capture(rest, normalizeScreenshotOptions(page, rest, false), '', hooks);
+    return capture(rest, viewportClip(normalizeScreenshotOptions(page, rest, false)), '', hooks);
   };
 
   page._locatorScreenshot = async function _locatorScreenshot(selector, options = {}) {

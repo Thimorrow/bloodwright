@@ -3,7 +3,7 @@
 // while recording this follows redirects itself, one driver call per hop, and
 // rebuilds the request headers from the rules of api/http.blood.
 import { isUtf8 } from 'node:buffer';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
@@ -83,6 +83,16 @@ function timings(timing = {}) {
     ssl:phase(timing.secureConnectionStart, timing.connectEnd), send:-1,
     wait:phase(timing.requestStart, timing.responseStart), receive:phase(timing.responseStart, timing.responseEnd),
   };
+}
+
+// The certificate as APIResponse.securityDetails() reports it.
+function securityDetails({protocol, certificates}) {
+  const certificate = new X509Certificate(certificates);
+  const {subject, issuer} = certificate.toLegacyObject();
+  const commonName = name => [name?.CN].flat()[0];
+  const seconds = date => Math.floor(Date.parse(date) / 1000);
+  return {protocol, subjectName:commonName(subject), issuer:commonName(issuer),
+    validFrom:seconds(certificate.validFrom), validTo:seconds(certificate.validTo)};
 }
 
 // Replace the file as a whole. rename() does not follow a link at the target.
@@ -168,6 +178,7 @@ class Recording {
     entry.time = sum || performance.now() - started;
     if (result.serverAddr?.ipAddress) entry.serverIPAddress = result.serverAddr.ipAddress;
     if (result.serverAddr?.port) entry._serverPort = result.serverAddr.port;
+    if (result.tls?.certificates) entry._securityDetails = securityDetails(result.tls);
     // The body of a followed redirect is not available.
     if (!body) return;
     const length = find(headers, 'content-length');
@@ -251,18 +262,25 @@ class Recording {
     }
   }
 
+  // The whole document can exceed the longest string V8 can build, so it is
+  // written entry by entry.
+  * #document() {
+    yield '{"log":{"version":"1.2","creator":' +
+      JSON.stringify({name:'Playwright', version:this.#version, comment:'Recorded by Bloodwright'}) + ',"entries":[';
+    for (const [i, entry] of this.#entries.entries()) yield (i ? ',' : '') + JSON.stringify(entry);
+    yield ']}}\n';
+  }
+
   async save() {
-    const har = JSON.stringify({log:{version:'1.2',
-      creator:{name:'Playwright', version:this.#version, comment:'Recorded by Bloodwright'}, entries:this.#entries}}) + '\n';
     await mkdir(dirname(this.#path), {recursive:true});
     if (!/\.zip$/i.test(this.#path)) {
       for (const [name, body] of this.#files) await replaceFile(join(dirname(this.#path), name), body);
-      return replaceFile(this.#path, har);
+      return replaceFile(this.#path, this.#document());
     }
     const zip = new ZipWriter();
     for (const [name, body] of this.#files) await zip.add(name, body);
-    await zip.addChunks('har.har', [har]);
-    await replaceFile(this.#path, Buffer.concat([...zip.output()]));
+    await zip.addChunks('har.har', this.#document());
+    await replaceFile(this.#path, zip.output());
   }
 }
 

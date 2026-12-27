@@ -1,0 +1,305 @@
+namespace playwright
+
+// More tools for the private reference harness. The public loopback mode never
+// lists or runs them: they execute page script, write files or widen input.
+priv const EXTRA_TOOLS: str = r#",
+{"name":"browser_evaluate","inputSchema":{"type":"object","properties":{"function":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"ref":{"type":"string"},"filename":{"type":"string"},"format":{"enum":["json","string","default"]}},"required":["function"]}},
+{"name":"browser_navigate_back","inputSchema":{"type":"object","properties":{}}},
+{"name":"browser_run_code_unsafe","description":"Not supported: this server has no Playwright script runtime. Use browser_evaluate for page script.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"filename":{"type":"string"}}}},
+{"name":"browser_take_screenshot","inputSchema":{"type":"object","properties":{"type":{"enum":["png","jpeg"]},"filename":{"type":"string"},"element":{"type":"string"},"target":{"type":"string"},"ref":{"type":"string"},"fullPage":{"type":"boolean"}}}}"#
+
+priv const VISION_TOOLS: str = r#",
+{"name":"browser_mouse_move_xy","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
+{"name":"browser_mouse_drag_xy","inputSchema":{"type":"object","properties":{"startX":{"type":"number"},"startY":{"type":"number"},"endX":{"type":"number"},"endY":{"type":"number"}},"required":["startX","startY","endX","endY"]}},
+{"name":"browser_mouse_down","inputSchema":{"type":"object","properties":{"button":{"enum":["left","middle","right"]}}}},
+{"name":"browser_mouse_up","inputSchema":{"type":"object","properties":{"button":{"enum":["left","middle","right"]}}}},
+{"name":"browser_mouse_wheel","inputSchema":{"type":"object","properties":{"deltaX":{"type":"number"},"deltaY":{"type":"number"}},"required":["deltaX","deltaY"]}}"#
+
+fn reference_extra_tools(vision: bool) -> str {
+    let list = EXTRA_TOOLS.replace("\n", "")
+    if vision {
+        list = list.replace(
+            r#"{"name":"browser_take_screenshot","inputSchema":"#,
+            r#"{"name":"browser_take_screenshot","description":"Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot.","inputSchema":"#,
+        )
+        list.push(VISION_TOOLS.replace("\n", ""))
+    }
+    list
+}
+
+// about:blank, data: documents and loopback HTTP(S) on any port. User info is
+// rejected, so "http://localhost@other.host/" cannot pass.
+fn reference_local_url(url: str) -> bool {
+    if url == "about:blank" || url.starts_with("data:") { return true }
+    let rest = if url.starts_with("http://") { url["http://".len()..url.len()].clone() }
+        else if url.starts_with("https://") { url["https://".len()..url.len()].clone() }
+        else { return false }
+    // Browsers read a backslash as a slash and drop tabs and newlines.
+    for ch in ["\\", "\t", "\r", "\n"] {
+        if rest.contains(ch) { return false }
+    }
+    let authority = rest
+    for separator in ["/", "?", "#"] {
+        authority = authority.split(separator).get_cloned(0) ?? ""
+    }
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if authority == host { return true }
+        let prefix = "$host:"
+        if !authority.starts_with(prefix) { continue }
+        let port = authority[prefix.len()..authority.len()].clone()
+        for ch in std.text.chars(port) {
+            if ch < 48 || ch > 57 { return false }
+        }
+        return true
+    }
+    false
+}
+
+// Tools name an element with "target"; "ref" is accepted as an alias.
+priv fn reference_element(args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let target = args.str_or("target", "")?
+    if !target.is_empty() { return target }
+    args.str_or("ref", "")?
+}
+
+// Run in the document of the element, so eval sees that frame's globals. The
+// reply is always a string: "F"/"E" + formatted result, or "-" + error.
+priv const EVALUATE_BODY: str = r#"
+    const isJSON = (v, seen = new Set()) => {
+        if (v === null || typeof v === 'string' || typeof v === 'boolean') return true
+        if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0)
+        if (typeof v !== 'object' || seen.has(v)) return false
+        if (!Array.isArray(v) && Object.getPrototypeOf(v) !== Object.prototype) return false
+        seen.add(v)
+        return Object.values(v).every(item => isJSON(item, seen))
+    }
+    const inspectVal = (root) => {
+        const counts = new Map()
+        const countSeen = new Set()
+        const scan = (v) => {
+            if (!v || typeof v !== 'object') return
+            if (countSeen.has(v)) { counts.set(v, (counts.get(v) || 0) + 1); return }
+            countSeen.add(v)
+            if (Array.isArray(v)) { for (const x of v) scan(x) }
+            else if (v instanceof Date || v instanceof RegExp) return
+            else { for (const k of Object.keys(v)) scan(v[k]) }
+        }
+        scan(root)
+        const refs = new Map()
+        let nextRef = 1
+        const active = new Set()
+        const fmt = (v, indent) => {
+            if (v === undefined) return 'undefined'
+            if (v === null) return 'null'
+            if (typeof v === 'bigint') return v.toString() + 'n'
+            if (typeof v === 'number') return Object.is(v, -0) ? '-0' : String(v)
+            if (typeof v === 'string') return "'" + v.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'"
+            if (typeof v !== 'object') return String(v)
+            if (v instanceof RegExp) return v.toString()
+            if (v instanceof Date) return Number.isNaN(v.getTime()) ? 'Invalid Date' : v.toISOString()
+            if (active.has(v)) return '[Circular *' + refs.get(v) + ']'
+            let prefix = ''
+            if (counts.has(v)) {
+                if (!refs.has(v)) refs.set(v, nextRef++)
+                prefix = '<ref *' + refs.get(v) + '> '
+            }
+            active.add(v)
+            const pad = ' '.repeat(indent + 2)
+            const endPad = ' '.repeat(indent)
+            let out
+            if (Array.isArray(v)) {
+                out = v.length ? prefix + '[\n' + v.map(x => pad + fmt(x, indent + 2)).join(',\n') + '\n' + endPad + ']' : prefix + '[]'
+            } else {
+                const keys = Object.keys(v)
+                out = keys.length ? prefix + '{\n' + keys.map(k => pad + k + ': ' + fmt(v[k], indent + 2)).join(',\n') + '\n' + endPad + '}' : prefix + '{}'
+            }
+            active.delete(v)
+            return out
+        }
+        return fmt(root, 0)
+    }
+    try {
+        const value = (0, eval)('(' + source.trim().replace(/;+$/, '') + '\n)')
+        const isFn = typeof value === 'function'
+        const result = await (isFn ? (element ? value(element) : value()) : value)
+        const tag = isFn ? 'F' : 'E'
+        if (format === 'string') return tag + String(result)
+        if (format === 'json') {
+            try {
+                const encoded = JSON.stringify(result, null, 2)
+                if (encoded === undefined) return '-Evaluation result cannot be represented as JSON.'
+                return tag + encoded
+            } catch {
+                return '-Evaluation result cannot be represented as JSON.'
+            }
+        }
+        if (isJSON(result)) return tag + JSON.stringify(result, null, 2)
+        return tag + inspectVal(result)
+    } catch (error) {
+        return '-' + String(error)
+    }
+}"#
+
+fn Page.reference_evaluate(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let source = args.field("function")?.as_str()?
+    let format = args.str_or("format", "default")?
+    let filename = args.str_or("filename", "")?
+    if !filename.is_empty() { reference_filename(filename)? }
+    let target = reference_element(args)?
+    let wrapper = "async element => { const source = ${std.json.encode(source)}; const format = ${std.json.encode(format)};$EVALUATE_BODY"
+    let payload = "{\"fn\":${std.json.encode(wrapper)},\"strict\":true,\"timeout\":${config.u64_or("timeout", 3000)?}}"
+    let subject = "page"
+    let reply = if target.is_empty() {
+        p.handle_command("handle.evaluate", "", payload)?
+    } else {
+        let (selector, display) = p.reference_target(config, std.json.Cursor.new("{\"target\":${std.json.encode(target)}}"))?
+        subject = "page.$display"
+        p.handle_command("handle.locatorEvaluate", selector, payload)?
+    }
+    let data = std.json.Cursor.new(reply)
+    if !data.field("ok")?.as_bool()? {
+        let error = data.field("error")?
+        let reason = if error.opt_field("e")? is .Some(details) { details.str_or("m", "Evaluation failed")? }
+            else { "Evaluation failed" }
+        fail BrowserError { message: reason }
+    }
+    let value = data.field("value")?.as_str()?
+    let body = value[1..value.len()].clone()
+    if value.starts_with("-") { fail BrowserError { message: body } }
+    let expr = if value.starts_with("F") { source } else { "() => ($source)" }
+    let code = "await $subject.evaluate(${reference_quote(expr)});"
+    if !filename.is_empty() {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(filename), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(body))?
+        return reference_code("- [Evaluation result]($filename)", code)
+    }
+    reference_code(body, code)
+}
+
+// Back navigation has no reply to wait on for every engine. Let the commit
+// arrive, then wait for the new document to finish loading.
+fn Page.reference_back(mut p: Page, config: std.json.Cursor)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.start_history("goBack")? { return }
+    let settled = std.sys.Clock.now() + 500000000
+    while std.sys.Clock.now() < settled {
+        let _ = p.pump()?
+        if !p.mcp_modal_kind.is_empty() { return }
+    }
+    let configured = config.u64_or("navigationTimeout", 0)?
+    let timeout = if configured == 0 { 1500 } else if configured > 1500 { 1500 } else { configured }
+    let deadline = std.sys.Clock.now() + timeout * 1000000
+    loop {
+        if !p.mcp_modal_kind.is_empty() { return }
+        let ready = try {
+            let s = p.eval_string("document.readyState")?
+            s == "complete" || s == "interactive"
+        } catch {
+            // The old realm can disappear while the history entry commits.
+            BrowserError { .. } => false,
+            _ => ?
+        }
+        if ready || !p.mcp_modal_kind.is_empty() { return }
+        if std.sys.Clock.now() >= deadline { return }
+        let _ = p.pump()?
+    }
+}
+
+priv fn reference_number(args: std.json.Cursor, key: str) -> (f64, str) fails { std.Malformed, std.json.Bad } {
+    let value = args.field(key)?
+    (value.as_f64()?, std.text.from_utf8_slice(value.raw()?)?)
+}
+
+fn Page.reference_pointer(mut p: Page, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if name == "browser_mouse_move_xy" {
+        let (x, shown_x) = reference_number(args, "x")?
+        let (y, shown_y) = reference_number(args, "y")?
+        p.mouse_move(x, y, 1)?
+        return "await page.mouse.move($shown_x, $shown_y);"
+    }
+    if name == "browser_mouse_drag_xy" {
+        let (start_x, shown_start_x) = reference_number(args, "startX")?
+        let (start_y, shown_start_y) = reference_number(args, "startY")?
+        let (end_x, shown_end_x) = reference_number(args, "endX")?
+        let (end_y, shown_end_y) = reference_number(args, "endY")?
+        p.mouse_move(start_x, start_y, 1)?
+        p.mouse_down("left", 1)?
+        p.mouse_move(end_x, end_y, 5)?
+        p.mouse_up("left", 1)?
+        return "await page.mouse.move($shown_start_x, $shown_start_y);\nawait page.mouse.down();\nawait page.mouse.move($shown_end_x, $shown_end_y);\nawait page.mouse.up();"
+    }
+    if name == "browser_mouse_wheel" {
+        let (x, shown_x) = reference_number(args, "deltaX")?
+        let (y, shown_y) = reference_number(args, "deltaY")?
+        p.mouse_wheel(x, y)?
+        return "await page.mouse.wheel($shown_x, $shown_y);"
+    }
+    let button = args.str_or("button", "left")?
+    if name == "browser_mouse_down" {
+        p.mouse_down(button, 1)?
+        return "await page.mouse.down({ button: ${reference_quote(button)} });"
+    }
+    p.mouse_up(button, 1)?
+    "await page.mouse.up({ button: ${reference_quote(button)} });"
+}
+
+fn reference_pointer_name(name: str) -> bool {
+    let names: Vec<str> = ["browser_mouse_move_xy", "browser_mouse_drag_xy", "browser_mouse_down", "browser_mouse_up", "browser_mouse_wheel"]
+    names.contains(name)
+}
+
+// Returns a whole MCP reply, because a screenshot carries an image block.
+fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = reference_element(args)?
+    let full = args.bool_or("fullPage", false)?
+    if full && (!target.is_empty() || !args.str_or("element", "")?.is_empty()) {
+        fail BrowserError { message: "fullPage cannot be used with element screenshots." }
+    }
+    let kind = args.str_or("type", "png")?
+    if kind != "png" && kind != "jpeg" { fail BrowserError { message: "Invalid screenshot type" } }
+    let name = args.str_or("filename", "page-${std.sys.Clock.now()}.$kind")?
+    reference_filename(name)?
+    if !(name.ends_with(".png") || name.ends_with(".jpeg") || name.ends_with(".jpg")) {
+        fail BrowserError { message: "Expected a local .png or .jpeg filename" }
+    }
+    let selector = ""
+    let subject = "page"
+    if !target.is_empty() {
+        let (found, display) = p.reference_target(config, std.json.Cursor.new("{\"target\":${std.json.encode(target)}}"))?
+        selector = found
+        subject = "page.$display"
+    }
+    let options = "{\"type\":\"$kind\",\"scale\":\"css\",\"fullPage\":$full}"
+    let deadline = std.sys.Clock.now() + config.u64_or("timeout", 10000)? * 1000000
+    let image = p.capture_command("capture.screenshot", selector, options)?
+    while image.starts_with("~") {
+        if std.sys.Clock.now() >= deadline {
+            let _ = p.capture_command("capture.screenshot.cancel", selector, options)?
+            fail BrowserError { message: "Screenshot timeout exceeded. ${image[1..image.len()].clone()}" }
+        }
+        let _ = p.pump()?
+        image = p.capture_command("capture.screenshot.wait", selector, options)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.enc.base64_decode_vec(image, .Standard)?)?
+    let full_option = if full { "  fullPage: true,\n" } else { "" }
+    let code = "await $subject.screenshot({\n$full_option  path: ${reference_quote(name)},\n  scale: 'css',\n  type: '$kind'\n});"
+    let text = reference_code("- [Screenshot]($name)", code)
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}},{\"type\":\"image\",\"data\":${std.json.encode(image)},\"mimeType\":\"image/$kind\"}]}"
+}
+
+test "only local documents pass the reference navigation policy" {
+    for url in ["about:blank", "data:text/html,<p>x</p>", "http://localhost", "http://127.0.0.1:8000/a?b#c", "https://[::1]:1/"] {
+        assert reference_local_url(url)
+    }
+    for url in ["http://example.com/", "http://localhost.example.com/", "http://localhost@example.com/",
+        "http://127.0.0.1:80@example.com/", "http://example.com\\@localhost/", "file:///etc/passwd", "javascript:alert(1)"] {
+        assert !reference_local_url(url)
+    }
+}
