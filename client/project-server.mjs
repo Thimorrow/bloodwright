@@ -43,6 +43,19 @@ async function available(server, signal) {
 // shell would leave the actual listener alive for the next invocation.
 export function signalGroup(child, signal) {
   if (!child.pid) return false;
+  if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    if (signal === 0) return child.kill(0);
+    // Windows has no POSIX process groups. Target only the shell we spawned
+    // and its descendants, including npm and the actual server process.
+    const taskkill = resolve(process.env.SystemRoot, 'System32', 'taskkill.exe');
+    const result = spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'],
+      {windowsHide:true, timeout:5000, stdio:'ignore'});
+    if (result.error) throw result.error;
+    if (result.status === 0) return true;
+    if (!child.kill(0)) return false;
+    throw Error('Unable to stop Windows process tree ' + child.pid + ' (taskkill ' + result.status + ')');
+  }
   try { process.kill(-child.pid, signal); return true; }
   catch (error) {
     if (error.code === 'ESRCH' || error.code === 'EPERM' && exited(child.pid)) return false;
@@ -63,6 +76,10 @@ function exited(group) {
 // scheduler before enumerating its direct children, so no replacement worker
 // can start during cancellation. Never take a PID from a project or report.
 export function interruptRunner(child) {
+  if (process.platform === 'win32') {
+    signalGroup(child, 'SIGKILL');
+    return;
+  }
   if (!child.pid || !child.kill('SIGSTOP')) return;
   try {
     const table = spawnSync('/bin/ps', ['-axo','pid=,ppid=,pgid='], {encoding:'utf8',timeout:2000});
@@ -78,6 +95,22 @@ export function interruptRunner(child) {
 }
 
 async function stop(child, closed, graceful) {
+  if (process.platform === 'win32') {
+    // gracefulShutdown signals are POSIX-only. Bound the pipe drain too.
+    let timer;
+    try {
+      signalGroup(child, 'SIGKILL');
+      await Promise.race([closed, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error('Timed out closing webServer pipes')), 5000);
+      })]);
+    } catch (error) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      throw error;
+    } finally { clearTimeout(timer); }
+    return;
+  }
   if (graceful && signalGroup(child, graceful.signal)) {
     const deadline = performance.now() + (graceful.timeout || 5000);
     while (signalGroup(child, 0) && performance.now() < deadline) await delay(25);

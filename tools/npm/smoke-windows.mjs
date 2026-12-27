@@ -1,7 +1,9 @@
 // Exercise npm's real .cmd links from a project outside the repository.
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {copyFileSync, mkdtempSync, writeFileSync} from 'node:fs';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
+import {copyFileSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -43,8 +45,26 @@ try {
   assert.match(run(cli + 'test --browser all --workers 2 --reuse-browser guest.spec.ts'), /6 passed, 0 failed/);
   writeFileSync(join(cwd,'failure.spec.ts'), "import {test,expect} from '@playwright/test'; test('fails',()=>expect(1).toBe(2));");
   assert.match(run(cli + 'test failure.spec.ts', 1), /1 failed/);
-  writeFileSync(join(cwd,'playwright.config.ts'), "import {defineConfig} from '@playwright/test'; export default defineConfig({testDir:'.'});");
+  writeFileSync(join(cwd,'server.cjs'), `
+    const server = require('node:http').createServer((req, res) => res.end('ready'));
+    server.listen(0, '127.0.0.1', () => {
+      require('node:fs').writeFileSync('port.txt', String(server.address().port));
+      console.log('listening');
+    });
+  `);
+  writeFileSync(join(cwd,'playwright.config.ts'), `
+    import {defineConfig} from '@playwright/test';
+    export default defineConfig({testDir:'.', webServer:{
+      command:'node server.cjs', wait:{stdout:/listening/}, timeout:10000,
+      gracefulShutdown:{signal:'SIGTERM', timeout:500},
+    }});
+  `);
   assert.match(run(cli + 'test guest.spec.ts'), /2 passed, 0 failed/);
+  const probe = createServer();
+  probe.listen(Number(readFileSync(join(cwd,'port.txt'), 'utf8')), '127.0.0.1');
+  await once(probe, 'listening');
+  probe.close();
+  await once(probe, 'close');
   assert.match(run(cli + 'mcp chromium', 0, '{"id":1,"jsonrpc":"2.0","method":"initialize","params":{}}\n'), /serverInfo/);
 } finally {
   await rm(cwd,{recursive:true,force:true,maxRetries:8,retryDelay:150});
