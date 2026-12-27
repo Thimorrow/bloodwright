@@ -46,10 +46,25 @@ function run(argv, env = process.env) {
   if (env.BLOOD_UPSTREAM_REFERENCE !== '1')
     env.BLOOD_UPDATE_SNAPSHOTS = updateMode(values['update-snapshots'] ?? env.BLOOD_UPDATE_SNAPSHOTS ?? 'default');
   if (values['ignore-snapshots']) env.BLOOD_IGNORE_SNAPSHOTS = '1';
+  argv = withDefaults(argv);
   const result = spawnSync(runner, argv, { env, stdio:'inherit' });
   if (result.error) throw result.error;
   if (result.signal) throw Error('Runner terminated by ' + result.signal);
   return result;
+}
+
+// The native runner is serial and isolated by default. Share browsers and use
+// several workers here, as in a configured project.
+function withDefaults(argv) {
+  const {tokens} = parseArgs({args:argv, allowPositionals:true, strict:false, tokens:true});
+  const has = name => tokens.some(token => token.kind === 'option' && token.name === name);
+  const isolated = has('isolate-tests');
+  if (isolated && has('reuse-browser')) throw Error('Conflicting worker options');
+  return [
+    ...(isolated || has('reuse-browser') ? [] : ['--reuse-browser']),
+    ...(has('workers') || has('j') ? [] : ['--workers=' + workers()]),
+    ...argv.filter(arg => arg !== '--isolate-tests'),
+  ];
 }
 
 // Keep the event loop free to drain server pipes and handle interruptions.

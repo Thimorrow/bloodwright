@@ -160,7 +160,9 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         let _ = p.validate_tab(c.context, c.page)?
         // Let listeners request the next buffered message immediately. Keep
         // a turn between messages for callbacks and queued page operations.
-        if p.pump()? && p.pending.len() != 0 { return "more" }
+        // An idle listener must not hold the pipe while a test command waits.
+        let wait_ns: u64 = if c.value == "idle" { 500000 } else { 12000000 }
+        if p.pump_within(wait_ns)? && p.pending.len() != 0 { return "more" }
         return ""
     }
     if c.method == "page.poll" || c.method == "page.discard" {

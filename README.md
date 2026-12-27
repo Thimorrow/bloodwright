@@ -50,7 +50,7 @@ Use `./pw mcp chromium --origin http://127.0.0.1:3000` for individual tools such
 
 Pass a test file or a directory. For example, `./pw test --list examples` lists the discovered tests and `./pw test --browser all --workers 2 --reuse-browser examples` runs them.
 
-Select multiple engines with `--project chromium --project webkit`. Use `--workers 1` through `--workers 16` to limit parallel work. Add `--reuse-browser` to share a browser and JS module within each file, engine and worker. Browser contexts are fresh for each test. A failed worker is discarded before retrying. Leave reuse off if tests require fresh JS module state. See [the runner guide](runner/README.md).
+Select multiple engines with `--project chromium --project webkit`. By default, half of the logical CPUs run tests at the same time. Use `--workers 1` through `--workers 16` to change that. Tests of a file share a browser and JS module in each engine and worker. Browser contexts are fresh for each test. A failed worker is discarded before retrying. Add `--isolate-tests` if tests require fresh JS module state. See [the runner guide](runner/README.md).
 
 [The example](examples/guest.spec.ts) imports `test` and `expect` from `@playwright/test`. The test host redirects that import inside the child process. Node runs the TypeScript callbacks. Blood schedules attempts, manages browser processes and speaks the browser protocols. DOM queries run in the page.
 
@@ -101,7 +101,7 @@ On macOS, WebP output in WebKit requires `cwebp` (`brew install webp`). Chromium
 
 ## Performance
 
-The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has five runs on the same Chromium executable. Both runners used fresh contexts. The default Blood mode starts a new process per test. Browser reuse is optional.
+The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has five runs on the same Chromium executable. Both runners used fresh contexts. `./pw test` reuses browsers by default. `--isolate-tests` starts a new process per test.
 
 | Workers | Blood, separate processes | Blood, browser reuse | Playwright 1.66.1 |
 | --- | ---: | ---: | ---: |

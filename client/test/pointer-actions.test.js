@@ -293,3 +293,43 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     }
   });
 }
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' cancelled submissions do not wait for a navigation', { skip: !process.env[name.toUpperCase()], timeout: 30000 }, async t => {
+    const server = createServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      response.end(request.url === '/' ? '<a href="/link">link</a><form action="/form"><button>send</button></form>' : request.url);
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const browser = await engines[name].launch();
+    t.after(async () => { await browser.close(); server.closeAllConnections(); server.close(); });
+    const page = await browser.newPage();
+    const root = 'http://127.0.0.1:' + server.address().port;
+    await page.goto(root);
+    await page.evaluate(() => {
+      window.sent = 0;
+      document.querySelector('form').onsubmit = event => { event.preventDefault(); ++window.sent; };
+    });
+    // Waiting for a navigation takes at least 50 ms on every click.
+    let fastest = Infinity;
+    for (let i = 0; i < 12; ++i) {
+      const start = performance.now();
+      await page.click('button');
+      fastest = Math.min(fastest, performance.now() - start);
+    }
+    assert.equal(await page.evaluate(() => window.sent), 12);
+    if (name === 'chromium') assert.ok(fastest < 50, fastest + ' ms');
+
+    // A router can cancel the link and still load a document itself.
+    await page.evaluate(() => {
+      document.querySelector('a').onclick = event => { event.preventDefault(); location.href = '/router'; };
+    });
+    await page.click('a');
+    await page.waitForURL(root + '/router');
+    for (const [selector, path] of [['a', '/link'], ['button', '/form?']]) {
+      await page.goto(root);
+      await page.click(selector);
+      await page.waitForURL(root + path);
+    }
+  });
+}

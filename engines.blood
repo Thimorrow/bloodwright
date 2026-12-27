@@ -441,7 +441,12 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
 
 fn Page.pump(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + 12000000
+    p.pump_within(12000000)?
+}
+
+fn Page.pump_within(mut p: Page, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + wait_ns
     try {
         if p.engine == "chromium" {
             let raw = p.receive(deadline)?

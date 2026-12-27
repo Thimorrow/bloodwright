@@ -34,7 +34,7 @@ cd bloodwright
 ./pw test --json --retries 1 examples/guest.spec.ts
 ```
 
-Das Startskript baut Treiber, Runner und HTTP-Client im Projektordner. Es akzeptiert einzelne Dateien und ganze Verzeichnisse. `./pw test --list examples` zeigt die gefundenen Tests. `./pw test --browser all --workers 2 --reuse-browser examples` führt sie aus. Nur vertrauenswürdige Tests verwenden.
+Das Startskript baut Treiber, Runner und HTTP-Client im Projektordner. Es akzeptiert einzelne Dateien und ganze Verzeichnisse. `./pw test --list examples` zeigt die gefundenen Tests. `./pw test --browser all --workers 2 --reuse-browser examples` führt sie aus. Standardmäßig laufen Tests mit halb so vielen Workern wie logischen CPUs und teilen sich je Datei und Worker einen Browser. `--workers 1` führt sie nacheinander aus, `--isolate-tests` startet jeden Test in einem eigenen Prozess. Nur vertrauenswürdige Tests verwenden.
 
 ## Agents und Testsuiten
 

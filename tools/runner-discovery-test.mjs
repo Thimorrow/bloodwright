@@ -91,5 +91,22 @@ try {
   const minimal = run(['-c', 'minimal']);
   assert.deepEqual(ids(minimal), [['', 'chromium', 'commonjs']]);
   assert.equal(minimal.stats.expected, 1);
+
+  // Both worker modes share processes between files, unless isolated.
+  const pids = report => new Set(report.specs.map(s => s.attempts[0].stdout.trim())).size;
+  for (const file of ['a','b','c','d'])
+    write('shared/' + file + '.spec.mts', `import { test } from '@playwright/test';
+      for (const n of [1,2]) test('${file} ' + n, () => console.log(process.pid));`);
+  const direct = join(dir, 'shared/a.spec.mts');
+  const plain = join(dir, 'plain');
+  mkdirSync(plain);
+  assert.equal(pids(run(['--workers=1', direct], 0, plain)), 1);
+  assert.equal(pids(run(['-j', '1', '--isolate-tests', direct], 0, plain)), 2);
+  assert.match(run(['--isolate-tests', '--reuse-browser', direct], 2, plain), /Conflicting worker options/);
+  write('shared/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  const shared = run(['-c', 'shared']);
+  assert.equal(shared.stats.expected, 8);
+  assert.equal(pids(shared), 2);
+  assert.equal(pids(run(['-c', 'shared', '--isolate-tests'])), 8);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
