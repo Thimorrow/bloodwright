@@ -317,8 +317,7 @@ fn close_opt_prewarmed(move host: Option<PrewarmedHost>) -> Option<(str, str)> n
 // before running tests on the same loaded module.
 fn start_and_discover_warm(path: str, engine: str) -> (Option<PrewarmedHost>, WarmDiscoveryOutcome)
     needs { std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=0", "TEST_PARALLEL_INDEX=0", "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"]
+    let cmd = host_command([NODE_CACHE, "TEST_WORKER_INDEX=0", "TEST_PARALLEL_INDEX=0", "node", "client/spec-host.mjs", path.clone(), "serve", "", engine.clone(), "0"])
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
         std.sys.IoError { kind, .. } => return (.None, .Error { message: kind.message() }),
     }
@@ -392,9 +391,8 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
         let child = match move next_warm {
             .Some(existing) => move existing,
             .None => {
-                let cmd = std.sys.command("/usr/bin/env")
                 let worker_index = next_worker.fetch_add(1, .AcqRel)
-                cmd.args = [NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", cases[at].path.clone(), "serve", "", engine.clone(), "0"]
+                let cmd = host_command([NODE_CACHE, "TEST_WORKER_INDEX=$worker_index", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", cases[at].path.clone(), "serve", "", engine.clone(), "0"])
                 try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
                     std.sys.IoError { kind, .. } => {
                         let retry = cases[at].attempts.len()

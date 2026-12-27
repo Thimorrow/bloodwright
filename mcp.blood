@@ -39,7 +39,7 @@ priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
         let supported: Vec<str> = ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
         let version = if supported.contains(requested) { requested } else { "2025-11-25" }
         state.initialized = true
-        return rpc_result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"playwright-blood\",\"version\":\"0.1.1\"}}")
+        return rpc_result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"playwright-blood\",\"version\":\"0.1.2\"}}")
     }
     if !state.ready { return rpc_error(id, -32002, "Not initialized") }
     if method == "tools/list" { return rpc_result(id, if state.reference.is_empty() { TOOLS } else { reference_tools(state.reference)? }) }

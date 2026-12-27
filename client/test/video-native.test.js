@@ -20,6 +20,15 @@ function directory(t) {
 }
 
 function processes() {
+  if (process.platform === 'win32') {
+    const list = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name LIKE 'ffmpeg%.exe'\" | ForEach-Object { Write-Output \"$($_.ProcessId) $($_.ParentProcessId)\" }"],
+    {encoding:'utf8', timeout:10000});
+    return list.trim().split(/\r?\n/).filter(Boolean).map(line => {
+      const [pid, ppid] = line.split(' ').map(Number);
+      return {pid, ppid};
+    });
+  }
   return execFileSync('ps', ['-A', '-o', 'pid=,ppid=,stat=,comm='], {encoding:'utf8'}).split('\n')
     .map(line => line.trim().split(/\s+/)).filter(([, , stat, comm]) => comm?.includes('ffmpeg') && !stat.startsWith('Z'))
     .map(([pid, ppid]) => ({pid:Number(pid), ppid:Number(ppid)}));
@@ -73,8 +82,17 @@ test('a failed encoder is reported and does not block closing', {timeout:30000},
     if (previous === undefined) delete process.env.BLOOD_FFMPEG;
     else process.env.BLOOD_FFMPEG = previous;
   });
-  process.env.BLOOD_FFMPEG = join(dir, 'ffmpeg');
-  writeFileSync(process.env.BLOOD_FFMPEG, '#!/bin/sh\necho broken encoder >&2\nexit 3\n', {mode:0o700});
+  if (process.platform === 'win32') {
+    // Exercise a real failing process even where CreateProcess ignores shebangs.
+    process.env.BLOOD_FFMPEG = join(dir, 'ffmpeg.exe');
+    const source = join(dir, 'encoder.cs');
+    writeFileSync(source, 'class Encoder { static int Main() { System.Console.Error.WriteLine("broken encoder"); return 3; } }');
+    const compiler = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    execFileSync(compiler, ['/nologo', '/out:' + process.env.BLOOD_FFMPEG, source]);
+  } else {
+    process.env.BLOOD_FFMPEG = join(dir, 'ffmpeg');
+    writeFileSync(process.env.BLOOD_FFMPEG, '#!/bin/sh\necho broken encoder >&2\nexit 3\n', {mode:0o700});
+  }
   const warned = once(process, 'warning');
   const {videos, video} = record(dir, {width:320, height:240});
   const saved = assert.rejects(video.saveAs(join(dir, 'copy.webm')), /Video recording failed: ffmpeg exited with code 3\nbroken encoder/);

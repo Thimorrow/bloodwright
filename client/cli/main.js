@@ -30,7 +30,7 @@ async function startSession(name, options) {
   mkdirSync(dir, {recursive:true, mode:0o700});
   const errors = openSync(log, 'w', 0o600);
   const child = spawn(process.execPath, [daemonPath, JSON.stringify({name, cwd, workspace, options})],
-    {detached:true, stdio:['ignore', 'pipe', errors], cwd});
+    {detached:true, stdio:['ignore', 'pipe', errors], cwd:process.platform === 'win32' ? dirname(daemonPath) : cwd});
   closeSync(errors);
   const interrupt = () => { child.kill('SIGTERM'); process.exit(130); };
   process.on('SIGINT', interrupt);

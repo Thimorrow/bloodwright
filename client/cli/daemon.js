@@ -10,6 +10,10 @@ import { errorText, Response } from './response.js';
 import { Session } from './session.js';
 import { clears, modalNames, tools, withoutPage } from './tools.js';
 
+if (process.platform === 'win32') {
+  process.env.BLOOD_WINDOWS_NODE = process.execPath;
+  process.env.BLOOD_WINDOWS_PIPE = join(root, 'client/windows-pipe.mjs');
+}
 const {name, cwd, workspace, options} = JSON.parse(process.argv[2]);
 
 async function launch(config) {
@@ -48,6 +52,7 @@ async function run(session, {command:name, positional, options, cwd, raw, json})
 async function main() {
   const config = resolveConfig({cwd, workspace, options});
   const {dir, file} = sessionFiles(workspace, name);
+  const namedPipe = process.platform === 'win32';
   const socketFile = socketPath(file);
   const browser = await launch(config);
   const session = new Session(browser, config);
@@ -64,7 +69,7 @@ async function main() {
     clearTimeout(idle);
     server.close();
     rmSync(file, {force:true});
-    rmSync(socketFile, {force:true});
+    if (!namedPipe) rmSync(socketFile, {force:true});
     await browser.close().catch(() => {});
   })();
   const exit = () => stop().finally(() => process.exit());
@@ -98,9 +103,9 @@ async function main() {
       void reply.then(value => socket.end(JSON.stringify(value) + '\n', () => { if (stopping) exit(); }));
     });
   });
-  rmSync(socketFile, {force:true});
+  if (!namedPipe) rmSync(socketFile, {force:true});
   await new Promise((done, reject) => server.once('error', reject).listen(socketFile, done));
-  chmodSync(socketFile, 0o600);
+  if (!namedPipe) chmodSync(socketFile, 0o600);
 
   mkdirSync(dir, {recursive:true, mode:0o700});
   const {browserName, launchOptions} = config.browser;
@@ -110,7 +115,7 @@ async function main() {
     browser:{browserName, launchOptions, userDataDir}}, null, 2), {mode:0o600});
   browser.on('disconnected', exit);
   // Nobody can reach this process after its socket disappears.
-  setInterval(() => { if (!existsSync(socketFile)) exit(); }, 1000).unref();
+  setInterval(() => { if (!existsSync(namedPipe ? file : socketFile)) exit(); }, 1000).unref();
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, exit);
   wait();
   process.stdout.write('ready\n');

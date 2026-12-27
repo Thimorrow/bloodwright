@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { formatErrorStack } from './errors.js';
 
 // Executed in the page. Only the call queue is shared with same-origin frames.
 // Anonymous functions stay inside their argument graph, never on window.
@@ -185,7 +186,7 @@ export function installBindings(page) {
       if (!callback) throw Error('Binding has been disposed');
       const value = await callback({page,context:page.context(),frame},...args);
       reply = {id,value};
-    } catch (value) { reply = {id,failed:true,value}; }
+    } catch (value) { reply = {id,failed:true,value:formatErrorStack(value)}; }
     if (generation !== page._generation || page.isClosed()) return;
     await page._bindingEvaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
   }

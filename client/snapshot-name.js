@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { extname, join, relative } from 'node:path';
+import { extname, relative, sep } from 'node:path';
 
 const counters = new WeakMap();
 export const sanitize = text => text.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
@@ -30,7 +30,8 @@ function shorten(text, limit = 100) {
 // do not contain it, their directory already does.
 function titles(info) {
   const file = info.project?.testDir && relative(info.project.testDir, info.file);
-  return file && info.titlePath[0] === file ? info.titlePath.slice(1) : info.titlePath;
+  const first = info.titlePath[0];
+  return file && (first === file || first === file.split(sep).join('/')) ? info.titlePath.slice(1) : info.titlePath;
 }
 
 export const testName = info => sanitize(shorten(titles(info).join(' ')));
@@ -54,7 +55,7 @@ export function snapshotTarget(info, name, extension = '.png') {
   if (typeof name !== 'string' && !Array.isArray(name))
     throw new TypeError('Expected a snapshot filename or an array of relative path segments');
   const parts = Array.isArray(name) ? segments(name) : [sanitizeName(name)];
-  const label = Array.isArray(name) ? join(...parts) : sanitizeName(shorten(name, 60));
+  const label = Array.isArray(name) ? parts.join('/') : sanitizeName(shorten(name, 60));
   const index = counter.named.get(label) ?? 0;
   counter.named.set(label, index + 1);
   return {parts, label:index ? withSuffix(label, '-' + index) : label};

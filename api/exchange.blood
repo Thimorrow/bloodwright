@@ -7,13 +7,15 @@ priv fn elapsed_ms(started: u64) -> f64 needs { std.sys.Clock } {
     (std.sys.Clock.now() - started).to_f64() / 1000000.0
 }
 
-// ECONNRESET is 104 on Linux and 54 on macOS.
+// Windows may report either the C runtime errno or the Winsock code.
 priv fn is_reset(kind: std.sys.IoKind) -> bool {
+    if std.os.windows() && (kind == .Other { code: 108 } || kind == .Other { code: 10054 }) { return true }
     kind == .BrokenPipe || kind == .Other { code: 104 } || kind == .Other { code: 54 }
 }
 
-// ECONNREFUSED is 111 on Linux and 61 on macOS.
+// ECONNREFUSED from the C runtime or Winsock.
 priv fn is_refused(kind: std.sys.IoKind) -> bool {
+    if std.os.windows() && (kind == .Other { code: 107 } || kind == .Other { code: 10061 }) { return true }
     kind == .Other { code: 111 } || kind == .Other { code: 61 }
 }
 

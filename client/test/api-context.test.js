@@ -42,7 +42,11 @@ test('dispose aborts requests in flight and leaves other contexts alone', { time
   const both = new Promise(resolve => { arrived = resolve; });
   const { url } = await serve(t, (req, res) => {
     if (req.url === '/ok') return res.end('ok');
-    closed.push(once(req.socket, 'close'));
+    // Windows can report ECONNRESET before close on an aborted connection.
+    closed.push(new Promise((resolve, reject) => {
+      req.socket.once('error', error => { if (error.code !== 'ECONNRESET') reject(error); });
+      req.socket.once('close', resolve);
+    }));
     if (closed.length === 2) arrived();
   });
   const api = await request.newContext({ baseURL: url, timeout: 0 });

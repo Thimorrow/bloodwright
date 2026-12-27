@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -192,12 +193,26 @@ for (const selector of ['.exit', '.bad-id', '.bad-json']) {
   });
 }
 
-test('closing stdout between requests disconnects the browser', async t => {
+test('closing stdout between requests disconnects the browser', {timeout:5000}, async t => {
+  // A Windows named pipe has no half-close. Deliver EOF on the parent
+  // stream while keeping the fixture process and its stdin alive.
+  let child;
+  if (process.platform === 'win32') {
+    const spawn = ChildProcess.prototype.spawn;
+    t.mock.method(ChildProcess.prototype, 'spawn', function(options) {
+      if (options.args.includes(driverPath)) child = this;
+      return spawn.call(this, options);
+    });
+  }
   const { browser } = await setup(t);
   const page = await browser.newPage();
+  const disconnected = new Promise(resolve => browser.once('disconnected', resolve));
   await page.click('.end-output');
-  for (let i = 0; i < 100 && browser.isConnected(); ++i)
-    await new Promise(resolve => setTimeout(resolve, 10));
+  if (process.platform === 'win32') {
+    assert.equal(child.exitCode, null);
+    child.stdout.push(null);
+  }
+  assert.equal(await disconnected, browser);
   assert.ok(browser.isClosed());
   assert.ok(page.isClosed());
 });

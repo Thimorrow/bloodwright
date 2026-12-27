@@ -19,8 +19,7 @@ priv fn valid_catalog(paths: Vec<str>, results: Vec<ModuleCatalog>) -> bool {
 }
 
 priv fn project_list_command(paths: Vec<str>) -> std.sys.Command {
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "project-list", "", "", "0"]
+    let cmd = host_command([NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "project-list", "", "", "0"])
     for i in 1..paths.len() { cmd.args.push(paths[i].clone()) }
     cmd
 }

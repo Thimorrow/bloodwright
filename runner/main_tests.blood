@@ -1,5 +1,27 @@
 namespace runner
 
+// CreateProcess does not interpret shebangs. Use Git's sh only for the
+// existing shell fixtures. Missing executables still go through the real OS.
+priv layer ScriptHost: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if std.os.windows() && cmd.args.is_empty() && std.sys.Fs.exists(cmd.program)? {
+            let launch = cmd.clone()
+            launch.args = [cmd.program.replace("\\", "/")]
+            launch.program = "sh.exe"
+            return std.sys.Process.run_status(launch)?
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+priv fn fixture_args(cmd: std.sys.Command) -> Vec<str> {
+    let args: Vec<str> = []
+    let offset: u64 = if std.os.windows() { 3 } else { 0 }
+    for i in offset..cmd.args.len() { args.push(cmd.args[i].clone()) }
+    args
+}
+
 priv fn script(dir: std.r#test.TempDir, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = dir.join(name)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
@@ -29,7 +51,7 @@ test "worker counts outside 1 through 16 are rejected before launch" {
 }
 
 test "two workers overlap, refill a free slot and report each executable once in input order" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         // The first worker cannot finish until the second worker has run both other jobs.
@@ -64,7 +86,7 @@ echo third"#)?
 }
 
 test "parallel timeouts and launch errors preserve neighboring attempts and JSON output" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let slow = script(dir, "slow", "sleep 5")?
@@ -102,12 +124,13 @@ test "parallel timeouts and launch errors preserve neighboring attempts and JSON
 // Exercise the real discovery and scheduling paths without requiring Node or a browser.
 priv layer SpecHost: std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if cmd.program != "/usr/bin/env" { return std.sys.Process.run_status(cmd)? }
-        if cmd.args[4] == "list" {
+        if cmd.program != (if std.os.windows() { "node.exe" } else { "/usr/bin/env" }) { return std.sys.Process.run_status(cmd)? }
+        let args = fixture_args(cmd)
+        if args[4] == "list" {
             return std.sys.Output { status: .Code(0), stdout: r#"["case ' one","skip","case retry"]"#, stderr: "" }
         }
-        let code: u8 = if cmd.args[5] == "case retry" && cmd.args[7] == "0" { 1 } else { 0 }
-        std.sys.Output { status: .Code(code), stdout: std.json.encode(cmd.args), stderr: "" }
+        let code: u8 = if args[5] == "case retry" && args[7] == "0" { 1 } else { 0 }
+        std.sys.Output { status: .Code(code), stdout: std.json.encode(args), stderr: "" }
     }
     ..
 }
@@ -216,7 +239,7 @@ test "discovery failure stays in place without retries or browser expansion" {
 }
 
 test "a pass stops retries and JSON keeps child output separate" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = script(dir, "pass ' spec", "echo hello")?
@@ -234,7 +257,7 @@ test "a pass stops retries and JSON keeps child output separate" {
 }
 
 test "failure exhausts retries and continues to the next spec" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let bad = script(dir, "bad", "echo broken >&2\nexit 7")?
@@ -254,7 +277,7 @@ test "failure exhausts retries and continues to the next spec" {
 }
 
 test "timeout applies separately to each attempt" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = script(dir, "slow", "sleep 5")?
@@ -272,7 +295,7 @@ test "timeout applies separately to each attempt" {
 }
 
 test "flaky specs succeed unless fail-on-flaky-tests is set" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         for strict in [false, true] {
@@ -435,7 +458,7 @@ test "grep-invert composes with filter on executables" {
 }
 
 test "repeat-each executes independent copies with separate retries" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let exe = script(dir, "count", "echo run >> \"$0.log\"\nexit 0")?
@@ -451,7 +474,7 @@ test "repeat-each executes independent copies with separate retries" {
 }
 
 test "max-failures stops scheduling remaining specs in serial and parallel modes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let f1 = script(dir, "f1", r#"echo f1 >> "${0%/*}/calls"
@@ -521,16 +544,17 @@ test "forbid-only rejects real spec files containing test.only" {
 
 priv layer OutcomeHost: std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        if cmd.program != "/usr/bin/env" { return std.sys.Process.run_status(cmd)? }
-        if cmd.args[4] == "list" {
+        if cmd.program != (if std.os.windows() { "node.exe" } else { "/usr/bin/env" }) { return std.sys.Process.run_status(cmd)? }
+        let args = fixture_args(cmd)
+        if args[4] == "list" {
             return std.sys.Output {
                 status: .Code(0),
                 stdout: r#"["ok","skip","xfail","upass","final"]"#,
                 stderr: ""
             }
         }
-        let title = cmd.args[5]
-        let retry = cmd.args[7]
+        let title = args[5]
+        let retry = args[7]
         let code: u8 = if title == "skip" { 77 }
             else if title == "xfail" { 78 }
             else if title == "upass" { 79 }
@@ -599,7 +623,7 @@ test "host exit codes map to skipped, expectedFailure, unexpectedPass and no ret
 }
 
 test "executables exiting 77, 78, 79 remain normal failures" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, ScriptHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let s77 = script(dir, "e77", "exit 77")?

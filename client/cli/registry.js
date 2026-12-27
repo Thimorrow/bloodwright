@@ -1,5 +1,5 @@
 // Session files let short-lived CLI processes find their browser daemon.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const daemonPath = fileURLToPath(new URL('./daemon.js', import.meta.url));
 export const version = process.env.PLAYWRIGHT_CLI_VERSION_FOR_TEST ||
   /version: "([^"]+)"/.exec(readFileSync(join(root, 'package.blood'), 'utf8'))[1];
+const windows = process.platform === 'win32';
 const hash = text => createHash('sha1').update(text).digest('hex').slice(0, 16);
 
 function sessionsRoot() {
@@ -34,12 +35,12 @@ export function sessionFiles(workspace, name) {
 export function managedProfile(workspace, name, create) {
   const {dir} = sessionFiles(workspace, name);
   const parent = process.env.PWTEST_DAEMON_SESSION_DIR ? dir :
-    join(tmpdir(), 'pwb-' + process.getuid(), 'profiles', hash(dir));
+    join(tmpdir(), 'pwb-' + (windows ? hash(homedir()) : process.getuid()), 'profiles', hash(dir));
   const profile = join(parent, 'ud-' + name + '-chrome-for-testing');
   if (!create && !existsSync(profile)) return;
   if (create) mkdirSync(parent, {recursive:true, mode:0o700});
   const stat = lstatSync(parent);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) ||
+  if (!stat.isDirectory() || (!windows && (stat.uid !== process.getuid() || (stat.mode & 0o077))) ||
       !realpathSync(parent).startsWith(realpathSync(tmpdir()) + sep))
     throw Error('Unsafe profile directory: ' + parent);
   const marker = join(profile, '.bloodwright-profile');
@@ -61,6 +62,8 @@ export function eraseProfile(workspace, name) {
 }
 // Unix socket paths are short, so neither the workspace nor the session name is part of it.
 export function socketPath(file) {
+  // A fresh pipe per launch also prevents reuse by a stale session descriptor.
+  if (windows) return '\\\\.\\pipe\\bloodwright-' + randomUUID();
   const dir = process.env.PWTEST_SOCKETS_DIR || join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'pwb-' + process.getuid());
   mkdirSync(dir, {recursive:true, mode:0o700});
   const stat = lstatSync(dir);

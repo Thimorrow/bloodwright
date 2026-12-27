@@ -3,12 +3,15 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 
+# Windows needs SystemRoot even for the restricted Node startup probe.
+NODE_ENV = {'SystemRoot': os.environ['SystemRoot']} if os.name == 'nt' else {}
 ROOT = Path('.reference/playwright')
 REFERENCE = '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd'
 
@@ -23,7 +26,7 @@ def failure(stderr):
 
 def discover(command, path, timeout, titles=False):
     args = [*command, 'client/spec-host.mjs', str(ROOT / 'tests' / path), 'list', '', 'chromium', '0']
-    env = {'BLOOD_UPSTREAM_REFERENCE': '1', 'BLOOD_UPSTREAM_URL': 'http://127.0.0.1'}
+    env = {**NODE_ENV, 'BLOOD_UPSTREAM_REFERENCE': '1', 'BLOOD_UPSTREAM_URL': 'http://127.0.0.1'}
     try:
         result = subprocess.run(args, capture_output=True, timeout=timeout, encoding='utf8',
                                 errors='replace', stdin=subprocess.DEVNULL, env=env)
@@ -73,7 +76,7 @@ def main():
     # Fail closed if Node does not support the required permissions.
     check = """if (!process.permission || ['net', 'fs.write', 'child', 'addons', 'worker'].some(
         p => process.permission.has(p))) process.exit(1)"""
-    subprocess.run([*command, '-e', check], env={}, check=True)
+    subprocess.run([*command, '-e', check], env=NODE_ENV, check=True)
     command.extend(['--import', './tools/discovery-resolver.mjs'])
     with ThreadPoolExecutor(opts.jobs) as pool:
         results = dict(zip(paths, pool.map(lambda path: discover(command, path, opts.timeout, opts.titles), paths)))

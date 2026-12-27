@@ -66,6 +66,29 @@ test('reports final response metadata and preserves repeated headers', async t =
   assert.match(inspect(response), /  X-Repeated: one/);
 });
 
+test('an invalid BLOOD_API_CURL never falls back to PATH', async t => {
+  const previous = process.env.BLOOD_API_CURL;
+  const dir = await mkdtemp(join(tmpdir(), 'blood missing curl '));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  try {
+    for (const [path, message] of [
+      ['curl', /BLOOD_API_CURL must be an absolute executable path/],
+      [join(dir, 'missing.exe'), /Failed to spawn curl/],
+    ]) {
+      process.env.BLOOD_API_CURL = path;
+      const context = await request.newContext({ timeout: 2000 });
+      try {
+        await assert.rejects(context.get('https://127.0.0.1:1/'), message);
+      } finally {
+        await context.dispose();
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.BLOOD_API_CURL;
+    else process.env.BLOOD_API_CURL = previous;
+  }
+});
+
 test('reports HTTPS peer metadata without changing the binary body', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'blood-api-response-tls-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -84,6 +107,11 @@ test('reports HTTPS peer metadata without changing the binary body', async t => 
     ignoreHTTPSErrors: true,
   });
   const response = await context.get('/');
+  const details = await response.securityDetails();
+  assert.equal(details.subjectName, '127.0.0.1');
+  assert.equal(details.issuer, '127.0.0.1');
+  assert.match(details.protocol, /^TLSv1\.[23]$/);
+  assert.ok(details.validTo > details.validFrom);
   const address = await response.serverAddr();
   assert.deepEqual(address, { ipAddress: '127.0.0.1', port });
   address.port = 0;

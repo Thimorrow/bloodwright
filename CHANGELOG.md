@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
+
+- The npm CLI now includes experimental native Windows x64 builds for the driver, runner and API. Windows requires x64 Node and the Visual C++ Redistributable.
 
 - `./pw test` runs with half of the logical CPUs and reuses browsers by default. Use `--workers 1` for serial runs and `--isolate-tests` for a new process per test.
 - Projects with `fullyParallel` share workers and browsers between files instead of starting a new pair for each file.

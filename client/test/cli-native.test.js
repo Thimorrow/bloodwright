@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commands, parseArgv } from '../cli/commands.js';
@@ -82,7 +82,7 @@ test('CLI session survives between processes and cleans up', async t => {
   let text = (await cli('click', 'e3')).stdout;
   for (let i = 0; i < 20 && !text.includes('Downloaded file'); i++) text += (await cli('snapshot')).stdout;
   const file = /to "([^"]+)"/.exec(text)?.[1];
-  assert.match(file ?? text, /^\.playwright-cli\/[^/]+$/);
+  assert.match(file?.split(sep).join('/') ?? text, /^\.playwright-cli\/[^/]+$/);
   assert.equal(await readFile(join(dir, file), 'utf8'), 'saved');
 
   const url = '127.0.0.1:' + server.address().port;

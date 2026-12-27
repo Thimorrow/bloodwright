@@ -34,6 +34,11 @@ const driver = fileURLToPath(new URL('../form-test', import.meta.url));
 function connect(browser, cwd, config) {
   const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, BLOOD_ENGINE: browser,
     BLOOD_AGENT: 'mcp', BLOOD_MCP_REFERENCE: JSON.stringify(config) };
+  if (process.platform === 'win32') Object.assign(env, {
+    SystemRoot:process.env.SystemRoot, TEMP:cwd, TMP:cwd,
+    BLOOD_WINDOWS_NODE:process.execPath,
+    BLOOD_WINDOWS_PIPE:fileURLToPath(new URL('../client/windows-pipe.mjs', import.meta.url)),
+  });
   if (!['chromium','firefox','webkit'].includes(browser)) throw Error('Unsupported MCP browser');
   const key = browser.toUpperCase();
   if (!process.env[key]) throw Error('Missing ' + key + ' executable');

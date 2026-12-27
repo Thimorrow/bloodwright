@@ -73,3 +73,5 @@ Blood supplies the generated form or multipart Content-Type unless the context o
 - **Credentials:** Basic authentication only. By default the header is sent after a 401 Basic challenge. Set `send` to `always` for preemptive authentication.
 - **Proxy:** If the proxy refuses a tunnel, the response has its status and headers but no body. Certificates of HTTPS proxies are always checked, and no ALPN protocol is offered to them for `http://` URLs.
 - **Client certs / `maxRetries`:** `clientCertificates` is not implemented yet. `maxRetries` retries only connection resets, before or during the response.
+
+On Windows, curl builds vary in TLS metadata support. To use a trusted alternative, set `BLOOD_API_CURL` to an absolute executable path. The driver invokes it directly without a shell. An invalid override fails the request.

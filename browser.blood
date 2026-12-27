@@ -140,6 +140,25 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
     }
+    if std.os.windows() {
+        // Keep the four launch fields before browser flags used by BrowserSetup.apply.
+        cmd.program = std.sys.Env.var("BLOOD_WINDOWS_NODE") ?? "node.exe"
+        cmd.args[0] = std.sys.Env.var("BLOOD_WINDOWS_PIPE") ?? "client/windows-pipe.mjs"
+        cmd.args[1] = "--"
+        // A headless Windows guest may have no physical pointing device.
+        if engine == "chromium" {
+            cmd.args.push("--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4")
+        } else if engine == "firefox" {
+            let prefs = r#"user_pref("ui.primaryPointerCapabilities", 6);
+user_pref("ui.allPointerCapabilities", 6);"#
+            try { std.sys.Fs.write(dir.join("user.js")?, std.bytes.of_str(prefs))? } catch {
+                e => {
+                    dir.close_quiet()
+                    fail e
+                }
+            }
+        } else { cmd.args.push("--disable-accelerated-compositing") }
+    }
     if engine == "chromium" && !reference_proxy.is_empty() {
         cmd.args.push("--proxy-server=http://127.0.0.1:$reference_proxy")
         cmd.args.push("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
@@ -208,11 +227,20 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
     defer process.abort()
     // The upstream crash fixture terminates the owned process tree without
     // sending a graceful close. Still reap it and dispose all temporary files.
-    if abort_on_close { return }
+    if abort_on_close {
+        // Terminating just the Windows adapter would leave its browser alive
+        // with open handles on the profile and unfinished downloads.
+        if std.os.windows() {
+            process.close_stdin()
+            let _ = process.wait_within(8000000000)?
+        }
+        return
+    }
     let method = if engine == "webkit" { "Playwright.close" } else { "Browser.close" }
     // Only disconnect from a browser which this driver did not start.
     if !attachment.connected { process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")? }
-    if engine == "firefox" || attachment.connected { process.close_stdin() }
+    // Release the Windows adapter's pending stdin read before waiting for it.
+    if std.os.windows() || engine == "firefox" || attachment.connected { process.close_stdin() }
     let status = process.wait_within(8000000000)?
     if status is .Some(.Code(code)) {
         if code != 0 { fail BrowserError { message: "$engine exit code $code" } }

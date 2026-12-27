@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { expect, withSoftAssertions } from '../expect.js';
 import { runWithTestContext } from '../test.js';
@@ -76,7 +76,7 @@ test('text mismatch attaches the baseline, original received text and line diff'
     assert.equal(result.message, error.message);
     assert.match(error.message, /^status changed\n\nexpect\(string\)/);
     assert.match(error.message, /-old\n  \+new/);
-    assert.ok(result.actual.startsWith(f.output + '/'));
+    assert.ok(result.actual.startsWith(f.output + sep));
     assert.equal(readFileSync(result.actual, 'utf8'), received);
     // The results folder also holds the baseline.
     assert.equal(readFileSync(join(f.output, 'status-expected.txt'), 'utf8'), 'first\nold\nlast\n');

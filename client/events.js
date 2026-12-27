@@ -1,7 +1,7 @@
 import { Download } from './downloads.js';
 import { ClientEventEmitter } from './event-emitter.js';
 import { inspect } from 'node:util';
-import { TimeoutError } from './errors.js';
+import { formatErrorStack, TimeoutError } from './errors.js';
 import { matchesURL } from './network.js';
 import { remoteValue } from './handles.js';
 import { installWebSockets } from './websockets.js';
@@ -75,7 +75,7 @@ export function installEvents(target, change = () => {}, watchFailure) {
       function aborted() { settle(reject, Object.assign(Error('Operation aborted',{cause:opts.signal.reason}),{name:'AbortError'})); }
       if (opts.signal?.aborted) return aborted();
       opts.signal?.addEventListener('abort', aborted, {once:true});
-      if (timeout) timer = setTimeout(() => settle(reject, failure), timeout);
+      if (timeout) timer = setTimeout(() => settle(reject, formatErrorStack(failure)), timeout);
       if (watchFailure) {
         unwatch = watchFailure(name, message => settle(reject, Error(message)));
         if (doneWaiting) return;

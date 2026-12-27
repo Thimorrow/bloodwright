@@ -15,6 +15,7 @@ import { chromium, firefox, webkit } from '../index.js';
 
 const root = mkdtempSync(join(realpathSync(tmpdir()), 'blood-attachment-'));
 process.env.TMPDIR = root;
+if (process.platform === 'win32') process.env.TEMP = process.env.TMP = root;
 test.after(() => rmSync(root, {recursive:true, force:true, maxRetries:5}));
 const native = {skip:!process.env.CHROMIUM, timeout:30000};
 
@@ -103,7 +104,7 @@ test('connectOverCDP accepts only explicit loopback endpoints', async t => {
 test('persistent profiles must be temporary', async () => {
   const outside = mkdtempSync(join(process.cwd(), '.reference-profile-'));
   try {
-    symlinkSync(outside, join(root, 'link'));
+    symlinkSync(outside, join(root, 'link'), 'dir');
     for (const path of [homedir(), outside, join(root, 'link'), join(root, 'link', 'nested'), join(root, '..'), root])
       await assert.rejects(chromium.launchPersistentContext(path), /only supports temporary profiles/, path);
     assert.deepEqual(readdirSync(outside), []);

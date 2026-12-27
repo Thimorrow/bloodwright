@@ -80,7 +80,10 @@ export class Driver {
     }
     // Alternative drivers can be used without installing a browser.
     this.#probeVersion = !setup?.transport && Boolean(executable && findExecutable(executable));
-    const child = this.#child = spawn(driverPath || env.BLOOD_DRIVER || './form-test', [], {
+    const driver = driverPath || env.BLOOD_DRIVER || './form-test';
+    // Windows CreateProcess does not recognize Node shebangs.
+    const script = process.platform === 'win32' && /\.[cm]?js$/i.test(driver);
+    const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
       env, stdio: ['pipe', 'pipe', engine === 'chromium' ? 'pipe' : 'inherit'],
     });
     // Chromium Headless Shell mirrors console.debug to stderr as well as

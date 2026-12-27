@@ -39,6 +39,12 @@ fn proxy_arguments(engine: str, proxy: ProxySettings, forced_loopback: bool) -> 
     let hosts: Vec<str> = []
     if !proxy.bypass.is_empty() { for host in proxy.bypass.split(",") { hosts.push(host.trim()) } }
     if engine == "webkit" {
+        if std.os.windows() {
+            let server = proxy.server.replace("socks5://", "socks5h://")
+            args.push("--curl-proxy=$server")
+            if !hosts.is_empty() { args.push("--curl-noproxy=${proxy.bypass}") }
+            return args
+        }
         args.push("--proxy=${proxy.server}")
         if std.os.macos() {
             if !hosts.is_empty() { args.push("--proxy-bypass-list=${proxy.bypass}") }
@@ -61,12 +67,13 @@ fn proxy_arguments(engine: str, proxy: ProxySettings, forced_loopback: bool) -> 
 
 // The fields of a new Chromium or WebKit context.
 fn Page.context_proxy_fields(p: Page, proxy: ProxySettings) -> str {
+    let server = if p.engine == "webkit" && std.os.windows() { proxy.server.replace("socks5://", "socks5h://") } else { proxy.server.clone() }
     let bypass = proxy.bypass.clone()
     if p.engine == "chromium" && proxies_loopback(bypass, p.proxies_loopback) {
         bypass = if bypass.is_empty() { "<-loopback>" } else { "<-loopback>,$bypass" }
     }
     let list = if bypass.is_empty() { "" } else { ",\"proxyBypassList\":${std.json.encode(bypass)}" }
-    "\"proxyServer\":${std.json.encode(proxy.server)}$list"
+    "\"proxyServer\":${std.json.encode(server)}$list"
 }
 
 // The parameters of Browser.setBrowserProxy and Browser.setContextProxy.
@@ -117,8 +124,12 @@ test "proxy switches match Playwright for each engine" {
     assert proxy_arguments("chromium", proxy, false) == ["--proxy-server=http://localhost:3128"]
     proxy.bypass = "a.test,.b.test"
     assert proxy_arguments("chromium", proxy, true)[1] == "--proxy-bypass-list=a.test;*.b.test;<-loopback>"
-    assert proxy_arguments("webkit", proxy, true)[0] == "--proxy=http://localhost:3128"
-    assert proxy_arguments("webkit", proxy, true)[1] == if std.os.macos() { "--proxy-bypass-list=a.test,.b.test" } else { "--ignore-host=a.test" }
+    if std.os.windows() {
+        assert proxy_arguments("webkit", proxy, true) == ["--curl-proxy=http://localhost:3128", "--curl-noproxy=a.test,.b.test"]
+    } else {
+        assert proxy_arguments("webkit", proxy, true)[0] == "--proxy=http://localhost:3128"
+        assert proxy_arguments("webkit", proxy, true)[1] == if std.os.macos() { "--proxy-bypass-list=a.test,.b.test" } else { "--ignore-host=a.test" }
+    }
     assert proxy_arguments("firefox", proxy, true).is_empty()
     assert proxy_arguments("chromium", ProxySettings {}, true).is_empty()
     // One loopback host in the list turns off the forced rule for all of them.

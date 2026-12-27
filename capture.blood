@@ -254,10 +254,17 @@ fn trim_clip(clip: ClipRect, max_w: f64, max_h: f64) -> ClipRect fails { Browser
     ClipRect { x: x1, y: y1, width: w, height: h }
 }
 
-fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+// Blood's lexical parent parser uses slash separators. Keep the original
+// path for the file operation and normalize only for directory creation.
+fn ensure_output_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let portable = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    if (try std.path.parent(portable)) is .Ok(parent) && !parent.is_empty() && parent != "." {
         std.sys.Fs.make_dir_all(parent)?
     }
+}
+
+fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_output_parent(path)?
     std.sys.Fs.write(path, bytes)?
 }
 

@@ -218,3 +218,8 @@ test "proxy routes follow Playwright's bypass rule and keep credentials out of t
     let direct = proxy_route(.Some(ProxySettings { server: "http://localhost:1", bypass: "a.test" }), url)?
     assert !direct.proxied && direct.config == "noproxy = \"*\"\n"
 }
+
+test "curl config preserves Unicode paths and quotes control characters" {
+    assert escape_curl_config_value("C:\\Users\\Zoë\\密钥.pem") == "C:\\\\Users\\\\Zoë\\\\密钥.pem"
+    assert escape_curl_config_value("ñ\"\r\n\t\\") == "ñ\\\"\\r\\n\\t\\\\"
+}
