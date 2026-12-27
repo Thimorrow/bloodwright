@@ -292,21 +292,30 @@ const PROBE: str = r#"({
         function guard() {
             const types = ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick','contextmenu']
             let miss
+            // The last click or submit event of each click. An event keeps
+            // defaultPrevented after its dispatch.
+            const activations = []
             const observe = e => {
                 if (!e.isTrusted) return
                 if (miss === undefined) {
                     const result = target.isConnected ? dom.expectHitTarget({x:e.clientX,y:e.clientY}, target) : 'replaced'
                     miss = result === 'done' ? '' : result === 'replaced' ? result : obstruction(result)
                 }
-                if (!miss) return
+                if (!miss) {
+                    if (e.type === 'click') activations.push(e)
+                    return
+                }
                 e.preventDefault()
                 e.stopImmediatePropagation()
             }
+            const submitted = e => { activations[Math.max(0, activations.length - 1)] = e }
             probe.release()
+            win.addEventListener('submit', submitted, true)
             for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
             probe.guard = () => {
                 for (const type of types) win.removeEventListener(type, observe, {capture:true})
-                return miss ?? ''
+                win.removeEventListener('submit', submitted, true)
+                return miss || (activations.length && activations.every(e => e.defaultPrevented) ? 'default prevented' : '')
             }
         }
         function confirmed() {
@@ -638,6 +647,8 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
         }
     }
     let missed = if guarded { p.release_press(before)? } else { "" }
+    // The page cancelled every link or submission, so do not wait for it to navigate.
+    if missed == "default prevented" { return "" }
     if !missed.is_empty() { return missed }
     // Form submission is queued after mouse-up. One empty 12 ms pump
     // can precede requestWillBeSent, even when the browser has already

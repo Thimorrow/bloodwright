@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `./pw test` runs with half of the logical CPUs and reuses browsers by default. Use `--workers 1` for serial runs and `--isolate-tests` for a new process per test.
+- Projects with `fullyParallel` share workers and browsers between files instead of starting a new pair for each file.
+- Commands no longer wait for the idle event poll, and clicks on links and submit buttons return at once when the page cancels the default action.
+
 ## 0.1.1
 
 - Updated the driver, runner and API client to Blood 0.0.24.

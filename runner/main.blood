@@ -698,7 +698,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
         let failures = std.sync.Atomic.new<u64>(0)
         let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
         let groups: Vec<Vec<u64>> = []
-        if configured && options.file_workers {
+        if configured {
             groups = worker_groups(jobs, lanes, options.workers.to_u64())
         } else {
             for lane in lanes { groups.push(lane_indices(lane)) }
@@ -899,7 +899,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         let n = r.specs.len()
         (r, n)
     } else {
-        let (jobs, total) = if configured && options.file_workers { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
+        let (jobs, total) = if configured && options.reuse_browser { apply_shard(project_jobs(options), shard) } else { collect_jobs(options, shard) }
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {

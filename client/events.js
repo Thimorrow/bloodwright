@@ -216,7 +216,7 @@ export function installPageEvents(page, request) {
     pumping = true;
     try {
       while (watched()) {
-        const pending = await page._driver.backgroundEvents(() => request('events','',''));
+        const pending = await page._driver.backgroundEvents(() => request('events','','idle'));
         if (pending !== 'more' && watched()) await new Promise(resolve => setTimeout(resolve, 12));
       }
     } catch (err) {

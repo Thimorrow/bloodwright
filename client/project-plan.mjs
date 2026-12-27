@@ -2,7 +2,8 @@ import { availableParallelism } from 'node:os';
 import { validateCaptures } from './project-artifacts.mjs';
 import { resolve } from 'node:path';
 
-export function workers(value = 1) {
+// Like Playwright, use half of the logical CPUs unless told otherwise.
+export function workers(value = '50%') {
   if (typeof value === 'string' && /^\d+%$/.test(value))
     return Math.max(1, Math.min(16, Math.floor(availableParallelism() * parseInt(value) / 100)));
   const count = Number(value);
