@@ -59,3 +59,9 @@ node tools/browser-dom.mjs --check
 Expect four cases per engine. Record failures, skips and browser builds separately. Linux CI covers Chromium. A passing example run does not replace `./pw verify` and `./pw conformance` on the release candidate. Keep the archive local until its contents, name and distribution have been approved.
 
 Both build hosts need curl and bsdtar to fetch and extract the checksum-pinned Windows curl distribution. For source tests on Windows, set `BLOOD_API_CURL` to the absolute path of its curl.exe. The installed CLI selects it automatically.
+
+## Publish with GitHub Actions
+
+Configure the npm trusted publisher for `bloodwright` with owner `Thimorrow`, repository `bloodwright`, workflow `publish.yml` and direct publishing enabled. No environment or npm token is needed. The publishing job runs on a GitHub-hosted runner. Linux CI continues to use its existing runner selection.
+
+After testing the combined archive and publishing the GitHub release, run **Publish npm package** on `main`. Supply the stable version without the leading `v` and the SHA-256 of the tested tarball. The job downloads that asset and verifies its checksum before publishing with provenance. For 0.1.2 only, it adds the missing repository metadata to the pinned archive. Compare the installed files with the GitHub asset and confirm the registry's latest version.

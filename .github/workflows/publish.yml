@@ -1,0 +1,62 @@
+name: Publish npm package
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable GitHub release version without the v prefix
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the tested bloodwright npm archive
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Thimorrow/bloodwright' && github.repository_id == '1511826894' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      SHA256: ${{ inputs.sha256 }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '25.9.0'
+          package-manager-cache: false
+
+      - name: Fetch and verify the release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          file="bloodwright-$VERSION.tgz"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "$file"
+          echo "$SHA256  $file" | sha256sum --check -
+          tar -xOf "$file" package/package.json > manifest.json
+          jq -e --arg v "$VERSION" '.name == "bloodwright" and .version == $v and .private != true and .publishConfig == null' manifest.json
+          # The first Windows release predates repository metadata. Only this
+          # exact archive needs repacking to associate npm provenance with GitHub.
+          if [[ "$VERSION" == 0.1.2 && "$SHA256" == 398750034a818f7c0becf2408f3ed7e038d2ec0e661f6f761439627ae906d996 ]]; then
+            tar -xzf "$file"
+            jq '.repository = {"type":"git","url":"git+https://github.com/Thimorrow/bloodwright.git"}' manifest.json > package/package.json
+            tar -czf "$file" package
+          fi
+          tar -xOf "$file" package/package.json | jq -e '.repository.url == "git+https://github.com/Thimorrow/bloodwright.git"'
+
+      - name: Publish with npm trusted publishing
+        run: |
+          set -euo pipefail
+          npm publish "./bloodwright-$VERSION.tgz" --registry=https://registry.npmjs.org/ --access public --tag latest --ignore-scripts --provenance
