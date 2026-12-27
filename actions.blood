@@ -448,8 +448,13 @@ fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdi
 
 fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.remote_object_json(std.json.encode(expression))?
+}
+
+fn Page.remote_object_json(mut p: Page, expression_json: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
-    let params = "{\"expression\":${std.json.encode(expression)}$world}"
+    let params = "{\"expression\":$expression_json$world}"
     let reply = p.call("Runtime.evaluate", params)?
     remote_result(reply)?.field("objectId")?.as_str()?
 }
@@ -458,7 +463,8 @@ fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
     if p.helpers.get_cloned(key) is .Some(cached) { return cached }
-    let handle = p.remote_object(p.dom_expression())?
+    let expr = p.dom_expression_json()
+    let handle = p.remote_object_json(expr)?
     p.helpers.insert(key, handle.clone())
     handle
 }

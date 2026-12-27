@@ -4,6 +4,8 @@ namespace playwright
 pub struct BrowserError { message: str }
 
 pub struct Page {
+    priv stdin_ch: Option<std.sync.Channel<str>> = .None
+    priv deferred_commands: Vec<str> = []
     priv page_tasks: Map<u64, PageTask>
     priv utility_worlds: Map<str, str>
     priv workers: Map<str, WorkerTarget>
@@ -11,6 +13,10 @@ pub struct Page {
     priv worker_runs: Map<u64, WorkerRun>
     priv worker_replies: Map<u64, WorkerReply>
     priv wait_for_worker_script: bool = true
+    priv worker_readiness_checked: bool = false
+    priv version_cache: str = ""
+    priv ua_cache: str = ""
+    priv probe_json_prefix: str = ""
     priv downloads: DownloadStore
     priv tracing: TraceStore
     priv video: VideoStore
@@ -88,6 +94,7 @@ pub struct Page {
     priv frozen: bool = false
     priv tick_done: bool = false
     priv pending: std.bytes.Bytes
+    priv pending_pos: u64 = 0
     priv profile: std.r#test.TempDir
 }
 
@@ -194,7 +201,8 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
 
 pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BrowserError } {
     p.tracing.clear()
-    let Page { process, profile, engine, downloads, abort_on_close, attachment, .. } = move p
+    let Page { process, profile, engine, downloads, abort_on_close, attachment, stdin_ch, .. } = move p
+    defer { match move stdin_ch { .Some(ch) => ch.release(), .None => {} } }
     defer profile.close()?
     defer downloads.clear()?
     defer process.abort()
@@ -214,21 +222,105 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
 }
 
 // CDP frames may span reads, even inside UTF-8 characters. Preserve any following frames.
-fn next_frame(mut buf: std.bytes.Bytes, start: u64) -> Option<str> fails { std.Malformed } {
-    let end = std.bytes.find_byte(buf, start, buf.len(), 0)
-    if end == buf.len() { return .None }
-    let frame = std.text.from_utf8_slice(buf.view_of()[0..end])?
-    let rest = std.bytes.Bytes.new()
-    rest.push_bytes(buf.view_of()[end + 1..buf.len()])
-    buf = move rest
+fn next_frame(mut buf: std.bytes.Bytes, mut pos: u64, start: u64) -> Option<str> fails { std.Malformed } {
+    let len = buf.len()
+    let end = std.bytes.find_byte(buf, start, len, 0)
+    if end == len { return .None }
+    let frame = std.text.from_utf8_slice(buf.view_of()[pos..end])?
+    pos = end + 1
+    if pos == len {
+        buf = std.bytes.Bytes.new()
+        pos = 0
+    } else if pos >= 65536 && pos * 2 >= len {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(buf.view_of()[pos..len])
+        buf = move rest
+        pos = 0
+    }
     .Some(frame)
+}
+
+fn Page.has_pending(p: Page) -> bool {
+    p.pending_pos < p.pending.len()
+}
+
+fn Page.try_pop_client_line(mut p: Page) -> Option<str> fails { BrowserError } {
+    if !p.deferred_commands.is_empty() {
+        return try { .Some(p.deferred_commands.remove(0)?) } catch { std.NotFound { .. } => .None }
+    }
+    if p.stdin_ch is .Some(ch) {
+        return match ch.try_recv() {
+            .Ok(line) => {
+                if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
+                .Some(move line)
+            }
+            .Err(_) => .None,
+        }
+    }
+    .None
+}
+
+fn Page.wait_client_line(mut p: Page, timeout_ns: u64) -> Option<str> fails { BrowserError } {
+    if !p.deferred_commands.is_empty() {
+        return try { .Some(p.deferred_commands.remove(0)?) } catch { std.NotFound { .. } => .None }
+    }
+    if p.stdin_ch is .Some(ch) {
+        return match ch.recv_timeout(timeout_ns) {
+            .Ok(line) => {
+                if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
+                .Some(move line)
+            }
+            .Err(_) => .None,
+        }
+    }
+    .None
+}
+
+fn Page.client_eof(p: Page) -> bool {
+    if !p.deferred_commands.is_empty() { return false }
+    if p.stdin_ch is .Some(ch) { return ch.is_closed() && ch.len() == 0 }
+    false
+}
+
+fn Page.has_client_line(p: Page) -> bool {
+    if !p.deferred_commands.is_empty() { return true }
+    if p.stdin_ch is .Some(ch) { return ch.len() > 0 }
+    false
+}
+
+// Read a synchronous reply for a dialog, debugger pause, or route callback. If a
+// regular client command crossed with a pushed event on stdin, queue it for the main loop.
+fn Page.read_sub_reply(mut p: Page, eof_msg: str, size_msg: str) -> str
+    needs { std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.stdin_ch is .Some(ch) {
+        loop {
+            let line = try { ch.recv()? } catch {
+                std.sync.ChannelClosed { .. } => fail BrowserError { message: eof_msg.clone() }
+            }
+            if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
+            if line.len() > 16777216 { fail BrowserError { message: size_msg.clone() } }
+            let cursor = std.json.Cursor.new(line)
+            if cursor.opt_str("method")?.is_some() && cursor.opt_str("context")?.is_some() {
+                p.deferred_commands.push(move line)
+                continue
+            }
+            return line
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: eof_msg.clone() } }
+        if bytes.len() > 16777216 { fail BrowserError { message: size_msg.clone() } }
+        if bytes.view_of()[bytes.len() - 1] == 10 { break }
+    }
+    std.text.from_utf8_slice(bytes.view_of()[0..bytes.len() - 1])?
 }
 
 fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
     fails { std.sys.IoError, BrowserError, std.Malformed } {
-    let start: u64 = 0
+    let start = p.pending_pos
     loop {
-        if next_frame(mut p.pending, start)? is .Some(frame) { return frame }
+        if next_frame(mut p.pending, mut p.pending_pos, start)? is .Some(frame) { return frame }
         start = p.pending.len()
         let now = std.sys.Clock.now()
         if now >= deadline { fail BrowserError { message: "Browser response timeout" } }

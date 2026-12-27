@@ -171,9 +171,10 @@ fn Page.receive_paused(mut p: Page) -> Option<str> needs { std.sys.Clock }
 // would wait behind the blocked one. Fetch the client's session commands here.
 // Returns true when the client is closing the page which this command needs.
 fn Page.serve_debugger(mut p: Page) -> bool needs { std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     std.sys.Stdio.write_out("{\"event\":\"debugger\"}\n")?
-    let reply = std.json.Cursor.new(read_client_reply("paused in the debugger")?)
+    let line = p.read_sub_reply("Client ended while paused in the debugger", "Client reply too large while paused in the debugger")?
+    let reply = std.json.Cursor.new(line)
     let commands = reply.field("commands")?
     while commands.next_elem()? is .Some(command) {
         let session = command.field("session")?.as_str()?
