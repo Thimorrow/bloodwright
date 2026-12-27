@@ -945,6 +945,10 @@ async function serve() {
     for await (const line of inputs) {
       const request = JSON.parse(line);
       if (request.discover) {
+        if (process.exitCode && process.exitCode !== 0) {
+          write(JSON.stringify({ ok: false, filtered: false, titles: [] }) + '\n');
+          break;
+        }
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {

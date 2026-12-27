@@ -665,18 +665,18 @@ priv fn run_lane(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: 
     let warm = move prewarmed
     let max_failures = failure_limit(options)
     if max_failures_reached(failures, max_failures) {
-        close_warm_child(move warm)
+        let _ = close_warm_child(move warm)
         return []
     }
     let initial = jobs[indices[0]]
     let .Run { browser, repeat, .. } = initial else {
-        close_warm_child(move warm)
+        let _ = close_warm_child(move warm)
         let spec = run_spec(initial, options)
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
         return [spec]
     }
     if browser.is_empty() {
-        close_warm_child(move warm)
+        let _ = close_warm_child(move warm)
         let spec = run_spec(initial, options)
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
         return [spec]
@@ -730,7 +730,11 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
         if job is .Run { locks, .. } && !locks.is_empty() { break true }
     } else { false }
     if has_locks && options.workers > 1 {
-        close_opt_prewarmed(move warm_host)
+        if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
+            let spec = run_spec(.DiscoveryError { path, error }, options)
+            record(mut stats, spec)
+            specs.push(move spec)
+        }
         for batch in move run_locked_lanes(jobs, options) {
             for spec in move batch {
                 record(mut stats, spec)
@@ -760,7 +764,12 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
                     warm_children.push(move child)
                     use_warm = true
                 } else {
-                    close_prewarmed(move host)
+                    let host_path = host.path.clone()
+                    if close_prewarmed(move host) is .Some(error) {
+                        let spec = run_spec(.DiscoveryError { path: host_path, error }, options)
+                        record(mut stats, spec)
+                        specs.push(move spec)
+                    }
                 }
             }
             .None => {}
@@ -782,7 +791,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
         }
         let _ = std.sync.Mutex.into_inner(move available)
         for unused in move std.sync.Mutex.into_inner(move warm_pool) {
-            close_warm_child(.Some(move unused))
+            let _ = close_warm_child(.Some(move unused))
         }
         // Fixture groups can span nonadjacent files. Report the original
         // indices, including when a failure limit stopped a group early.
@@ -807,7 +816,11 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
             stopped = true
         }
     } else if options.workers == 1 {
-        close_opt_prewarmed(move warm_host)
+        if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
+            let spec = run_spec(.DiscoveryError { path, error }, options)
+            record(mut stats, spec)
+            specs.push(move spec)
+        }
         for job in move jobs {
             if max_failures > 0 && stats.unexpected >= max_failures {
                 stopped = true
@@ -818,7 +831,11 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
             specs.push(move spec)
         }
     } else {
-        close_opt_prewarmed(move warm_host)
+        if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
+            let spec = run_spec(.DiscoveryError { path, error }, options)
+            record(mut stats, spec)
+            specs.push(move spec)
+        }
         let failures = std.sync.Atomic.new<u64>(0)
         let results = std.tasks.for_n_bounded<Option<Spec>>(jobs.len(), options.workers.to_u64()) { i =>
             if max_failures_reached(failures, max_failures) {
@@ -982,7 +999,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {
-            close_opt_prewarmed(move prewarmed)
+            let _ = close_opt_prewarmed(move prewarmed)
             return list_jobs(move selected, options, shard, total)?
         }
         (run_with_jobs(move selected, options, configured, move prewarmed), total)

@@ -14,7 +14,7 @@ async function script(file: string, name: string) {
 }
 
 const dom = (await readFile('injected.blood', 'utf8')).split('const DOM_SCRIPT: str = r###"')[1].split('"###')[0]
-const selector = (await script('selectors.blood', 'SELECT')).replace('__DOM__', () => dom)
+const selector = await script('selectors.blood', 'SELECT_HEAD') + dom + '\nprobe.control=' + await script('forms.blood', 'CONTROL') + ';\n' + await script('selectors.blood', 'SELECT_TAIL')
 const probe = selector + '(' + await script('actions.blood', 'PROBE') + ',"chromium")'
 const watch = await script('watch.blood', 'WATCH')
 const mode = process.env.SERIES_MODE
