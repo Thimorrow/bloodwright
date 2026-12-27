@@ -152,19 +152,21 @@ priv fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.
     if id.is_empty() { return "xhr" }
     if p.route_types.get_cloned("$source $id") is .Some(kind) { return kind }
     let deadline = std.sys.Clock.now() + 50000000
-    let pos: u64 = 0
-    let scan: u64 = 0
+    let base = p.pending_pos
+    let pos = base
+    let scan = base
+    let max_end = base + ROUTE_LOOKAHEAD_BYTES
     loop {
         // Never consume the normal dispatcher's bytes. Resume at the last
         // partial read instead of scanning a large response from the start.
-        if scan >= ROUTE_LOOKAHEAD_BYTES || std.sys.Clock.now() >= deadline { return "xhr" }
+        if scan >= max_end || std.sys.Clock.now() >= deadline { return "xhr" }
         // A complete, already buffered frame can itself exceed the budget.
         // Bound the scan before copying or decoding any part of that frame.
-        let limit = if p.pending.len() < ROUTE_LOOKAHEAD_BYTES { p.pending.len() } else { ROUTE_LOOKAHEAD_BYTES }
+        let limit = if p.pending.len() < max_end { p.pending.len() } else { max_end }
         let end = std.bytes.find_byte(p.pending.view_of(), scan, limit, 0)
         if end >= limit {
             let now = std.sys.Clock.now()
-            if now >= deadline || end == ROUTE_LOOKAHEAD_BYTES { return "xhr" }
+            if now >= deadline || end == max_end { return "xhr" }
             scan = end
             // The matching Network packet is an optional type refinement.
             // A quiet pipe is not a failed browser operation.
@@ -196,7 +198,7 @@ priv fn is_cors_preflight(req: std.json.Cursor) -> bool fails { std.json.Bad } {
 
 // A pause may arrive in the middle of any command. The reply uses its own ID.
 fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError } {
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
     let request_id = event.field("requestId")?.as_str()?
     if !p.storage_session.is_empty() && source == p.storage_session {
         return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
@@ -233,13 +235,8 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     let redirect = event.opt_str("redirectedRequestId")?.is_some() || event.opt_str("redirectedFrom")?.is_some()
     std.sys.Stdio.write_out("{\"event\":\"route\",\"id\":$key,\"networkId\":$net,\"redirect\":$redirect,\"page\":$session,\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"request\":$raw}\n")?
     loop {
-        let bytes = std.bytes.Bytes.new()
-        loop {
-            if std.sys.Stdio.read_in(mut bytes)? == 0 { fail BrowserError { message: "Client ended while routing" } }
-            if bytes.len() > 16777216 { fail BrowserError { message: "Route reply exceeds 16 MiB" } }
-            if bytes.view_of()[bytes.len()-1] == 10 { break }
-        }
-        let reply = std.json.Cursor.new(bytes)
+        let line = p.read_sub_reply("Client ended while routing", "Route reply exceeds 16 MiB")?
+        let reply = std.json.Cursor.new(line)
         if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
         let action = reply.field("action")?.as_str()?
         // API requests inside a navigation handler share the paused page's
@@ -373,9 +370,9 @@ test "Chromium route type lookup is optional, bounded and preserves the debug pi
         assert p.xhr_kind("b", "missing")? == "xhr"
         p.pending.push_byte(0xab)
         p.pending.push_byte(0)
-        assert next_frame(mut p.pending, 0)? == .Some(other)
-        assert next_frame(mut p.pending, 0)? == .Some(found.clone())
-        assert next_frame(mut p.pending, 0)? == .Some("ë")
+        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some(other)
+        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some(found.clone())
+        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)? == .Some("ë")
 
         // Even a complete packet beyond the byte limit must be left alone.
         while p.pending.len() < ROUTE_LOOKAHEAD_BYTES {
@@ -383,7 +380,7 @@ test "Chromium route type lookup is optional, bounded and preserves the debug pi
         }
         p.pending.push_str("$found\0")
         assert p.xhr_kind("b", "7")? == "xhr"
-        assert next_frame(mut p.pending, 0)?.is_some()
+        assert next_frame(mut p.pending, mut p.pending_pos, p.pending_pos)?.is_some()
         let reply = p.call("Browser.getVersion", "{}")?
         assert !std.json.Cursor.new(reply).field("product")?.as_str()?.is_empty()
     }

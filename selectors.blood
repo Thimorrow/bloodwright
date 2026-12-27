@@ -2,10 +2,12 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid') => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid') => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
-    __DOM__
+"#
+
+const SELECT_TAIL: str = r#"
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
         testIdAttributeName, stableRafCount: 1, customEngines
@@ -187,6 +189,35 @@ const SELECT: str = r#"((probe, browserName, customEngines = [], isUnderTest = f
         }
         return matches[0]
     }
+    probe.read = function(selector,method,arg,frameVisible=true,origin) {
+        const matches = this.select(selector)
+        if (method === 'allInnerTexts') return JSON.stringify(matches.map(el => el.innerText))
+        if (method === 'allTextContents') return JSON.stringify(matches.map(el => el.textContent))
+        if (method === 'count') return String(matches.length)
+        const el = this.strict(selector, matches)
+        if (!el && method === 'isVisible') return 'false'
+        if (!el) throw Error('waiting for ' + this.dom.utils.asLocator('javascript', selector))
+        if (method === 'textContent') return el.textContent
+        if (method === 'innerHTML') return el.innerHTML
+        if (method === 'innerText') {
+            if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') throw Error('Node is not an HTMLElement')
+            return el.innerText
+        }
+        if (method === 'getAttribute') return JSON.stringify(el.getAttribute(arg))
+        if (method === 'boundingBox') {
+            const box = this.boundingBox(el)
+            if (!box || origin === null) return 'null'
+            if (origin) { box.x += origin.x; box.y += origin.y }
+            return JSON.stringify(box)
+        }
+        if (method === 'inputValue') {
+            const control = this.dom.retarget(el, 'follow-label')
+            if (!control.matches('input, textarea, select')) throw Error('Node is not an <input>, <textarea> or <select> element')
+            return control.value
+        }
+        if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),frameVisible && this.frameVisible(el)).matches)
+        throw Error('Unknown read ' + method)
+    }
     return probe
 })"#
 
@@ -210,11 +241,19 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
 }
 
-fn Page.dom_expression(p: Page) -> str {
-    let source = SELECT.replace("__DOM__", DOM_SCRIPT)
+// Cache the JSON-escaped static body once per browser process so creating a
+// new document probe only encodes the small per-page settings suffix.
+fn Page.dom_expression_json(mut p: Page) -> str {
+    if p.probe_json_prefix.is_empty() {
+        let head = "$SELECT_HEAD$DOM_SCRIPT\nprobe.control=$CONTROL;\n$SELECT_TAIL($PROBE,"
+        let encoded = std.json.encode(head)
+        p.probe_json_prefix = encoded[0..encoded.len() - 1].clone()
+    }
     let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
     let disabled = p.scripts_disabled()
-    "$source($PROBE,${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)})"
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)})"
+    let encoded_tail = std.json.encode(tail)
+    "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
 }
 
 struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }

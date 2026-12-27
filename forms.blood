@@ -2,7 +2,7 @@ namespace playwright
 
 // Each slice is atomic for readiness and action. Waiting briefly yields the
 // transport so another page command can enable this control or add its options.
-priv const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ariaSnapshot, timeout) {
+const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ariaSnapshot, timeout) {
     const {dom} = this
     const clock = dom.utils.builtins
     const end = clock.performance.now() + timeout
@@ -90,8 +90,10 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
     observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true})
     try {
         do {
+            const left = end - clock.performance.now()
+            if (left <= 0) break
             await new Promise(resolve => {
-                const timer = clock.setTimeout(resolve, Math.max(0, Math.min(12, end - clock.performance.now())))
+                const timer = clock.setTimeout(resolve, Math.min(12, left))
                 wake = () => { clock.clearTimeout(timer); resolve() }
             })
             status = inspect()
@@ -100,9 +102,9 @@ priv const CONTROL: str = r#"(async function(selector, action, arg, force, froze
     } finally { observer.disconnect() }
 })"#
 
-fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64 = 35) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.control_attempt(selector, action, value, force, 35)?
+    p.control_attempt(selector, action, value, force, timeout)?
 }
 
 fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64) -> str
@@ -120,7 +122,7 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
     }
     let arg = if action == "fill" { std.json.encode(value) } else { "JSON.parse(${std.json.encode(value)})" }
     let aria = if action.starts_with("ariaSnapshot") { ARIA_SNAPSHOT } else { "null" }
-    let source = "function(){return $CONTROL.call(this,${std.json.encode(inner)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria,$timeout)}"
+    let source = "function(){return this.control(${std.json.encode(inner)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria,$timeout)}"
     let status = try {
         let id = p.probe()?
         p.invoke(id, source)?

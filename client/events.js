@@ -212,7 +212,7 @@ export function installPageEvents(page, request) {
   const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._unloading || page._pendingPage || page._context._watchTargets || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
-    if (pumping || !watched()) return;
+    if (pumping || page._driver.pushEvents || !watched()) return;
     pumping = true;
     try {
       while (watched()) {
@@ -299,6 +299,7 @@ export function installPageEvents(page, request) {
     page._closing = true;
     for (const cancel of page._routeCancellations) cancel();
     page._dialog?._close();
+    page._driver._notifyEvent?.();
   };
   function releaseDocument() {
     workers.close();
@@ -326,6 +327,7 @@ export function installPageEvents(page, request) {
       page._context._onDialogOpened?.(page);
       const shouldWait = page.listenerCount('dialog') || page._context.listenerCount('dialog');
       dialog._timer = setTimeout(() => dialog._close(), 30000);
+      dialog._timer.unref?.();
       try { broadcast('dialog',dialog); }
       catch (err) { dialog._close(); throw err; }
       if (!shouldWait) {

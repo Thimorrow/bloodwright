@@ -157,24 +157,36 @@ fn agent() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.
     } else { std.sys.Env.var("BLOOD_MCP_REFERENCE") ?? "" }
     let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp"), reference: tools }
     let buffer = std.bytes.Bytes.new()
+    let pos: u64 = 0
     let offset: u64 = 0
     loop {
-        let end = std.bytes.find_byte(buffer, offset, buffer.len(), 10)
-        if end > 1048576 { fail BrowserError { message: "Agent request exceeds 1 MiB" } }
-        if end == buffer.len() {
+        let len = buffer.len()
+        let end = std.bytes.find_byte(buffer, offset, len, 10)
+        if end - pos > 1048576 { fail BrowserError { message: "Agent request exceeds 1 MiB" } }
+        if end == len {
             offset = end
             if std.sys.Stdio.read_in(mut buffer)? == 0 {
-                if !buffer.is_empty() { let _ = agent_request(mut p, mut state, buffer.to_str()?)? }
+                if pos < buffer.len() {
+                    let tail = std.text.from_utf8_slice(buffer.view_of()[pos..buffer.len()])?
+                    let _ = agent_request(mut p, mut state, tail)?
+                }
                 return
             }
             continue
         }
-        let line = std.text.from_utf8_slice(buffer.view_of()[0..end])?
+        let line = std.text.from_utf8_slice(buffer.view_of()[pos..end])?
+        pos = end + 1
+        if pos == len {
+            buffer = std.bytes.Bytes.new()
+            pos = 0
+        } else if pos >= 65536 && pos * 2 >= len {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(buffer.view_of()[pos..len])
+            buffer = move rest
+            pos = 0
+        }
+        offset = pos
         if agent_request(mut p, mut state, line)? { return }
-        let rest = std.bytes.Bytes.new()
-        rest.push_bytes(buffer.view_of()[end + 1..buffer.len()])
-        buffer = move rest
-        offset = 0
     }
 }
 

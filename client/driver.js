@@ -1,44 +1,12 @@
 import { resolveRoute } from './routes.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, statSync } from 'node:fs';
-import { delimiter, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { browserExecutablePath, findExecutable, fixtureBrowsers } from './browser-types.js';
 
-// A conformance worker may own extra browsers launched by the spec itself.
-// Do not retain browser objects in applications using the library directly.
-export const fixtureBrowsers = process.env.BLOOD_UPSTREAM_REFERENCE === '1' ? new Set() : null;
-
-function findExecutable(command) {
-  const candidates = command.includes('/') ? [resolve(command)] :
-    (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).map(directory => resolve(directory, command));
-  return candidates.find(path => {
-    try {
-      accessSync(path, constants.X_OK);
-      return statSync(path).isFile();
-    } catch {
-      return false;
-    }
-  });
-}
-
-export function browserExecutablePath(engine) {
-  const configured = process.env[engine.toUpperCase()];
-  if (configured) return findExecutable(configured) ?? configured;
-  const mac = process.platform === 'darwin';
-  const arm = process.arch === 'arm64';
-  const platform = mac ? (arm ? 'mac-arm64' : 'mac-x64') : (arm ? 'linux-arm64' : 'linux64');
-  const binary = {
-    chromium: `chromium_headless_shell-1260/chrome-headless-shell-${platform}/chrome-headless-shell`,
-    firefox: 'firefox-1589/firefox/' + (mac ? 'Nightly.app/Contents/MacOS/firefox' : 'firefox'),
-    webkit: 'webkit-2413/pw_run.sh',
-  }[engine];
-  const local = fileURLToPath(new URL('../.reference/browsers/' + binary, import.meta.url));
-  return findExecutable(local) ?? (engine === 'chromium' ? findExecutable('chromium') : undefined) ?? '';
-}
+export { browserExecutablePath, fixtureBrowsers };
 
 function routedUserAgent(event) {
   const headers = event.request?.headers ?? event.headers ?? {};
@@ -64,6 +32,8 @@ export class Driver {
   #inRoute = new AsyncLocalStorage();
   #routeStorage = new Map();
   version = '';
+  pushEvents = false;
+  #eventWaiters = new Set();
   #blockingRoutes = 0;
   #child;
   #probeVersion;
@@ -154,6 +124,27 @@ export class Driver {
   }
 
   // Queue whole operations, including creation of an owned context and file reads.
+  _notifyEvent() {
+    if (!this.#eventWaiters.size) return;
+    for (const wake of [...this.#eventWaiters]) wake();
+  }
+
+  waitEvent(maxMs = 0) {
+    if (this.#failure) return Promise.reject(this.#failure);
+    return new Promise((resolve, reject) => {
+      let timer;
+      const done = error => {
+        if (!this.#eventWaiters.delete(wake)) return;
+        clearTimeout(timer);
+        if (error) reject(error);
+        else resolve();
+      };
+      const wake = error => done(error);
+      this.#eventWaiters.add(wake);
+      if (maxMs > 0) timer = setTimeout(() => done(), maxMs);
+    });
+  }
+
   run(operation) {
     const route = this.#inRoute.getStore();
     // A deferred route no longer owns the pipe. Queue the operation behind
@@ -286,56 +277,68 @@ export class Driver {
     } catch {
       return this.#fail(new Error('Invalid JSON from Blood driver'));
     }
-    if (pending && ['signal','dialog','filechooser'].includes(response?.event)) {
+    if (response?.event === 'capabilities') {
+      this.pushEvents = Boolean(response.pushEvents);
+      return;
+    }
+    const allowEvent = Boolean(pending || this.pushEvents);
+    if (allowEvent && ['signal','dialog','filechooser'].includes(response?.event)) {
       const page = this.pages.get(response.page);
       const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
       try {
-        if (!page && response.event === 'dialog') reply({id:response.id,accept:false});
+        if (response.event === 'dialog' && (!page || pending?.method === 'closeBrowser')) reply({id:response.id,accept:false});
         else page?._signal(response,reply);
-        if (response.name === 'crash' && pending.page === response.page && pending.method !== 'closePage')
+        if (response.name === 'crash' && pending && pending.page === response.page && pending.method !== 'closePage')
           pending.routeError = Error('Page crashed');
-      } catch (err) { pending.routeError = err; }
+      } catch (err) {
+        if (pending) pending.routeError = err;
+        else if (page && !page.isClosed() && !page._closing) page._eventFailure = err;
+      }
+      this._notifyEvent();
       return;
     }
-    if (pending && (response?.event === 'video' || response?.event === 'frame')) {
-      try { this.videos?.receive(response); } catch (err) { pending.routeError = err; }
+    if (allowEvent && (response?.event === 'video' || response?.event === 'frame')) {
+      try { this.videos?.receive(response); } catch (err) { if (pending) pending.routeError = err; }
       return;
     }
-    if (pending && response?.event === 'cdp') {
+    if (allowEvent && response?.event === 'cdp') {
       // A throwing listener must not fail an unrelated command.
       try { this.sessions.get(response.session)?._message(response); }
       catch (error) { queueMicrotask(() => { throw error; }); }
       return;
     }
-    if (pending && response?.event === 'debugger') {
+    if (allowEvent && response?.event === 'debugger') {
       const commands = this.#inspections.splice(0).filter(entry => entry.wanted())
         .map(({session, request}) => ({session, request}));
-      const cancel = pending.method !== 'closePage' && this.pages.get(pending.page)?._closing === true;
+      const cancel = Boolean(pending && pending.method !== 'closePage' && this.pages.get(pending.page)?._closing === true);
       this.#child.stdin.write(JSON.stringify({commands, cancel}) + '\n');
       return;
     }
-    if (pending && response?.event === 'popup') {
+    if (allowEvent && response?.event === 'popup') {
       const opener = this.pages.get(response.opener);
       try {
         // Register immediately for interception and downloads. Publication
         // waits for the first main document, including a real about:blank.
         const context = this.pages.get(response.sibling)?._context;
         context?._addPage(response.page, opener ?? null, true, response.viewport);
-      } catch (err) { pending.routeError = err; }
+      } catch (err) { if (pending) pending.routeError = err; }
+      this._notifyEvent();
       return;
     }
-    if (pending && response?.event === 'page') {
+    if (allowEvent && response?.event === 'page') {
       // The default context may still be under construction.
       if (!this.adoptPage) (this.earlyPages ??= []).push(response);
-      else try { this.adoptPage(response); } catch (err) { pending.routeError = err; }
+      else try { this.adoptPage(response); } catch (err) { if (pending) pending.routeError = err; }
+      this._notifyEvent();
       return;
     }
-    if (pending && response?.event === 'document') {
+    if (allowEvent && response?.event === 'document') {
       try { this.pages.get(response.page)?._document(JSON.parse(response.data)); }
       catch (err) { this.#fail(err); }
+      this._notifyEvent();
       return;
     }
-    if (pending && response?.event === 'routeStorage') {
+    if (allowEvent && response?.event === 'routeStorage') {
       const key = JSON.stringify([response.page, response.id]);
       const reply = this.#routeStorage.get(key);
       this.#routeStorage.delete(key);
@@ -344,7 +347,11 @@ export class Driver {
       else reply.resolve(response.value);
       return;
     }
-    if (pending && response?.event === 'route') {
+    if (allowEvent && response?.event === 'route') {
+      if (pending?.method === 'closeBrowser') {
+        this.#child.stdin.write(JSON.stringify({id:response.id, action:'abort'}) + '\n');
+        return;
+      }
       this.#handleRoute(response, pending).catch(error => this.#fail(error));
       return;
     }
@@ -376,7 +383,7 @@ export class Driver {
     // Chromium navigation is itself a pending task. Other requests can
     // arrive during any command (for example fill or a trace capture), so
     // their asynchronous decisions must also yield the pipe.
-    const pollable = page && (this.engine === 'chromium' || pending.method === 'events' || pending.method === 'page.poll' ||
+    const pollable = page && (!pending || this.engine === 'chromium' || pending.method === 'events' || pending.method === 'page.poll' ||
       pending.method === 'click' || yieldsToRoutes(pending.method) ||
       (page._opener && pending.page === page._opener._id));
     const resumed = Promise.withResolvers();
@@ -416,7 +423,8 @@ export class Driver {
       if (result.action !== 'stall' && !page._closing && !page.isClosed()) await this.#resumeRoute(page, event.id, result);
     } catch (error) {
       if (!deferred) {
-        pending.routeError = error;
+        if (pending) pending.routeError = error;
+        else if (page && !page.isClosed() && !page._closing) page._eventFailure = error;
         return write({action:'abort'});
       }
       if (!page.isClosed() && !page._closing) {
@@ -446,6 +454,8 @@ export class Driver {
     if (this.#failure)
       return;
     this.#failure = error;
+    for (const wake of [...this.#eventWaiters]) wake(error);
+    this.#eventWaiters.clear();
     for (const reply of this.#routeStorage.values()) reply.reject(error);
     this.#routeStorage.clear();
     this.#onClose();
