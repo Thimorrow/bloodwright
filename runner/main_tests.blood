@@ -818,3 +818,9 @@ test "fixture groups reuse nonadjacent files and keep a file together on paralle
     assert parallel[1].len() == 1 && parallel[1][0] == 2
     assert parallel[2].len() == 2 && parallel[2][0] == 3 && parallel[2][1] == 4
 }
+
+test "Blood Browser is opt-in by browser or project" {
+    assert project_browsers(cli.parse<Options>(["--browser=blood", "./spec"])?) == ["blood"]
+    assert project_browsers(cli.parse<Options>(["--project=blood", "./spec"])?) == ["blood"]
+    assert project_browsers(cli.parse<Options>(["--browser=all", "./spec"])?) == ["chromium", "firefox", "webkit"]
+}

@@ -1,19 +1,28 @@
+export type { Android, AndroidBrowserOptions, AndroidServer, AndroidDevice, AndroidInput, AndroidKey, AndroidElementInfo, AndroidSelector, AndroidSocket, AndroidWebView } from './android.js';
+export const _android: import('./android.js').Android;
 import type { Download } from './downloads.js';
 export type { Download } from './downloads.js';
 import type { Buffer } from 'node:buffer';
 import type { ElementHandle, JSHandle, PageHandles, SelectorWaitOptions } from './handles.js';
-import type { APIRequestContext, APIResponse, HTTPCredentials, ProxySettings } from './api.js';
+import type { APIRequestContext, APIResponse, ClientCertificate, HTTPCredentials, ProxySettings } from './api.js';
 import type { FileChooser, InputFiles, SetInputFilesOptions } from './uploads.js';
 import type { CaptureMethods, EmulateMediaOptions, ViewportSize } from './capture.js';
 import type { CDPSession, Coverage } from './coverage.js';
 export type { CDPSession, Coverage } from './coverage.js';
+import type { Tracing } from './tracing.js';
+export type {
+  Tracing, TracingDisposable, TracingGroupOptions, TracingLocation, TracingSnapshotsOptions,
+  TracingStartChunkOptions, TracingStartHarOptions, TracingStartOptions, TracingStopOptions,
+} from './tracing.js';
+import type { Screencast } from './screencast.js';
+export type { Screencast } from './screencast.js';
 export type { ViewportSize } from './capture.js';
 import type { ContextStorageMethods, Geolocation, StorageStateInput, WebStorage } from './storage.js';
 import type { Mouse, MouseButton, Keyboard, Touchscreen, DragOptions, DragAndDropOptions, PointerOptions } from './input.js';
 export type { JSHandle, ElementHandle } from './handles.js';
 export type { Cookie, Geolocation, StorageState, StorageStateInput, VirtualCredential, WebStorage } from './storage.js';
 export type { FileChooser, FilePayload } from './uploads.js';
-export type { APIRequestContext, APIResponse, ProxySettings } from './api.js';
+export type { APIRequestContext, APIRequestTracing, APIResponse, ClientCertificate, ProxySettings } from './api.js';
 export { request } from './api.js';
 export { errors } from './errors.js';
 
@@ -22,7 +31,7 @@ export interface SelectorEngine {
   queryAll(root: Document | Element, selector: string): Iterable<Element>;
 }
 export const selectors: {
-  register(name: string, script: string | (() => SelectorEngine) | {path: string} | {content: string}): Promise<void>;
+  register(name: string, script: string | (() => SelectorEngine) | {path: string} | {content: string}, options?: {contentScript?: boolean}): Promise<void>;
   setTestIdAttribute(name: string): void;
 };
 
@@ -36,12 +45,12 @@ export type ClickOptions = TapOptions & {
   button?: MouseButton;
   clickCount?: number;
   steps?: number;
-  signal?: AbortSignal;
 };
 type DoubleClickOptions = Omit<ClickOptions, 'clickCount' | 'noWaitAfter'>;
-export type ControlOptions = {timeout?: number; force?: boolean};
+export type ControlOptions = WaitOptions & {force?: boolean};
 export type { PointerOptions } from './input.js';
 export interface AriaSnapshotOptions {
+  signal?: AbortSignal;
   mode?: 'default' | 'ai';
   depth?: number;
   boxes?: boolean;
@@ -55,28 +64,48 @@ export interface AriaSnapshotNode {
   children?: Array<string | AriaSnapshotNode>;
   [property: string]: unknown;
 }
+/** Receives the start and outcome of the main API calls, without arguments, results or error messages. */
+export interface Logger {
+  isEnabled(name: string, severity: 'verbose'|'info'|'warning'|'error'): boolean;
+  log(name: string, severity: 'verbose'|'info'|'warning'|'error', message: string|Error,
+    args: ReadonlyArray<Object>, hints: {color?: string}): void;
+}
 export interface LaunchOptions {
+  /** Installed Chrome distribution on macOS and Linux. */
+  channel?: string;
+  logger?: Logger;
   /** Milliseconds to wait after each browser action. Defaults to 0. */
   slowMo?: number;
   /** Used by every context without a proxy of its own. */
   proxy?: ProxySettings;
   downloadsPath?: string;
   artifactsDir?: string;
+  /** Directory for intermediate context tracing files. */
+  tracesDir?: string;
   driverPath?: string;
   executablePath?: string;
+  /**
+   * Defaults to true. A visible Chromium needs the full build from `./pw install --headed`,
+   * and Linux a display.
+   */
+  headless?: boolean;
   /** Chromium only: `--remote-debugging-port=PORT`, `--site-per-process`, `--enable-features=WebMCP` or
    * `--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars`.
-   * Also accepts mock keychain, basic password store, no-proxy-server, third-party cookie phaseout
-   * and explicit .test or .example host resolver mappings to 127.0.0.1. */
+   * Also accepts `--enable-features=AllowDevtoolsConnectedDiscard`, `--user-agent=VALUE` (printable ASCII), mock keychain, basic password store, no-proxy-server, disable-http2, third-party cookie phaseout
+   * and explicit .test or .example host resolver mappings to 127.0.0.1.
+   * Persistent full Chromium also accepts matching --load-extension and
+   * --disable-extensions-except lists of absolute unpacked extension directories. */
   args?: readonly string[];
   /** Only Chromium's headless scrollbar default can be omitted. */
-  ignoreDefaultArgs?: false | readonly '--hide-scrollbars'[];
+  /** Chromium only. The driver currently removes only --hide-scrollbars. */
+  ignoreDefaultArgs?: boolean | readonly string[];
 }
 export interface PersistentContextOptions extends BrowserContextOptions, LaunchOptions {
   /** Maximum startup time in milliseconds. Defaults to 30000. Use 0 to disable it. */
   timeout?: number;
 }
 export interface ConnectOverCDPOptions {
+  logger?: Logger;
   artifactsDir?: string;
   driverPath?: string;
   headers?: { [name: string]: string };
@@ -88,17 +117,93 @@ export interface ConnectOverCDPOptions {
   timeout?: number;
 }
 
+export interface LaunchServerOptions extends LaunchOptions {
+  /** Defaults to 127.0.0.1. Any other address exposes the browser to that network. */
+  host?: string;
+  /** Defaults to an ephemeral port. */
+  port?: number;
+  /** The secret path of the endpoint. Defaults to 32 random hexadecimal characters. */
+  wsPath?: string;
+  /** Accepted Host headers. Replaces the loopback default. */
+  allowedHosts?: string[];
+  timeout?: number;
+}
+
+export interface BrowserServerProcess extends NodeJS.EventEmitter {
+  readonly pid: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface BrowserServer {
+  wsEndpoint(): string;
+  /** A handle with the browser's pid. It has no stdio streams. */
+  process(): BrowserServerProcess;
+  close(): Promise<void>;
+  kill(): Promise<void>;
+  on(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  once(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  off(event: 'close', listener: (exitCode: number | null, signal: NodeJS.Signals | null) => unknown): this;
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
+}
+
+export interface ConnectOptions {
+  headers?: Record<string, string>;
+  /** Deadline for the connection and browser initialization in milliseconds. Zero disables it. */
+  timeout?: number;
+  slowMo?: number;
+  logger?: Logger;
+  /** Directory for videos, unless the server has one of its own. */
+  artifactsDir?: string;
+  /**
+   * Hosts which the remote browser reaches through this process, for example
+   * `<loopback>`, `*.app.test` or `*`. Needs a server started with `./pw run-server`.
+   */
+  exposeNetwork?: string;
+}
+
+/** A connection of the caller's own, which passes on parsed CDP messages. */
+export interface ConnectionTransport {
+  send(message: object): void;
+  close(): void;
+  onmessage?: (message: object) => void;
+  onclose?: (reason?: string) => void;
+}
+
+export interface BindOptions {
+  /** With neither host nor port, the server listens on a local pipe. */
+  host?: string;
+  port?: number;
+  wsPath?: string;
+  workspaceDir?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface BrowserType {
   name(): string;
   executablePath(): string;
+  /** SELENIUM_REMOTE_URL selects a local Chromium Grid with an explicit loopback port. Closing the browser deletes the session. */
   launch(options?: LaunchOptions): Promise<Browser>;
-  /** The profile must be inside the temporary directory. An empty path uses a new one. */
+  /** Chromium only. The profile must be inside the temporary directory. An empty path uses a new one. */
   launchPersistentContext(userDataDir: string, options?: PersistentContextOptions): Promise<BrowserContext>;
-  /** Chromium only. The endpoint must be a loopback address with an explicit port. */
+  /** Chromium only. */
+  launchServer(options?: LaunchServerOptions): Promise<BrowserServer>;
+  /** Chromium only. Connects to a Bloodwright server or bound browser over a local pipe
+   * or a loopback ws:// or wss:// endpoint with an explicit port. */
+  connect(wsEndpoint: string, options?: ConnectOptions): Promise<Browser>;
+  connect(options: ConnectOptions & { wsEndpoint: string }): Promise<Browser>;
+  /**
+   * Chromium only. The endpoint must be a loopback address with an explicit port. Includes existing pages and their frames. The names `chrome` and
+   * `chromium` and `remote-debugging://chromium?userDataDir=PATH` read the port from a temporary profile.
+   */
   connectOverCDP(endpointURL: string, options?: ConnectOverCDPOptions): Promise<Browser>;
+  connectOverCDP(transport: ConnectionTransport, options?: ConnectOverCDPOptions): Promise<Browser>;
   connectOverCDP(options: ConnectOverCDPOptions & ({ endpointURL: string } | { wsEndpoint: string })): Promise<Browser>;
 }
 
+export const blood: BrowserType;
 export const chromium: BrowserType;
 export const firefox: BrowserType;
 export const webkit: BrowserType;
@@ -123,10 +228,24 @@ export interface Video {
 
 export type BrowserHTTPCredentials = HTTPCredentials;
 export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'> {
+  /** Replaces the browser's logger for this context and its pages. */
+  logger?: Logger;
   httpCredentials?: BrowserHTTPCredentials | BrowserHTTPCredentials[];
   /** Replaces the browser's proxy. Also applies to `context.request`. */
   proxy?: ProxySettings;
+  /**
+   * TLS client certificates by origin, for pages and `context.request`. The client checks the servers of
+   * this context instead of the browser. A failed check gives a page with status 503.
+   * Only use test credentials on a trusted host. Local browser contexts only. Unsupported on macOS WebKit.
+   */
+  clientCertificates?: readonly ClientCertificate[];
   strictSelectors?: boolean;
+  /**
+   * Locators find only visible elements, and first(), last() and nth() count only visible ones.
+   * An explicit visible filter in the same position wins. Selector methods such as page.$$ are unaffected.
+   * Defaults to false.
+   */
+  locateOnlyVisible?: boolean;
   serviceWorkers?: 'allow' | 'block';
   acceptDownloads?: boolean;
   /** Resolves relative navigation, URL assertions and string matchers. Leading * globs stay global. */
@@ -135,8 +254,6 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   geolocation?: Geolocation;
   permissions?: readonly string[];
   javaScriptEnabled?: boolean;
-  /** Ignore the Content-Security-Policy of every page in this context. */
-  bypassCSP?: boolean;
   extraHTTPHeaders?: Record<string,string>;
   ignoreHTTPSErrors?: boolean;
   locale?: string;
@@ -144,6 +261,8 @@ export interface BrowserContextOptions extends Omit<EmulateMediaOptions, 'media'
   userAgent?: string;
   hasTouch?: boolean;
   offline?: boolean;
+  /** Ignores the page's Content-Security-Policy. Not supported in WebKit. */
+  bypassCSP?: boolean;
   /** Defaults to 1280 by 720. Use null to keep the native window size. */
   viewport?: ViewportSize | null;
   /** Size reported by window.screen. Defaults to the viewport, or to the native screen in Firefox. */
@@ -207,6 +326,11 @@ export interface Browser extends ListenerMethods<BrowserEvents> {
   stopTracing(): Promise<Buffer>;
   isConnected(): boolean;
   isClosed(): boolean;
+  /** Chromium with a CDP endpoint only, for example --remote-debugging-port=0. */
+  bind(title: string, options?: BindOptions): Promise<{ endpoint: string }>;
+  unbind(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   on(event: 'disconnected', listener: (browser: Browser) => unknown): this;
   once(event: 'disconnected', listener: (browser: Browser) => unknown): this;
   off(event: 'disconnected', listener: (browser: Browser) => unknown): this;
@@ -251,7 +375,10 @@ interface ListenerMethods<Events> {
   removeAllListeners(event?: keyof Events, options?: {behavior?: 'default' | 'wait' | 'ignoreErrors'}): Promise<void>;
 }
 export interface BrowserContext extends ContextStorageMethods, RouteMethods, Bindings, ListenerMethods<ContextEvents> {
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   readonly clock: Clock;
+  readonly tracing: Tracing;
   readonly request: APIRequestContext;
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number | undefined): void;
@@ -263,10 +390,14 @@ export interface BrowserContext extends ContextStorageMethods, RouteMethods, Bin
   off<K extends keyof ContextEvents>(event: K, handler: (value: ContextEvents[K]) => void): this;
   waitForEvent<K extends keyof ContextEvents>(event: K, options?: WaitEvent<ContextEvents[K]>): Promise<ContextEvents[K]>;
   browser(): Browser;
-  newPage(): Promise<Page>;
+  newPage(options?: {background?: boolean}): Promise<Page>;
   /** Chromium only. A child frame needs its own renderer process. */
   newCDPSession(page: Page | Frame): Promise<CDPSession>;
   pages(): Page[];
+  /** @deprecated Manifest V2 background pages were removed. Always returns an empty array. */
+  backgroundPages(): Page[];
+  /** Currently running service workers. Only Chromium reports these targets. */
+  serviceWorkers(): Worker[];
   isClosed(): boolean;
   close(options?: {reason?: string}): Promise<void>;
 }
@@ -323,7 +454,7 @@ export interface Request extends HTTPHeaders {
   response(): Promise<Response | null>;
   existingResponse(): Response | null;
   failure(): {errorText: string} | null;
-  serviceWorker(): null;
+  serviceWorker(): Worker | null;
   sizes(): Promise<{requestBodySize: number; requestHeadersSize: number; responseBodySize: number; responseHeadersSize: number}>;
 }
 export interface Response extends HTTPHeaders {
@@ -358,7 +489,7 @@ export interface Route {
   fallback(options?: RouteOverrides): Promise<void>;
 }
 export interface ConsoleMessage {
-  page(): Page;
+  page(): Page | null;
   worker(): Worker | null;
   type(): string;
   text(): string;
@@ -377,8 +508,10 @@ interface WorkerEvents extends ListenerEvents {
 export interface Worker extends ListenerMethods<WorkerEvents> {
   url(): string;
   evaluate<R, A = undefined>(fn: (arg: A) => R | Promise<R>, arg?: A): Promise<R>;
+  evaluate<R extends number | boolean | bigint>(expression: R): Promise<R extends boolean ? boolean : number>;
   evaluate<R = unknown>(expression: string): Promise<R>;
   evaluateHandle<R, A = undefined>(fn: (arg: A) => R | Promise<R>, arg?: A): Promise<JSHandle<R>>;
+  evaluateHandle<R extends number | boolean | bigint>(expression: R): Promise<JSHandle<R extends boolean ? boolean : number>>;
   evaluateHandle<R = unknown>(expression: string): Promise<JSHandle<R>>;
   on<K extends keyof WorkerEvents>(event: K, handler: (value: WorkerEvents[K]) => void): this;
   once<K extends keyof WorkerEvents>(event: K, handler: (value: WorkerEvents[K]) => void): this;
@@ -439,6 +572,20 @@ export interface Frame extends Queries {
   goto: Page['goto'];
   waitForURL: Page['waitForURL'];
   waitForLoadState: Page['waitForLoadState'];
+  /** Chromium launched with `--enable-features=WebMCP` only. */
+  readonly webmcp: WebMCP;
+}
+export interface WebMCPTool {
+  name: string;
+  description: string;
+  inputSchema?: any;
+  annotations?: {readOnly?: boolean; untrustedContent?: boolean; consequential?: boolean};
+}
+/** Names, descriptions, schemas and results come from the page. Treat them as untrusted. */
+export interface WebMCP {
+  tools(options?: {timeout?: number}): Promise<WebMCPTool[]>;
+  /** A timeout ends the wait, but does not stop the tool. */
+  callTool(name: string, input?: any, options?: {timeout?: number}): Promise<any>;
 }
 export interface BindingSource { page: Page; context: BrowserContext; frame: Frame }
 interface NetworkEvents extends ListenerEvents {
@@ -461,6 +608,9 @@ export interface WebError {
   location(): {url: string; line: number; column: number};
 }
 interface ContextEvents extends NetworkEvents {
+  /** @deprecated Manifest V2 background pages were removed. This event never fires. */
+  backgroundpage: Page;
+  serviceworker: Worker;
   pageload: Page;
   dialog: Dialog;
   dialogclosed: Dialog;
@@ -521,7 +671,8 @@ interface PageEvents extends NetworkEvents {
 type EventPredicate<T> = (value: T) => boolean | Promise<boolean>;
 export interface HistoryOptions { filter?: 'all' | 'since-navigation' }
 export type RouteHandler = (route: Route, request: Request) => void | Promise<void>;
-type RoutePattern = string | RegExp | import('node:url').URLPattern | ((url: URL) => boolean);
+type RouteURLPattern = typeof globalThis extends { URLPattern: { prototype: infer T } } ? T : never;
+type RoutePattern = string | RegExp | RouteURLPattern | ((url: URL) => boolean);
 interface RouteMethods {
   route(pattern: RoutePattern, handler: RouteHandler, options?: {times?: number}): Promise<void>;
   /** Answers requests from a .har file or a .zip archive. */
@@ -536,9 +687,14 @@ export interface GotoOptions extends NavigationOptions { referer?: string }
 type WaitOptions = {timeout?: number; signal?: AbortSignal};
 type WaitEvent<T> = EventPredicate<T> | (WaitOptions & {predicate?: EventPredicate<T>});
 export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<PageEvents>, PageHandles, Omit<CaptureMethods, '_locatorScreenshot'> {
+  [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
   readonly clock: Clock;
+  readonly screencast: Screencast;
   /** Chromium only. */
   readonly coverage: Coverage;
+  /** Tools of the main frame. Chromium launched with `--enable-features=WebMCP` only. */
+  readonly webmcp: WebMCP;
   readonly localStorage: WebStorage;
   readonly sessionStorage: WebStorage;
   readonly mouse: Mouse;
@@ -554,22 +710,23 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   setDefaultTimeout(ms: number): void;
   setDefaultNavigationTimeout(ms: number | undefined): void;
   setExtraHTTPHeaders(headers: Record<string,string>): Promise<void>;
-  setInputFiles(selector: string, files: InputFiles, options?: SetInputFilesOptions): Promise<void>;
+  setInputFiles(selector: string, files: InputFiles, options?: SetInputFilesOptions & {signal?: AbortSignal}): Promise<void>;
   isHidden(selector: string): Promise<boolean>;
   setChecked(selector: string, value: boolean, options?: PointerOptions): Promise<void>;
-  innerHTML(selector: string): Promise<string>;
-  innerText(selector: string): Promise<string>;
-  isChecked(selector: string): Promise<boolean>;
-  isEnabled(selector: string): Promise<boolean>;
-  isDisabled(selector: string): Promise<boolean>;
-  isEditable(selector: string): Promise<boolean>;
+  innerHTML(selector: string, options?: WaitOptions): Promise<string>;
+  innerText(selector: string, options?: WaitOptions): Promise<string>;
+  isChecked(selector: string, options?: WaitOptions): Promise<boolean>;
+  isEnabled(selector: string, options?: WaitOptions): Promise<boolean>;
+  isDisabled(selector: string, options?: WaitOptions): Promise<boolean>;
+  isEditable(selector: string, options?: WaitOptions): Promise<boolean>;
   allTextContents(selector: string): Promise<string[]>;
   allInnerTexts(selector: string): Promise<string[]>;
-  getAttribute(selector: string, name: string, options?: {strict?: boolean; timeout?: number}): Promise<string | null>;
+  getAttribute(selector: string, name: string, options?: WaitOptions & {strict?: boolean}): Promise<string | null>;
   boundingBox(selector: string): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  /** During a native drag, trusted dragenter and dragover events also confirm hover delivery. */
   hover(selector: string, options?: PointerOptions): Promise<void>;
-  focus(selector: string, options?: {timeout?: number}): Promise<void>;
-  blur(selector: string, options?: {timeout?: number}): Promise<void>;
+  focus(selector: string, options?: WaitOptions): Promise<void>;
+  blur(selector: string, options?: WaitOptions): Promise<void>;
   check(selector: string, options?: PointerOptions): Promise<void>;
   uncheck(selector: string, options?: PointerOptions): Promise<void>;
   bringToFront(): Promise<void>;
@@ -602,7 +759,7 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   opener(): Promise<Page | null>;
   context(): BrowserContext;
   isClosed(): boolean;
-  /** With runBeforeUnload, request a close without waiting for the dialog decision. */
+  /** With runBeforeUnload, request a close without waiting for the dialog decision. Closing the context accepts a pending unload. */
   close(options?: {reason?: string; runBeforeUnload?: boolean}): Promise<void>;
   addLocatorHandler(locator: Locator, handler: (locator: Locator) => Promise<unknown> | unknown,
     options?: {times?: number; noWaitAfter?: boolean}): Promise<void>;
@@ -617,12 +774,12 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   title(): Promise<string>;
   urlAsync(): Promise<string>;
   content(options?: {includeShadow?: boolean}): Promise<string>;
-  press(selector: string, key: string, options?: {delay?: number}): Promise<void>;
+  press(selector: string, key: string, options?: WaitOptions & {delay?: number}): Promise<void>;
   hideHighlight(): Promise<void>;
   dragAndDrop(source: string, target: string, options?: DragAndDropOptions): Promise<void>;
   ariaSnapshot(options?: AriaSnapshotOptions): Promise<string>;
   ariaSnapshotJSON(options?: AriaSnapshotOptions): Promise<Array<string | AriaSnapshotNode>>;
-  getByRef(ref: string): Locator & { normalize(): Promise<Locator> };
+  getByRef(ref: string): Locator;
   /** Return the first match, or null once the hidden or detached condition holds. */
   waitForSelector(selector: string, options?: SelectorWaitOptions & {state?: 'visible' | 'attached'}): Promise<ElementHandle>;
   waitForSelector(selector: string, options: SelectorWaitOptions & {state: 'hidden' | 'detached'}): Promise<null>;
@@ -633,25 +790,28 @@ export interface Page extends Queries, RouteMethods, Bindings, ListenerMethods<P
   tap(selector: string, options?: TapOptions & {strict?:boolean}): Promise<void>;
   click(selector: string, options?: ClickOptions & {strict?: boolean}): Promise<void>;
   fill(selector: string, value: string, options?: ControlOptions): Promise<void>;
-  selectText(selector: string, options?: {timeout?: number}): Promise<void>;
+  selectText(selector: string, options?: WaitOptions): Promise<void>;
   selectOption(selector: string, values: SelectValues, options?: ControlOptions): Promise<string[]>;
-  dispatchEvent(selector: string, type: string, init?: object, options?: {timeout?: number}): Promise<void>;
-  type(selector: string, text: string, options?: {delay?: number}): Promise<void>;
-  textContent(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
-  inputValue(selector: string, options?: {strict?: boolean; timeout?: number}): Promise<string>;
+  dispatchEvent(selector: string, type: string, init?: object, options?: WaitOptions): Promise<void>;
+  type(selector: string, text: string, options?: WaitOptions & {delay?: number}): Promise<void>;
+  textContent(selector: string, options?: WaitOptions & {strict?: boolean}): Promise<string>;
+  inputValue(selector: string, options?: WaitOptions & {strict?: boolean}): Promise<string>;
   count(selector: string): Promise<number>;
   isVisible(selector: string): Promise<boolean>;
   expectText(selector: string, value: string): Promise<void>;
 }
 
 export interface Locator extends Queries {
-  setInputFiles(files: InputFiles, options?: SetInputFilesOptions): Promise<void>;
+  /** Generate a reusable locator for the current match, including an AI snapshot reference. */
+  normalize(): Promise<Locator>;
+  toString(): string;
+  setInputFiles(files: InputFiles, options?: SetInputFilesOptions & {signal?: AbortSignal}): Promise<void>;
   page(): Page;
   isHidden(): Promise<boolean>;
-  clear(): Promise<void>;
+  clear(options?: ControlOptions): Promise<void>;
   setChecked(value: boolean, options?: PointerOptions): Promise<void>;
   contentFrame(): FrameLocator;
-  drop(payload: {files?: InputFiles; data?: Record<string, string>}, options?: Pick<PointerOptions, 'timeout' | 'position'>): Promise<void>;
+  drop(payload: {files?: InputFiles; data?: Record<string, string>}, options?: Pick<PointerOptions, 'timeout' | 'position' | 'signal'>): Promise<void>;
   highlight(options?: {style?: string | Record<string, string | number>}): Promise<Disposable>;
   hideHighlight(): Promise<void>;
   dragTo(target: Locator, options?: DragOptions): Promise<void>;
@@ -671,40 +831,41 @@ export interface Locator extends Queries {
   visible(): Locator;
   describe(name: string | null): Locator;
   description(): string | null;
-  pressSequentially(text: string, options?: {delay?: number}): Promise<void>;
-  innerHTML(): Promise<string>;
-  innerText(): Promise<string>;
-  isChecked(): Promise<boolean>;
-  isEnabled(): Promise<boolean>;
-  isDisabled(): Promise<boolean>;
-  isEditable(): Promise<boolean>;
+  pressSequentially(text: string, options?: WaitOptions & {delay?: number}): Promise<void>;
+  innerHTML(options?: WaitOptions): Promise<string>;
+  innerText(options?: WaitOptions): Promise<string>;
+  isChecked(options?: WaitOptions): Promise<boolean>;
+  isEnabled(options?: WaitOptions): Promise<boolean>;
+  isDisabled(options?: WaitOptions): Promise<boolean>;
+  isEditable(options?: WaitOptions): Promise<boolean>;
   allTextContents(): Promise<string[]>;
   allInnerTexts(): Promise<string[]>;
-  getAttribute(name: string, options?: {timeout?: number}): Promise<string | null>;
-  boundingBox(options?: {timeout?: number}): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  getAttribute(name: string, options?: WaitOptions): Promise<string | null>;
+  boundingBox(options?: WaitOptions): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  /** During a native drag, trusted dragenter and dragover events also confirm hover delivery. */
   hover(options?: PointerOptions): Promise<void>;
-  focus(options?: {timeout?: number}): Promise<void>;
-  blur(options?: {timeout?: number}): Promise<void>;
+  focus(options?: WaitOptions): Promise<void>;
+  blur(options?: WaitOptions): Promise<void>;
   check(options?: PointerOptions): Promise<void>;
   uncheck(options?: PointerOptions): Promise<void>;
-  press(key: string, options?: {delay?: number}): Promise<void>;
-  evaluate<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & {timeout?: number}): Promise<R>;
+  press(key: string, options?: WaitOptions & {delay?: number}): Promise<void>;
+  evaluate<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & WaitOptions): Promise<R>;
   evaluateAll<R, A = undefined>(fn: (nodes: Element[], arg:A) => R | Promise<R>, arg?: A): Promise<R>;
   dblclick(options?: DoubleClickOptions): Promise<void>;
   tap(options?: TapOptions): Promise<void>;
   click(options?: ClickOptions): Promise<void>;
   fill(value: string, options?: ControlOptions): Promise<void>;
-  selectText(options?: {timeout?: number}): Promise<void>;
+  selectText(options?: WaitOptions): Promise<void>;
   selectOption(values: SelectValues, options?: ControlOptions): Promise<string[]>;
-  type(text: string, options?: {delay?: number}): Promise<void>;
-  scrollIntoViewIfNeeded(options?: {timeout?: number}): Promise<void>;
-  dispatchEvent(type: string, init?: object, options?: {timeout?: number}): Promise<void>;
-  evaluateHandle<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & {timeout?: number}): Promise<JSHandle<R>>;
+  type(text: string, options?: WaitOptions & {delay?: number}): Promise<void>;
+  scrollIntoViewIfNeeded(options?: WaitOptions): Promise<void>;
+  dispatchEvent(type: string, init?: object, options?: WaitOptions): Promise<void>;
+  evaluateHandle<R, A = undefined>(fn: (node: Element, arg:A) => R | Promise<R>, arg?: A, options?: EvaluationOptions & WaitOptions): Promise<JSHandle<R>>;
   waitForFunction<R, A = undefined>(fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: WaitOptions & {polling?: number | 'raf'}): Promise<JSHandle<R>>;
-  elementHandle(options?: {timeout?: number}): Promise<ElementHandle>;
+  elementHandle(options?: WaitOptions): Promise<ElementHandle>;
   elementHandles(): Promise<ElementHandle[]>;
-  textContent(options?: {timeout?: number}): Promise<string>;
-  inputValue(options?: {timeout?: number}): Promise<string>;
+  textContent(options?: WaitOptions): Promise<string>;
+  inputValue(options?: WaitOptions): Promise<string>;
   count(): Promise<number>;
   isVisible(): Promise<boolean>;
   expectText(value: string): Promise<void>;

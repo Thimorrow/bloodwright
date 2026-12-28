@@ -1,4 +1,5 @@
 import { TimeoutError } from './errors.js';
+import { abortable, abortError, pause, settled, trackCallLog } from './abort.js';
 
 const BUTTONS = new Set(['left', 'right', 'middle']);
 
@@ -97,25 +98,27 @@ export function actionProgress(method, selector, options, timeout, end) {
   };
   const callLog = () => '\nCall log:\n  - waiting for ' + selector + lines.map(({line, count}) =>
     '\n  - ' + (count > 1 ? count + ' × ' : '') + line).join('');
+  trackCallLog(callLog);
   const expired = () => new TimeoutError('Timeout ' + timeout + 'ms exceeded.' + callLog());
   function check() {
-    if (signal?.aborted) {
-      const reason = String(signal.reason?.message ?? signal.reason);
-      log('operation was aborted: ' + reason);
-      const error = Error('The operation was aborted: ' + reason + callLog(), {cause:signal.reason});
-      error.name = 'AbortError';
-      throw error;
-    }
+    if (signal?.aborted) throw abortError(signal, callLog());
     if (timeout && performance.now() >= end) throw expired();
   }
-  async function wait(promise) {
-    if (!timeout) return promise;
-    let timer;
+  // Once input was committed, only its deadline can end the wait early.
+  async function wait(promise, committed = false) {
+    const cancel = committed ? undefined : signal;
+    if (!timeout && !cancel) return promise;
+    const stopped = Promise.withResolvers();
+    const abort = () => stopped.reject(abortError(cancel, callLog()));
+    cancel?.addEventListener('abort', abort, {once:true});
+    const timer = timeout && setTimeout(() => stopped.reject(expired()), Math.max(1, end - performance.now()));
     try {
-      return await Promise.race([promise, new Promise((_,reject) => {
-        timer = setTimeout(() => reject(expired()), Math.max(1, end - performance.now()));
-      })]);
-    } finally { clearTimeout(timer); }
+      if (cancel?.aborted) abort();
+      return await Promise.race([promise, stopped.promise]);
+    } finally {
+      clearTimeout(timer);
+      cancel?.removeEventListener('abort', abort);
+    }
   }
   let covered = 0;
   async function retry(message) {
@@ -132,7 +135,7 @@ export function actionProgress(method, selector, options, timeout, end) {
     if (!state.endsWith(': covered')) { covered = 0; return; }
     const delay = [20, 100, 100, 500][Math.min(covered++, 3)];
     log('waiting ' + delay + 'ms');
-    await new Promise(resolve => setTimeout(resolve, timeout ? Math.min(delay, end - performance.now()) : delay));
+    await pause(timeout ? Math.max(0, Math.min(delay, end - performance.now())) : delay);
   }
   return {log, check, wait, retry, expired};
 }
@@ -155,6 +158,25 @@ export function installInput(page, request) {
     } finally { await page._driver?._doSlowMo?.(page); }
   };
 
+  // The native gesture waits for both endpoints in one command. Split it so
+  // that a cancellation can take effect between them and release the button.
+  async function cancellableDrag(source, target, options, timeout) {
+    const end = timeout ? performance.now() + timeout : Infinity;
+    const {signal, strict, trial, force, steps} = options;
+    const point = (selector, position, steps) =>
+      page._dragPoint(selector, {signal, strict, trial, force, position, steps}, timeout, end);
+    try {
+      await point(source, options.sourcePosition);
+      if (trial) return void await point(target, options.targetPosition);
+      await settled(async () => {
+        await request('input.mouse.down', '', '{}');
+        try { await point(target, options.targetPosition, steps); }
+        finally { await request('input.mouse.up', '', '{}'); }
+      });
+      await page._bindingDispatch;
+    } finally { await page._driver?._doSlowMo?.(page); }
+  }
+
   page.dragAndDrop = async (source, target, options = {}) => {
     assertString(source, 'source');
     assertString(target, 'target');
@@ -165,7 +187,7 @@ export function installInput(page, request) {
       throw new RangeError('timeout must be a non-negative safe number of milliseconds');
     const payload = { source, target, timeout: Math.ceil(timeout), ...assertOptionalPositiveInt(options, 'steps') };
     copyPointerOptions(payload, options, ['sourcePosition', 'targetPosition'], ['strict', 'trial', 'force']);
-    if (options.signal !== undefined) throw new Error('dragAndDrop does not support AbortSignal');
+    if (options.signal) return abortable(options.signal, () => cancellableDrag(source, target, options, payload.timeout), source);
     await send('input.dragAndDrop', payload);
   };
 

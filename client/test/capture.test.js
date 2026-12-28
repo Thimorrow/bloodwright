@@ -269,3 +269,20 @@ test('webkit preserves desktop media settings when a navigation swaps renderers'
     assert.deepEqual(await media(), [true, true, true, false, false]);
   } finally { await browser.close(); }
 });
+
+test('the Windows WebKit viewport minimum is checked before updating the page', async () => {
+  const calls = [];
+  const page = {_context:{_browser:{_headed:true, browserType:() => ({name:() => 'webkit'})}}};
+  installCapture(page, async (...args) => { calls.push(args); }, {width:400, height:300});
+  if (process.platform === 'win32') {
+    for (const size of [{width:249, height:240}, {width:250, height:239}])
+      await assert.rejects(page.setViewportSize(size), /minimal viewport of 250x240/);
+    assert.deepEqual(page.viewportSize(), {width:400, height:300});
+    assert.equal(calls.length, 0);
+  }
+  await page.setViewportSize({width:250, height:240});
+  assert.deepEqual(page.viewportSize(), {width:250, height:240});
+  page._context._browser._headed = false;
+  await page.setViewportSize({width:100, height:100});
+  assert.equal(calls.length, 2);
+});

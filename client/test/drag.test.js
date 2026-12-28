@@ -134,3 +134,37 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     }
   });
 }
+
+test('chromium hover during a trusted drag across an iframe boundary', {
+  skip: !process.env.CHROMIUM, timeout: 15000,
+}, async t => {
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const content = '<div draggable="true">Source</div><section>Drop here</section>';
+  await page.setContent(content + '<iframe style="margin-left:400px" srcdoc=\'' + content + '\'></iframe>');
+  const child = page.frames()[1];
+  for (const frame of [page, child]) {
+    await frame.evaluate(() => {
+      const source = document.querySelector('div');
+      const target = document.querySelector('section');
+      source.ondragstart = event => event.dataTransfer.setData('text/plain', window === top ? 'parent' : 'child');
+      target.ondragover = event => event.preventDefault();
+      target.ondrop = event => {
+        event.preventDefault();
+        if (event.isTrusted) target.textContent = event.dataTransfer.getData('text/plain');
+      };
+    });
+  }
+  for (const [from, to, expected] of [[page, child, 'parent'], [child, page, 'child']]) {
+    await from.hover('div');
+    await page.mouse.down();
+    try {
+      await to.hover('section');
+      await to.hover('section');
+    } finally {
+      await page.mouse.up();
+    }
+    assert.equal(await to.textContent('section'), expected);
+  }
+});

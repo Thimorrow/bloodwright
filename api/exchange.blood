@@ -171,6 +171,17 @@ priv fn credentials_for(ctx: ApiContext, url: std.url.Url) -> Option<HttpCredent
     .None
 }
 
+priv fn client_cert_for(ctx: ApiContext, url: std.url.Url) -> Option<ClientCertificate> {
+    let target = url_origin_key(url)
+    for c in ctx.client_certificates {
+        if c.origin.is_empty() { continue }
+        if (try std.url.parse(c.origin)) is .Ok(origin) && url_origin_key(origin) == target {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
 priv fn asks_for_basic(resp: HttpResponse) -> bool {
     if resp.status != 401 { return false }
     for h in resp.headers {
@@ -229,6 +240,18 @@ priv fn curl_error(stderr: str, code: i64) -> str {
         if line.starts_with("curl: (") { return line.trim() }
     }
     "curl exited with status $code"
+}
+
+priv fn map_curl_cert_error(msg: str, has_client_cert: bool) -> str {
+    if !has_client_cert { return msg.clone() }
+    let lower = std.text.lower(msg)
+    if lower.contains("unsupported") ||
+        lower.contains("unknown cipher") ||
+        lower.contains("rc2-40-cbc") ||
+        lower.contains("digital envelope routines") {
+        return "Unsupported TLS certificate.\nMost likely, the security algorithm of the given certificate was deprecated by OpenSSL.\n$msg"
+    }
+    msg.clone()
 }
 
 priv fn report_ms(report: std.json.Cursor, name: str) -> f64 {

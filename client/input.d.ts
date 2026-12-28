@@ -1,6 +1,7 @@
 export type MouseButton = 'left' | 'right' | 'middle';
 
 export interface PointerOptions {
+  signal?: AbortSignal;
   timeout?: number;
   force?: boolean;
   /** Coordinates relative to the top left of the padding box. */
@@ -13,6 +14,7 @@ export interface PointerOptions {
 export function pointerOptions(options: PointerOptions, method: string): Omit<PointerOptions, 'timeout'>;
 
 export interface DragOptions {
+  signal?: AbortSignal;
   /** Bypass visibility, stability and hit testing. A point in the viewport is still required. */
   force?: boolean;
   /** @deprecated Accepted for compatibility. Has no effect. */

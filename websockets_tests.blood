@@ -27,3 +27,12 @@ test "WebSocket handshakes expose failure status without headers" {
     let failure = std.json.Cursor.new(r#"{"requestId":"r","response":{"status":403,"statusText":"Denied","headers":{"X-Test":"private"}}}"#)
     assert websocket_event("Network.webSocketHandshakeResponseReceived", failure)? == r#"{"id":"r","type":"socketerror","error":"Denied: 403"}"#
 }
+
+test "WebSocket recorder receives handshake metadata and precise frame timestamps" {
+    let request = std.json.Cursor.new(r#"{"requestId":"r","request":{"headers":{"Upgrade":"websocket"}},"timestamp":123.456789}"#)
+    let signal = std.json.Cursor.new(websocket_handshake(request)?)
+    assert signal.field("data")?.field("request")?.field("headers")?.field("Upgrade")?.as_str()? == "websocket"
+    let frame = std.json.Cursor.new(r#"{"requestId":"r","timestamp":123.456789,"response":{"opcode":1,"payloadData":"hello"}}"#)
+    let event = std.json.Cursor.new(websocket_event("Network.webSocketFrameSent", frame)?)
+    assert event.field("timestamp")?.as_f64()? == 123.456789
+}

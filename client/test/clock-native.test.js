@@ -159,3 +159,14 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await resumed.dispose();
   });
 }
+
+test('an implicit Chromium clock can advance from the epoch but cannot go backwards',
+  {skip: !process.env.CHROMIUM, timeout:30000}, async t => {
+    const browser = await engines.chromium.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.clock.fastForward('00:01');
+    await page.clock.pauseAt(60000);
+    assert.equal(await page.evaluate(() => Date.now()), 60000);
+    await assert.rejects(page.clock.pauseAt(1000), /past/);
+  });

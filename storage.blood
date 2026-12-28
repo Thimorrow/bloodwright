@@ -567,13 +567,13 @@ priv fn parse_geolocation(raw: str) -> Option<GeoPoint> fails { std.json.Bad, Br
 // ---------------------------------------------------------------------------
 
 // Sends a Chromium CDP command at browser level (no sessionId) or to an explicit sessionId.
-priv fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
+fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
     let sid = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
-    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$params$sid}\0")?
+    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":${p.default_scope(method, params)}$sid}\0")?
     let deadline = std.sys.Clock.now() + 10000000000
     loop {
         let frame = p.receive(deadline)?
@@ -601,7 +601,7 @@ priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: s
 }
 
 // Evaluates a JS expression returning a string in an explicit tab session without changing p.session.
-priv fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
+fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
@@ -647,7 +647,9 @@ priv fn Page.get_live_cookies(mut p: Page, context: str) -> Vec<Cookie>
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
     let reply = if p.engine == "chromium" {
-        p.cdp_call("", "Storage.getCookies", params)?
+        // An extension sends this command through an approved tab. Chromium
+        // rejects browserContextId on a page target.
+        p.cdp_call("", "Storage.getCookies", if p.attachment.extension { "{}" } else { params })?
     } else if p.engine == "firefox" {
         p.send_engine("Browser.getCookies", params)?
     } else {
@@ -678,7 +680,7 @@ priv fn Page.set_engine_cookies(mut p: Page, context: str, cookies: Vec<Cookie>)
     }
 }
 
-priv fn Page.clear_all_cookies(mut p: Page, context: str)
+fn Page.clear_all_cookies(mut p: Page, context: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
@@ -755,7 +757,12 @@ priv fn Page.remember_override(mut p: Page, context: str, setting: StorageOverri
 
 fn Page.apply_popup_storage_overrides(mut p: Page, context: str, session: str) fails { std.sys.IoError } {
     if p.storage_overrides.get_cloned(context) is .Some(settings) {
-        for cmd in settings { p.send_quietly(session, cmd.method, cmd.params)? }
+        for cmd in settings {
+            // WebKit page commands belong to the target, not its proxy.
+            if p.engine != "webkit" || !cmd.method.starts_with("Page.") {
+                p.send_quietly(session, cmd.method, cmd.params)?
+            }
+        }
     }
 }
 
@@ -766,7 +773,7 @@ fn Page.apply_storage_overrides(mut p: Page, context: str, session: str)
         try {
             for cmd in settings {
                 if p.engine == "chromium" { let _ = p.cdp_call(session, cmd.method, cmd.params)? }
-                else { let _ = p.webkit_proxy_call(session, cmd.method, cmd.params)? }
+                else if !cmd.method.starts_with("Page.") { let _ = p.webkit_proxy_call(session, cmd.method, cmd.params)? }
             }
         } catch {
             e => {
@@ -841,7 +848,7 @@ priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
     p.remember_override(context, StorageOverride { method: "Emulation.grantPermissions", params, origin })
 }
 
-priv fn Page.storage_clear_permissions(mut p: Page, context: str)
+fn Page.storage_clear_permissions(mut p: Page, context: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
@@ -1343,6 +1350,14 @@ pub fn Page.storage_command(mut p: Page, context: str, method: str, value: str) 
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_context(context)?
+    if method == "storage.bypassCSP" {
+        if p.engine == "firefox" {
+            let _ = p.send_engine("Browser.setBypassCSP", "{\"browserContextId\":${std.json.encode(context)},\"bypassCSP\":true}")?
+        } else {
+            p.remember_override(context, StorageOverride { method: "Page.setBypassCSP", params: r#"{"enabled":true}"# })
+        }
+        return ""
+    }
     if method == "storage.disableJavaScript" {
         p.disable_javascript(context)?
         let _ = p.script_disabled.insert(context.clone())

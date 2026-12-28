@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Bloodwright · Browser sessions</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f3f5;color:#18262f;font:14px system-ui;display:grid;grid-template-columns:260px 1fr;height:100vh}
+nav{background:#162632;color:#edf3f7;padding:18px;overflow:auto}h1{font-size:18px}h3{font-size:12px;color:#a6bbc9;overflow-wrap:anywhere}h4{margin:12px 0 6px}
+button,input{font:inherit;padding:9px 12px;border:1px solid #ccd5da;border-radius:6px;background:white;color:inherit}button{cursor:pointer}button:hover{border-color:#00867a}
+nav button{display:block;width:100%;text-align:left;background:transparent;border-color:transparent;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}nav button[aria-selected=true]{background:#176e69}
+main{min-width:0;display:flex;flex-direction:column;padding:16px;gap:14px}header{display:flex;gap:8px}input{flex:1;min-width:0}
+.screen{flex:1;min-height:0;display:grid;place-items:center;background:#fff;border-radius:8px;overflow:hidden}.interactive .screen:focus{outline:3px solid #00867a}
+img{max-width:100%;max-height:calc(100vh - 120px)}.mode-record-label{color:#a73531}footer{min-height:20px}
+</style>
+<nav aria-label="Sessions"><h1>Browser sessions</h1><div id="groups"></div></nav>
+<main><header><button id="capture" disabled>Take screenshot</button><button id="mode">Enable interactive mode</button><input id="omnibox" aria-label="Address" placeholder="Select a tab"><button id="record">Record video</button><button id="save" hidden>Save recording</button></header>
+<div class="screen" tabindex="0"><img id="display" alt="Browser view" hidden></div>
+<footer><span class="mode-record-label" hidden>Recording</span> <span role="status"></span></footer></main>
+<script type="module">
+const $ = selector => document.querySelector(selector);
+const main = $('main'), screen = $('.screen'), image = $('#display'), address = $('#omnibox');
+const socket = new WebSocket('ws://' + location.host + '/ws');
+socket.onopen = () => socket.send('DASHBOARD_TOKEN');
+const send = (action, data = {}) => socket.send(JSON.stringify({action, ...data}));
+let selected;
+const capture = $('#capture');
+capture.onclick = async () => {
+  capture.disabled = true;
+  try {
+    const response = await fetch('/annotation.html');
+    if (!response.ok) throw Error('Cannot open annotation editor');
+    const editor = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const panel = editor.querySelector('main');
+    panel.dataset.capture = capture.dataset.session;
+    panel.dataset.tab = selected;
+    socket.onclose = socket.onmessage = null;
+    socket.close();
+    document.querySelector('style').replaceWith(editor.querySelector('style'));
+    document.body.replaceChildren(panel);
+    await import('/annotation-ui.js');
+  } catch (error) {
+    capture.disabled = false;
+    document.querySelector('[role=status], [role=alert]').textContent = error.message;
+  }
+};
+function select(tab) {
+  capture.disabled = true;
+  send('select', {tab:tab.id});
+  address.value = tab.url;
+}
+function confirmSelection(id) {
+  selected = id;
+  const option = [...document.querySelectorAll('[role=option]')].find(item => item.dataset.id === id);
+  capture.disabled = !option?.dataset.session;
+  capture.dataset.session = option?.dataset.session || '';
+  for (const option of document.querySelectorAll('[role=option]'))
+    option.setAttribute('aria-selected', option.dataset.id === selected);
+}
+function add(parent, tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function render(groups, session) {
+  const root = $('#groups');
+  root.replaceChildren();
+  const tabs = groups.flatMap(group => group.pages);
+  for (const [dir, rows] of Map.groupBy(groups, item => item.dir)) {
+    const group = add(root, 'section', '');
+    group.setAttribute('aria-label', 'Workspace ' + dir);
+    add(group, 'h3', dir);
+    for (const row of rows) {
+      const section = add(group, 'section', '');
+      section.setAttribute('aria-label', 'Session ' + row.name);
+      add(section, 'h4', row.name);
+      if (!row.pages.length) add(section, 'p', 'No tabs open.');
+      const list = add(section, 'div', '');
+      list.role = 'listbox';
+      for (const tab of row.pages) {
+        const option = add(list, 'button', tab.url);
+        option.dataset.id = tab.id;
+        if (row.capture) option.dataset.session = row.name;
+        option.role = 'option';
+        option.setAttribute('aria-selected', tab.id === selected);
+        option.onclick = () => select(tab);
+      }
+    }
+  }
+  const current = tabs.find(tab => tab.id === selected);
+  if (!current) {
+    const first = groups.find(row => row.name === session)?.pages[0] ?? tabs[0];
+    if (first) select(first);
+    else { capture.disabled = true; image.hidden = true; address.value = ''; }
+  } else if (document.activeElement !== address) address.value = current.url;
+}
+socket.onmessage = event => {
+  const data = JSON.parse(event.data);
+  if (data.annotate) return location.assign('/annotation.html');
+  if (data.selected) confirmSelection(data.selected);
+  if (data.groups) render(data.groups, data.session);
+  if (data.image) { image.src = 'data:image/jpeg;base64,' + data.image; image.hidden = false; }
+  if (data.url) address.value = data.url;
+  if (data.error) $('[role=status]').textContent = data.error;
+};
+socket.onclose = () => $('[role=status]').textContent = 'Dashboard disconnected';
+address.onkeydown = event => { if (event.key === 'Enter') send('navigate', {url:address.value}); };
+$('#mode').onclick = () => {
+  const active = main.classList.toggle('interactive');
+  $('#mode').textContent = (active ? 'Disable' : 'Enable') + ' interactive mode';
+  if (!active) send('release');
+};
+screen.onblur = () => send('release');
+screen.onkeydown = screen.onkeyup = event => {
+  if (!main.classList.contains('interactive')) return;
+  event.preventDefault();
+  const key = event.key;
+  if (key === 'AltGraph') return;
+  if (key.length === 1 && (!event.metaKey && !event.ctrlKey || event.getModifierState('AltGraph'))) {
+    if (event.type === 'keydown') send('text', {key});
+  } else send(event.type === 'keydown' ? 'down' : 'up', {key});
+};
+const record = $('#record'), save = $('#save'), canvas = document.createElement('canvas');
+let recorder, chunks, timer, started;
+record.onclick = async () => {
+  if (recorder?.state === 'recording') {
+    // Give the canvas track time to deliver the initial frames even if
+    // Stop is pressed before the encoder has started.
+    record.disabled = true;
+    await new Promise(done => setTimeout(done, Math.max(0, 300 - (performance.now() - started))));
+    clearInterval(timer);
+    recorder.stop();
+    record.textContent = 'Record video';
+    $('.mode-record-label').hidden = true;
+    return;
+  }
+  if (!image.naturalWidth) return;
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const draw = () => canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+  chunks = [];
+  save.hidden = true;
+  recorder = new MediaRecorder(canvas.captureStream(10), {mimeType:'video/webm'});
+  recorder.ondataavailable = event => chunks.push(event.data);
+  recorder.onstop = () => { recorder.stream.getTracks().forEach(track => track.stop()); save.hidden = false; record.disabled = false; };
+  started = performance.now();
+  recorder.start(1000);
+  draw();
+  timer = setInterval(draw, 100);
+  record.textContent = 'Stop recording';
+  $('.mode-record-label').hidden = false;
+};
+save.onclick = async () => {
+  const file = await showSaveFilePicker({suggestedName:'recording.webm'});
+  const stream = await file.createWritable();
+  for (const chunk of chunks) await stream.write(chunk);
+  await stream.close();
+};
+</script></html>

@@ -4,7 +4,10 @@ namespace playwright
 // arbitrary file writes or raw protocol passthrough.
 priv struct Step { op: str, target: str, value: str }
 
+struct ReferenceTab { context: str, session: str, label: str }
+
 struct AgentState {
+    reference_tabs: Vec<ReferenceTab> = []
     context: str
     mcp: bool = false
     reference: str = ""
@@ -12,6 +15,8 @@ struct AgentState {
     initialized: bool = false
     ready: bool = false
     previous: Option<Observation> = .None
+    // The current page's address, to name it when another client closes it.
+    current_url: str = ""
 }
 
 priv struct Plan {
@@ -146,16 +151,77 @@ priv fn agent_request(mut p: Page, mut state: AgentState, line: str) -> bool
     answer.close
 }
 
+// Attach to the default context and select its first responsive page. Only the
+// attachment runs as the library client, which pauses new targets until it has
+// seen them. The agent does not watch for targets, so none may stay paused.
+priv fn Page.agent_attach(mut p: Page) -> (str, Vec<ReferenceTab>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.attachment.connected { let _ = p.browser_command("browser.connect", "")? }
+    let options = r#"{"noDefaults":true}"#
+    if std.sys.Env.var("BLOOD_MCP_REFERENCE") is .Some(config) {
+        if std.json.Cursor.new(config).opt_field("context")? is .Some(settings) {
+            options = std.text.from_utf8_slice(settings.raw()?)?
+        }
+    }
+    p.interactive = true
+    let reply = p.browser_command("browser.attach", options)?
+    p.interactive = false
+    let attached = std.json.Cursor.new(reply)
+    let context = attached.field("context")?.as_str()?
+    let pages: Vec<ReferenceTab> = []
+    let entries = attached.field("pages")?
+    while entries.next_elem()? is .Some(entry) {
+        let session = entry.field("id")?.as_str()?
+        p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
+        pages.push(ReferenceTab { context: context.clone(), session, label: "default" })
+    }
+    p.session = ""
+    let _ = p.call("Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"page"},{"exclude":true}]}"#)?
+    if pages.is_empty() {
+        pages.push(ReferenceTab { context: context.clone(), session: p.new_page(context)?, label: "default" })
+    } else { p.select_page(context, pages[0].session)? }
+    (context, pages)
+}
+
 fn agent() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
     defer p.close()?
-    let context = p.new_context()?
-    let _ = p.new_page(context)?
+    let context = ""
+    let pages: Vec<ReferenceTab> = []
+    // An endpoint supplied by the isolated BrowserServer fixture owns no
+    // default context. Keep it separate from attachment to an existing CDP tab.
+    let isolated = false
+    if p.attachment.connected && std.sys.Env.var("BLOOD_MCP_REFERENCE") is .Some(config) {
+        isolated = std.json.Cursor.new(config).opt_field("remoteEndpoint")?.is_some()
+    }
+    let extension = p.attachment.connected && std.sys.Env.var("BLOOD_UPSTREAM_REFERENCE") == .Some("1") &&
+        std.sys.Env.var("BLOOD_REFERENCE_EXTENSION") == .Some("1")
+    if extension {
+        // Wait for explicit approval on the first tool call.
+    } else if isolated {
+        let _ = p.browser_command("browser.connect", "")?
+        context = p.new_context()?
+        let _ = p.new_page(context)?
+    } else if p.attachment.connected || p.attachment.persistent {
+        let (attached, found) = p.agent_attach()?
+        context = attached
+        pages = found
+    } else {
+        context = p.new_context()?
+        let _ = p.new_page(context)?
+    }
     let tools = if std.sys.Env.var("BLOOD_MCP_ORIGIN") is .Some(origin) {
         "{\"origin\":${std.json.encode(origin)},\"inlineOnly\":true,\"testing\":true,\"network\":true,\"vision\":true}"
     } else { std.sys.Env.var("BLOOD_MCP_REFERENCE") ?? "" }
-    let state = AgentState { context, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp"), reference: tools }
+    // Reference harness only: the public origin mode sets inlineOnly.
+    if !extension && p.engine == "chromium" && !tools.is_empty() && std.sys.Env.var("BLOOD_MCP_ORIGIN") is .None {
+        p.mcp_console = true
+        let _ = p.call("Runtime.enable", "{}")?
+    }
+    let state = AgentState {
+        context, reference_tabs: pages, mcp: std.sys.Env.var("BLOOD_AGENT") == .Some("mcp"), reference: tools,
+    }
     let buffer = std.bytes.Bytes.new()
     let pos: u64 = 0
     let offset: u64 = 0

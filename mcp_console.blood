@@ -1,0 +1,390 @@
+namespace playwright
+
+// Console capture for the reference harness only (never the public MCP mode).
+// Entries are page-controlled text: they are data, and the buffer is bounded.
+
+const CONSOLE_LIMIT: u64 = 1000
+const CONSOLE_TEXT_LIMIT: u64 = 8192
+
+struct ConsoleEntry {
+    seq: u64
+    session: str
+    // Playwright's message type. Page errors are "error".
+    kind: str
+    text: str
+    page_error: bool = false
+    worker: bool = false
+    // Main-frame commits of the tab when the message arrived.
+    generation: u64 = 0
+    at: u64 = 0
+}
+
+struct ConsoleTab {
+    url: str = ""
+    generation: u64 = 0
+    // First message of the current document, for page and service worker messages.
+    mark: u64 = 0
+    worker_mark: u64 = 0
+    // Log file of one document, and the next message to write to it.
+    started: u64 = 0
+    cursor: u64 = 0
+    file: str = ""
+    file_generation: u64 = 0
+    written: str = ""
+    lines: u64 = 0
+}
+
+pub struct ConsoleStore {
+    priv entries: Vec<ConsoleEntry> = []
+    priv tabs: Map<str, ConsoleTab> = Map.new<str, ConsoleTab>()
+    priv next: u64 = 0
+    // Service worker session to script URL.
+    priv workers: Map<str, str> = Map.new<str, str>()
+    priv attaching: bool = false
+}
+
+priv fn ConsoleStore.tab(s: ConsoleStore, session: str) -> ConsoleTab {
+    s.tabs.get_cloned(session) ?? ConsoleTab {}
+}
+
+priv fn ConsoleStore.add(mut s: ConsoleStore, session: str, kind: str, text: str, page_error: bool, worker: bool, at: u64) {
+    let tab = s.tab(session)
+    if tab.started == 0 { tab.started = at }
+    s.entries.push(ConsoleEntry {
+        seq: s.next, session: session.clone(), kind: kind.clone(), text: console_bounded(text, CONSOLE_TEXT_LIMIT),
+        page_error, worker, generation: tab.generation, at,
+    })
+    s.next += 1
+    s.tabs.insert(session.clone(), tab)
+    if s.entries.len() > CONSOLE_LIMIT {
+        let oldest = s.next - CONSOLE_LIMIT
+        s.entries.retain { entry => entry.seq >= oldest }
+    }
+}
+
+priv fn ConsoleStore.commit(mut s: ConsoleStore, session: str, url: str, at: u64) {
+    let tab = s.tab(session)
+    tab.url = url.clone()
+    tab.generation += 1
+    tab.mark = s.next
+    tab.started = at
+    s.tabs.insert(session.clone(), tab)
+}
+
+// A navigation request opens the window for service worker messages before commit.
+fn ConsoleStore.navigating(mut s: ConsoleStore, session: str) {
+    let tab = s.tab(session)
+    tab.worker_mark = s.next
+    s.tabs.insert(session.clone(), tab)
+}
+
+priv fn ConsoleStore.current(s: ConsoleStore, entry: ConsoleEntry, tab: ConsoleTab) -> bool {
+    entry.seq >= if entry.worker { tab.worker_mark } else { tab.mark }
+}
+
+fn console_bounded(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[0..text.floor_char_boundary(limit)].clone()
+}
+
+// Tabs receive the messages of service workers whose directory contains them.
+fn worker_scope_contains(script: str, url: str) -> bool {
+    let parts = script.split("?").get_cloned(0) ?? ""
+    let pieces = parts.split("/")
+    if pieces.len() < 4 { return false }
+    url.starts_with("${std.text.join(pieces.slice(0, pieces.len() - 1), "/")}/")
+}
+
+fn Page.worker_tabs(p: Page, script: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for session in p.console_store.tabs.keys_view() {
+        if p.console_store.tabs.get_view(session) is .Some(tab) && worker_scope_contains(script, tab.url) {
+            found.push(session.clone())
+        }
+    }
+    found
+}
+
+// Called for every domain method which sets up a page. Capture must be on
+// before the first navigation of a new tab.
+fn Page.mcp_capture_enable(mut p: Page, lifecycle: bool) fails { std.sys.IoError } {
+    if p.engine != "chromium" || p.session.is_empty() { return }
+    let session = p.session.clone()
+    if !p.console_store.attaching {
+        p.console_store.attaching = true
+        p.send_quietly("", "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"service_worker"},{"exclude":true}]}"#)?
+    }
+    if lifecycle { p.send_quietly(session, "Runtime.enable", "{}")? }
+    p.send_quietly(session, "Network.enable", "{}")?
+    p.send_quietly(session, "Log.enable", "{}")?
+}
+
+// Service workers have their own sessions. Returns true if the event was theirs.
+fn Page.observe_mcp_worker(mut p: Page, source: str, method: str, msg: std.json.Cursor) -> bool
+    needs { std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    if p.interactive { return false }
+    if method == "Target.attachedToTarget" {
+        let params = msg.field("params")?
+        let info = params.field("targetInfo")?
+        if info.str_or("type", "")? != "service_worker" { return false }
+        let session = params.field("sessionId")?.as_str()?
+        p.console_store.workers.insert(session.clone(), info.str_or("url", "")?)
+        p.send_quietly(session, "Runtime.enable", "{}")?
+        p.send_quietly(session, "Network.enable", "{}")?
+        p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
+        return true
+    }
+    if method == "Target.detachedFromTarget" {
+        let session = msg.field("params")?.str_or("sessionId", "")?
+        return p.console_store.workers.remove(session) is .Some(_)
+    }
+    let .Some(script) = p.console_store.workers.get_cloned(source) else { return false }
+    let .Some(params) = msg.opt_field("params")? else { return true }
+    if method.starts_with("Network.") {
+        for session in p.worker_tabs(script) { p.observe_network_event(session, source, true, method, params)? }
+    } else {
+        for session in p.worker_tabs(script) { p.record_console(session, true, method, params)? }
+    }
+    true
+}
+
+fn Page.observe_console(mut p: Page, source: str, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    if !p.mcp_console { return }
+    if method == "Page.frameNavigated" {
+        let frame = params.field("frame")?
+        let .Some(tab) = p.tabs.get_view(source) else { return }
+        if frame.str_or("id", "")? == tab.target {
+            let url = "${frame.str_or("url", "")?}${frame.str_or("urlFragment", "")?}"
+            p.console_store.commit(source, url, std.sys.Clock.now())
+        }
+        return
+    }
+    p.record_console(source, false, method, params)?
+}
+
+priv fn console_argument(arg: std.json.Cursor) -> str fails { std.json.Bad } {
+    if arg.opt_field("value")? is .Some(value) {
+        if value.kind()? == .Str { return value.as_str()? }
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    if arg.opt_str("unserializableValue")? is .Some(value) { return value }
+    arg.str_or("description", "undefined")?
+}
+
+priv fn Page.record_console(mut p: Page, session: str, worker: bool, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    if method == "Runtime.consoleAPICalled" {
+        let kind = params.str_or("type", "log")?
+        let parts: Vec<str> = []
+        if params.opt_field("args")? is .Some(array) {
+            let args = array
+            while args.next_elem()? is .Some(arg) { parts.push(console_argument(arg)?) }
+        }
+        let url = ""
+        let line: u64 = 0
+        if params.opt_field("stackTrace")? is .Some(trace) {
+            let frames = trace.field("callFrames")?
+            if frames.next_elem()? is .Some(frame) {
+                url = frame.str_or("url", "")?
+                line = frame.u64_or("lineNumber", 0)? + 1
+            }
+        }
+        let text = "[${kind.upper()}] ${std.text.join(parts, " ")} @ $url:$line"
+        p.console_store.add(session, kind, text, false, worker, std.sys.Clock.now())
+    } else if method == "Runtime.exceptionThrown" {
+        let details = params.field("exceptionDetails")?
+        let text = details.str_or("text", "Uncaught exception")?
+        if details.opt_field("exception")? is .Some(error) {
+            text = if error.opt_str("description")? is .Some(stack) { stack } else { console_argument(error)? }
+        }
+        p.console_store.add(session, "error", text, true, worker, std.sys.Clock.now())
+    } else if method == "Log.entryAdded" {
+        // Browser messages, such as a failed resource load.
+        let entry = params.field("entry")?
+        if entry.str_or("source", "")? == "worker" { return }
+        let level = entry.str_or("level", "info")?
+        let kind = if level == "verbose" { "debug" } else { level }
+        let url = entry.str_or("url", "")?
+        let line = entry.u64_or("lineNumber", 0)? + 1
+        let text = "[${kind.upper()}] ${entry.str_or("text", "")?} @ $url:$line"
+        p.console_store.add(session, kind, text, false, worker, std.sys.Clock.now())
+    }
+}
+
+// Lower is more severe. Each level includes the levels before it.
+fn console_rank(kind: str) -> u64 {
+    if kind == "error" || kind == "assert" { return 0 }
+    if kind == "warning" { return 1 }
+    for verbose in ["debug", "clear", "endGroup", "profile", "profileEnd", "startGroup", "startGroupCollapsed", "trace"] {
+        if kind == verbose { return 3 }
+    }
+    2
+}
+
+fn console_threshold(level: str) -> u64 fails { BrowserError } {
+    let levels: Vec<(str, u64)> = [("error", 0), ("warning", 1), ("info", 2), ("debug", 3)]
+    for (name, rank) in levels {
+        if level == name { return rank }
+    }
+    fail BrowserError { message: "Invalid console level \"$level\". Expected error, warning, info or debug." }
+}
+
+priv fn ConsoleStore.report(s: ConsoleStore, session: str, level: str, all: bool) -> str fails { BrowserError } {
+    let threshold = console_threshold(level)?
+    let tab = s.tab(session)
+    let total: u64 = 0
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let lines: Vec<str> = []
+    for entry in s.entries {
+        if entry.session != session || !all && !s.current(entry, tab) { continue }
+        total += 1
+        if entry.kind == "error" { errors += 1 }
+        if entry.kind == "warning" { warnings += 1 }
+        if console_rank(entry.kind) <= threshold { lines.push(entry.text.clone()) }
+    }
+    let header = "Total messages: $total (Errors: $errors, Warnings: $warnings)"
+    if lines.len() != total { header.push("\nReturning ${lines.len()} messages for level \"$level\"") }
+    "$header\n\n${std.text.join(lines, "\n")}"
+}
+
+// Create a new file in the harness directory. No path, overwrite or symlink.
+fn mcp_new_file(name: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, BrowserError } {
+    reference_filename(name)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+// A result inline, or as a link when the caller named a file.
+fn mcp_result(title: str, text: str, args: std.json.Cursor) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let name = args.str_or("filename", "")?
+    if name.is_empty() { return "### Result\n$text" }
+    mcp_new_file(name, std.bytes.of_str(text))?
+    "### Result\n- [$title]($name)"
+}
+
+fn Page.require_capture(p: Page) fails { BrowserError } {
+    if !p.mcp_console { fail BrowserError { message: "Console and network capture supports Chromium only" } }
+}
+
+fn Page.console_messages(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.require_capture()?
+    // Flush events the renderer already queued on this pipe.
+    let _ = p.eval_string("''")?
+    let text = p.console_store.report(p.session, args.str_or("level", "info")?, args.bool_or("all", false)?)?
+    mcp_result("Console", text, args)?
+}
+
+fn Page.console_report(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.console_messages(std.json.Cursor.new("{}"))?
+}
+
+priv fn console_log_line(entry: ConsoleEntry, started: u64) -> str {
+    let elapsed = if entry.at > started { (entry.at - started) / 1000000 } else { 0 }
+    let ms = "$elapsed"
+    while ms.len() < 8 { ms = " $ms" }
+    "[${ms}ms] ${entry.text}\n"
+}
+
+priv fn newline_count(text: str) -> u64 {
+    let count: u64 = 0
+    for ch in std.text.chars(text) {
+        if ch == 10 { count += 1 }
+    }
+    count
+}
+
+priv fn console_link(dir: str, file: str, from: u64, to: u64) -> str {
+    let path = if dir.is_empty() { file.clone() } else { "$dir/$file" }
+    let range = if from == to { "#L$from" } else { "#L$from-L$to" }
+    "\n- New console entries: $path$range"
+}
+
+// Write the messages which arrived since the last tool call, one file per
+// document, and name the new lines in an Events section.
+fn Page.console_flush(mut p: Page, config: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    if !p.mcp_console { return "" }
+    let level = config.str_or("consoleLevel", "")?
+    if level.is_empty() && config.opt_field("console")? is .Some(options) { level = options.str_or("level", "")? }
+    let threshold = console_threshold(if level.is_empty() { "info" } else { level })?
+    let dir = config.str_or("outputDir", "")?
+    if config.str_or("filePaths", "relative")? == "absolute" {
+        let abs = config.str_or("absoluteCwd", "")?
+        if !abs.is_empty() { dir = abs }
+    }
+    let session = p.session.clone()
+    let tab = p.console_store.tab(session)
+    let events = ""
+    let from = tab.lines + 1
+    let dirty = false
+    for entry in p.console_store.entries {
+        if entry.session != session || entry.seq < tab.cursor || console_rank(entry.kind) > threshold { continue }
+        if tab.file.is_empty() || entry.generation != tab.file_generation {
+            if dirty {
+                std.sys.Fs.write_atomic(tab.file, std.bytes.of_str(tab.written))?
+                events.push(console_link(dir, tab.file, from, tab.lines))
+            }
+            tab.file = "console-${std.sys.Clock.now()}-${entry.seq}.log"
+            tab.file_generation = entry.generation
+            tab.written = ""
+            tab.lines = 0
+            from = 1
+        }
+        let started = if entry.generation == tab.generation { tab.started } else { entry.at }
+        let line = console_log_line(entry, started)
+        tab.lines += newline_count(line)
+        tab.written.push(line)
+        dirty = true
+    }
+    tab.cursor = p.console_store.next
+    if dirty {
+        std.sys.Fs.write_atomic(tab.file, std.bytes.of_str(tab.written))?
+        events.push(console_link(dir, tab.file, from, tab.lines))
+    }
+    p.console_store.tabs.insert(session, tab)
+    if events.is_empty() { "" } else { "\n### Events$events" }
+}
+
+fn reference_console_tools() -> str {
+    r#"{"name":"browser_console_messages","inputSchema":{"type":"object","properties":{"level":{"enum":["error","warning","info","debug"]},"all":{"type":"boolean"},"filename":{"type":"string"}}}}"#
+}
+
+test "console report counts, filters by level and resets on navigation" {
+    let store = ConsoleStore {}
+    store.add("a", "log", "[LOG] one @ u:1", false, false, 1)
+    store.add("a", "error", "Error: boom", true, false, 2)
+    store.add("a", "debug", "[DEBUG] quiet @ u:1", false, false, 3)
+    store.add("b", "warning", "[WARNING] other tab @ u:1", false, false, 4)
+    let info = store.report("a", "info", false)?
+    assert info == "Total messages: 3 (Errors: 1, Warnings: 0)\nReturning 2 messages for level \"info\"\n\n[LOG] one @ u:1\nError: boom"
+    assert store.report("a", "debug", false)?.starts_with("Total messages: 3 (Errors: 1, Warnings: 0)\n\n")
+    assert !store.report("a", "error", false)?.contains("one")
+    store.commit("a", "http://h/next", 5)
+    store.add("a", "log", "[LOG] two @ u:1", false, false, 6)
+    assert store.report("a", "info", false)? == "Total messages: 1 (Errors: 0, Warnings: 0)\n\n[LOG] two @ u:1"
+    assert store.report("a", "info", true)?.contains("one")
+}
+
+test "console buffer is bounded and levels are validated" {
+    let store = ConsoleStore {}
+    for i in 0..1005 { store.add("a", "log", "message $i", false, false, 1) }
+    assert store.entries.len() == CONSOLE_LIMIT
+    assert store.entries[0].text == "message 5"
+    assert console_rank("warning") == 1
+    assert console_rank("startGroup") == 3
+    let valid = try { let _ = console_threshold("trace")?; true } catch { BrowserError { .. } => false }
+    assert !valid
+}
+
+test "service worker scope covers only pages under the script directory" {
+    assert worker_scope_contains("http://localhost:1/sw/sw.js", "http://localhost:1/sw/sw.html")
+    assert !worker_scope_contains("http://localhost:1/sw/sw.js", "http://127.0.0.1:1/sw/sw.html")
+    assert !worker_scope_contains("http://localhost:1/sw/sw.js", "http://localhost:1/empty.html")
+}

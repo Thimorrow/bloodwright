@@ -102,6 +102,14 @@ function combined(entries) {
   return Object.fromEntries(result);
 }
 
+// The public recent-request list is independent of the test-only quota
+// for remote operations. Evicting a list item normally leaves handles valid.
+let maxDispatchers;
+export function setMaxDispatchersForTest(limit) {
+  if (limit != null && (!Number.isSafeInteger(limit) || limit < 1)) throw RangeError('Invalid dispatcher limit');
+  maxDispatchers = limit;
+}
+
 class HeadersView {
   headers() { return combined(this._fields); }
   async allHeaders() { return combined(await this._raw()); }
@@ -264,7 +272,7 @@ export class Request extends HeadersView {
   }
 }
 
-class Response extends HeadersView {
+export class Response extends HeadersView {
   constructor(request, data, read) {
     super();
     this._request = request;
@@ -279,7 +287,10 @@ class Response extends HeadersView {
   request() { return this._request; }
   frame() { return this._request.frame(); }
   fromServiceWorker() { return !!this._data.fromServiceWorker || this._data.source === 'service-worker'; }
-  _raw() { return this._request._responseFields ?? this._fields; }
+  _raw() {
+    if (this._request._collected) throw Error('The object has been collected to prevent unbounded heap growth.');
+    return this._request._responseFields ?? this._fields;
+  }
   async headerValues(name) { return this._raw().filter(h => h.name.toLowerCase() === name.toLowerCase()).map(h => h.value); }
   async finished() { return this._request._complete.wait(); }
   async httpVersion() {
@@ -309,7 +320,8 @@ class Response extends HeadersView {
     return {protocol:this._request._end?.metrics?.securityConnection?.protocol,
       subjectName:certificate.subject, validFrom:certificate.validFrom, validTo:certificate.validUntil};
   }
-  async body() {
+  async body() { return this.internalBody(); }
+  async internalBody() {
     if (this.status() >= 300 && this.status() < 400) throw Error('Response body is unavailable for redirect responses');
     if (this._request._fulfilled !== undefined) return Buffer.from(this._request._fulfilled,'base64');
     const error = await this.finished();
@@ -322,7 +334,7 @@ class Response extends HeadersView {
 
 export function installNetwork(page, command) {
   const favicons = new Set();
-  const active = new Map(), redirects = new Map(), paused = new Map();
+  const active = new Map(), redirects = new Map(), paused = new Map(), deferredSw = new Map();
   // CDP reuses an ID across redirects and extra-info can arrive before or
   // after the next request. Pair each packet in order within this chain.
   const packets = new Map();
@@ -346,6 +358,7 @@ export function installNetwork(page, command) {
     if (entry.responseheaders[i]) item._responseFields = entry.responseheaders[i];
   }
   const recent = [];
+  const dispatchers = [];
   // Keep the full request lifecycle observable even when it no longer
   // contributes to the current document's networkidle state.
   const inflight = new Set();
@@ -450,6 +463,15 @@ export function installNetwork(page, command) {
       redirects.set(request._id,request);
     }
     if (!redirects.has(request._id)) packets.delete(request._id);
+    const trace = page._context?.tracing;
+    const response = request._response;
+    if (!errorText && response && trace?._recording && trace._snapshots &&
+        /^https?:/.test(request.url()) && request.resourceType() !== 'script' &&
+        !/^(?:text|application)\/(?:x-)?(?:java|ecma)script(?:;|$)/i.test(response.headers()['content-type'] ?? '')) {
+      // Share the response cache with user code. The native body command
+      // saves the bytes while the matching request is still in the trace.
+      response.internalBody().catch(() => {});
+    }
     emit(errorText ? 'requestfailed' : 'requestfinished',request);
   }
   page._downloadStarted = url => {
@@ -466,14 +488,26 @@ export function installNetwork(page, command) {
       req._headersReady.finish(closed);
       req._complete.finish(closed);
     }
+    // A caller can keep a closed Page indefinitely. Its completed document
+    // and request history are no longer needed to service protocol events.
+    recent.length = 0;
+    page._documentRequest = page._downloadRequest = undefined;
+    for (const frame of page.frames()) frame._documentRequest = frame._pendingDocument = undefined;
+    dispatchers.length = 0;
     packets.clear();
     active.clear();
     inflight.clear();
     redirects.clear();
     paused.clear();
+    deferredSw.clear();
   };
   page._routeRequest = event => {
     const id = event.networkId;
+    const held = deferredSw.get(id);
+    if (held) {
+      deferredSw.delete(id);
+      page._networkSignal({...held, _flushed: true});
+    }
     let req = active.get(id);
     // Fetch.requestPaused can precede Network.requestWillBeSent. Give the
     // route and the eventual event the very same Request object.
@@ -495,14 +529,31 @@ export function installNetwork(page, command) {
     req._headersReady.finish(raw);
     return req;
   };
-  page._networkSignal = ({name,data,mainFrame,resource,workerSession,workerFrame,frameSession}) => {
+  page._networkSignal = ({name,data,mainFrame,resource,workerSession,workerFrame,frameSession,_flushed}) => {
     const id = data.requestId;
     if (name === 'requestheaders' || name === 'responseheaders') return track(id,null,name,data);
+    if (name !== 'request' && deferredSw.has(id)) {
+      const held = deferredSw.get(id);
+      deferredSw.delete(id);
+      page._networkSignal({...held, _flushed: true});
+    }
     let request = active.get(id);
     if (name === 'request') {
       const info = data.request || data;
-      // Firefox can follow a hidden favicon request to an ordinary address.
-      if (info.url.endsWith('/favicon.ico') || favicons.has(data.redirectedFrom)) {
+      // With context routing and an active service worker, Chromium emits the
+      // page's requestWillBeSent before the worker's Fetch.requestPaused. Wait
+      // for either the page pause or the SW-backed response to preserve order.
+      if (!_flushed && !paused.has(id) && !workerSession && !frameSession &&
+          page._driver.engine === 'chromium' && page._routing?.context &&
+          page._context._serviceWorkers?.hasAny() && !/^(data|about):/.test(info.url) &&
+          !info.url.endsWith('/favicon.ico') && resource !== 'websocket' && resource !== 'preflight') {
+        deferredSw.set(id, {name,data,mainFrame,resource,workerSession,workerFrame,frameSession});
+        return;
+      }
+      // Firefox links redirects by the previous ID. Chromium reuses the
+      // request ID and supplies redirectResponse even when the URL changes.
+      if (info.url.endsWith('/favicon.ico') || favicons.has(data.redirectedFrom) ||
+          (data.redirectResponse && favicons.has(id))) {
         if (favicons.size >= 100) favicons.clear();
         favicons.add(id);
         return;
@@ -564,6 +615,10 @@ export function installNetwork(page, command) {
       if (page._driver.engine === 'chromium') track(id,request);
       if (recent.length === 100) recent.shift();
       recent.push(request);
+      if (maxDispatchers != null) {
+        dispatchers.push(request);
+        while (dispatchers.length > maxDispatchers) dispatchers.shift()._collected = true;
+      }
       emit('request',request);
     } else if (request) {
       if (workerSession || frameSession) request._bodySession = workerSession ?? frameSession;

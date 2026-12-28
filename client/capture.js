@@ -40,11 +40,15 @@ function isSimplePngPath(options) {
     /\.png$/i.test(options.path);
 }
 
-// Playwright's own tests pause between the preparation and the image.
-function splitTestHook(options) {
-  if (typeof options?.__testHookBeforeScreenshot !== 'function') return { rest: options };
-  const { __testHookBeforeScreenshot: beforeCapture, ...rest } = options;
-  return { rest, beforeCapture };
+// Playwright's own tests pause before and after the image.
+function splitTestHooks(options) {
+  const rest = { ...options }, hooks = {};
+  for (const [option, hook] of [['__testHookBeforeScreenshot', 'beforeCapture'], ['__testHookAfterScreenshot', 'afterCapture']]) {
+    if (typeof rest[option] !== 'function') continue;
+    hooks[hook] = rest[option];
+    delete rest[option];
+  }
+  return Object.keys(hooks).length ? { rest, hooks } : { rest: options, hooks };
 }
 
 function normalizeScreenshotOptions(page, options, isLocator) {
@@ -68,7 +72,7 @@ function normalizeScreenshotOptions(page, options, isLocator) {
           throw new TypeError('Expected Locator in screenshot.mask');
         if (typeof locator.page === 'function' && locator.page() !== page)
           throw new Error('Mask locator must belong to the same page');
-        return locator._selector;
+        return locator._target ?? locator._selector;
       });
     } else {
       payload[key] = options[key];
@@ -94,6 +98,12 @@ function normalizePdfOptions(options) {
     if (options[key] !== undefined) payload[key] = options[key];
   }
   return payload;
+}
+
+export function checkWindowViewport(browser, size) {
+  if (size && process.platform === 'win32' && browser?._headed && browser.browserType().name() === 'webkit' &&
+      (size.width < 250 || size.height < 240))
+    throw Error('WebKit on Windows has a minimal viewport of 250x240.');
 }
 
 export function normalizeViewportSize(viewportSize, name = 'viewportSize') {
@@ -144,8 +154,18 @@ export function installCapture(page, request, viewport = null, media = {}) {
   viewportState.set(page, viewport);
   mediaState.set(page, {...defaultMediaState(), ...media});
 
+  // A mobile page without a viewport meta tag lays out wider than its
+  // viewport, and the driver would capture that whole layout. Like Playwright,
+  // ask for the viewport: the driver then applies the visual viewport's scale.
+  // Only Chromium scales its clips, the others would crop.
+  const viewportClip = payload => {
+    const size = viewportState.get(page);
+    if (!size || page._driver?.engine !== 'chromium' || payload.fullPage || payload.clip) return payload;
+    return {...payload, clip:{x:0, y:0, width:size.width, height:size.height}};
+  };
+
   const timeoutOf = options => options.timeout ?? page._timeout ?? page._context?._timeout ?? 30000;
-  const capture = async (options, payload, selector, beforeCapture) => {
+  const capture = async (options, payload, selector, hooks) => {
     const format = payload.type ?? (payload.path && extname(payload.path).slice(1).toLowerCase());
     const webp = process.platform === 'darwin' && page._driver?.engine === 'webkit' && format === 'webp';
     const {path, quality} = payload;
@@ -157,7 +177,7 @@ export function installCapture(page, request, viewport = null, media = {}) {
       payload = {...payload, type:'png', path:undefined, quality:undefined};
     }
     const image = Buffer.from(await takeScreenshot(page, {
-      request, selector, value: JSON.stringify(payload), timeout: timeoutOf(options), beforeCapture,
+      request, selector, value: JSON.stringify(payload), timeout: timeoutOf(options), ...hooks,
     }), 'base64');
     if (!webp) return image;
     // macOS WebKit has no WebP encoder. Never write a PNG under a WebP name.
@@ -173,18 +193,21 @@ export function installCapture(page, request, viewport = null, media = {}) {
   page.screenshot = async function screenshot(options = {}) {
     if (isSimplePngPath(options)) {
       const { path } = options;
-      await takeScreenshot(page, { request, first: ['screenshot', '', path], value: JSON.stringify({ path }), timeout: timeoutOf({}) });
+      // The short path command cannot carry a clip, so only mobile pages leave it.
+      const payload = page._context?._isMobile ? viewportClip({ path }) : { path };
+      const first = payload.clip ? undefined : ['screenshot', '', path];
+      await takeScreenshot(page, { request, first, value: JSON.stringify(payload), timeout: timeoutOf({}) });
       return readFile(path);
     }
-    const { rest, beforeCapture } = splitTestHook(options);
-    return capture(rest, normalizeScreenshotOptions(page, rest, false), '', beforeCapture);
+    const { rest, hooks } = splitTestHooks(options);
+    return capture(rest, viewportClip(normalizeScreenshotOptions(page, rest, false)), '', hooks);
   };
 
   page._locatorScreenshot = async function _locatorScreenshot(selector, options = {}) {
     if (typeof selector !== 'string' || !selector.length)
       throw new TypeError('Expected non-empty selector string');
-    const { rest, beforeCapture } = splitTestHook(options);
-    return capture(rest, normalizeScreenshotOptions(page, rest, true), selector, beforeCapture);
+    const { rest, hooks } = splitTestHooks(options);
+    return capture(rest, normalizeScreenshotOptions(page, rest, true), selector, hooks);
   };
 
   page.pdf = async function pdf(options = {}) {
@@ -195,8 +218,18 @@ export function installCapture(page, request, viewport = null, media = {}) {
 
   page.setViewportSize = async function setViewportSize(viewportSize) {
     const size = normalizeViewportSize(viewportSize);
+    checkWindowViewport(page._context?._browser, size);
     await request('capture.setViewportSize', '', JSON.stringify(size));
     viewportState.set(page, { width: size.width, height: size.height });
+    await page._context?._browser?._shared?.setViewport(page, size);
+  };
+  // Another client of a shared browser changed it. Chromium keeps one override
+  // for each session, so apply the same size to this one.
+  page._adoptViewport = async size => {
+    const current = viewportState.get(page);
+    if (current?.width === size.width && current.height === size.height) return;
+    await request('capture.setViewportSize', '', JSON.stringify(size));
+    viewportState.set(page, size);
   };
 
   page.viewportSize = function viewportSize() {

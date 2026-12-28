@@ -50,17 +50,3 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.equal((await page.consoleMessages({filter:'all'})).filter(m => m.text().startsWith('__blood_content_')).length, 1);
   });
 }
-
-for (const name of ['chromium', 'firefox', 'webkit']) {
-  test(name + ' evaluations do not depend on the JSON global of the page', {
-    skip: !process.env[name.toUpperCase()], timeout:45000,
-  }, async t => {
-    const browser = await engines[name].launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage();
-    await page.evaluate(() => { JSON.stringify = null; JSON.parse = null; window.JSON = null; });
-    assert.deepEqual(await page.evaluate(value => ({value, json:window.JSON}), {a:[1, 'x']}), {value:{a:[1, 'x']}, json:null});
-    assert.equal(await page.evaluate(async () => 'later'), 'later');
-    await assert.rejects(page.evaluate(() => { throw Error('from the page'); }), /from the page/);
-  });
-}

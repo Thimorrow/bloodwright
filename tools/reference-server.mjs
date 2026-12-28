@@ -23,7 +23,7 @@ function local(factory) {
   return (...args) => {
     const server = factory(...args);
     const listen = server.listen.bind(server);
-    server.listen = () => listen(0, '127.0.0.1');
+    server.listen = (port = 0) => listen(typeof port === 'number' ? port : 0, '127.0.0.1');
     return server;
   };
 }
@@ -39,9 +39,9 @@ init(exports, key => Object.hasOwn(deps,key) ? deps[key] : require(key), dirname
 export const { TestServer } = exports;
 
 
-async function open(secure) {
+async function open(secure, loopback) {
   const dir = join(root,'assets');
-  const server = secure ? await TestServer.createHTTPS(dir,0) : await TestServer.create(dir,0);
+  const server = secure ? await TestServer.createHTTPS(dir,0,loopback) : await TestServer.create(dir,0,loopback);
   const {port,address} = server._server.address();
   if (address !== '127.0.0.1') { await server.stop(); throw Error('Expected loopback server'); }
   server.PORT = port;
@@ -79,9 +79,9 @@ async function listenIPv6(server) {
 
 // The OS picks an available IPv4 port without reserving the IPv6 half.
 // Discard a conflicting pair before exposing any fixture to the test.
-async function openPair(secure) {
+async function openPair(secure, loopback) {
   for (let attempt = 0; ; ++attempt) {
-    const server = await open(secure);
+    const server = await open(secure, loopback);
     try {
       return {server, ipv6:await listenIPv6(server)};
     } catch (error) {
@@ -92,7 +92,7 @@ async function openPair(secure) {
 }
 
 // The pinned proxy and SOCKS fixtures. Only library specs with 'proxy' in
-// their name use them. The spec host resolves their own imports.
+// their name and the client certificate spec use them. The spec host resolves their own imports.
 async function openProxies() {
   const [{TestProxy}, {MockSocksServer}] = await Promise.all(['proxy', 'serverFixtures'].map(name =>
     import(new URL('../.reference/playwright/tests/config/' + name + '.ts', import.meta.url))));
@@ -111,11 +111,14 @@ async function openProxies() {
   };
 }
 
-export async function createServers(withProxies = false) {
-  const {server, ipv6} = await openPair(false);
+export async function createServers(withProxies = false, loopback) {
+  // 10.0.2.2 is the Android emulator's route to the host loopback.
+  // Only the advertised URL changes. All listeners stay on localhost.
+  if (loopback !== undefined && loopback !== '10.0.2.2') throw Error('Unsupported fixture host');
+  const {server, ipv6} = await openPair(false, loopback);
   let httpsServer, secureIPv6, proxies;
   try {
-    ({server:httpsServer, ipv6:secureIPv6} = await openPair(true));
+    ({server:httpsServer, ipv6:secureIPv6} = await openPair(true, loopback));
     if (withProxies) proxies = await openProxies();
   } catch (error) {
     await Promise.all([ipv6?.close(), secureIPv6?.close(), server.stop(), httpsServer?.stop()]);

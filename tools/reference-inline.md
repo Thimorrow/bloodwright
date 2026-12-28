@@ -43,7 +43,7 @@ preserves the ordering of actual output, including interrupted attempts.
 
 This measures the fixture adapter and Blood together. The public [project loader](../runner/README.md) shares module resolution and file collection. The inline adapter adds its own selection, reporting and decorator handling. Arbitrary CLI commands and live reporters remain unsupported. The inline
 adapter can emit v2 blob archives, replay them and render dot, line, list,
-JSON and JUnit output. Local reporters can receive suite, attempt, step,
+JSON, GitHub annotations and JUnit output. Local reporters can receive suite, attempt, step,
 output, error and completion callbacks from finished runs. Per-attempt streams retain individual host
 writes as UTF-8 text or base64 binary chunks, capped at 256 KiB per stream.
 `quiet` hides their console output while keeping report data. The local
@@ -115,6 +115,18 @@ loopback rendezvous. These configuration and grouping rules currently apply
 to the generated project adapter. Standalone CLI files retain their existing
 scheduling mode.
 
+## Web servers
+
+A top-level `webServer` entry or list runs in its own
+[host](reference-web-server.mjs) with the clean fixture environment. It uses the
+public runner's server lifecycle. Servers start before `globalSetup` and stop
+after `globalTeardown`. Listing and report merging start none. A `url` must use
+`localhost`, `127.0.0.1` or `[::1]`. Server commands are trusted fixture code and
+are not network restricted. Startup shares a 20-second budget, graceful
+shutdown is capped at five seconds per server and cleanup as a whole at seven.
+Server output is added after the run's output. Project-level `webServer` entries
+are not supported.
+
 ## Dependencies and teardown
 
 Project selection accepts repeated names or wildcard patterns, non-default
@@ -171,6 +183,14 @@ results. A worker that exits before reporting an attempt still fails that
 test. Inline line and list output includes test titles and diagnostics,
 without terminal animation.
 
+The inline adapter accepts `global-timeout` in milliseconds and the additional
+argument `--pass-with-no-tests`. Before spawning a worker, Blood waits for
+the config process to create its artifact directory and rechecks the failure
+limit. Once fixture teardown completes, `PWTEST_CHILD_PROCESS_TIMEOUT`
+bounds process exit and then separately bounds best-effort artifact removal.
+The adapter defaults to 10 seconds per operation and retains the 20-second
+native group limit. Default fork output is captured in the current attempt.
+
 ## Test resource locks
 
 `lock` accepts a string or list of strings in test and describe details and
@@ -194,6 +214,25 @@ string or Buffer body. A missing body differs from an empty one. The fixture
 report encodes bytes in base64 and includes a short preview of text attachments
 when a test fails. Attachment paths in generated projects must be local regular
 files. The useful file lifetime ends when the outer fixture is cleaned up.
+
+## Inline module loading
+
+A config that imports Node’s module API can register hooks during discovery
+and again in each worker. The inline host imports ESM test files through those
+hooks. With `PLAYWRIGHT_FORCE_ASYNC_LOADER=1`, it probes the module URL before
+importing it. A rejected probe is diagnostic under `DEBUG=pw:test` and the
+real import still runs. This mode accepts a single `NODE_OPTIONS=--import file:///...`
+preload inside the disposable project. The adapter checks the path and imports
+it in each host before installing its own async resolver. It never forwards
+the option to child processes.
+
+The scheduler prints the shuffle seed so a later run can replay the order.
+Line output includes writes during discovery and worker module loading.
+Per-attempt streams contain only writes made during that attempt. A failed
+suite setup contributes progress for each blocked sibling on each retry,
+while the blocked callbacks have no recorded execution. Raw inline output
+retains worker colors by default. Set `NO_COLOR` or `FORCE_COLOR=0` to disable
+them. The parsed `output` field always removes ANSI styles.
 
 ## Attempt directories
 
@@ -256,3 +295,91 @@ Run `node --test tools/reference-reporter-test.mjs tools/merge-reports-test.mjs`
 for the local diagnostic, global hook, suite deadline and public CLI controls.
 The deadline test verifies that interrupted and never-started callbacks stay
 separate and that the worker has exited.
+
+The inline runner applies custom reporters' `preprocess` hooks to the filtered
+suite before sharding. Each reporter keeps its instance between planning and
+event replay. The Perfetto reporter includes step parameters. Use synthetic
+inputs because test parameters and navigation URLs can appear in the report.
+
+`--only-changed` compares a disposable fixture repository with HEAD or the given
+revision and includes untracked files. It follows static relative imports.
+Aliases and computed paths are outside this check. Watch and UI mode cannot
+be combined with the filter.
+
+The [cache module](reference-cache.mjs) covers `cache.spec.ts`. It accepts only
+`clear-cache` without arguments, and writes transform entries for inline test
+files when `PLAYWRIGHT_TRANSFORM_CACHE_DIR` or `PWTEST_CACHE_DIR` points inside
+the test's output directory. Blood does not execute from those entries, so
+passing this spec shows their layout and replacement, not runtime caching.
+
+### UI mode fixtures
+
+The private UI adapter opens a fresh Chromium context and serves the UI and
+trace viewer on separate loopback origins. Discovery and execution use the
+inline runner. The tree, filters, source locations and progress come from
+reports and worker events. Only the fixture helpers signal file edits.
+The UI can use up to four inner workers for named projects. Runs with a
+failure limit use one worker so the UI can stop after the first failure.
+
+A temporary journal records browser and test console messages, response
+metadata and API bodies in arrival order. The journal allows the trace
+viewer to update during a run. It is limited to 1 MiB per attempt and removed
+at teardown. Completed runs also use snapshots and network data from the
+trace archives. UI fixtures that create output directories outside their
+working directory use sibling directories inside the same private test root.
+The inline runner's path checks apply to both directories.
+
+The debug-controller fixture uses the pinned Backend over a private loopback
+WebSocket. A local browser adapter connects the controller to Blood contexts,
+recorder events and highlights. Reconnecting creates a fresh storage partition
+and preserves the logical first page handle. The endpoint only implements the
+controller commands exercised by the fixture.
+
+For a focused check with the pinned checkout installed, run
+`python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 playwright-test/ui-mode-test-tree playwright-test/ui-mode-test-filters playwright-test/ui-mode-test-update playwright-test/ui-mode-test-watch`.
+
+### Reporter replay
+
+The inline fixture writes its default JSON report to `report.json`. The first
+error stays structured in `result.error`. Entries in `result.errors` include
+formatted source context. Perfetto slice names include step subtitles.
+
+Blob merges load a config only when requested. A failed attempt or hook in an
+input archive is part of the original run. Invalid archives and reporter errors
+fail the merge itself. The reference adapter builds the report data from
+Blood events and packages the unmodified HTML and trace viewer assets from the
+pinned local Playwright development dependency. The public CLI keeps its own
+HTML renderer. The reference viewer is for trusted local fixtures only.
+
+### Browser fixtures and traces
+
+Generated projects accept `--browser`, `--headed`, `browserName`, `headless` and `reuseContext`.
+Each inner host starts the browsers which the outer process resolved, including the display.
+Three complete files cover them. They need all three engines, the full Chromium build and an
+X server, because upstream launches WebKit and Firefox and opens visible windows:
+
+```sh
+./pw install --headed
+for file in playwright.reuse playwright playwright.trace; do
+  python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 \
+    --report "$(echo "$file" | tr . -)" "playwright-test/$file.spec.ts" &
+done; wait
+```
+
+The step identifier of the test runner travels with every driver command. A trace reader
+therefore finds one action for a step and the commands behind it. A failed attempt writes
+its archive after the worker cleanup. When the failure limit interrupts a running test, the
+native runner closes the pipe of its host and waits up to five seconds, so that the host can
+save the trace. Which tests run, and in which order, does not depend on this.
+
+The trace pane reads recorded calls, logs, metadata and main-frame DOM snapshots
+from the attached archive. Search matches action titles and locator text.
+Double-click an action to isolate it and use **Show all** to return to the tree.
+The **Call** tab abbreviates long values on screen and copies the full value.
+Snapshot replay uses a sandboxed frame with scripts and external resources
+blocked. Form values, scroll positions and shadow trees require corresponding
+data in the recording. Nested frame replay is unsupported.
+
+Run `node --test tools/reference-ui-viewer-test.mjs` with the installed Chromium
+headless shell available through `PLAYWRIGHT_BROWSERS_PATH` to check the viewer
+against synthetic archives.

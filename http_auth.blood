@@ -43,6 +43,7 @@ fn Page.set_http_credentials(mut p: Page, context: str, value: str)
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { sessions.push(key.clone()) }
     }
     for key in sessions { p.apply_http_auth(context, key, clear)? }
+    if p.engine == "chromium" { p.sw_set_http_auth(context, clear)? }
 }
 
 fn Page.forget_challenges(mut p: Page, key: str) {

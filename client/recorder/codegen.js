@@ -277,10 +277,19 @@ function csharp(framework) {
     actionIndent: framework ? 8 : 0,
     header({browserName, launchOptions, contextOptions, deviceName}, body) {
       const regex = body.includes('new Regex(') ? 'using System.Text.RegularExpressions;\n' : '';
-      let context = object(contextOptions);
-      if (deviceName && !framework) {
-        const preset = 'playwright.Devices[' + JSON.stringify(deviceName) + ']';
-        context = context ? 'new(' + preset + ')' + context.slice(5) : preset;
+      let context;
+      if (!deviceName) {
+        context = object(contextOptions);
+      } else if (!sorted(contextOptions).length) {
+        context = (framework ? 'Playwright' : 'playwright') + '.Devices[' + value(deviceName) + ']';
+      } else {
+        // The CLI passes only overrides. Expand the preset without its launch metadata or host scale.
+        const {defaultBrowserType, deviceScaleFactor, ...device} = devices[deviceName];
+        if (browserName === 'webkit' && process.platform === 'linux') {
+          delete device.hasTouch;
+          delete device.isMobile;
+        }
+        context = object({...device, ...contextOptions});
       }
       if (framework) {
         const [name, before, attribute] = {
@@ -331,10 +340,46 @@ export function findLanguage(id) {
 }
 export const actionCode = (entry, id = 'playwright-test') => findLanguage(id).action(entry);
 
+// Replay recorded traffic before the first navigation. Keep recording options
+// out of the replay context so it cannot overwrite the archive.
+function harRoute(id, {path, urlFilter}) {
+  const file = JSON.stringify(path);
+  const glob = JSON.stringify(urlFilter);
+  if (id === 'playwright-test' || id === 'javascript') {
+    const target = id === 'javascript' ? 'context' : 'page';
+    const options = urlFilter ? ', {\n  url: ' + quoteJS(urlFilter) + '\n}' : '';
+    return 'await ' + target + '.routeFromHAR(' + quoteJS(path) + options + ');';
+  }
+  if (id.startsWith('python')) {
+    const target = id === 'python-pytest' ? 'page' : 'context';
+    return (id === 'python-async' ? 'await ' : '') + target + '.route_from_har(' +
+      file + (urlFilter ? ', url=' + glob : '') + ')';
+  }
+  if (id === 'java' || id === 'java-junit') {
+    const [target, type] = id === 'java-junit' ? ['page', 'Page'] : ['context', 'BrowserContext'];
+    const options = urlFilter ? ', new ' + type + '.RouteFromHAROptions()\n  .setUrl(' + glob + ')' : '';
+    return target + '.routeFromHAR(Paths.get(' + file + ')' + options + ');';
+  }
+  if (id.startsWith('csharp')) {
+    const target = id === 'csharp' ? 'context' : 'Context';
+    return 'await ' + target + '.RouteFromHARAsync(' + file + (urlFilter ? ', new()\n{\n    Url = ' + glob + ',\n}' : '') + ');';
+  }
+}
+
 export function generateSource(language, entries, options) {
-  const actions = entries.map(entry => language.action(entry)).filter(Boolean).map(code => indent(code, language.actionIndent));
+  const actions = [];
+  for (const entry of entries) {
+    const code = language.action(entry);
+    if (!code) continue;
+    const line = indent(code, language.actionIndent);
+    // An automatic check is a signal of the preceding action.
+    if (entry.action.automatic && actions.length) actions[actions.length - 1] += '\n' + line;
+    else actions.push(line);
+  }
+  const route = options.recordHar && harRoute(language.id, options.recordHar);
+  if (route) actions.unshift(indent(route, language.actionIndent));
   const header = language.header(options, actions.join('\n'));
   const footer = language.footer(options, !actions.length);
   return {id:language.id, label:language.label, group:language.group, isRecorded:true, header, footer, actions,
-    text:[header, ...actions, footer].filter((part, i) => part || i < 1).join('\n')};
+    text:[header, ...actions, footer].filter((part, i) => part || i < 1).join('\n') + (language.id === 'python-pytest' && !footer ? '\n' : '')};
 }

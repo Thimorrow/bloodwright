@@ -1,0 +1,555 @@
+namespace playwright
+
+struct ServiceWorkerTarget {
+    context: str
+    url: str = ""
+    world: str = ""
+    runtime: str = ""
+    loaded: bool = false
+    routing: bool = false
+    waiting_debugger: bool = false
+    network_disabled: bool = false
+}
+
+struct ServiceWorkerRun {
+    session: str
+    reply: str = ""
+}
+
+struct ServiceWorkerReply {
+    run: u64
+    stage: str
+}
+
+struct ServiceWorkerCommand {
+    key: str
+    method: str
+    value: str
+}
+
+struct ServiceWorkerStore {
+    targets: Map<str, ServiceWorkerTarget>
+    runs: Map<u64, ServiceWorkerRun>
+    replies: Map<u64, ServiceWorkerReply>
+    routing_contexts: Set<str>
+    paused_routes: Map<str, str>
+}
+
+fn ServiceWorkerStore.new() -> ServiceWorkerStore {
+    ServiceWorkerStore {
+        targets: Map.new<str, ServiceWorkerTarget>(),
+        runs: Map.new<u64, ServiceWorkerRun>(),
+        replies: Map.new<u64, ServiceWorkerReply>(),
+        routing_contexts: Set.new<str>(),
+        paused_routes: Map.new<str, str>(),
+    }
+}
+
+priv const SW_CLOSED: str = "Target page, context or browser has been closed"
+
+priv fn sw_offline_params(offline: bool) -> str {
+    "{\"offline\":$offline,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}"
+}
+
+priv struct SwSignal {
+    context: str
+    session: str
+    name: str
+    data: str
+    extra: str = ""
+}
+
+priv fn sw_signal(signal: SwSignal)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ctx = std.json.encode(signal.context)
+    let id = std.json.encode(signal.session)
+    std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":${std.json.encode(signal.name)},\"context\":$ctx,\"serviceWorker\":$id${signal.extra},\"data\":${signal.data}}\n")?
+}
+
+priv const SW_FETCH_PATTERNS: str = r#""patterns":[{"urlPattern":"*","requestStage":"Request"}]"#
+
+fn Page.sw_needs_fetch(p: Page, context: str) -> bool {
+    p.sw.routing_contexts.contains(context) || p.answers_challenges(context)
+}
+
+fn Page.sw_attach(mut p: Page, parent: str, session: str, raw_context: str, params: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let waiting = params.bool_or("waitingForDebugger", false)?
+    // Page-level auto-attach only pauses the service worker before its main
+    // script fetch. The browser-level session owns target tracking and CDP.
+    if !parent.is_empty() {
+        if waiting { p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")? }
+        return
+    }
+    let context = p.owner_context(raw_context)
+    let info = params.field("targetInfo")?
+    let url = info.str_or("url", "")?
+    if p.contexts.contains(context) {
+        let existing = p.sw.targets.contains(session)
+        let needs_fetch = p.sw_needs_fetch(context)
+        let target = ServiceWorkerTarget {
+            context: context.clone(),
+            url: url.clone(),
+            loaded: !waiting && !p.wait_for_worker_script,
+            routing: needs_fetch,
+            waiting_debugger: waiting,
+        }
+        p.service_workers.insert(session.clone(), context.clone())
+        p.sw.targets.insert(session.clone(), target)
+        if p.interactive && !p.attachment.enumerating && !existing {
+            sw_signal(SwSignal { context: context.clone(), session: session.clone(), name: "serviceworker", data: "{\"url\":${std.json.encode(url)}}" })?
+        }
+        if p.context_emulation.get_cloned(context) is .Some(options) {
+            if !options.timezone.is_empty() {
+                p.send_quietly(session, "Emulation.setTimezoneOverride", "{\"timezoneId\":${std.json.encode(options.timezone)}}")?
+            }
+            if !options.user_agent.is_empty() {
+                p.send_quietly(session, "Emulation.setUserAgentOverride", "{\"userAgent\":${std.json.encode(options.user_agent)}}")?
+            }
+        }
+        p.send_quietly(session, "Network.enable", "{}")?
+        if needs_fetch {
+            p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
+            let auth = p.answers_challenges(context)
+            p.send_quietly(session, "Fetch.enable", "{\"handleAuthRequests\":$auth,$SW_FETCH_PATTERNS}")?
+        }
+        if p.context_headers.get_cloned(context) is .Some(headers) {
+            p.send_quietly(session, "Network.setExtraHTTPHeaders", headers)?
+        }
+        if p.offline_states.get_cloned(context) ?? false {
+            p.send_quietly(session, "Network.emulateNetworkConditions", sw_offline_params(true))?
+        }
+        p.send_quietly(session, "Runtime.enable", "{}")?
+    }
+    if waiting {
+        p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
+    }
+    // Browser-wide auto-attach also discovers workers outside the managed
+    // contexts. Release the debugger after resuming these unrelated targets.
+    if !p.contexts.contains(context) {
+        p.send_quietly("", "Target.detachFromTarget", "{\"sessionId\":${std.json.encode(session)}}")?
+    }
+}
+
+fn Page.sw_detach(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = p.service_workers.remove(session)
+    let .Some(sw) = p.sw.targets.remove(session) else { return }
+    p.sw_forget_session_runs(session)
+    p.sw_forget_paused_routes(session)
+    if p.interactive {
+        sw_signal(SwSignal { context: sw.context, session: session.clone(), name: "serviceworkerclosed", data: "{}" })?
+    }
+}
+
+fn Page.sw_close_context(mut p: Page, context: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = p.sw.routing_contexts.remove(context)
+    let closing = p.context_service_workers(context)
+    for session in closing {
+        p.sw_detach(session)?
+    }
+}
+
+fn Page.sw_context_entries(p: Page, context: str) -> str {
+    let entries: Vec<str> = []
+    for session in p.sw.targets.keys_view() {
+        if p.sw.targets.get_view(session) is .Some(sw) && sw.context == context {
+            entries.push("{\"id\":${std.json.encode(session)},\"url\":${std.json.encode(sw.url)}}")
+        }
+    }
+    "[${std.text.join(entries, ",")}]"
+}
+
+fn Page.sw_context_of(p: Page, session: str) -> Option<str> {
+    if p.sw.targets.get_view(session) is .Some(sw) {
+        return .Some(sw.context.clone())
+    }
+    p.service_workers.get_cloned(session)
+}
+
+fn Page.sw_set_context_routes(mut p: Page, context: str, enabled: bool) fails { std.sys.IoError } {
+    if enabled {
+        let _ = p.sw.routing_contexts.insert(context.clone())
+    } else {
+        let _ = p.sw.routing_contexts.remove(context)
+    }
+    let auth = p.answers_challenges(context)
+    let want_fetch = enabled || auth
+    for session in p.context_service_workers(context) {
+        if p.sw.targets.get_cloned(session) is .Some(sw) {
+            if sw.network_disabled { continue }
+            sw.routing = want_fetch
+            p.sw.targets.insert(session.clone(), sw)
+        }
+        if !want_fetch {
+            p.send_quietly(session, "Fetch.disable", "{}")?
+        }
+        p.send_quietly(session, "Network.setCacheDisabled", "{\"cacheDisabled\":$enabled}")?
+        if want_fetch {
+            p.send_quietly(session, "Fetch.enable", "{\"handleAuthRequests\":$auth,$SW_FETCH_PATTERNS}")?
+        }
+    }
+}
+
+fn Page.sw_set_headers(mut p: Page, context: str, params: str) fails { std.sys.IoError } {
+    for session in p.context_service_workers(context) {
+        if p.sw.targets.get_view(session) is .Some(sw) && sw.network_disabled { continue }
+        p.send_quietly(session, "Network.setExtraHTTPHeaders", params)?
+    }
+}
+
+fn Page.sw_set_http_auth(mut p: Page, context: str, clear: bool) fails { std.sys.IoError } {
+    let auth = p.answers_challenges(context)
+    if !auth && !clear { return }
+    let want_fetch = auth || p.sw.routing_contexts.contains(context)
+    for session in p.context_service_workers(context) {
+        if p.sw.targets.get_cloned(session) is .Some(sw) {
+            if sw.network_disabled { continue }
+            sw.routing = want_fetch
+            p.sw.targets.insert(session.clone(), sw)
+        }
+        if want_fetch {
+            p.send_quietly(session, "Fetch.enable", "{\"handleAuthRequests\":$auth,$SW_FETCH_PATTERNS}")?
+        } else {
+            p.send_quietly(session, "Fetch.disable", "{}")?
+        }
+    }
+}
+
+priv fn Page.sw_forget_paused_routes(mut p: Page, session: str) {
+    let prefix = "$session "
+    let stale: Vec<str> = []
+    for key in p.sw.paused_routes.keys_view() {
+        if key.starts_with(prefix) { stale.push(key.clone()) }
+    }
+    for key in stale { let _ = p.sw.paused_routes.remove(key) }
+}
+
+priv fn Page.sw_forget_run(mut p: Page, run: u64) {
+    let _ = p.sw.runs.remove(run)
+    let stale: Vec<u64> = []
+    for id in p.sw.replies.keys_view() {
+        if p.sw.replies.get_view(id) is .Some(reply) && reply.run == run { stale.push(id) }
+    }
+    for id in stale {
+        let _ = p.sw.replies.remove(id)
+        let _ = p.quiet.insert(id)
+    }
+}
+
+priv fn Page.sw_forget_session_runs(mut p: Page, session: str) {
+    let runs: Vec<u64> = []
+    for run in p.sw.runs.keys_view() {
+        if p.sw.runs.get_view(run) is .Some(entry) && entry.session == session { runs.push(run) }
+    }
+    for run in runs { p.sw_forget_run(run) }
+}
+
+fn Page.sw_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(reply) = p.sw.replies.remove(msg.u64_or("id", 0)?) else { return false }
+    let .Some(run) = p.sw.runs.get_cloned(reply.run) else { return true }
+    if !run.reply.is_empty() { return true }
+    if msg.opt_field("error")? is .Some(error) {
+        let message = error.str_or("message", "Service worker evaluation failed")?
+        if message.contains("Session with given id not found") || message.contains("Target closed") {
+            message = SW_CLOSED
+        }
+        run.reply = "{\"error\":${std.json.encode(message)}}"
+    } else {
+        let result = msg.field("result")?
+        if result.opt_field("exceptionDetails")?.is_some() || result.bool_or("wasThrown", false)? {
+            run.reply = r#"{"error":"Service worker evaluation failed"}"#
+        } else if reply.stage == "init" {
+            if p.sw.targets.get_cloned(run.session) is .Some(sw) {
+                sw.runtime = result.field("result")?.field("objectId")?.as_str()?
+                p.sw.targets.insert(run.session.clone(), sw)
+            }
+            run.reply = r#"{"ok":true}"#
+        } else {
+            run.reply = result.field("result")?.field("value")?.as_str()?
+        }
+    }
+    p.sw.runs.insert(reply.run, run)
+    true
+}
+
+priv fn Page.sw_send(mut p: Page, session: str, method: str, params: str, run: u64, stage: str)
+    fails { std.sys.IoError } {
+    p.id += 1
+    let expected = p.id
+    if run != 0 { p.sw.replies.insert(expected, ServiceWorkerReply { run, stage: stage.clone() }) }
+    let id = std.json.encode(session)
+    p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":$params,\"sessionId\":$id}\0")?
+}
+
+fn Page.sw_observe(mut p: Page, session: str, msg: std.json.Cursor)
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
+    let .Some(sw) = p.sw.targets.get_cloned(session) else { return }
+    let method = msg.str_or("method", "")?
+    if method.is_empty() { return }
+    if method == "Inspector.targetCrashed" {
+        sw.runtime = ""
+        sw.loaded = false
+        p.sw.targets.insert(session.clone(), sw)
+        p.sw_forget_session_runs(session)
+        return
+    }
+    if method == "Inspector.targetReloadedAfterCrash" {
+        p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
+        return
+    }
+    if method == "Inspector.workerScriptLoaded" {
+        sw.loaded = true
+        p.sw.targets.insert(session.clone(), sw)
+        return
+    }
+    if method == "Runtime.executionContextCreated" {
+        if !p.wait_for_worker_script || sw.loaded == false {
+            let .Some(params) = msg.opt_field("params")? else { return }
+            let .Some(ctx) = params.opt_field("context")? else { return }
+            sw.world = "${ctx.u64_or("id", 0)?}"
+            if !p.wait_for_worker_script { sw.loaded = true }
+            p.sw.targets.insert(session.clone(), sw)
+        }
+        return
+    }
+    if method == "Runtime.executionContextsCleared" {
+        sw.world = ""
+        sw.runtime = ""
+        sw.loaded = false
+        p.sw.targets.insert(session.clone(), sw)
+        return
+    }
+    let .Some(params) = msg.opt_field("params")? else { return }
+    if !p.interactive { return }
+    if method == "Fetch.authRequired" {
+        return p.sw_challenge(session, sw.context, params)?
+    }
+    if method == "Fetch.requestPaused" {
+        return p.sw_intercept(session, sw.context, params)?
+    }
+    if method == "Network.requestWillBeSent" && p.sw.routing_contexts.contains(sw.context) {
+        let kind = params.str_or("type", "")?
+        if kind == "Fetch" || kind == "XHR" {
+            let id = params.field("requestId")?.as_str()?
+            p.route_types.insert("$session $id", std.text.ascii_lower_str(kind))
+        }
+    }
+    if (method == "Network.loadingFinished" || method == "Network.loadingFailed") && (!p.auth_requests.is_empty() || !p.route_types.is_empty()) {
+        let id = params.field("requestId")?.as_str()?
+        let _ = p.route_types.remove("$session $id")
+        if p.auth_requests.remove("$session $id") is .Some(key) { p.forget_challenges(key) }
+    }
+    if method == "Runtime.consoleAPICalled" {
+        let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
+            std.Malformed { .. } => fail BrowserError { message: "Invalid service worker console event" },
+            _ => ?
+        }
+        sw_signal(SwSignal { context: sw.context, session: session.clone(), name: "console", data: raw })?
+        return
+    }
+    if method == "Runtime.exceptionThrown" {
+        let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
+            std.Malformed { .. } => fail BrowserError { message: "Invalid service worker exception event" },
+            _ => ?
+        }
+        sw_signal(SwSignal { context: sw.context, session: session.clone(), name: "pageerror", data: raw })?
+        return
+    }
+    let name = match method {
+        "Network.requestWillBeSent" => "request",
+        "Network.responseReceived" => "response",
+        "Network.requestWillBeSentExtraInfo" => "requestheaders",
+        "Network.responseReceivedExtraInfo" => "responseheaders",
+        "Network.loadingFinished" => "requestfinished",
+        "Network.loadingFailed" => "requestfailed",
+        _ => ""
+    }
+    if name.is_empty() || sw.network_disabled { return }
+    p.trace_network_event(session, method, params)?
+    let extra = ""
+    if name == "request" {
+        let kind = resource_type(params)?
+        extra = ",\"resource\":${std.json.encode(kind)}"
+    }
+    let raw = try { std.text.from_utf8_slice(params.raw()?)? } catch {
+        std.Malformed { .. } => fail BrowserError { message: "Invalid service worker network event" },
+        _ => ?
+    }
+    sw_signal(SwSignal { context: sw.context, session: session.clone(), name, data: raw, extra })?
+}
+
+priv fn Page.sw_challenge(mut p: Page, source: str, context: str, event: std.json.Cursor)
+    fails { std.sys.IoError, std.json.Bad } {
+    let id = event.field("requestId")?.as_str()?
+    let challenge = event.field("authChallenge")?
+    let from_proxy = challenge.str_or("source", "")? == "Proxy"
+    let key = if from_proxy { "$source $id proxy" } else { "$source $id" }
+    let answer = r#"{"response":"CancelAuth"}"#
+    if from_proxy && !p.auth_attempts.contains(key) {
+        if p.proxy_login(context) is .Some(proxy) {
+            let _ = p.auth_attempts.insert(key.clone())
+            answer = "{\"response\":\"ProvideCredentials\",\"username\":${std.json.encode(proxy.username)},\"password\":${std.json.encode(proxy.password)}}"
+        }
+    } else if challenge.str_or("source", "")? == "Server" && !p.auth_attempts.contains(key) {
+        let url = event.field("request")?.field("url")?.as_str()?
+        if p.http_credentials.get_cloned(context) is .Some(value) {
+            for item in std.json.decode<Vec<HttpCredential>>(value)? {
+                if !item.origin.is_empty() && !url.starts_with("${item.origin}/") { continue }
+                let _ = p.auth_attempts.insert(key.clone())
+                answer = "{\"response\":\"ProvideCredentials\",\"username\":${std.json.encode(item.username)},\"password\":${std.json.encode(item.password)}}"
+                break
+            }
+        }
+    }
+    p.send_quietly(source, "Fetch.continueWithAuth", "{\"requestId\":${std.json.encode(id)},\"authChallengeResponse\":$answer}")?
+}
+
+priv fn Page.sw_intercept(mut p: Page, source: str, context: str, event: std.json.Cursor)
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
+    let request_id = event.field("requestId")?.as_str()?
+    if p.answers_challenges(context) {
+        let net_id = event.str_or("networkId", request_id)?
+        p.auth_requests.insert("$source $net_id", "$source $request_id")
+    }
+    if !p.sw.routing_contexts.contains(context) {
+        return p.send_quietly(source, "Fetch.continueRequest", "{\"requestId\":${std.json.encode(request_id)}}")?
+    }
+    let req = event.opt_field("request")? ?? event
+    let url = req.field("url")?.as_str()?
+    let verb = req.field("method")?.as_str()?
+    let resource = resource_type(event)?
+    if resource == "xhr" {
+        if verb == "OPTIONS" && is_cors_preflight(req)? {
+            resource = "preflight"
+        } else {
+            resource = p.xhr_kind(source, event.str_or("networkId", "")?)?
+        }
+    }
+    let key = std.json.encode(request_id)
+    let ctx = std.json.encode(context)
+    let sw = std.json.encode(source)
+    let net = std.json.encode(event.str_or("networkId", request_id)?)
+    let raw = try { std.text.from_utf8_slice(req.raw()?)? } catch {
+        std.Malformed { .. } => fail BrowserError { message: "Invalid service worker request" },
+        _ => ?
+    }
+    let redirect = event.opt_str("redirectedRequestId")?.is_some() || event.opt_str("redirectedFrom")?.is_some()
+    std.sys.Stdio.write_out("{\"event\":\"route\",\"id\":$key,\"networkId\":$net,\"redirect\":$redirect,\"context\":$ctx,\"serviceWorker\":$sw,\"page\":\"\",\"url\":${std.json.encode(url)},\"method\":${std.json.encode(verb)},\"resource\":${std.json.encode(resource)},\"request\":$raw}\n")?
+    loop {
+        let line = p.read_sub_reply("Client ended while routing service worker request", "Route reply exceeds 16 MiB")?
+        let reply = std.json.Cursor.new(line)
+        if reply.field("id")?.as_str()? != request_id { fail BrowserError { message: "Mismatched route reply" } }
+        let action = reply.field("action")?.as_str()?
+        if action == "defer" {
+            p.sw.paused_routes.insert("$source $request_id", context.clone())
+            return
+        }
+        return p.route_reply(source, "", request_id, reply)?
+    }
+}
+
+fn Page.sw_resume_route(mut p: Page, context: str, session: str, payload: str)
+    fails { std.json.Bad, std.sys.IoError, BrowserError } {
+    let reply = std.json.Cursor.new(payload)
+    let id = reply.field("id")?.as_str()?
+    let key = "$session $id"
+    let .Some(owner) = p.sw.paused_routes.get_cloned(key) else {
+        fail BrowserError { message: "No pending route for this service worker request" }
+    }
+    if owner != context { fail BrowserError { message: "Service worker route belongs to another context" } }
+    let _ = p.sw.paused_routes.remove(key)
+    p.route_reply(session, "", id, reply)?
+}
+
+fn Page.sw_response_body(mut p: Page, context: str, session: str, request_id: str) -> str
+    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    let .Some(sw) = p.sw.targets.get_view(session) else { fail BrowserError { message: SW_CLOSED } }
+    if sw.context != context { fail BrowserError { message: "Service worker belongs to another context" } }
+    let active = p.session.clone()
+    p.session = session.clone()
+    defer { p.session = active }
+    p.response_body(request_id)?
+}
+
+fn Page.sw_command(mut p: Page, context: str, command: ServiceWorkerCommand) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let ServiceWorkerCommand { key, method, value } = command
+    if method == "sw.events" {
+        if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+        if p.pump()? && p.has_pending() { return "more" }
+        return ""
+    }
+    if method == "sw.setRoutes" {
+        if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
+        let enabled = std.json.Cursor.new(value).as_bool()?
+        p.sw_set_context_routes(context, enabled)?
+        return ""
+    }
+    if method == "sw.resume" {
+        p.sw_resume_route(context, key, value)?
+        return ""
+    }
+    if method == "sw.body" {
+        return p.sw_response_body(context, key, value)?
+    }
+    if method == "sw.disableNetwork" {
+        let .Some(sw) = p.sw.targets.get_cloned(key) else { return "" }
+        if sw.context != context { fail BrowserError { message: "Service worker belongs to another context" } }
+        sw.network_disabled = true
+        p.sw.targets.insert(key.clone(), sw)
+        p.send_quietly(key, "Network.disable", "{}")?
+        p.send_quietly(key, "Fetch.disable", "{}")?
+        return ""
+    }
+    let .Some(sw) = p.sw.targets.get_cloned(key) else { fail BrowserError { message: SW_CLOSED } }
+    if sw.context != context { fail BrowserError { message: "Service worker belongs to another context" } }
+    if method == "sw.poll" {
+        let id = std.json.Cursor.new(value).field("id")?.as_u64()?
+        if p.sw.runs.get_view(id) is .Some(run) && run.session == key && run.reply.is_empty() { let _ = p.pump()? }
+        let .Some(run) = p.sw.runs.get_cloned(id) else { fail BrowserError { message: SW_CLOSED } }
+        if run.session != key { fail BrowserError { message: "Evaluation belongs to another service worker" } }
+        if run.reply.is_empty() { return r#"{"pending":true}"# }
+        p.sw_forget_run(id)
+        return run.reply.clone()
+    }
+    if !sw.loaded {
+        let _ = p.pump()?
+        if !p.sw.targets.contains(key) { fail BrowserError { message: SW_CLOSED } }
+        // If we got an execution context and wait_for_worker_script was true,
+        // wait until workerScriptLoaded arrives. Still allow connectOverCDP
+        // workers attached without waitingForDebugger.
+        return r#"{"pending":true}"#
+    }
+    let run = p.id + 1
+    if method == "sw.init" {
+        let expression = std.json.encode("(${HANDLE_RUNTIME})($run, null)")
+        p.sw.runs.insert(run, ServiceWorkerRun { session: key.clone() })
+        p.sw_send(key, "Runtime.evaluate", "{\"expression\":$expression}", run, "init")?
+    } else if method == "sw.evaluate" {
+        // An idle MV3 worker can restart on the same target. No evaluation
+        // has been sent yet, so the client can safely rebuild its registry.
+        if sw.runtime.is_empty() { return r#"{"needsInit":true}"# }
+        let params = std.json.Cursor.new(value)
+        let op = params.field("op")?.as_str()?
+        let data = std.json.encode(params.field("payload")?.as_str()?)
+        let remote = params.str_or("objectId", "")?
+        let args = if remote.is_empty() { "" } else { "{\"objectId\":${std.json.encode(remote)}}" }
+        let call = if op == "handle.adopt" && !remote.is_empty() {
+            "registry.adopt(JSON.parse($data).id, remote);return JSON.stringify({ok:true})"
+        } else if op == "handle.adopt" {
+            "const arg=JSON.parse($data);registry.adopt(arg.id,registry.decode(arg.wire));return JSON.stringify({ok:true})"
+        } else if op == "handle.evaluate" {
+            "return registry.evaluateValue($data)"
+        } else {
+            "return registry.perform(null,${std.json.encode(op)},'',JSON.parse($data),true)"
+        }
+        let object = std.json.encode(sw.runtime)
+        let code = std.json.encode("function(remote){const registry=this;$call}")
+        let input = "{\"functionDeclaration\":$code,\"objectId\":$object,\"arguments\":[$args],\"returnByValue\":true,\"awaitPromise\":true}"
+        p.sw.runs.insert(run, ServiceWorkerRun { session: key.clone() })
+        p.sw_send(key, "Runtime.callFunctionOn", input, run, "value")?
+    } else {
+        fail BrowserError { message: "Unknown service worker command $method" }
+    }
+    "{\"pending\":true,\"id\":$run}"
+}

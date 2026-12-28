@@ -23,6 +23,11 @@ lines.on('line', line => {
   if (process.env.MOCK_LOG)
     writeFileSync(process.env.MOCK_LOG, line + '\n', { flag: 'a' });
 
+  if (method === 'browser.version' && process.env.MOCK_STALL_VERSION) {
+    writeFileSync(process.env.MOCK_STALL_VERSION, String(process.pid));
+    setTimeout(() => process.exit(1), 10000);
+    return;
+  }
   const reply = { id, ok: true, value: '' };
   switch (method) {
     case 'handle.evaluate':

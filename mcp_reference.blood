@@ -13,15 +13,15 @@ priv const REFERENCE_TOOLS: str = r#"
 {"name":"browser_wait_for","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"textGone":{"type":"string"},"time":{"type":"integer"}}}}
 "#
 
-fn reference_tools(config: str) -> str fails { std.json.Bad } {
+fn Page.reference_tools(mut p: Page, config: str) -> str needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, std.Malformed } {
     let list = REFERENCE_TOOLS.replace("\n", "")
     let opts = std.json.Cursor.new(config)
     if opts.bool_or("inlineOnly", false)? {
         list = list.replace(r#","filename":{"type":"string"}"#, "")
-        list.push(r#",{"name":"browser_type","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"slowly":{"type":"boolean"},"submit":{"type":"boolean"}},"required":["target","text"]}}"#)
-        list.push(r#",{"name":"browser_press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}"#)
-        list.push(r#",{"name":"browser_hover","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}"#)
     }
+    list.push(r#",{"name":"browser_type","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"slowly":{"type":"boolean"},"submit":{"type":"boolean"}},"required":["target","text"]}}"#)
+    list.push(r#",{"name":"browser_press_key","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}"#)
+    list.push(r#",{"name":"browser_hover","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}"#)
     if opts.bool_or("testing", false)? {
         list.push(r#",{"name":"browser_verify_element_visible","inputSchema":{"type":"object","properties":{"role":{"type":"string"},"accessibleName":{"type":"string"}},"required":["role","accessibleName"]}}"#)
         list.push(r#",{"name":"browser_verify_text_visible","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}"#)
@@ -33,6 +33,68 @@ fn reference_tools(config: str) -> str fails { std.json.Bad } {
     }
     if opts.bool_or("network", false)? {
         list.push(r#",{"name":"browser_network_state_set","inputSchema":{"type":"object","properties":{"state":{"enum":["online","offline"]}},"required":["state"]}}"#)
+    }
+    if !opts.bool_or("inlineOnly", false)? {
+        if opts.bool_or("network", false)? {
+            list.push(r#",{"name":"browser_route","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"},"body":{"type":"string"},"bodyFile":{"type":"string"},"status":{"type":"integer"},"contentType":{"type":"string"},"headers":{"type":"array","items":{"type":"string"}},"removeHeaders":{"type":"string"},"resourceType":{"type":"string"},"abort":{"type":"string"},"allowOrigin":{"type":"string"},"upstream":{"type":"string"}},"required":["pattern"]}},{"name":"browser_route_list","inputSchema":{"type":"object","properties":{}}},{"name":"browser_unroute","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"}}}}"#)
+        }
+        if opts.opt_field("video")?.is_some() {
+            list.push(r#",{"name":"browser_start_video","inputSchema":{"type":"object","properties":{}}},{"name":"browser_stop_video","inputSchema":{"type":"object","properties":{}}}"#)
+        }
+        list.push(reference_form_tools())
+        list.push(reference_extra_tools(opts.bool_or("vision", false)?))
+        list.push(",${reference_console_tools()},${reference_network_tools()}")
+        list.push(r#",{"name":"browser_handle_dialog","inputSchema":{"type":"object","properties":{"accept":{"type":"boolean"},"promptText":{"type":"string"}},"required":["accept"]}}"#)
+        list.push(r#",{"name":"browser_drag","inputSchema":{"type":"object","properties":{"startElement":{"type":"string"},"startTarget":{"type":"string"},"endElement":{"type":"string"},"endTarget":{"type":"string"}},"required":["startTarget","endTarget"]}}"#)
+        if opts.bool_or("pdf", false)? {
+            list.push(r#",{"name":"browser_pdf_save","inputSchema":{"type":"object","properties":{"filename":{"type":"string"}}}}"#)
+        }
+        if opts.bool_or("config", false)? {
+            list.push(r#",{"name":"browser_get_config","inputSchema":{"type":"object","properties":{}}}"#)
+        }
+        list.push(r#",{"name":"browser_tabs","inputSchema":{"type":"object","properties":{"action":{"enum":["list","new","select","close"]},"index":{"type":"integer"},"url":{"type":"string"},"isolatedContext":{"type":"string"}},"required":["action"]}}"#)
+    }
+    if opts.bool_or("storage", false)? {
+        if !opts.bool_or("inlineOnly", false)? {
+            list.push(r#",{"name":"browser_storage_state","inputSchema":{"type":"object","properties":{"filename":{"type":"string"}}}}"#)
+            list.push(r#",{"name":"browser_set_storage_state","inputSchema":{"type":"object","properties":{"filename":{"type":"string"}},"required":["filename"]}}"#)
+        }
+        list.push(r#",{"name":"browser_cookie_list","inputSchema":{"type":"object","properties":{"domain":{"type":"string"},"path":{"type":"string"}}}}"#)
+        list.push(r#",{"name":"browser_cookie_get","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}"#)
+        list.push(r#",{"name":"browser_cookie_set","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"value":{"type":"string"},"domain":{"type":"string"},"path":{"type":"string"},"expires":{"type":"number"},"httpOnly":{"type":"boolean"},"secure":{"type":"boolean"},"sameSite":{"enum":["Strict","Lax","None"]}},"required":["name","value"]}}"#)
+        list.push(r#",{"name":"browser_cookie_delete","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"domain":{"type":"string"},"path":{"type":"string"}},"required":["name"]}}"#)
+        list.push(r#",{"name":"browser_cookie_clear","inputSchema":{"type":"object","properties":{}}}"#)
+        for area in ["localstorage", "sessionstorage"] {
+            for action in ["list", "clear"] {
+                list.push(",{\"name\":\"browser_${area}_$action\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+            }
+            for action in ["get", "delete"] {
+                list.push(",{\"name\":\"browser_${area}_$action\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}}")
+            }
+            list.push(",{\"name\":\"browser_${area}_set\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]}}")
+        }
+    }
+    if p.web_enabled(opts)? {
+        try {
+            p.web_refresh()?
+            for (session, raw) in p.web_tools {
+                if session != p.session { continue }
+                let tool = std.json.Cursor.new(raw)
+                let name = "webmcp_${tool.field("name")?.as_str()?}"
+                let hints = tool.opt_field("annotations")? ?? std.json.Cursor.new("{}")
+                let read = hints.bool_or("readOnly", false)?
+                let description = "[UNTRUSTED: provided by the current page] "
+                if read { description.push("[READ-ONLY] ") }
+                let consequential = hints.bool_or("consequential", false)?
+                if consequential { description.push("[CONSEQUENTIAL: confirm before invoking] ") }
+                description.push(tool.str_or("description", "")?)
+                let schema = if tool.opt_field("inputSchema")? is .Some(input) { std.text.from_utf8_slice(input.raw()?)? } else { r#"{"type":"object","properties":{}}"# }
+                list.push(",{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(description)},\"annotations\":{\"readOnlyHint\":$read,\"destructiveHint\":$consequential},\"inputSchema\":$schema}")
+            }
+        } catch {
+            BrowserError { .. } | std.sys.IoError { .. } => return "{\"tools\":[$list]}",
+            _ => ?
+        }
     }
     "{\"tools\":[$list]}"
 }
@@ -48,32 +110,622 @@ fn reference_call(mut p: Page, mut state: AgentState, params: std.json.Cursor) -
         let args = if params.opt_field("arguments")? is .Some(input) {
             std.text.from_utf8_slice(input.raw()?)?
         } else { "{}" }
+        p.reference_start(mut state)?
+        // Another client can close a tab or a dialog between two calls.
+        let name = params.field("name")?.as_str()?
+        let tab_command = p.attachment.extension && name == "browser_tabs"
+        let closed = if p.attachment.connected { p.reference_sync(mut state, tab_command)? } else { "" }
         let config = state.reference.clone()
-        let text = p.reference_tool(mut state, std.json.Cursor.new(config), params.field("name")?.as_str()?, std.json.Cursor.new(args))?
-        reference_result(text, false)
+        let settings = std.json.Cursor.new(config)
+        if name.starts_with("webmcp_") && p.web_enabled(settings)? { return p.web_invoke(name, args)? }
+        if name == "browser_take_screenshot" && !settings.bool_or("inlineOnly", false)? {
+            let reply = p.reference_screenshot(settings, std.json.Cursor.new(args))?
+            if std.json.Cursor.new(config).str_or("codegen", "")? != "none" { return reply }
+            return reference_strip_reply(reply)?
+        }
+        let text = p.reference_tool(mut state, std.json.Cursor.new(config), name, std.json.Cursor.new(args))?
+        reference_scrub_artifact(std.json.Cursor.new(config), name, std.json.Cursor.new(args))?
+        let console_ev = reference_console_events(std.json.Cursor.new(config), p.console_flush(std.json.Cursor.new(state.reference))?)?
+        let dl_ev = p.mcp_download_events(std.json.Cursor.new(config))?
+        if !closed.is_empty() { dl_ev.push("- Current tab was closed: $closed") }
+        if p.attachment.connected && p.mcp_modal_kind.is_empty() && !p.session.is_empty() {
+            // A page which cannot answer keeps its previous address.
+            state.current_url = try { p.eval_string("location.href")? } catch {
+                BrowserError { .. } => state.current_url.clone(),
+                _ => ?
+            }
+            // Other clients of this browser learn of a change from their own events.
+            // Settle before replying, so that the user's side has caught up.
+            let settled = std.sys.Clock.now() + std.json.Cursor.new(config).u64_or("settleTimeout", 100)? * 1000000
+            while std.sys.Clock.now() < settled && p.mcp_modal_kind.is_empty() { let _ = p.browser_command("browser.poll", "")? }
+        }
+        if !console_ev.is_empty() {
+            text.push(console_ev)
+            if !dl_ev.is_empty() { text.push("\n${std.text.join(dl_ev, "\n")}") }
+        } else if !dl_ev.is_empty() {
+            text.push("\n### Events\n${std.text.join(dl_ev, "\n")}")
+        }
+        reference_result(reference_finish(std.json.Cursor.new(config), text)?, false)
     } catch {
-        BrowserError { message } => reference_result("### Error\n$message", true),
+        BrowserError { message } => reference_result(reference_safe_error(state.reference, message), true),
         std.json.Bad { .. } | std.Malformed { .. } => reference_result("### Error\nInvalid tool arguments or browser response", true),
         std.sys.IoError { .. } => reference_result("### Error\nMCP I/O failed", true)
     }
 }
 
-priv fn reference_artifact(name: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError, BrowserError } {
+// Handle what the browser sent since the last call. Returns the address of the
+// current tab if it is gone, after selecting another one.
+priv fn Page.reference_sync(mut p: Page, mut state: AgentState, allow_empty: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.browser_command("browser.poll", "")?
+    let remaining: Vec<ReferenceTab> = []
+    for tab in state.reference_tabs {
+        if p.tabs.contains(tab.session) { remaining.push(tab.clone()) }
+    }
+    // The extension sends attach/detach events when a user changes the
+    // approved tab group. Preserve existing indices and append new members.
+    if p.attachment.extension {
+        for session in p.tabs.keys_view() {
+            let .Some(tab) = p.tabs.get_view(session) else { continue }
+            if tab.context != p.attachment.context { continue }
+            let known = for item in remaining { if item.session == session { break true } } else { false }
+            if !known { remaining.push(ReferenceTab { context: tab.context.clone(), session: session.clone(), label: "default" }) }
+        }
+    }
+    state.reference_tabs = remaining
+    if p.tabs.contains(p.session) { return "" }
+    p.mcp_chooser = ""
+    p.mcp_modal_kind = ""
+    p.mcp_modal_message = ""
+    p.mcp_modal_source = ""
+    p.mcp_modal_dialog_id = ""
+    if state.reference_tabs.is_empty() {
+        // Listing an empty group or opening a new tab must not implicitly
+        // create a second blank tab after the last member has left.
+        if allow_empty { return std.mem.take(mut state.current_url) }
+        let context = p.attachment.context.clone()
+        state.reference_tabs.push(ReferenceTab { context: context.clone(), session: p.new_page(context)?, label: "default" })
+    }
+    let next = state.reference_tabs[0].clone()
+    p.select_page(next.context, next.session)?
+    state.context = next.context.clone()
+    state.current_url.clone()
+}
+
+// The WebMCP tools which the page itself registers, as (count, listing). Every
+// name, description and schema is page text.
+priv fn Page.reference_webmcp(mut p: Page, config: std.json.Cursor) -> (u64, str)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !config.bool_or("webmcp", true)? { return (0, "") }
+    let .Some(args) = config.opt_field("launchArgs")? else { return (0, "") }
+    if !args.decode<Vec<str>>()?.contains("--enable-features=WebMCP") { return (0, "") }
+    let listing = std.json.Cursor.new(p.eval_string(REFERENCE_WEBMCP)?)
+    (listing.field("count")?.as_u64()?, listing.field("text")?.as_str()?)
+}
+
+priv const REFERENCE_WEBMCP: str = r#"(async () => {
+  const context = document.modelContext ?? navigator.modelContext;
+  const tools = (await context?.getTools?.() ?? [])
+    .filter(tool => 'source' in tool ? tool.source === window : !('window' in tool) || tool.window === window);
+  const line = value => String(value ?? '').replace(/\s+/g, ' ').slice(0, 1024);
+  const lines = ['- webmcp tools (page-provided, untrusted):'];
+  for (const tool of tools.slice(0, 64)) {
+    const hints = ['readOnly', 'untrustedContent', 'consequential'].filter(name => tool.annotations?.[name + 'Hint']);
+    lines.push('  - ' + line(tool.name) + (hints.length ? ' [' + hints.join(', ') + ']' : '') + ': ' + line(tool.description));
+    let schema = tool.inputSchema;
+    try { if (typeof schema === 'string') schema = JSON.parse(schema); } catch {}
+    if (schema !== undefined) lines.push('    - inputSchema: ' + JSON.stringify(schema).slice(0, 8192));
+  }
+  return JSON.stringify({count: tools.length, text: tools.length ? lines.join('\n') : ''});
+})()"#
+
+// The harness validates context settings before launch. The agent has already
+// opened a plain context, so replace it once, before the first tool runs.
+priv fn Page.reference_start(mut p: Page, mut state: AgentState) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let config = std.json.Cursor.new(state.reference)
+    if config.bool_or("started", false)? { return }
+    if p.attachment.connected && state.context.is_empty() {
+        // Attach only after the extension has approved this client's tabs.
+        let _ = p.browser_command("browser.connect", "")?
+        let raw = p.browser_command("browser.attach", r#"{"noDefaults":true}"#)?
+        if !p.attachment.extension { fail BrowserError { message: "Expected the extension transport" } }
+        let info = std.json.Cursor.new(raw)
+        state.context = info.field("context")?.as_str()?
+        let pages = info.field("pages")?
+        while pages.next_elem()? is .Some(page) {
+            state.reference_tabs.push(ReferenceTab { context: state.context.clone(), session: page.field("id")?.as_str()?, label: "default" })
+        }
+        state.reference = "{\"started\":true,${state.reference[1..state.reference.len()]}"
+        return
+    }
+    // Attachment already applied the settings to a default context.
+    let attached = !p.attachment.context.is_empty() && p.attachment.context == state.context
+    if !attached && config.opt_field("context")?.is_some() {
+        let .Some(options) = config.opt_field("context")? else { return }
+        let previous = p.session.clone()
+        let context = p.create_driver_context(std.text.from_utf8_slice(options.raw()?)?)?
+        try {
+            let _ = p.new_page(context)?
+            if config.opt_field("storageState")? is .Some(saved) {
+                let _ = p.storage_command(context, "storage.importState", std.text.from_utf8_slice(saved.raw()?)?)?
+            }
+        } catch {
+            e => {
+                p.close_context(context)?
+                p.session = previous
+                fail e
+            }
+        }
+        p.close_context(state.context)?
+        state.context = context
+    }
+    if config.opt_field("media")? is .Some(media) { state.media = std.text.from_utf8_slice(media.raw()?)? }
+    if !config.bool_or("inlineOnly", false)? {
+        p.mcp_routes.configure(config)?
+        if p.mcp_routes.active() { p.set_routes(r#"{"context":true,"page":false}"#)? }
+        p.mcp_dialogs = true
+        p.downloads.mcp_mode = true
+        // A connected browser keeps its own downloads, viewport and navigator.
+        if !p.attachment.connected && p.downloads.dirs.get_view(state.context).is_none() {
+            p.setup_downloads(state.context, std.json.Cursor.new("{}"))?
+        }
+        p.reference_intercept_files()?
+        if !p.attachment.connected && config.opt_field("context")?.is_none() {
+            let _ = p.capture_command("capture.setViewportSize", "", "{\"width\":1280,\"height\":720}")?
+        }
+        if !p.attachment.connected {
+            let _ = p.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => false });")?
+        }
+        if config.opt_field("grantPermissions")? is .Some(perms) {
+            let raw_perms = std.text.from_utf8_slice(perms.raw()?)?
+            let _ = p.storage_command(state.context, "storage.grantPermissions", "{\"permissions\":$raw_perms}")?
+        }
+        if config.opt_field("initScript")? is .Some(scripts) {
+            let list = scripts
+            while list.next_elem()? is .Some(item) {
+                let path = item.as_str()?
+                let src = std.sys.Fs.read_text(path)?
+                let _ = p.add_init_script(src)?
+            }
+        }
+    }
+    state.reference = "{\"started\":true,${state.reference[1..state.reference.len()]}"
+}
+
+// Configured secrets as (name, value), longest value first so that one secret
+// inside another cannot leave a fragment behind.
+priv fn reference_secrets(config: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let found: Vec<(str, str)> = []
+    let .Some(secrets) = config.opt_field("secrets")? else { return found }
+    let raw = std.text.from_utf8_lossy(secrets.raw()?)
+    let scan = std.json.Cursor.new(raw)
+    while scan.next_field()? is .Some(field) {
+        let value = field.value.as_str()?
+        if !value.is_empty() { found.push((field.key_str()?, value)) }
+    }
+    found.sort_by({ a, b => b.1.len().cmp(a.1.len()) })
+    found
+}
+
+// Typing a secret's name types its value.
+priv fn reference_typed(config: std.json.Cursor, text: str) -> str fails { std.json.Bad } {
+    for (name, value) in reference_secrets(config)? {
+        if name == text { return value.clone() }
+    }
+    text.clone()
+}
+
+// Generated code reads a typed secret from the environment.
+priv fn reference_env_code(config: std.json.Cursor, lang: str, code: str) -> str fails { std.json.Bad } {
+    let out = code.clone()
+    for (name, value) in reference_secrets(config)? {
+        let lookup = if lang == "python" { "os.environ[${std.json.encode(name)}]" }
+            else if lang == "java" { "System.getenv(${std.json.encode(name)})" }
+            else if lang == "csharp" { "Environment.GetEnvironmentVariable(${std.json.encode(name)})" }
+            else { "process.env[${reference_quote(name)}]" }
+        out = out.replace(reference_literal(lang, value), lookup)
+    }
+    out
+}
+
+priv fn reference_value_end(text: str) -> u64 {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // & # space " ' ` < > \ and line breaks or tabs
+        if b == 38 || b == 35 || b == 32 || b == 34 || b == 39 || b == 96 || b == 60 || b == 62 || b == 92 || b == 10 || b == 13 || b == 9 { return i }
+        // A closing parenthesis ends a Markdown link, only at the end of a line.
+        if b == 41 && (i + 1 == text.len() || text.byte(i + 1) == 10 || text.byte(i + 1) == 32) { return i }
+    }
+    text.len()
+}
+
+priv fn reference_redact_param(text: str, name: str) -> str {
+    let out = text.clone()
+    for separator in ["?", "&", "#"] {
+        let needle = "$separator$name="
+        if !out.contains(needle) { continue }
+        let parts = out.split(needle)
+        let next = parts.get_cloned(0) ?? ""
+        for i in 1..parts.len() {
+            let part = parts.get_cloned(i) ?? ""
+            let end = reference_value_end(part)
+            next.push(needle)
+            if end > 0 { next.push("<redacted>") }
+            next.push(part[end..part.len()].clone())
+        }
+        out = next
+    }
+    out
+}
+
+// Applied to everything that leaves the server as text.
+priv fn reference_redact(config: std.json.Cursor, text: str) -> str fails { std.json.Bad } {
+    let out = text.clone()
+    if config.opt_field("redactUrlParams")? is .Some(list) {
+        let params = list
+        while params.next_elem()? is .Some(item) { out = reference_redact_param(out, item.as_str()?) }
+    }
+    for (name, value) in reference_secrets(config)? { out = out.replace(value, "<secret>$name</secret>") }
+    out
+}
+
+priv fn reference_drop_code(text: str) -> str {
+    let header = "### Ran Playwright code\n```"
+    let parts = text.split(header)
+    if parts.len() < 2 { return text.clone() }
+    let lines = (parts.get_cloned(parts.len() - 1) ?? "").split("\n")
+    let rest: Vec<str> = []
+    let closed = false
+    for i in 1..lines.len() {
+        let line = lines.get_cloned(i) ?? ""
+        if closed { rest.push(line) }
+        else if line == "```" { closed = true }
+    }
+    if !closed { return text.clone() }
+    let out = std.text.join(parts.slice(0, parts.len() - 1), header)
+    out.push(std.text.join(rest, "\n"))
+    out.trim().clone()
+}
+
+priv fn reference_strip_reply(reply: str) -> str fails { std.json.Bad } {
+    let content = std.json.Cursor.new(reply).field("content")?
+    let blocks: Vec<str> = []
+    while content.next_elem()? is .Some(item) {
+        let block = std.text.from_utf8_slice(item.raw()?) ?? ""
+        if std.json.Cursor.new(block).field("type")?.as_str()? == "text" {
+            let text = reference_drop_code(std.json.Cursor.new(block).field("text")?.as_str()?)
+            blocks.push("{\"type\":\"text\",\"text\":${std.json.encode(text)}}")
+        } else { blocks.push(block) }
+    }
+    "{\"content\":[${std.text.join(blocks, ",")}]}"
+}
+
+priv fn reference_finish(config: std.json.Cursor, text: str) -> str fails { std.json.Bad } {
+    let out = if config.str_or("codegen", "")? == "none" { reference_drop_code(text) } else { text.clone() }
+    reference_redact(config, out)?
+}
+
+// An error message can quote page URLs or typed values.
+priv fn reference_safe_error(config: str, message: str) -> str {
+    try { reference_redact(std.json.Cursor.new(config), "### Error\n$message")? }
+    catch { std.json.Bad { .. } => "### Error\nInvalid configuration" }
+}
+
+// Files the caller named hold the same page text as an inline reply.
+priv fn reference_scrub_artifact(config: std.json.Cursor, name: str, args: std.json.Cursor)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let tools: Vec<str> = ["browser_console_messages", "browser_network_requests", "browser_network_request", "browser_evaluate", "browser_find"]
+    if !tools.contains(name) { return }
+    let file = args.str_or("filename", "")?
+    if !file.is_empty() { reference_scrub(config, file)? }
+}
+
+priv fn reference_scrub(config: std.json.Cursor, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    // A binary body is not text, so there is nothing to replace in it.
+    let data = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let clean = reference_redact(config, data)?
+    if clean != data { std.sys.Fs.write_atomic(path, std.bytes.of_str(clean))? }
+}
+
+// --codegen. Actions are written in the chosen language; anything without an
+// equivalent here stays JavaScript.
+priv fn reference_language(config: std.json.Cursor) -> str fails { std.json.Bad } {
+    let lang = config.str_or("codegen", "typescript")?
+    if lang == "python" || lang == "java" || lang == "csharp" { lang } else { "typescript" }
+}
+
+priv fn reference_fence(lang: str) -> str {
+    if lang == "typescript" { "js" } else { lang.clone() }
+}
+
+priv fn reference_literal(lang: str, text: str) -> str {
+    if lang == "typescript" { reference_quote(text) } else { std.json.encode(text) }
+}
+
+priv fn reference_snake(method: str) -> str {
+    for (from, to) in [("selectOption", "select_option"), ("pressSequentially", "press_sequentially"),
+        ("toBeVisible", "to_be_visible"), ("toHaveValue", "to_have_value"), ("toBeChecked", "to_be_checked"),
+        ("goBack", "go_back")] {
+        if method == from { return to.clone() }
+    }
+    method.clone()
+}
+
+priv fn reference_pascal(method: str) -> str {
+    let first = method[0..1].clone()
+    for (from, to) in [("click", "Click"), ("dblclick", "DblClick"), ("hover", "Hover"), ("fill", "Fill"), ("press", "Press"),
+        ("pressSequentially", "PressSequentially"), ("selectOption", "SelectOption"), ("check", "Check"), ("uncheck", "Uncheck"),
+        ("goto", "Goto"), ("goBack", "GoBack")] {
+        if method == from { return "${to}Async" }
+    }
+    "$first${method[1..method.len()]}"
+}
+
+// One call on `target`, which is "page" or a locator below it.
+priv fn reference_line(lang: str, target: str, method: str, arguments: Vec<str>) -> str {
+    let args = std.text.join(arguments, ", ")
+    if lang == "python" { return "$target.${reference_snake(method)}($args)" }
+    if lang == "java" { return "$target.$method($args);" }
+    if lang == "csharp" { return "await $target.${reference_pascal(method)}($args);" }
+    "await $target.$method($args);"
+}
+
+priv fn reference_expect(lang: str, target: str, matcher: str, arguments: Vec<str>) -> str {
+    let args = std.text.join(arguments, ", ")
+    let negated = matcher == "not.toBeChecked"
+    if lang == "python" {
+        let method = if negated { "not_to_be_checked" } else { reference_snake(matcher) }
+        return "expect($target).$method($args)"
+    }
+    if lang == "java" {
+        let method = if matcher == "toBeVisible" { "isVisible" }
+            else if matcher == "toHaveValue" { "hasValue" }
+            else if negated { "not().isChecked" }
+            else { "isChecked" }
+        return "assertThat($target).$method($args);"
+    }
+    if lang == "csharp" {
+        let method = if matcher == "toBeVisible" { "ToBeVisibleAsync" }
+            else if matcher == "toHaveValue" { "ToHaveValueAsync" }
+            else if negated { "Not.ToBeCheckedAsync" }
+            else { "ToBeCheckedAsync" }
+        return "await Expect($target).$method($args);"
+    }
+    "await expect($target).$matcher($args);"
+}
+
+priv fn reference_click_options(lang: str, double: bool, button: str, modifiers: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for key in modifiers {
+        names.push(if lang == "java" { "KeyboardModifier.${key.upper()}" }
+            else if lang == "csharp" { "KeyboardModifier.$key" }
+            else { reference_literal(lang, key) })
+    }
+    let list = std.text.join(names, ", ")
+    let options: Vec<str> = []
+    if button != "left" {
+        options.push(if lang == "python" { "button=${std.json.encode(button)}" }
+            else if lang == "java" { "setButton(MouseButton.${button.upper()})" }
+            else if lang == "csharp" { "Button = MouseButton.${button[0..1].upper()}${button[1..button.len()]}" }
+            else { "  button: '$button'" })
+    }
+    if !names.is_empty() {
+        options.push(if lang == "python" { "modifiers=[$list]" }
+            else if lang == "java" { "setModifiers(Arrays.asList($list))" }
+            else if lang == "csharp" { "Modifiers = new[] { $list }" }
+            else { "  modifiers: [$list]" })
+    }
+    if options.is_empty() { return "" }
+    if lang == "python" { return std.text.join(options, ", ") }
+    if lang == "java" {
+        let kind = if double { "Locator.DblclickOptions" } else { "Locator.ClickOptions" }
+        return "new $kind().${std.text.join(options, ".")}"
+    }
+    if lang == "csharp" { return "new() { ${std.text.join(options, ", ")} }" }
+    "{\n${std.text.join(options, ",\n")}\n}"
+}
+
+// The locator of a resolved selector in the chosen language.
+priv fn Page.reference_named(mut p: Page, lang: str, selector: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let id = p.probe()?
+    p.invoke(id, "function(){return this.dom.utils.asLocator(${std.json.encode(lang)},${std.json.encode(selector)})}")?
+}
+
+// "page.<locator>" for a target from reference_target.
+priv fn Page.reference_subject(mut p: Page, lang: str, info: str, display: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if lang == "typescript" { return "page.$display" }
+    if !info.starts_with("aria-ref=") { return "page.${p.reference_named(lang, info)?}" }
+    let found = p.control_step(info, "ariaSnapshotRef", "{}", false)?
+    "page.${p.reference_named(lang, std.json.Cursor.new(found).field("selector")?.as_str()?)?}"
+}
+
+// The same for any selector, named by a generated one.
+priv fn Page.reference_found(mut p: Page, lang: str, query: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if lang == "typescript" { return "page.${p.reference_locator(query)?}" }
+    let found = p.control_step(query, "ariaSnapshotRef", "{}", false)?
+    "page.${p.reference_named(lang, std.json.Cursor.new(found).field("selector")?.as_str()?)?}"
+}
+
+// The status line for an error response to the document loaded by a navigation.
+priv fn Page.reference_http_status(p: Page, before: u64) -> str {
+    for entry in p.network_log.entries {
+        if entry.serial < before || entry.session != p.session || entry.kind != "document" || entry.redirected { continue }
+        if entry.status < 400 { return "" }
+        return "\n- HTTP status: ${entry.status} ${entry.status_text}"
+    }
+    ""
+}
+
+priv fn reference_domain(domain: str) -> str {
+    let lower = domain.lower()
+    if lower.starts_with(".") { lower[1..lower.len()].clone() } else { lower }
+}
+
+fn reference_code(result: str, code: str) -> str {
+    let head = if result.is_empty() { "" } else { "### Result\n$result\n" }
+    "${head}### Ran Playwright code\n```js\n$code\n```"
+}
+
+priv fn Page.reference_cookie(mut p: Page, context: str, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if name == "browser_cookie_clear" {
+        let _ = p.storage_command(context, "storage.clearCookies", "{}")?
+        return reference_code("", "await page.context().clearCookies();")
+    }
+    if name == "browser_cookie_delete" {
+        // An empty filter would clear the whole jar.
+        let filter: Vec<str> = ["\"name\":${std.json.encode(args.field("name")?.as_str()?)}"]
+        let shown: Vec<str> = ["name: ${reference_quote(args.field("name")?.as_str()?)}"]
+        for key in ["domain", "path"] {
+            if args.opt_str(key)? is .Some(value) {
+                filter.push("\"$key\":${std.json.encode(value)}")
+                shown.push("$key: ${reference_quote(value)}")
+            }
+        }
+        let _ = p.storage_command(context, "storage.clearCookies", "{${std.text.join(filter, ",")}}")?
+        return reference_code("", "await page.context().clearCookies({ ${std.text.join(shown, ", ")} });")
+    }
+    if name == "browser_cookie_set" {
+        let domain = args.str_or("domain", "")?
+        if domain.is_empty() {
+            domain = p.eval_string("location.hostname")?
+            if domain.is_empty() {
+                let url = p.eval_string("location.href")?
+                fail BrowserError { message: "Cannot infer the cookie domain from the page URL \"$url\", specify \"domain\"." }
+            }
+        }
+        let path = args.str_or("path", "")?
+        if path.is_empty() { path = "/" }
+        let fields: Vec<str> = ["\"name\":${std.json.encode(args.field("name")?.as_str()?)}", "\"value\":${std.json.encode(args.field("value")?.as_str()?)}",
+            "\"domain\":${std.json.encode(domain)}", "\"path\":${std.json.encode(path)}"]
+        for key in ["expires", "httpOnly", "secure", "sameSite"] {
+            if args.opt_field(key)? is .Some(value) { fields.push("\"$key\":${std.text.from_utf8_slice(value.raw()?)?}") }
+        }
+        let cookie = "{${std.text.join(fields, ",")}}"
+        let _ = p.storage_command(context, "storage.addCookies", "[$cookie]")?
+        return reference_code("", "await page.context().addCookies([$cookie]);")
+    }
+    let one = name == "browser_cookie_get"
+    if !one && name != "browser_cookie_list" { fail BrowserError { message: "Tool \"$name\" not found" } }
+    let wanted = if one { args.field("name")?.as_str()? } else { "" }
+    let domain = reference_domain(args.str_or("domain", "")?)
+    let path = args.str_or("path", "")?
+    let prefix = if path.ends_with("/") { path.clone() } else { "$path/" }
+    let found: Vec<str> = []
+    let cookies = std.json.Cursor.new(p.storage_command(context, "storage.cookies", "")?)
+    while cookies.next_elem()? is .Some(cookie) {
+        let key = cookie.field("name")?.as_str()?
+        let host = cookie.field("domain")?.as_str()?
+        let scope = cookie.field("path")?.as_str()?
+        let text = "$key=${cookie.field("value")?.as_str()?} (domain: $host, path: $scope"
+        if one {
+            if key != wanted || !found.is_empty() { continue }
+            found.push("$text, httpOnly: ${cookie.field("httpOnly")?.as_bool()?}, secure: ${cookie.field("secure")?.as_bool()?}, sameSite: ${cookie.field("sameSite")?.as_str()?})")
+            continue
+        }
+        let owner = reference_domain(host)
+        if !domain.is_empty() && owner != domain && !owner.ends_with(".$domain") { continue }
+        if !path.is_empty() && scope != path && !scope.starts_with(prefix) { continue }
+        found.push("$text)")
+    }
+    let result = if !found.is_empty() { std.text.join(found, "\n") }
+        else if one { "Cookie '$wanted' not found" } else { "No cookies found" }
+    reference_code(result, "await page.context().cookies();")
+}
+
+priv fn Page.reference_webstorage(mut p: Page, area: str, action: str, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if action == "list" {
+        let items = p.eval_string("Array.from({length:$area.length},(_,i)=>$area.key(i)).map(k=>k+'='+$area.getItem(k)).join('\\n')")?
+        return reference_code(if items.is_empty() { "No $area items found" } else { items }, "await page.$area.items();")
+    }
+    if action == "clear" {
+        let _ = p.eval_string("($area.clear(),'')")?
+        return reference_code("", "await page.$area.clear();")
+    }
+    let key = args.field("key")?.as_str()?
+    let name = std.json.encode(key)
+    let shown = reference_quote(key)
+    if action == "get" {
+        // Prefix a present value, so an empty string differs from a missing key.
+        let value = p.eval_string("(v=>v===null?'':'='+v)($area.getItem($name))")?
+        return reference_code(if value.is_empty() { "$area key '$key' not found" } else { "$key$value" }, "await page.$area.getItem($shown);")
+    }
+    if action == "set" {
+        let value = args.field("value")?.as_str()?
+        let _ = p.eval_string("($area.setItem($name,${std.json.encode(value)}),'')")?
+        return reference_code("", "await page.$area.setItem($shown, ${reference_quote(value)});")
+    }
+    if action != "delete" { fail BrowserError { message: "Unknown storage operation" } }
+    let _ = p.eval_string("($area.removeItem($name),'')")?
+    reference_code("", "await page.$area.removeItem($shown);")
+}
+
+priv fn reference_artifact(dir: str, name: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError, BrowserError } {
     // No directory components, hidden files, overwrites or following symlinks.
     if name.starts_with(".") || !(name.ends_with(".yml") || name.ends_with(".md")) {
         fail BrowserError { message: "Expected a local .yml or .md filename" }
     }
+    reference_filename(name)?
+    let path = if dir.is_empty() { name.clone() } else { "$dir/$name" }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+fn reference_filename(name: str) fails { BrowserError } {
+    if name.starts_with(".") { fail BrowserError { message: "Invalid filename" } }
     for ch in std.text.chars(name) {
         if !(ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 45 || ch == 46 || ch == 95) {
             fail BrowserError { message: "Invalid filename" }
         }
     }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, data)?
 }
 
-priv fn reference_quote(text: str) -> str {
+priv fn Page.reference_pdf(mut p: Page, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let name = args.str_or("filename", "page-${std.sys.Clock.now()}.pdf")?
+    reference_filename(name)?
+    if !name.ends_with(".pdf") { fail BrowserError { message: "Expected a local .pdf filename" } }
+    let bytes = std.enc.base64_decode_vec(p.capture_command("capture.pdf", "", "{}")?, .Standard)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    reference_code("[Page as pdf]($name)", "await page.pdf({ path: ${reference_quote(name)} });")
+}
+
+priv fn Page.reference_goto(mut p: Page, url: str, timeout: u64)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine != "chromium" { fail BrowserError { message: "Custom navigation deadlines require Chromium" } }
+    let deadline = std.sys.Clock.now() + timeout * 1000000
+    let response = p.start_goto(url)?
+    let page = p.session.clone()
+    while response.starts_with("pending:") {
+        let id = response[8..response.len()].clone()
+        if std.sys.Clock.now() >= deadline {
+            let _ = p.poll_task(page, id, true)?
+            let _ = p.call("Page.stopLoading", "{}")?
+            fail BrowserError { message: "Timeout ${timeout}ms exceeded." }
+        }
+        response = p.poll_task(page, id, false)?
+    }
+    let loader = response["navigation:".len()..response.len()].clone()
+    while !loader.is_empty() && !p.loaded.contains(loader) {
+        if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() { return }
+        if std.sys.Clock.now() >= deadline {
+            let _ = p.call("Page.stopLoading", "{}")?
+            fail BrowserError { message: "Timeout ${timeout}ms exceeded." }
+        }
+        let _ = p.pump()?
+    }
+}
+
+fn reference_quote(text: str) -> str {
     let literal = std.json.encode(text)
     "'${literal[1..literal.len()-1].clone().replace("'", "\\'")}'"
 }
@@ -92,18 +744,24 @@ priv fn Page.reference_snapshot(mut p: Page, config: std.json.Cursor, args: std.
     std.json.Cursor.new(value).field("snapshot")?.as_str()?
 }
 
-priv fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> (str, str)
+fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> (str, str)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = args.field("target")?.as_str()?
     let attribute = config.str_or("testId", "data-testid")?
     let probe = p.probe()?
-    let info = p.invoke(probe, "function(){const target=${std.json.encode(target)};this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(attribute)};return /^(?:f\\d+)?e\\d+$/.test(target)?'aria-ref='+target:target}")?
-    let display = if info.starts_with("aria-ref=") {
+    let info = p.invoke(probe, "function(){const target=${std.json.encode(target)};this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(attribute)};return /^(?:f\\d+)?e\\d+$/.test(target)?(this.ariaRoutes?.get(target) ?? 'aria-ref='+target):target}")?
+    let display = if info.starts_with("aria-ref=") || info.ends_with(" >> aria-ref=$target") {
         if p.read_element(info, "count")? == "0" {
             fail BrowserError { message: "Ref $target not found in the current page snapshot. Try capturing new snapshot." }
         }
         p.reference_locator(info)?
-    } else { "locator(${reference_quote(info)})" }
+    } else {
+        // As upstream, a selector which matches nothing fails at once.
+        if p.read_element(info, "count")? == "0" {
+            fail BrowserError { message: "Error: \"$target\" does not match any elements." }
+        }
+        "locator(${reference_quote(info)})"
+    }
     (info, display)
 }
 
@@ -113,41 +771,250 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
     let button = args.str_or("button", "left")?
     let double = args.bool_or("doubleClick", false)?
     let timeout = config.u64_or("timeout", 10000)?
-    let opts = ""
+    if p.attachment.extension && args.opt_field("timeout")? is .Some(limit) {
+        timeout = limit.as_u64()?
+        if timeout == 0 || timeout > 10000 { fail BrowserError { message: "Invalid extension click timeout" } }
+    }
+    let lang = reference_language(config)?
+    let subject = p.reference_subject(lang, info, display)?
+    let modifiers: Vec<str> = []
     if args.opt_field("modifiers")? is .Some(mods) {
         if double || button != "left" { fail BrowserError { message: "Unsupported click combination" } }
         let raw = std.text.from_utf8_slice(mods.raw()?)?
         let status = p.modified_click(info, "{\"modifiers\":$raw,\"timeout\":$timeout}")?
         if !status.is_empty() { fail BrowserError { message: status } }
         let keys = std.json.decode<Vec<str>>(raw)?
-        let names: Vec<str> = []
         for key in ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"] {
-            if keys.contains(key) { names.push(reference_quote(if resolve_smart_modifier("ControlOrMeta") == key { "ControlOrMeta" } else { key })) }
+            if keys.contains(key) {
+                let emitted = if key == "Control" || key == "Meta" { "ControlOrMeta" } else { key.clone() }
+                if !modifiers.contains(emitted) { modifiers.push(emitted) }
+            }
         }
-        opts = "{\n  modifiers: [${std.text.join(names, ", ")}]\n}"
     } else {
         if button != "left" && button != "right" && button != "middle" { fail BrowserError { message: "Invalid button" } }
-        p.click_until(info, button, if double { 2 } else { 1 }, timeout)?
-        if button != "left" { opts = "{\n  button: '$button'\n}" }
+        let _ = p.wait_for(info, "click", "", timeout)?
+        let count: u64 = if double { 2 } else { 1 }
+        for i in 1..=count {
+            p.mouse_down(button, i)?
+            p.mouse_up(button, i)?
+        }
     }
     // A click can schedule navigation in a later task. Process the engine's
     // context changes before looking up the new document, especially on Firefox.
     let until = std.sys.Clock.now() + 500000000
     while std.sys.Clock.now() < until { let _ = p.pump()? }
     let operation = if double { "dblclick" } else { "click" }
-    "await page.$display.$operation($opts);"
+    reference_line(lang, subject, operation, [reference_click_options(lang, double, button, modifiers)])
+}
+
+// Only the conformance process owns additional tabs. Named profiles are
+// ephemeral browser contexts and never refer to a directory on disk.
+priv fn Page.reference_tabs(mut p: Page, mut state: AgentState, config: std.json.Cursor, args: std.json.Cursor) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if state.reference_tabs.is_empty() && !p.session.is_empty() {
+        state.reference_tabs.push(ReferenceTab { context: state.context.clone(), session: p.session.clone(), label: "default" })
+    }
+    let action = args.field("action")?.as_str()?
+    if action == "select" {
+        let i = args.field("index")?.as_u64()?
+        if i >= state.reference_tabs.len() { fail BrowserError { message: "Invalid tab index" } }
+        let tab = state.reference_tabs[i]
+        p.select_page(tab.context, tab.session)?
+        state.context = tab.context.clone()
+    } else if action == "new" {
+        if state.reference_tabs.len() >= 32 { fail BrowserError { message: "Too many tabs" } }
+        let label = args.str_or("isolatedContext", "default")?
+        if label.is_empty() || label.len() > 128 || label.contains("\n") || label.contains("\r") {
+            fail BrowserError { message: "Invalid isolated context name" }
+        }
+        let url = args.str_or("url", "about:blank")?
+        let origin = config.field("origin")?.as_str()?
+        if url != origin && !url.starts_with("$origin/") && !reference_local_url(url) {
+            if p.mcp_routes.denies(url) { fail BrowserError { message: "Origin policy: net::ERR_BLOCKED_BY_CLIENT" } }
+            fail BrowserError { message: "Only local fixtures are supported" }
+        }
+        let context = ""
+        for tab in state.reference_tabs {
+            if tab.label == label { context = tab.context.clone(); break }
+        }
+        if p.attachment.extension && label == "default" { context = p.attachment.context.clone() }
+        let fresh = context.is_empty()
+        if fresh {
+            let options = if config.opt_field("context")? is .Some(settings) { std.text.from_utf8_slice(settings.raw()?)? } else { "{}" }
+            context = p.create_driver_context(options)?
+        }
+        let previous = p.session.clone()
+        let created = ""
+        try {
+            created = p.new_page(context, p.attachment.extension && args.bool_or("background", false)?)?
+            if p.web_enabled(config)? { p.web_refresh()? }
+            p.mcp_route_sync()?
+            if url != "about:blank" { p.goto(url)? }
+        } catch {
+            e => {
+                if fresh { p.close_context(context)? }
+                else if !created.is_empty() { p.close_page(context, created)? }
+                if !previous.is_empty() { p.select_page(state.context, previous)? }
+                fail e
+            }
+        }
+        state.context = context.clone()
+        state.reference_tabs.push(ReferenceTab { context, session: created, label })
+    } else if action == "close" {
+        let selected: u64 = 0
+        for n in 0..state.reference_tabs.len() {
+            if state.reference_tabs[n].session == p.session { selected = n }
+        }
+        let i = if args.opt_field("index")? is .Some(index) { index.as_u64()? } else { selected }
+        if i >= state.reference_tabs.len() { fail BrowserError { message: "Invalid tab index" } }
+        // The last page is replaced, as for browser_close.
+        if state.reference_tabs.len() == 1 {
+            p.mcp_chooser = ""
+            return p.reference_close(mut state)?
+        }
+        let closing = state.reference_tabs[i].clone()
+        let remaining: Vec<ReferenceTab> = []
+        for n in 0..state.reference_tabs.len() {
+            if n != i { remaining.push(state.reference_tabs[n].clone()) }
+        }
+        let at = if i != selected { if selected > i { selected - 1 } else { selected } }
+            else if i < remaining.len() { i } else { remaining.len() - 1 }
+        if i == selected {
+            p.mcp_chooser = ""
+            p.mcp_modal_kind = ""
+            p.mcp_modal_message = ""
+            p.mcp_modal_source = ""
+            p.mcp_modal_dialog_id = ""
+        }
+        p.close_page(closing.context, closing.session)?
+        let next = remaining[at].clone()
+        p.select_page(next.context, next.session)?
+        state.context = next.context.clone()
+        // A named context goes with its last tab.
+        let used = false
+        for tab in remaining {
+            if tab.context == closing.context { used = true }
+        }
+        if !used && closing.label != "default" { p.close_context(closing.context)? }
+        state.reference_tabs = remaining
+    } else if action != "list" {
+        fail BrowserError { message: "Unsupported tab action" }
+    }
+    let current = ""
+    for tab in state.reference_tabs {
+        if tab.session == p.session && tab.label != "default" { current = "\n### Page\n- Isolated context: ${tab.label}" }
+    }
+    if action == "new" && args.str_or("url", "about:blank")? != "about:blank" && config.str_or("snapshot", "full")? != "none" {
+        let snapshot = p.reference_snapshot(config, std.json.Cursor.new("{}"))?
+        current.push(reference_snapshot_link(config, snapshot, "")?)
+    }
+    "### Result\n${p.reference_tab_lines(state.reference_tabs)?}$current"
+}
+
+priv fn Page.reference_tab_lines(mut p: Page, tabs: Vec<ReferenceTab>) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let lines: Vec<str> = []
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        let mark = if tab.session == p.session { "(current) " } else { "" }
+        let info = p.eval_in_session(tab.session, "'['+document.title+']('+location.href+')'")?
+        let tag = if tab.label == "default" { "" } else { " [isolatedContext: ${tab.label}]" }
+        lines.push("- $i: $mark$info$tag")
+    }
+    std.text.join(lines, "\n")
 }
 
 priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.json.Cursor, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let code = ""
+    let lang = reference_language(config)?
+    // The fence of the code block: "js" unless the code was translated.
+    let fence = "js"
+    let http_status = ""
     let inline = name == "browser_snapshot"
     let local = config.bool_or("inlineOnly", false)?
     if local && args.opt_field("filename")?.is_some() {
         fail BrowserError { message: "File output is disabled. Read the inline result instead." }
     }
-    if name == "browser_navigate" {
+    if !local { p.reference_chooser_gate(name, p.mcp_chooser)? }
+    if !local && !p.mcp_modal_kind.is_empty() && name != "browser_handle_dialog" && name != "browser_close" {
+        return "${p.reference_modal_section(p.mcp_chooser)}"
+    }
+    if !local && name == "browser_pdf_save" && config.bool_or("pdf", false)? { return p.reference_pdf(args)? }
+    // The shared HTTP manager owns the session-to-route mapping. Replace the
+    // complete list atomically so disconnecting one owner preserves the rest.
+    if !local && name == "_replace_routes" && config.bool_or("sharedBrowserContext", false)? && config.bool_or("network", false)? {
+        p.replace_mcp_routes(session, args)?
+        return "### Result\nRoutes updated"
+    }
+    if !local && p.attachment.extension && name == "_extension_worker_label" {
+        let field = args.field("property")?.as_str()?
+        if field != "workerName" && field != "name" { fail BrowserError { message: "Unsupported worker field" } }
+        let page = p.session.clone()
+        let origin = config.field("origin")?.as_str()?
+        if p.eval_string("location.origin")? != origin { fail BrowserError { message: "Expected the local test page" } }
+        let deadline = std.sys.Clock.now() + 5000000000
+        loop {
+            let workers = p.page_worker_sessions(page)
+            if !workers.is_empty() {
+                let key = workers[0].clone()
+                let expr = "typeof self.$field === 'string' ? JSON.stringify(self.$field) : ''"
+                let value = p.eval_in_session(key, expr)?
+                if !value.is_empty() { return "### Result\n$value" }
+            }
+            if std.sys.Clock.now() >= deadline || p.session != page { fail BrowserError { message: "Worker label unavailable on this tab" } }
+            let _ = p.pump()?
+        }
+    }
+    if p.attachment.extension && config.opt_field("video")?.is_some() && (name == "browser_start_video" || name == "browser_stop_video") {
+        return p.extension_video(session.context, config, name == "browser_start_video")?
+    }
+    if !local && name == "browser_tabs" { return p.reference_tabs(mut session, config, args)? }
+    if !local && name == "browser_handle_dialog" {
+        if p.mcp_modal_kind.is_empty() { fail BrowserError { message: "No dialog is currently open" } }
+        let accept = args.field("accept")?.as_bool()?
+        let prompt = if args.opt_str("promptText")? is .Some(text) { ",\"promptText\":${std.json.encode(text)}" } else { "" }
+        let method = if p.engine == "firefox" { "Page.handleDialog" }
+            else if p.engine == "webkit" { "Dialog.handleJavaScriptDialog" }
+            else { "Page.handleJavaScriptDialog" }
+        let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(p.mcp_modal_dialog_id)}" } else { "" }
+        let session_key = if p.engine == "webkit" { "pageProxyId" } else { "sessionId" }
+        let source = p.mcp_modal_source.clone()
+        p.mcp_modal_kind = ""
+        p.mcp_modal_message = ""
+        p.mcp_modal_source = ""
+        p.mcp_modal_dialog_id = ""
+        p.id += 1
+        let _ = p.quiet.insert(p.id)
+        let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
+        p.process.write_all(cmd)?
+        let settled = std.sys.Clock.now() + 80000000
+        while std.sys.Clock.now() < settled { let _ = p.pump()? }
+    } else if !local && name == "browser_drag" {
+        let start_arg = std.json.Cursor.new("{\"target\":${std.json.encode(args.field("startTarget")?.as_str()?)}}")
+        let end_arg = std.json.Cursor.new("{\"target\":${std.json.encode(args.field("endTarget")?.as_str()?)}}")
+        let (start_sel, start_disp) = p.reference_target(config, start_arg)?
+        let (end_sel, end_disp) = p.reference_target(config, end_arg)?
+        let timeout = config.u64_or("timeout", 10000)?
+        let _ = p.wait_for(start_sel, "click", "", timeout)?
+        p.mouse_down("left", 1)?
+        if p.mcp_modal_kind.is_empty() {
+            let _ = p.wait_for(end_sel, "hover", "", timeout)?
+            p.mouse_up("left", 1)?
+        }
+        code = "await page.$start_disp.dragTo(page.$end_disp);"
+    } else if !local && name == "browser_file_upload" {
+        code = p.reference_file_upload(config, args, p.mcp_chooser.clone())?
+        p.mcp_chooser = ""
+    } else if !local && name == "browser_drop" {
+        code = p.reference_drop(config, args)?
+    } else if !local && name == "browser_close" {
+        p.mcp_chooser = ""
+        return p.reference_close(mut session)?
+    } else if name == "browser_navigate" {
         let field = args.opt_field("url")?
         if field.is_none() || field is .Some(v) && v.kind()? != .Str {
             let kind = if field is .Some(item) {
@@ -158,11 +1025,35 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
         let url = args.field("url")?.as_str()?
         let origin = config.field("origin")?.as_str()?
         if url.starts_with("localhost:") || url.starts_with("127.0.0.1:") { url = "http://$url" }
-        if url != origin && !url.starts_with("$origin/") && (local || !url.starts_with("data:text/html,")) && url != "about:blank" {
+        // The public mode stays on its one origin.
+        let version_page = !local && url == "chrome://version"
+        let file_allowed = !local && url.starts_with("file:") && config.bool_or("allowUnrestrictedFileAccess", false)?
+        if !local && url.starts_with("file:") && !file_allowed {
+            fail BrowserError { message: "Error: Access to \"file:\" protocol is blocked. Attempted URL: \"$url\"" }
+        }
+        let proxy_fixture = !local && config.opt_field("context")? is .Some(settings) && settings.opt_field("proxy")?.is_some() && reference_proxy_url(url)
+        if !proxy_fixture && url != origin && !url.starts_with("$origin/") && url != "about:blank" && !file_allowed && !version_page && (local || !reference_local_url(url)) {
+            if p.mcp_routes.denies(url) { fail BrowserError { message: "Origin policy: net::ERR_BLOCKED_BY_CLIENT" } }
             fail BrowserError { message: "Only local fixtures are supported" }
         }
-        p.goto(url)?
-        code = "await page.goto(${reference_quote(url)});"
+        if p.web_enabled(config)? { p.web_refresh()? }
+        let navigation_timeout = config.u64_or("navigationTimeout", 0)?
+        let before = p.network_log.added
+        try {
+            if navigation_timeout == 0 { p.goto(url)? }
+            else { p.reference_goto(url, navigation_timeout)? }
+        } catch {
+            BrowserError { message } => {
+                if message.contains("Download is starting") {
+                    let until = std.sys.Clock.now() + 200000000
+                    while std.sys.Clock.now() < until { let _ = p.pump()? }
+                } else { fail BrowserError { message } }
+            },
+            _ => ?
+        }
+        http_status = p.reference_http_status(before)
+        fence = reference_fence(lang)
+        code = reference_line(lang, "page", if lang == "java" { "navigate" } else { "goto" }, [reference_literal(lang, url)])
     } else if name == "browser_resize" {
         let w = args.field("width")?.as_u64()?
         let h = args.field("height")?.as_u64()?
@@ -172,31 +1063,118 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
     } else if name == "browser_emulate_media" {
         code = p.reference_media(mut session, args)?
     } else if name == "browser_select_option" {
-        code = p.reference_select(args)?
+        code = p.reference_select(config, args)?
+        fence = reference_fence(lang)
     } else if name == "browser_click" {
         code = p.reference_click(config, args)?
-    } else if local && name == "browser_hover" {
+        fence = reference_fence(lang)
+    } else if name == "browser_hover" {
         let (selector, display) = p.reference_target(config, args)?
+        let subject = p.reference_subject(lang, selector, display)?
         let _ = p.wait_for(selector, "hover", "", 3000)?
-        code = "await page.$display.hover();"
-    } else if local && name == "browser_press_key" {
+        fence = reference_fence(lang)
+        code = reference_line(lang, subject, "hover", [])
+    } else if name == "browser_press_key" {
         let key = args.field("key")?.as_str()?
         p.keyboard_press(key, 0)?
         code = "await page.keyboard.press(${reference_quote(key)});"
-    } else if local && name == "browser_type" {
-        let text = args.field("text")?.as_str()?
+        if lang != "typescript" {
+            // Page-level input has no action equivalent and stays JavaScript.
+            fence = reference_fence(lang)
+            code = "// Press ${key.replace("\n", " ").replace("\r", " ")}\n$code"
+        }
+    } else if !local && name == "browser_evaluate" {
+        return p.reference_evaluate(config, args)?
+    } else if !local && name == "browser_navigate_back" {
+        p.reference_back(config)?
+        fence = reference_fence(lang)
+        code = reference_line(lang, "page", "goBack", [])
+    } else if !local && (name == "browser_run_code_unsafe" || name == "browser_run_code") {
+        fail BrowserError { message: "Running Playwright code is not supported: this server has no script runtime. Use browser_evaluate for page script." }
+    } else if !local && reference_pointer_name(name) && config.bool_or("vision", false)? {
+        code = p.reference_pointer(name, args)?
+    } else if !local && config.bool_or("network", false)? && (name == "browser_route" || name == "browser_route_list" || name == "browser_unroute") {
+        if name == "browser_route_list" { return "### Result\n${p.mcp_routes.list()}" }
+        let message = ""
+        if name == "browser_route" {
+            if args.opt_str("upstream")? is .Some(url) && !reference_local_url(url) {
+                fail BrowserError { message: "Only local fixtures are supported" }
+            }
+            let body = ""
+            if args.opt_str("bodyFile")? is .Some(path) {
+                let paths = reference_client_paths(config, std.json.Cursor.new("[${std.json.encode(path)}]"))?
+                let real = std.sys.Fs.resolve(paths[0])?
+                let stat = std.sys.Fs.stat(real)?
+                if !(stat.kind is .File) || stat.len > 5242880 { fail BrowserError { message: "Expected a route file below 5Mb" } }
+                let bytes = std.bytes.Bytes.new()
+                std.sys.Fs.read_into(real, mut bytes)?
+                body = std.enc.base64_str(bytes.view_of(), .Standard)
+            }
+            message = p.mcp_routes.add(args, body)?
+        } else { message = p.mcp_routes.remove(args.str_or("pattern", "")?) }
+        let enabled = p.mcp_routes.active()
+        let original = p.session.clone()
+        defer { p.session = original.clone() }
+        for tab in session.reference_tabs {
+            if tab.session == original { continue }
+            p.session = tab.session.clone()
+            p.set_routes("{\"context\":$enabled,\"page\":false}")?
+        }
+        p.session = original.clone()
+        p.set_routes("{\"context\":$enabled,\"page\":false}")?
+        return "### Result\n$message"
+    } else if !local && (name == "browser_console_messages" || name == "browser_network_requests" || name == "browser_network_request") {
+        return p.mcp_capture_tool(name, args)?
+    } else if !local && name == "browser_route" && config.bool_or("network", false)? {
+        return p.mcp_route_add(config, args)?
+    } else if !local && name == "browser_route_list" && config.bool_or("network", false)? {
+        return p.mcp_route_list()
+    } else if !local && name == "browser_unroute" && config.bool_or("network", false)? {
+        return p.mcp_route_remove(args)?
+    } else if !local && name == "browser_get_config" && config.bool_or("config", false)? {
+        let raw = std.text.from_utf8_slice(config.field("resolvedConfig")?.raw()?)?
+        return "### Result\n$raw"
+    } else if !local && name == "browser_fill_form" {
+        let filled = reference_fill_args(config, args)?
+        code = reference_env_code(config, "typescript", p.reference_fill_form(config, std.json.Cursor.new(filled))?)?
+    } else if name == "browser_type" {
+        let text = reference_typed(config, args.field("text")?.as_str()?)?
         let slowly = args.bool_or("slowly", false)?
         let submit = args.bool_or("submit", false)?
-        let (selector, _) = p.reference_target(config, args)?
+        let (selector, display) = p.reference_target(config, args)?
+        let subject = if local { "" } else { p.reference_subject(lang, selector, display)? }
+        let timeout = config.u64_or("timeout", 3000)?
         if slowly {
-            let _ = p.wait_for(selector, "keyboard", "", 3000)?
+            let _ = p.wait_for(selector, "keyboard", "", timeout)?
             p.keyboard_type(text, 0)?
-        } else { p.fill(selector, text)? }
-        if submit { p.press(selector, "Enter")? }
-        // The inline snapshot can include page text. Avoid also repeating the input in code.
+        } else {
+            let deadline = std.sys.Clock.now() + timeout * 1000000
+            loop {
+                let status = p.control_step(selector, "fill", text, false)?
+                if status.is_empty() { break }
+                if std.sys.Clock.now() >= deadline || p.frozen {
+                    fail BrowserError { message: "Timeout ${timeout}ms exceeded. $status" }
+                }
+            }
+        }
+        if submit && p.mcp_modal_kind.is_empty() { p.press(selector, "Enter")? }
+        // Never repeat input in public inline mode.
+        if !local {
+            let op = if slowly { "pressSequentially" } else { "fill" }
+            fence = reference_fence(lang)
+            code = reference_line(lang, subject, op, [reference_literal(lang, text)])
+            if submit && p.mcp_modal_kind.is_empty() {
+                code.push("\n${reference_line(lang, subject, "press", [reference_literal(lang, "Enter")])}")
+            }
+            code = reference_env_code(config, lang, code)?
+            if !submit && !slowly && p.mcp_modal_kind.is_empty() {
+                return "### Ran Playwright code\n```$fence\n$code\n```"
+            }
+        }
     } else if name.starts_with("browser_verify_") && config.bool_or("testing", false)? {
-        let assertion = p.reference_assertion(name, args)?
-        return "### Result\nDone\n### Ran Playwright code\n```js\n$assertion\n```"
+        let assertion = p.reference_assertion(config, name, args)?
+        let language = if name == "browser_verify_list_visible" { "js" } else { reference_fence(lang) }
+        return "### Result\nDone\n### Ran Playwright code\n```$language\n$assertion\n```"
     } else if name == "browser_mouse_click_xy" && config.bool_or("vision", false)? {
         code = p.reference_mouse(args)?
     } else if name == "browser_network_state_set" && config.bool_or("network", false)? {
@@ -204,6 +1182,16 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
         if state != "online" && state != "offline" { fail BrowserError { message: "Invalid network state" } }
         p.set_offline(session.context, state == "offline")?
         return "### Result\nNetwork is now $state"
+    } else if !local && name == "browser_storage_state" && config.bool_or("storage", false)? {
+        return p.reference_storage_state(config, session.context, args)?
+    } else if !local && name == "browser_set_storage_state" && config.bool_or("storage", false)? {
+        return p.reference_set_storage_state(config, session.context, args)?
+    } else if name.starts_with("browser_cookie_") && config.bool_or("storage", false)? {
+        return p.reference_cookie(session.context, name, args)?
+    } else if name.starts_with("browser_localstorage_") && config.bool_or("storage", false)? {
+        return p.reference_webstorage("localStorage", name["browser_localstorage_".len()..name.len()].clone(), args)?
+    } else if name.starts_with("browser_sessionstorage_") && config.bool_or("storage", false)? {
+        return p.reference_webstorage("sessionStorage", name["browser_sessionstorage_".len()..name.len()].clone(), args)?
     } else if name == "browser_wait_for" {
         return p.reference_wait(config, args)?
     } else if name == "browser_find" {
@@ -213,25 +1201,63 @@ priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.js
         let result = p.invoke(id, "function(){return $REFERENCE_FIND(${std.json.encode(snapshot)},JSON.parse(${std.json.encode(data)}))}")?
         if args.opt_str("filename")? is .Some(file) {
             if local { fail BrowserError { message: "File output is disabled" } }
-            reference_artifact(file, result)?
+            reference_artifact("", file, result)?
             return "### Result\n[Search results]($file)"
         }
         return "### Result\n$result"
     } else if !inline {
-        fail BrowserError { message: "Unsupported MCP tool: $name" }
+        fail BrowserError { message: "Tool \"$name\" not found" }
+    }
+    if !local && (!p.mcp_modal_kind.is_empty() || !p.mcp_chooser.is_empty()) {
+        let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```$fence\n$code\n```\n" }
+        return "${out}${p.reference_modal_section(p.mcp_chooser)}"
     }
     let page = p.eval_string("'- Page URL: '+location.href+(document.title?'\\n- Page Title: '+document.title:'')")?
-    let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```js\n$code\n```\n" }
-    out = "${out}### Page\n$page"
+    let out = if code.is_empty() { "" } else { "### Ran Playwright code\n```$fence\n$code\n```\n" }
+    if !local && session.reference_tabs.len() > 1 {
+        out.push("### Open tabs\n${p.reference_tab_lines(session.reference_tabs)?}\n")
+    }
+    out.push("### Page\n$page$http_status")
+    let none: (u64, str) = (0, "")
+    let (webmcp_count, webmcp) = if local { none } else { p.reference_webmcp(config)? }
+    if webmcp_count > 0 {
+        out.push("\n- $webmcp_count webmcp tool${if webmcp_count == 1 { "" } else { "s" }} available on the page")
+    }
     if !inline && config.str_or("snapshot", "full")? == "none" { return out }
     let options = if inline { args } else { std.json.Cursor.new("{}") }
     let snapshot = p.reference_snapshot(config, options)?
+    if webmcp_count > 0 && options.opt_field("target")?.is_none() { snapshot = "$webmcp\n\n$snapshot" }
     if local || inline && options.opt_field("filename")?.is_none() {
         return "$out\n### Snapshot\n```yaml\n$snapshot\n```"
     }
-    let file = options.str_or("filename", "page-${std.sys.Clock.now()}.yml")?
-    reference_artifact(file, snapshot)?
-    "$out\n### Snapshot\n[Snapshot]($file)"
+    out.push(reference_snapshot_link(config, snapshot, options.str_or("filename", "")?)?)
+    out
+}
+
+priv fn reference_snapshot_link(config: std.json.Cursor, snapshot: str, filename: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let file = filename.clone()
+    let dir = ""
+    if file.is_empty() {
+        file = "page-${std.sys.Clock.now()}.yml"
+        if config.str_or("outputDir", "")?.is_empty() { dir = reference_default_dir()? }
+    }
+    reference_artifact(dir, file, reference_redact(config, snapshot)?)?
+    if !dir.is_empty() { file = "$dir/$file" }
+    "\n### Snapshot\n[Snapshot]($file)"
+}
+
+// The form with each secret name replaced by its value.
+priv fn reference_fill_args(config: std.json.Cursor, args: std.json.Cursor) -> str fails { std.json.Bad } {
+    let fields = args.field("fields")?
+    let out: Vec<str> = []
+    while fields.next_elem()? is .Some(field) {
+        let parts: Vec<str> = []
+        for key in ["target", "name", "type"] { parts.push("\"$key\":${std.json.encode(field.field(key)?.as_str()?)}") }
+        parts.push("\"value\":${std.json.encode(reference_typed(config, field.field("value")?.as_str()?)?)}")
+        out.push("{${std.text.join(parts, ",")}}")
+    }
+    "{\"fields\":[${std.text.join(out, ",")}]}"
 }
 
 // Resolve each condition on the current document so navigation won't leave a
@@ -333,7 +1359,7 @@ priv fn Page.reference_locator(mut p: Page, selector: str) -> str
     std.json.Cursor.new(locator).field("display")?.as_str()?
 }
 
-priv fn Page.reference_assertion(mut p: Page, name: str, args: std.json.Cursor) -> str
+priv fn Page.reference_assertion(mut p: Page, config: std.json.Cursor, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if name == "browser_verify_element_visible" || name == "browser_verify_text_visible" {
         let selector = ""
@@ -355,7 +1381,8 @@ priv fn Page.reference_assertion(mut p: Page, name: str, args: std.json.Cursor) 
         }
         let query = "internal:control=any-frame >> $selector"
         if p.read_element(query, "count")? == "0" { fail BrowserError { message: missing } }
-        return "await expect(page.${p.reference_locator(query)?}).toBeVisible();"
+        let lang = reference_language(config)?
+        return reference_expect(lang, p.reference_found(lang, query)?, "toBeVisible", [])
     }
     let target = args.field("target")?.as_str()?
     let selector = "aria-ref=$target"
@@ -378,9 +1405,11 @@ priv fn Page.reference_assertion(mut p: Page, name: str, args: std.json.Cursor) 
     let check = kind == "checkbox" || kind == "radio"
     let actual = p.read_element(selector, if check { "isChecked" } else { "inputValue" })?
     if actual != expected { fail BrowserError { message: "Expected value \"$expected\", but got \"$actual\"" } }
-    let operation = if !check { "toHaveValue(${reference_quote(expected)})" }
-        else if actual == "true" { "toBeChecked()" } else { "not.toBeChecked()" }
-    "await expect(page.${p.reference_locator(selector)?}).$operation;"
+    let lang = reference_language(config)?
+    let matcher = if !check { "toHaveValue" } else if actual == "true" { "toBeChecked" } else { "not.toBeChecked" }
+    let wanted: Vec<str> = []
+    if !check { wanted.push(reference_literal(lang, expected)) }
+    reference_expect(lang, p.reference_found(lang, selector)?, matcher, wanted)
 }
 
 priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.Cursor) -> str
@@ -412,20 +1441,133 @@ priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.
     "await page.emulateMedia({ ${std.text.join(changed, ", ")} });"
 }
 
-priv fn Page.reference_select(mut p: Page, args: std.json.Cursor) -> str
+priv fn Page.reference_select(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let target = args.field("target")?.as_str()?
-    let selector = "aria-ref=$target"
-    let locator = p.reference_locator(selector)?
+    let (selector, locator) = p.reference_target(config, args)?
+    let lang = reference_language(config)?
+    let subject = p.reference_subject(lang, selector, locator)?
     let values = args.field("values")?
     let labels: Vec<str> = []
     let entries: Vec<str> = []
     while values.next_elem()? is .Some(item) {
         let value = item.as_str()?
-        labels.push(reference_quote(value))
+        labels.push(reference_literal(lang, value))
         entries.push("{\"valueOrLabel\":${std.json.encode(value)}}")
     }
-    let result = p.control_step(selector, "selectOption", "[${std.text.join(entries, ",")}]", false)?
+    let result = try {
+        p.control_step(selector, "selectOption", "[${std.text.join(entries, ",")}]", false)?
+    } catch {
+        std.json.Bad { .. } => {
+            if !p.mcp_modal_kind.is_empty() { "" }
+            else { fail BrowserError { message: "Invalid selectOption response" } }
+        },
+        _ => ?
+    }
     if result.starts_with("~") { fail BrowserError { message: result } }
-    "await page.$locator.selectOption([${std.text.join(labels, ", ")}]);"
+    let joined = std.text.join(labels, ", ")
+    let arg_code = if labels.len() == 1 { joined }
+        else if lang == "java" { "new String[] {$joined}" }
+        else if lang == "csharp" { "new[] { $joined }" }
+        else { "[$joined]" }
+    reference_line(lang, subject, "selectOption", [arg_code])
+}
+
+test "secrets and listed URL parameters are redacted" {
+    let config = std.json.Cursor.new(r#"{"redactUrlParams":["code","access_token"],"secrets":{"SHORT":"pass","LONG":"password123","EMPTY":""}}"#)
+    let url = "[App](http://h/a?code=abc&state=s#access_token=j.p&t=b)"
+    assert reference_redact(config, url)? == "[App](http://h/a?code=<redacted>&state=s#access_token=<redacted>&t=b)"
+    assert reference_redact(config, "[x](/n?code=def)\n- /url: /n?code=")? == "[x](/n?code=<redacted>)\n- /url: /n?code="
+    assert reference_redact(config, "password123 pass")? == "<secret>LONG</secret> <secret>SHORT</secret>"
+    assert reference_env_code(config, "python", "fill(\"password123\")")? == "fill(os.environ[\"LONG\"])"
+}
+
+test "generated actions follow the chosen language" {
+    assert reference_line("typescript", "page", "goto", ["'u'"]) == "await page.goto('u');"
+    assert reference_line("csharp", "page.L", "selectOption", ["\"a\""]) == "await page.L.SelectOptionAsync(\"a\");"
+    assert reference_line("python", "page.L", "pressSequentially", ["\"a\""]) == "page.L.press_sequentially(\"a\")"
+    assert reference_expect("java", "page.L", "not.toBeChecked", []) == "assertThat(page.L).not().isChecked();"
+    assert reference_click_options("java", true, "right", []) == "new Locator.DblclickOptions().setButton(MouseButton.RIGHT)"
+    assert reference_click_options("csharp", false, "left", ["Shift"]) == "new() { Modifiers = new[] { KeyboardModifier.Shift } }"
+}
+
+test "the code section can be omitted" {
+    let text = "### Result\nDone\n### Ran Playwright code\n```js\nawait x;\n```\n### Page\n- Page URL: u"
+    assert reference_drop_code(text) == "### Result\nDone\n### Page\n- Page URL: u"
+    assert reference_drop_code("### Ran Playwright code\n```js\nawait x;\n```") == ""
+}
+
+priv fn Page.web_enabled(p: Page, config: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if p.engine != "chromium" || config.bool_or("inlineOnly", false)? || !config.bool_or("webmcp", true)? { return false }
+    if config.opt_field("launchArgs")? is .Some(args) {
+        return args.decode<Vec<str>>()?.contains("--enable-features=WebMCP")
+    }
+    false
+}
+
+// Enabling the domain enumerates the current document and its child frames.
+// Never carry a registration across navigations or tab changes.
+priv fn Page.web_refresh(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.json.Bad, BrowserError, std.Malformed, std.sys.IoError } {
+    if !p.web_sessions.contains(p.session) {
+        let _ = p.call("WebMCP.enable", "{}")?
+        let _ = p.web_sessions.insert(p.session.clone())
+    } else {
+        let _ = p.call("Page.getFrameTree", "{}")?
+    }
+}
+
+priv fn Page.web_invoke(mut p: Page, name: str, args: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.json.Bad, BrowserError, std.Malformed, std.sys.IoError } {
+    p.web_refresh()?
+    let params = ""
+    for (session, raw) in p.web_tools {
+        if session != p.session { continue }
+        let tool = std.json.Cursor.new(raw)
+        if "webmcp_${tool.field("name")?.as_str()?}" != name { continue }
+        let frame = std.json.encode(tool.field("frameId")?.as_str()?)
+        let id = std.json.encode(tool.field("toolId")?.as_str()?)
+        params = "{\"frameId\":$frame,\"toolId\":$id,\"input\":$args}"
+        break
+    }
+    if params.is_empty() { fail BrowserError { message: "Tool \"$name\" not found" } }
+    p.web_reply = ""
+    let id = std.json.Cursor.new(p.call("WebMCP.invokeTool", params)?).field("invocationId")?.as_str()?
+    let until = std.sys.Clock.now() + 10000000000
+    while std.sys.Clock.now() < until {
+        let _ = p.pump()?
+        if p.web_reply.is_empty() { continue }
+        let reply = std.json.Cursor.new(p.web_reply)
+        if reply.field("invocationId")?.as_str()? != id { continue }
+        if reply.field("status")?.as_str()? != "Completed" {
+            fail BrowserError { message: reply.str_or("errorText", "WebMCP invocation failed")? }
+        }
+        let output = reply.field("output")?
+        let data = web_json(std.text.from_utf8_slice(output.raw()?)?)
+        let failed = output.kind()? == .Object && output.bool_or("isError", false)?
+        let title = if failed { "Error" } else { "Result" }
+        return reference_result("### $title\n$data", failed)
+    }
+    let _ = p.call("WebMCP.cancelInvocation", "{\"invocationId\":${std.json.encode(id)}}")?
+    fail BrowserError { message: "WebMCP invocation timed out" }
+}
+
+// Add spacing between JSON fields without rewriting string contents.
+priv fn web_json(data: str) -> str {
+    let result = ""
+    let quoted = false
+    let escaped = false
+    let start: u64 = 0
+    for i in 0..data.len() {
+        let ch = data.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && ch == 92 { escaped = true; continue }
+        if ch == 34 { quoted = !quoted }
+        if !quoted && (ch == 58 || ch == 44) {
+            result.push(data[start..i+1].clone())
+            result.push(" ")
+            start = i+1
+        }
+    }
+    result.push(data[start..data.len()].clone())
+    result
 }

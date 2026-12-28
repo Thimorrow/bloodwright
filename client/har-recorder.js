@@ -4,7 +4,7 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { types } from 'node:util';
 import { PLAYWRIGHT_VERSION } from './api.js';
 import { ZipWriter } from './har-zip.js';
@@ -61,23 +61,27 @@ class HarOutput {
   #names = new Set();
   #tail = Promise.resolve();
   #error;
+  #resources;
 
-  constructor(path) {
+  constructor(path, resourcesDir) {
     this.#path = path;
+    this.#resources = resourcesDir ?? dirname(path);
     if (/\.zip$/i.test(path)) this.#zip = new ZipWriter();
   }
 
   attach(body, mimeType) {
     const extension = extensions[mimeType.split(';')[0].trim().toLowerCase()] ?? 'dat';
     const name = createHash('sha1').update(body).digest('hex') + '.' + extension;
-    if (this.#names.has(name)) return name;
+    // _file is relative to the directory of the HAR file.
+    const file = this.#zip ? name : relative(dirname(this.#path), join(this.#resources, name)).split(sep).join('/');
+    if (this.#names.has(name)) return file;
     this.#names.add(name);
     this.#tail = this.#tail.then(async () => {
       if (this.#zip) return this.#zip.add(name, body);
-      await mkdir(dirname(this.#path), {recursive:true});
-      await replaceFile(join(dirname(this.#path), name), [body]);
+      await mkdir(this.#resources, {recursive:true});
+      await replaceFile(join(this.#resources, name), [body]);
     }).catch(error => { this.#error ??= error; });
-    return name;
+    return file;
   }
 
   async save(parts) {
@@ -124,6 +128,15 @@ function phase(start, end) {
   return start === -1 || end === -1 || !(end >= start) ? -1 : Math.trunc((end - start) * 1000) / 1000;
 }
 
+function socketHeaders(headers) {
+  if (Array.isArray(headers)) return headers;
+  return Object.entries(headers ?? {}).flatMap(([name, text]) => text.split('\n').map(value => ({name, value})));
+}
+
+function headerSize(headers) {
+  return headers.reduce((size, {name, value}) => size + name.length + value.length + 4, 0);
+}
+
 class HarRecorder {
   #context;
   #page;
@@ -136,6 +149,7 @@ class HarRecorder {
   #pages = new Map();
   #work = new Map();
   #sockets = [];
+  #captureFrames;
   #failure;
 
   constructor(context, options, page) {
@@ -143,9 +157,10 @@ class HarRecorder {
     this.#page = page;
     this.#options = options;
     this.#full = options.mode === 'full';
+    this.#captureFrames = options.content !== 'omit' && !process.env.PLAYWRIGHT_HAR_NO_WEBSOCKET_FRAMES;
     const {urlFilter} = options;
     this.#matcher = typeof urlFilter === 'string' && urlFilter ? compileURLGlob(urlFilter, context._baseURL) : urlFilter;
-    this.#output = new HarOutput(options.path);
+    this.#output = new HarOutput(options.path, options.resourcesDir);
     for (const existing of context.pages()) this.#pageEntry(existing);
   }
 
@@ -185,7 +200,7 @@ class HarRecorder {
   }
 
   #pageEntry(page) {
-    if (!this.#full || (this.#page && page !== this.#page)) return;
+    if (!this.#full || page._serviceWorker || (this.#page && page !== this.#page)) return;
     let state = this.#pages.get(page);
     if (!state) {
       const started = Date.now();
@@ -199,6 +214,12 @@ class HarRecorder {
     const state = this.#pages.get(page);
     state?.dialog.resolve();
     if (state) state.dialog = Promise.withResolvers();
+  }
+
+  recoverTitle(page) {
+    const state = this.#pages.get(page);
+    if (state && !state.entry.title && !page._closing)
+      this.#loaded(page, 'onLoad', 'loadEventStart');
   }
 
   #loaded(page, field, metric) {
@@ -332,7 +353,7 @@ class HarRecorder {
       this.#responseHeaders(entry, response._raw());
     });
     record(response.httpVersion(), version => { if (version) entry.request.httpVersion = entry.response.httpVersion = version; });
-    const body = response.body().then(body => {
+    const body = response.internalBody().then(body => {
       this.#content(entry.response.content, body);
       return body;
     });
@@ -378,22 +399,56 @@ class HarRecorder {
     this.#sent(entry, request);
   }
 
-  // The driver reports the address, messages and errors of a socket, but
-  // neither its handshake nor the time of a message.
   #socket(page, socket) {
     const entry = this.#entry(page, 'GET', socket.url(), page.mainFrame()._id, 0, 'websocket');
     if (!entry) return;
     const messages = [];
-    this.#sockets.push({entry, messages});
-    const emit = socket._emit;
-    socket._emit = (name, value) => {
-      if (name === 'framesent' || name === 'framereceived') {
-        const text = typeof value.payload === 'string';
-        messages.push({type:name === 'framesent' ? 'send' : 'receive', time:-1, opcode:text ? 1 : 2,
-          data:text ? value.payload : value.payload.toString('base64')});
-      } else if (name === 'socketerror') entry.response._failureText = value;
-      return emit(name, value);
+    let baseline = page._driver.engine === 'firefox' ? 0 : undefined;
+    let first = Infinity, last = -Infinity;
+    const record = ({type, data, error, timestamp, opcode, payload}) => {
+      if (type === 'handshake') {
+        const {request, response} = data;
+        const wallTime = data.wallTime ?? data.walltime;
+        if (Number.isFinite(wallTime) && Number.isFinite(data.timestamp)) {
+          baseline = (wallTime - data.timestamp) * 1000;
+          entry.startedDateTime = isoDate(wallTime * 1000);
+        }
+        if (request) {
+          const headers = socketHeaders(request.headers);
+          this.#requestHeaders(entry, headers);
+          if (this.#full) entry.request.headersSize = ('GET ' + new URL(entry.request.url).pathname + ' HTTP/1.1\r\n').length + headerSize(headers);
+        }
+        if (response) {
+          const {status, statusText = ''} = response;
+          const headers = socketHeaders(response.headers);
+          Object.assign(entry.response, {status, statusText});
+          this.#responseHeaders(entry, headers);
+          if (this.#full) {
+            entry.response.headersSize = ('HTTP/1.1 ' + status + ' ' + statusText + '\r\n\r\n').length + headerSize(headers);
+            entry.response._transferSize = Math.max(0, entry.response._transferSize) + entry.response.headersSize;
+          }
+        }
+      } else if (type === 'framesent' || type === 'framereceived') {
+        // CDP and Inspector use monotonic seconds. Juggler provides epoch seconds.
+        const time = baseline !== undefined && Number.isFinite(timestamp) ? baseline + timestamp * 1000 : Date.now();
+        first = Math.min(first, time);
+        last = Math.max(last, time);
+        entry.time = last - first;
+        if (this.#captureFrames) messages.push({type:type === 'framesent' ? 'send' : 'receive', time, opcode, data:payload});
+        if (this.#full && type === 'framereceived') {
+          const length = Buffer.byteLength(payload, opcode === 2 ? 'base64' : 'utf8');
+          // Playwright's HAR estimate includes the mask and extended length fields.
+          const overhead = 6 + (length < 126 ? 0 : length < 65536 ? 2 : 8);
+          entry.response._transferSize = Math.max(0, entry.response._transferSize) + length + overhead;
+        }
+      } else if (type === 'socketerror') entry.response._failureText = error;
     };
+    const observe = event => {
+      try { record(event); }
+      catch (error) { this.#failure ??= error; }
+    };
+    socket._recorders.add(observe);
+    this.#sockets.push({entry, messages, observers:socket._recorders, observe});
   }
 
   * #document() {
@@ -411,6 +466,7 @@ class HarRecorder {
   }
 
   async save() {
+    for (const {observers, observe} of this.#sockets) observers.delete(observe);
     if (this.#failure) throw this.#failure;
     for (const {entry, messages} of this.#sockets) {
       if (!messages.length) continue;
@@ -432,8 +488,8 @@ function observe(target, page) {
   };
 }
 
-export function recordHar(context, options, page) {
-  const recorder = new HarRecorder(context, checkRecordHar(options), page);
+export function recordHar(context, options, page, resourcesDir) {
+  const recorder = new HarRecorder(context, {...checkRecordHar(options), resourcesDir}, page);
   if (!context._hars) {
     context._hars = new Set();
     // Events must arrive even if the caller never listens or waits.
@@ -442,6 +498,18 @@ export function recordHar(context, options, page) {
     for (const existing of context._pages) observeHarPage(existing);
   }
   context._hars.add(recorder);
+  return recorder;
+}
+
+// Save one recording while the context stays open. It keeps receiving events
+// until its pending work is done. Closing the context may save it first.
+export async function stopHarRecording(context, recorder) {
+  const pages = [...context._pages];
+  const open = pages.find(page => !page._closing && !page._crashed);
+  if (context._hars.has(recorder))
+    await unlessBlocked(pages, Promise.resolve(open && drain(context, open)).then(() => recorder.settle()));
+  if (context._hars.delete(recorder)) await recorder.save();
+  else await context._harSaved;
 }
 
 export function observeHarPage(page) {
@@ -481,7 +549,15 @@ async function drain(context, page) {
 async function save(context) {
   const pages = [...context._pages];
   const open = pages.find(page => !page._closing && !page._crashed);
-  await unlessBlocked(pages, Promise.resolve(open && drain(context, open)).then(() => settle(context)));
+  // Release modal dialogs before queuing reads that WebKit cannot service
+  // while a dialog is open. The dialog may have interrupted the load read.
+  const interrupted = pages.filter(page => page._dialog && !page._closing);
+  for (const page of interrupted) page._dialog._close()?.catch(() => {});
+  await unlessBlocked(pages, Promise.resolve(open && drain(context, open)).then(() => {
+    for (const page of interrupted)
+      for (const recorder of context._hars) recorder.recoverTitle(page);
+    return settle(context);
+  }));
   const recorders = [...context._hars];
   context._hars.clear();
   const results = await Promise.allSettled(recorders.map(recorder => recorder.save()));

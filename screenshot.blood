@@ -244,21 +244,6 @@ priv const ELEMENT_AREA: str = r#"async function(probe, selector, timeoutMs) {
     const end = performance.now() + timeoutMs
     // Protocol clips are relative to the top page. Include each frame's
     // content origin in both the stability check and the final crop.
-    const pageRect = el => {
-        const { x, y, width, height } = el.getBoundingClientRect()
-        const rect = { x, y, width, height }
-        let view = el.ownerDocument.defaultView
-        while (view && view !== window) {
-            const frame = view.frameElement
-            if (!frame) throw Error('Element is not attached to the DOM')
-            const bounds = frame.getBoundingClientRect()
-            const css = frame.ownerDocument.defaultView.getComputedStyle(frame)
-            rect.x += bounds.x + frame.clientLeft + parseFloat(css.paddingLeft)
-            rect.y += bounds.y + frame.clientTop + parseFloat(css.paddingTop)
-            view = frame.ownerDocument.defaultView
-        }
-        return rect
-    }
     const inspect = () => {
         const matches = select(selector)
         if (matches.length > 1)
@@ -267,8 +252,8 @@ priv const ELEMENT_AREA: str = r#"async function(probe, selector, timeoutMs) {
         const el = matches[0]
         if (!frameVisible(el) || getComputedStyle(el).visibility !== 'visible') return { reason: 'hidden' }
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
-        const r = pageRect(el)
-        if (r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
+        const r = probe.boundingBox(el)
+        if (!r || r.width <= 0 || r.height <= 0) return { reason: 'empty box' }
         return { el, r }
     }
     const checkStable = async candidate => {
@@ -288,8 +273,8 @@ priv const ELEMENT_AREA: str = r#"async function(probe, selector, timeoutMs) {
                 return { reason: 'replaced' }
             if (!frameVisible(candidate.el) || getComputedStyle(candidate.el).visibility !== 'visible')
                 return { reason: 'hidden' }
-            const now = pageRect(candidate.el)
-            if (now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
+            const now = probe.boundingBox(candidate.el)
+            if (!now || now.width <= 0 || now.height <= 0) return { reason: 'empty box' }
             if (prev.x !== now.x || prev.y !== now.y || prev.width !== now.width || prev.height !== now.height)
                 return { reason: 'element is not stable' }
             prev = now
@@ -584,8 +569,19 @@ fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> 
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let steps: Vec<str> = ["capture.screenshot", "capture.screenshot.wait", "capture.screenshot.prepare", "capture.screenshot.cancel"]
     if !steps.contains(method) { fail BrowserError { message: "Unsupported capture method $method" } }
-    if method == "capture.screenshot.cancel" { p.finish_capture(); return "" }
+    if method == "capture.screenshot.cancel" {
+        p.call_timeout_ms = 80
+        defer { p.call_timeout_ms = 0 }
+        p.finish_capture()
+        return ""
+    }
     let opts = parse_screenshot_options(value, !selector.is_empty(), p.engine)?
+    let step_timeout: u64 = if std.json.Cursor.new(value).opt_field("timeout")? is .Some(t) {
+        let v = t.as_f64()?
+        if v >= 1.0 && v < 10000.0 { v.to_u64() } else { 0 }
+    } else { 0 }
+    p.call_timeout_ms = step_timeout
+    defer { p.call_timeout_ms = 0 }
     let home = p.session.clone()
     let image = try {
         p.try_capture(method, selector, opts)?
@@ -597,7 +593,7 @@ fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> 
                 p.forget_capture_world()
                 return "~waiting for the navigation to finish"
             }
-            p.finish_capture()
+            if !message.contains("Timeout ") { p.finish_capture() }
             fail BrowserError { message }
         },
         e => {

@@ -5,23 +5,47 @@ namespace playwright
 fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, BrowserError } {
     let kind = params.str_or("type", "alert")?
+    if p.mcp_dialogs && !p.interactive {
+        p.mcp_modal_kind = kind
+        p.mcp_modal_message = params.str_or("message", "")?
+        p.mcp_modal_source = source.clone()
+        p.mcp_modal_dialog_id = if p.engine == "firefox" { params.str_or("dialogId", "")? } else { "" }
+        return
+    }
     let accept = kind == "beforeunload"
     let prompt = ""
+    let dialog_id = if p.engine == "firefox" { params.field("dialogId")?.as_str()? } else { "" }
     if p.interactive {
         let message = params.str_or("message", "")?
         let initial = params.str_or("defaultPrompt", params.str_or("defaultValue", "")?)?
         let id = "dialog-${p.id}"
-        std.sys.Stdio.write_out("{\"event\":\"dialog\",\"id\":\"$id\",\"page\":${std.json.encode(source)},\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)},\"initial\":${std.json.encode(initial)}}\n")?
+        std.sys.Stdio.write_out("{\"event\":\"dialog\",\"id\":\"$id\",\"page\":${std.json.encode(source)},\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)},\"initial\":${std.json.encode(initial)},\"dialogId\":${std.json.encode(dialog_id)}}\n")?
         let line = p.read_sub_reply("Client ended while handling dialog", "Dialog reply too large")?
         let reply = std.json.Cursor.new(line)
         if reply.field("id")?.as_str()? != id { fail BrowserError { message: "Mismatched dialog reply" } }
+        if reply.bool_or("defer", false)? { return }
+        // The serialized command queue is blocked by this dialog. A second
+        // debugger can answer over the decision pipe using its own CDP id.
+        if reply.opt_str("session")? is .Some(session) {
+            let request = reply.field("request")?
+            if p.engine != "chromium" || p.inspector.sessions.get_cloned(session) != .Some(source.clone()) ||
+                request.field("method")?.as_str()? != "Page.handleJavaScriptDialog" {
+                fail BrowserError { message: "Invalid dialog session" }
+            }
+            return p.send_inspector(session, request)?
+        }
         accept = reply.field("accept")?.as_bool()?
         if reply.opt_str("promptText")? is .Some(text) { prompt = ",\"promptText\":${std.json.encode(text)}" }
     }
+    p.send_dialog_reply(source, kind, accept, prompt, dialog_id)?
+}
+
+priv fn Page.send_dialog_reply(mut p: Page, source: str, kind: str, accept: bool, prompt: str, dialog_id: str)
+    fails { std.sys.IoError } {
     let method = if p.engine == "firefox" { "Page.handleDialog" }
         else if p.engine == "webkit" { "Dialog.handleJavaScriptDialog" }
         else { "Page.handleJavaScriptDialog" }
-    let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(params.field("dialogId")?.as_str()?)}" } else { "" }
+    let extra = if p.engine == "firefox" { ",\"dialogId\":${std.json.encode(dialog_id)}" } else { "" }
     let session_key = if p.engine == "webkit" { "pageProxyId" } else { "sessionId" }
     p.id += 1
     if p.engine == "firefox" && kind == "beforeunload" && !accept {
@@ -31,6 +55,16 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
     if p.attachment.shared { let _ = p.quiet.insert(p.id) }
     let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
     p.process.write_all(cmd)?
+}
+
+fn Page.handle_dialog(mut p: Page, source: str, value: str)
+    fails { std.sys.IoError, std.json.Bad } {
+    let data = std.json.Cursor.new(value)
+    let accept = data.field("accept")?.as_bool()?
+    let kind = data.str_or("type", "alert")?
+    let dialog_id = data.str_or("dialogId", "")?
+    let prompt = if data.opt_str("promptText")? is .Some(text) { ",\"promptText\":${std.json.encode(text)}" } else { "" }
+    p.send_dialog_reply(source, kind, accept, prompt, dialog_id)?
 }
 
 priv fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -62,7 +96,7 @@ fn Page.renderer_crashed(mut p: Page, session: str) needs { std.sys.Stdio } fail
 fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = false)
     needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.Malformed, BrowserError } {
     let method = msg.str_or("method", "")?
-    if p.interactive && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
+    if (p.interactive || p.downloads.mcp_mode) && (method.starts_with("Browser.download") || method.starts_with("Playwright.download")) {
         return p.download_event(method, msg.field("params")?)?
     }
     // Firefox sends dialogClosed from inside removeTab. Page.handleDialog
@@ -90,13 +124,33 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
         return
     }
     let .Some(params) = msg.opt_field("params")? else { return }
+    p.observe_console(source, method, params)?
+    p.observe_network(source, method, params)?
+    if method == "Page.javascriptDialogClosed" || method == "Page.dialogClosed" || method == "Dialog.javascriptDialogClosed" {
+        if p.mcp_dialogs && !p.interactive {
+            p.mcp_modal_kind = ""
+            p.mcp_modal_message = ""
+            p.mcp_modal_source = ""
+            p.mcp_modal_dialog_id = ""
+        }
+    }
     if method == "Page.javascriptDialogOpening" || method == "Page.dialogOpened" || method == "Dialog.javascriptDialogOpening" {
         return p.dialog(source, params)?
     }
+    if p.mcp_dialogs && !p.interactive && method == "Page.fileChooserOpened" {
+        p.mcp_chooser = reference_chooser_target(p.engine, params)?
+    }
     if !p.interactive || !p.tabs.contains(source) { return }
     if method.starts_with("Network.webSocket") || method.starts_with("Page.webSocket") {
+        if method == "Network.webSocketWillSendHandshakeRequest" || method == "Network.webSocketHandshakeResponseReceived" {
+            let handshake = websocket_handshake(params)?
+            std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"websocket\",\"page\":${std.json.encode(source)},\"data\":$handshake}\n")?
+        }
         let event = websocket_event(method, params)?
         if !event.is_empty() {
+            if p.tabs.get_view(source) is .Some(tab) {
+                p.tracing.record_socket(tab.context, source, event)?
+            }
             std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"websocket\",\"page\":${std.json.encode(source)},\"data\":$event}\n")?
         }
         return
@@ -104,6 +158,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     let main = !embedded && p.is_main_frame(source, params)?
     if method == "Playwright.provisionalLoadFailed" { p.provisional_request_failed(source, params)? }
     if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
+    if method == "Runtime.consoleAPICalled" || method == "Console.messageAdded" || method == "Runtime.exceptionThrown" { p.trace_console_event(source, method, params)? }
     let page = std.json.encode(source)
     if method == "Page.fileChooserOpened" {
         let chooser = parse_file_chooser_event(p.engine, params)?

@@ -32,6 +32,27 @@ test('preserve causes, non-error entries and repeated aggregate children', () =>
   assert.equal(b.value, "'value'");
 });
 
+test('worker color survives capture and each reporter applies its own ANSI policy', async t => {
+  const info = fixture(t);
+  const result = await runInlineTest(info, {
+    'playwright.config.ts':`export default {reporter:[
+      ['list'],
+      ['junit', {outputFile:'color.xml'}],
+      ['junit', {outputFile:'plain.xml', stripANSIControlSequences:true}],
+    ]}`,
+    'a.spec.ts':`import {test} from '@playwright/test';
+      import {styleText} from 'node:util';
+      test('output', () => console.log(styleText('cyan', 'message')));`,
+  }, {}, {FORCE_COLOR:'0'});
+  assert.equal(result.exitCode, 0);
+  assert.ok(result.stdout.includes('\x1b[36mmessage\x1b[39m'));
+  assert.ok(result.rawOutput.includes('message'));
+  assert.ok(!result.rawOutput.includes('\x1b'));
+  const xml = name => readFileSync(join(info.outputPath(), name), 'utf8');
+  assert.ok(xml('color.xml').includes('<![CDATA[[36mmessage[39m\n]]>'));
+  assert.ok(xml('plain.xml').includes('<![CDATA[message\n]]>'));
+});
+
 test('a global hook keeps its cleanup closure and passes synthetic state to the worker', async t => {
   const info = fixture(t);
   const files = {

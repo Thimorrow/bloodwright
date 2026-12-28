@@ -8,6 +8,8 @@ interface TextOptions extends Wait { ignoreCase?: boolean; useInnerText?: boolea
 
 export interface ScreenshotAssertionOptions extends Pick<ScreenshotOptions,
   'animations' | 'caret' | 'mask' | 'maskColor' | 'omitBackground' | 'scale' | 'style' | 'timeout'> {
+  /** Stop waiting when this signal aborts. */
+  signal?: AbortSignal;
   /** Capture the entire scrollable page. Supported for page screenshots. */
   fullPage?: ScreenshotOptions['fullPage'];
   /** Crop the captured image. Supported for page screenshots. */
@@ -34,10 +36,12 @@ interface WebMatchers {
   toBeFocused(options?: Wait): Promise<void>;
   toBeEmpty(options?: Wait): Promise<void>;
   toBeInViewport(options?: Wait & { ratio?: number }): Promise<void>;
-  /** Compare a stable capture to a PNG reference. */
+  /** Compare a stable capture to a PNG or WebP reference. */
   toHaveScreenshot(name?: string | readonly string[], options?: ScreenshotAssertionOptions): Promise<void>;
   toHaveScreenshot(options: ScreenshotAssertionOptions & {name?: string | readonly string[]}): Promise<void>;
   toMatchAriaSnapshot(expected: string, options?: Wait): Promise<void>;
+  /** Compare with a baseline file. The test title supplies a missing name. */
+  toMatchAriaSnapshot(options?: Wait & {name?: string}): Promise<void>;
   toHaveText(expected: Texts, options?: TextOptions): Promise<void>;
   toContainText(expected: Texts, options?: TextOptions): Promise<void>;
   toHaveId(expected: Text, options?: Wait): Promise<void>;

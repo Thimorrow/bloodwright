@@ -22,7 +22,7 @@ function getState(context) {
 
 function assertOpen(context) {
   if (typeof context.isClosed === 'function' && context.isClosed())
-    throw new Error('Context is closed');
+    throw new Error('Target page, context or browser has been closed (Context is closed)');
 }
 
 function normalizeOrigin(origin) {
@@ -138,7 +138,7 @@ export function normalizeClearFilter(options) {
 // These records are for synthetic test data. They stay in the context and
 // enter exported storage only when explicitly requested.
 function credentialRecord(rpId, options) {
-  const { id, userHandle, privateKey, publicKey, signCount } = options;
+  const { id, userHandle, privateKey, publicKey, signCount = 0 } = options;
   for (const [field, value] of Object.entries({ rpId, id, userHandle, privateKey, publicKey })) {
     if (typeof value !== 'string' || !value)
       throw new TypeError(`Invalid credential ${field}`);
@@ -281,6 +281,8 @@ export async function initializeStorage(context, options, request) {
     await applyGeolocation(request, options.geolocation);
   if (options.javaScriptEnabled === false)
     await request('storage.disableJavaScript', '');
+  if (options.bypassCSP !== undefined && typeof options.bypassCSP !== 'boolean') throw new TypeError('bypassCSP must be a boolean');
+  if (options.bypassCSP) await request('storage.bypassCSP', '');
 }
 
 export function recordStorageOrigin(context, url) {
@@ -288,6 +290,8 @@ export function recordStorageOrigin(context, url) {
   if (parsed?.protocol === 'http:' || parsed?.protocol === 'https:')
     getState(context).origins.add(parsed.origin);
 }
+
+export const storageOrigins = context => [...getState(context).origins];
 
 export function installPageStorage(page) {
   for (const area of ['localStorage', 'sessionStorage']) {

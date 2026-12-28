@@ -75,7 +75,7 @@ test "only frame selectors leave the current document" {
 // Collect the opaque owners that the selector reaches, with the remainder of
 // the selector for each one. An empty reply means that ordinary selection in
 // this document gives the complete answer, including every selector error.
-priv const FRAME_ROUTE: str = r#"(function(selector, rootId) {
+priv const FRAME_ROUTE: str = r#"(function(selector, rootId, targetWorld) {
     const {dom} = this
     let wait
     if (selector.startsWith('internal:wait=')) {
@@ -100,8 +100,14 @@ priv const FRAME_ROUTE: str = r#"(function(selector, rootId) {
         if (parts[at].body === 'enter-frame') {
             const owner = dom.querySelector({parts:parts.slice(0, at)}, root, true)
             if (!owner?.matches('iframe, frame')) return
-            if (owner.contentDocument) walk(owner.contentDocument, rest, next)
-            else if (owner.contentWindow) boundaries.push({owner, tail:tail(rest, next)})
+            if (owner.contentDocument && !targetWorld) walk(owner.contentDocument, rest, next)
+            else if (owner.contentWindow) {
+                // The receiving document is now the root of this subtree.
+                // Preserve the recursive search after removing enter-frame.
+                if (rest[0]?.name === 'internal:control' && rest[0].body === 'frame-subtree')
+                    rest[0] = {name:'internal:control', body:'any-frame', source:'any-frame'}
+                boundaries.push({owner, tail:tail(rest, next)})
+            }
             return
         }
         any = true
@@ -171,11 +177,11 @@ priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.St
 // Move to the document that contains the selected elements and return the
 // selector to use there. The caller must call leave_frames afterwards.
 // Nothing is dispatched to the page here, so a lost frame can be retried.
-fn Page.descend(mut p: Page, selector: str, root: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.descend(mut p: Page, selector: str, root: str, target_world: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !has_frame_control(selector) { return selector.clone() }
     let depth = p.hops.len()
-    try { p.follow(selector, root)? } catch {
+    try { p.follow(selector, root, target_world)? } catch {
         BrowserError { message } => {
             p.forget_probe()
             p.leave_frames(depth)
@@ -188,7 +194,7 @@ fn Page.descend(mut p: Page, selector: str, root: str) -> str needs { std.sys.Cl
     }
 }
 
-priv fn Page.follow(mut p: Page, selector: str, root: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.follow(mut p: Page, selector: str, root: str, target_world: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !has_frame_control(selector) { return selector.clone() }
     if selector.starts_with(FRAME_CHAIN) {
@@ -198,13 +204,13 @@ priv fn Page.follow(mut p: Page, selector: str, root: str) -> str needs { std.sy
     }
     if p.hops.len() >= 64 { fail BrowserError { message: "Too many nested frames in selector" } }
     let probe = p.probe()?
-    let raw = p.invoke(probe, "function(){return $FRAME_ROUTE.call(this,${std.json.encode(selector)},${std.json.encode(root)})}")?
+    let raw = p.invoke(probe, "function(){return $FRAME_ROUTE.call(this,${std.json.encode(selector)},${std.json.encode(root)},$target_world)}")?
     if raw.is_empty() { return selector.clone() }
     let route = std.json.Cursor.new(raw)
     let tails = route.field("tails")?.decode<Vec<str>>()?
     if !route.field("any")?.as_bool()? {
         p.hop(0)?
-        return p.follow(tails[0], "")?
+        return p.follow(tails[0], "", target_world)?
     }
     let found = route.field("local")?.as_u64()?
     let chosen: Option<u64> = .None
@@ -212,7 +218,7 @@ priv fn Page.follow(mut p: Page, selector: str, root: str) -> str needs { std.sy
         let depth = p.hops.len()
         let count = try {
             p.hop(i)?
-            let inner = p.follow(tails[i], "")?
+            let inner = p.follow(tails[i], "", target_world)?
             let id = p.probe()?
             p.invoke(id, "function(){return String(this.select(${std.json.encode(inner)}).length)}")?
         } catch {
@@ -232,7 +238,7 @@ priv fn Page.follow(mut p: Page, selector: str, root: str) -> str needs { std.sy
     }
     let .Some(index) = chosen else { return selector.clone() }
     p.hop(index)?
-    p.follow(tails[index], "")?
+    p.follow(tails[index], "", target_world)?
 }
 
 // Frame.click addresses a frame by its position under each parent window.
@@ -279,10 +285,9 @@ priv const OUTER_POINT: str = r#"(function(point, options) {
         let {x, y} = point
         const path = []
         for (let owner = el; owner; owner = owner.ownerDocument.defaultView.frameElement) {
-            const rect = owner.getBoundingClientRect()
-            const style = owner.ownerDocument.defaultView.getComputedStyle(owner)
-            x += rect.left + owner.clientLeft + (parseFloat(style.paddingLeft) || 0)
-            y += rect.top + owner.clientTop + (parseFloat(style.paddingTop) || 0)
+            const origin = this.frameGeometry(owner)
+            x = origin.x + x * origin.scaleX
+            y = origin.y + y * origin.scaleY
             path.push({owner, x, y})
         }
         return {x, y, path}
@@ -379,7 +384,10 @@ fn Page.run_framed_handle(mut p: Page, method: str, selector: str, value: str) -
     let root = if scoped { std.json.Cursor.new(value).field("id")?.as_str()? } else { "" }
     let depth = p.hops.len()
     defer p.leave_frames(depth)
-    let inner = p.descend(selector, root)?
+    // Locator callbacks execute in the selected document's own realm. A
+    // same-origin element may still have a different global and script policy.
+    let target_world = p.engine == "chromium" && (method.starts_with("handle.locatorEvaluate") || method.starts_with("handle.evalOnElement"))
+    let inner = p.descend(selector, root, target_world)?
     if p.hops.len() == depth { return p.run_handle(method, selector, value)? }
     if method == "handle.wait" { return p.framed_wait(start, inner, value)? }
     if !scoped { return p.framed_reply(p.run_handle(method, inner, value)?)? }

@@ -4,6 +4,12 @@ namespace playwright
 // World IDs are scoped to a renderer and change across navigations.
 const UTILITY_WORLD: str = "__blood_utility_world__"
 
+// The browser looks up isolated worlds by name. Clients which share a page
+// must not find each other's, so a connected client adds a suffix.
+fn Page.utility_world_name(p: Page) -> str {
+    if p.attachment.world.is_empty() { UTILITY_WORLD } else { "$UTILITY_WORLD${p.attachment.world}" }
+}
+
 // Removing only the matching id avoids dropping a new document when a
 // renderer reports the old context's destruction after the next commit.
 fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
@@ -23,7 +29,10 @@ fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
             stale.push(key.clone())
         }
     }
-    for key in stale { let _ = p.utility_worlds.remove(key) }
+    for key in stale {
+        let _ = p.utility_worlds.remove(key)
+        let _ = p.helpers.remove("$source utility")
+    }
 }
 
 // Include the actual inspector id and frame of each live execution context.
@@ -45,17 +54,17 @@ fn Page.execution_contexts(p: Page, session: str) -> str {
     ",\"contexts\":[${std.text.join(entries, ",")}]"
 }
 
-fn utility_world_params() -> str {
-    "{\"source\":\"\",\"worldName\":${std.json.encode(UTILITY_WORLD)},\"runImmediately\":true}"
+fn Page.utility_world_params(p: Page) -> str {
+    "{\"source\":\"\",\"worldName\":${std.json.encode(p.utility_world_name())},\"runImmediately\":true}"
 }
 
-priv fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
     let key = "${p.session} $target"
     if p.utility_worlds.get_cloned(key) is .Some(world) { return world }
     if !frame.is_empty() && !p.worlds.contains(key) { fail BrowserError { message: "Frame was detached" } }
-    let name = std.json.encode(UTILITY_WORLD)
+    let name = std.json.encode(p.utility_world_name())
     if p.engine == "chromium" {
         let data = p.call("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(target)},\"worldName\":$name}")?
         let world = "${std.json.Cursor.new(data).field("executionContextId")?.as_u64()?}"

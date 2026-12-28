@@ -112,7 +112,8 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     // An ARIA capture follows its own frames to keep their references.
-    let inner = try { if action.starts_with("ariaSnapshot") { selector.clone() } else { p.descend(selector, "")? } } catch {
+    // Naming a referenced element only reads them, so it can enter the frame.
+    let inner = try { if action.starts_with("ariaSnapshot") && action != "ariaSnapshotRef" { selector.clone() } else { p.descend(selector, "")? } } catch {
         BrowserError { message } => {
             if message != FRAME_REPLACED { fail BrowserError { message } }
             let _ = p.pump()?
@@ -142,6 +143,7 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
     if action.starts_with("ariaSnapshot") && status.starts_with("@aria-frame:") {
         return p.aria_in_frame(status[12..status.len()].clone(), action, value)?
     }
+    if action == "ariaSnapshotRef" && !status.starts_with("~") { return p.name_through_frames(status, depth)? }
     if action == "fill" && status == "insert" {
         // Keyboard input belongs to the page, also for a separate renderer.
         p.leave_frames(depth)

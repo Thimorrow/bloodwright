@@ -10,7 +10,6 @@ struct ContextEmulation {
     screen: Option<ViewportSize> = .None
     scale: f64 = 1.0
     mobile: bool = false
-    bypass_csp: bool = false
 }
 
 @derive(Copy)
@@ -128,9 +127,6 @@ fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextE
         if !options.user_agent.is_empty() {
             let _ = p.send_engine("Browser.setUserAgentOverride", "{\"browserContextId\":$id,\"userAgent\":${std.json.encode(options.user_agent)}}")?
         }
-        if options.bypass_csp {
-            let _ = p.send_engine("Browser.setBypassCSP", "{\"browserContextId\":$id,\"bypassCSP\":true}")?
-        }
         return
     }
     if p.engine == "webkit" && !options.locale.is_empty() {
@@ -141,7 +137,7 @@ fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextE
 // Separate frame renderers need these settings too. A viewport belongs to the tab.
 fn Page.has_renderer_emulation(p: Page, context: str) -> bool {
     let .Some(options) = p.context_emulation.get_view(context) else { return false }
-    !options.locale.is_empty() || !options.timezone.is_empty() || !options.user_agent.is_empty() || options.bypass_csp
+    !options.locale.is_empty() || !options.timezone.is_empty() || !options.user_agent.is_empty()
 }
 
 fn Page.page_is_mobile(p: Page, session: str) -> bool {
@@ -292,9 +288,6 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
     let .Some(tab) = p.tabs.get_view(session) else { return [] }
     let .Some(options) = p.context_emulation.get_view(tab.context) else { return [] }
     let settings: Vec<WebKitCommand> = []
-    if options.bypass_csp && p.engine != "firefox" {
-        settings.push(WebKitCommand { method: "Page.setBypassCSP", params: r#"{"enabled":true}"# })
-    }
     let ua = std.json.encode(options.user_agent)
     let zone = std.json.encode(options.timezone)
     if p.engine == "chromium" {

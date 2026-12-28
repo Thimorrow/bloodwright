@@ -19,9 +19,9 @@ priv struct Options {
     json: bool,
     @cli.Command(help: "Return failure if any spec passes only on retry")
     fail_on_flaky_tests: bool,
-    @cli.Command(default: "chromium", help: "Browser for JS/TS specs when no projects are selected (chromium, firefox, webkit or all)")
+    @cli.Command(default: "chromium", help: "Browser for JS/TS specs when no projects are selected (chromium, firefox, webkit, blood or all excluding blood)")
     browser: str,
-    @cli.Command(value_name: "NAME", help: "Select a built-in project (chromium, firefox or webkit); may be repeated")
+    @cli.Command(value_name: "NAME", help: "Select a built-in project (chromium, firefox, webkit or blood); may be repeated")
     project: Vec<str>,
     @cli.Command(help: "Succeed when no tests are selected")
     pass_with_no_tests: bool,
@@ -426,14 +426,14 @@ priv fn selected(options: Options, path: str, title: str) -> bool {
 }
 
 priv fn built_in_projects() -> Vec<str> {
-    ["chromium", "firefox", "webkit"]
+    ["chromium", "firefox", "webkit", "blood"]
 }
 
 priv fn project_browsers(options: Options) -> Vec<str> {
     let engines: Vec<str> = []
     for engine in built_in_projects() {
         let included = if options.project.is_empty() {
-            options.browser == "all" || options.browser == engine
+            (options.browser == "all" && engine != "blood") || options.browser == engine
         } else {
             options.project.contains(engine)
         }
@@ -446,6 +446,14 @@ priv fn project_browsers(options: Options) -> Vec<str> {
 struct CatalogItem {
     title: str
     locks: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BatchCatalogEntry {
+    path: str
+    titles: Vec<CatalogItem> = []
+    filtered: bool = false
+    error: str = ""
 }
 
 priv fn submit_catalog(options: Options, engines: Vec<str>, path: str, titles: Vec<CatalogItem>, filtered: bool, submit: (move Job) -> ()) {
@@ -518,6 +526,22 @@ priv fn discover_single_js(options: Options, engines: Vec<str>, path: str, submi
     submit_catalog(options, engines, path, titles, false, submit)
 }
 
+priv fn discover_js_batch(paths: Vec<str>) -> Option<Vec<BatchCatalogEntry>> needs { std.sys.Process } {
+    if paths.len() < 2 { return .None }
+    let cmd = host_command([NODE_CACHE, "node", "client/spec-host.mjs", paths[0].clone(), "list-batch", "", "", "0"])
+    for i in 1..paths.len() { cmd.args.push(paths[i].clone()) }
+    std.sys.timeout(mut cmd, 30000000000)
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if output.status != .Code(0) { return .None }
+    let entries = try { std.json.decode<Vec<BatchCatalogEntry>>(output.stdout)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if entries.len() != paths.len() { return .None }
+    .Some(entries)
+}
+
 priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, submit: (move Job) -> ()) {
     for repeat in 0..repeat_each.to_u64() {
         submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
@@ -527,23 +551,48 @@ priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, l
 priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process, std.sys.Fs } {
     let engines = project_browsers(options)
     let seen = Set.new<str>()
+    let items: Vec<SpecInput> = []
+    let js_paths: Vec<str> = []
     for input in expand_inputs(options.specs) {
         let path = input.path
         let key = std.sys.Fs.resolve(path) ?? std.path.normalize(path)
         if !seen.insert(move key) { continue }
         if !input.error.is_empty() {
-            submit(.DiscoveryError { path: path.clone(), error: input.error.clone() })
+            items.push(SpecInput { path: path.clone(), error: input.error.clone() })
+            continue
+        }
+        if is_js_spec(path) {
+            if check_forbid_only(options, path) is .Some(msg) {
+                items.push(SpecInput { path: path.clone(), error: move msg })
+                continue
+            }
+            js_paths.push(path.clone())
+        }
+        items.push(SpecInput { path: path.clone() })
+    }
+    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser { discover_js_batch(js_paths) } else { .None }
+    let js_idx: u64 = 0
+    for item in items {
+        let path = item.path
+        if !item.error.is_empty() {
+            submit(.DiscoveryError { path: path.clone(), error: item.error.clone() })
             continue
         }
         if !is_js_spec(path) {
             if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], submit) }
             continue
         }
-        if check_forbid_only(options, path) is .Some(msg) {
-            submit(.DiscoveryError { path: path.clone(), error: move msg })
-            continue
+        if batch is .Some(entries) {
+            let entry = entries[js_idx]
+            js_idx += 1
+            if !entry.error.is_empty() {
+                submit(.DiscoveryError { path: path.clone(), error: "Discovery failed: ${entry.error}" })
+            } else {
+                submit_catalog(options, engines, path, entry.titles, entry.filtered, submit)
+            }
+        } else {
+            discover_single_js(options, engines, path, submit)
         }
-        discover_single_js(options, engines, path, submit)
     }
 }
 

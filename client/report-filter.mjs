@@ -75,7 +75,7 @@ function reportStats(tests) {
   return stats;
 }
 
-export async function htmlArchive(report) {
+export async function htmlArchive(report, viewer = false) {
   const require = createRequire(new URL('../bench/package.json', import.meta.url));
   const {yazl} = require('playwright-core/lib/utilsBundle');
   const zip = new yazl.ZipFile();
@@ -90,34 +90,28 @@ export async function htmlArchive(report) {
       outcome:test.status, ok:test.status !== 'unexpected', results:test.results,
       duration:test.results.reduce((n,r) => n + r.duration, 0),
     }));
+    if (viewer) for (const [i, row] of tests.entries())
+      row.tags = entries[i].test.tags ?? row.tags.map(tag => '@' + tag);
     all.push(...tests);
     add(fileId + '.json', {fileId,fileName,tests});
-    files.push({fileId,fileName,stats:reportStats(tests),tests:tests.map(({results,...row}) => row)});
+    const summaries = tests.map(({results,...row}) => !viewer ? row : {...row,
+      results:results.map(({startTime, workerIndex, attachments}) => ({startTime, workerIndex,
+        attachments:attachments.map(({name, contentType, path}) => ({name, contentType, path}))}))});
+    if (viewer) {
+      const weight = test => test.outcome === 'unexpected' ? 1000 : test.outcome === 'flaky' ? 1 : 0;
+      summaries.sort((a,b) => weight(b) - weight(a));
+    }
+    files.push({fileId,fileName,stats:reportStats(tests),tests:summaries});
   }
-  add('report.json', {files, stats:reportStats(all), errors:report.errors,
+  if (viewer) files.sort((a,b) => (b.stats.unexpected - a.stats.unexpected) * 1000 + b.stats.flaky - a.stats.flaky);
+  add('report.json', {files, stats:reportStats(all), errors:viewer ? report.errors.map(error => diagnosticText(error)) : report.errors,
+    ...(viewer && {metadata:report.config.metadata ?? {}, options:{}, machines:report.machines ?? [],
+      projectNames:report.config.projects.map(project => project.name)}),
     startTime:Date.parse(report.stats.startTime), duration:report.stats.duration});
   zip.end();
   const buffers = [];
   for await (const chunk of zip.outputStream) buffers.push(chunk);
   return Buffer.concat(buffers).toString('base64');
-}
-
-export function perfettoReport(report) {
-  const traceEvents = [];
-  const workers = new Set();
-  for (const {spec,test} of cases(report)) {
-    for (const result of test.results) {
-      const pid = 1, tid = result.workerIndex;
-      if (!workers.has(tid)) {
-        workers.add(tid);
-        traceEvents.push({ph:'M', name:'thread_name', pid,tid,args:{name:'Worker ' + tid}});
-      }
-      traceEvents.push({ph:'X', cat:'test', name:spec.title, pid,tid,
-        ts:Date.parse(result.startTime ?? report.stats.startTime) * 1000, dur:result.duration * 1000,
-        args:{file:spec.file, project:test.projectName, retry:result.retry, status:result.status}});
-    }
-  }
-  return {displayTimeUnit:'ms', metadata:{status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'},traceEvents};
 }
 
 export function failureOutput(report, {quiet, omitTags, slow, live = false} = {}) {

@@ -12,6 +12,29 @@ test('registration keeps built-ins and test scopes isolated', () => withSelector
 }));
 
 for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' page.$ isolates content scripts and adopts the original node', { skip: !process.env[name.toUpperCase()], timeout: 30000 }, () => withSelectorScope(async () => {
+    await selectors.register('isolated', () => ({
+      queryAll(root, tag) {
+        if (window.pageOnly) return [];
+        return [...root.querySelectorAll(tag)].reverse();
+      }
+    }), {contentScript:true});
+    await selectors.register('mainOnly', () => ({ queryAll: root => [root.body] }));
+    const browser = await engines[name].launch();
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<main><i></i><i></i></main>');
+      await page.evaluate(() => { window.pageOnly = document.querySelectorAll('i')[1]; });
+      const node = await page.$('css=main >> isolated=i');
+      assert.equal(await node.evaluate(el => el === window.pageOnly), true);
+      await node.dispose();
+      assert.equal(await page.$('isolated=b'), null);
+      await assert.rejects(page.$('isolated=i', {strict:true}), /strict mode violation/);
+      assert.equal(await page.$('mainOnly=x >> isolated=i'), null);
+      assert.equal(await page.$$eval('isolated=i', nodes => nodes.length), 0);
+    } finally { await browser.close(); }
+  }));
+
   test(name + ' strict queries, scoped frame waits and selector engines', { skip: !process.env[name.toUpperCase()], timeout: 30000 }, () => withSelectorScope(async () => {
     await selectors.register('byTag', '{ queryAll(root, tag) { return root.getElementsByTagName(tag) } }');
     const browser = await engines[name].launch();

@@ -225,3 +225,40 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await expect(page.frameLocator('iframe').nth(1).locator('i')).toHaveText('done');
   });
 }
+
+test('Chromium locator callbacks use the nested document global under a script policy',
+  {skip: !process.env.CHROMIUM, timeout:30000}, async t => {
+    const browser = await engines.chromium.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<title>Outer</title><iframe srcdoc="<iframe></iframe>"></iframe>');
+    await page.evaluate(() => {
+      document.querySelector('iframe').contentDocument.querySelector('iframe').srcdoc =
+        `<meta http-equiv="Content-Security-Policy" content="script-src 'none'">
+         <title>Inner</title><button>OK</button><script>window.ran = true</script>`;
+    });
+    const button = page.frameLocator('iframe').frameLocator('iframe').locator('button');
+    await button.waitFor();
+    assert.deepEqual(await button.evaluate(el => [el.ownerDocument === document, document.title, !!window.ran]),
+      [true, 'Inner', false]);
+    assert.equal(await page.title(), 'Outer');
+  });
+
+test('scaled frame ancestors map element bounds and real pointer events to the same point',
+  {skip: !process.env.CHROMIUM, timeout:30000}, async t => {
+    const browser = await engines.chromium.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`<style>body{margin:0} section{transform:scale(.5,.75);transform-origin:top left}</style>
+      <section><iframe width="400" height="240" style="border:4px solid;padding:4px"
+        srcdoc="<button style='position:absolute;left:200px;top:80px;width:80px;height:40px'
+          onclick='this.textContent=event.isTrusted'>Ready</button>"></iframe></section>`);
+    const button = page.frameLocator('iframe').locator('button');
+    const expected = {x:104, y:66, width:40, height:30};
+    assert.deepEqual(await button.boundingBox(), expected);
+    const handle = await button.elementHandle();
+    try { assert.deepEqual(await handle.boundingBox(), expected); }
+    finally { await handle.dispose(); }
+    await button.click();
+    assert.equal(await button.textContent(), 'true');
+  });

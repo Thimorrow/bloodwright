@@ -543,3 +543,140 @@ test "error cases reject invalid state transitions and malformed inputs" {
         let _ = store.handle_command("chromium", true, [], "ctx-e", "trace.stop", "{}")?
     }
 }
+
+test "commands of one client call share a single action with its last result" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-trace-calls")?
+        defer dir.close()?
+        let path = "${dir.path()}/trace.zip"
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p"], "c", "trace.start", "{}")?
+        let call = r#"{"id":"pw:api@4","title":"Bounding box","subtitle":"locator('a')","parent":"hook@1","stack":[{"file":"/a.ts","line":1,"column":2}]}"#
+        assert store.starts_call("c", call)
+        for error in ["Not ready", ""] {
+            let id = store.begin_action(TraceAction { context: "c", page_id: "p", method: "boundingBox", selector: "a", value: "", call: call.clone() })
+            assert id == "pw:api@4"
+            store.end_action(TraceOutcome { context: "c", call_id: id, result_value: "", error_message: error.clone() })
+        }
+        assert !store.starts_call("c", call)
+        // A command outside of any call keeps its own action below the open step.
+        let own = store.begin_action(TraceAction { context: "c", page_id: "p", method: "title", selector: "", value: "", call: r#"{"parent":"test.step@2"}"# })
+        store.end_action(TraceOutcome { context: "c", call_id: own.clone(), result_value: "", error_message: "" })
+        let _ = store.handle_command("chromium", true, [], "c", "trace.stop", "{\"path\":${std.json.encode(path)}}")?
+        let raw = std.sys.Fs.read(path)?
+        let started: u64 = 0
+        let ended: u64 = 0
+        for line in jsonl_lines(zip_text(read_zip_entries(raw.view_of())?, "trace.trace")?) {
+            let event = std.json.Cursor.new(line)
+            let kind = event.str_or("type", "")?
+            let id = event.str_or("callId", "")?
+            if id == own && kind == "before" { assert event.str_or("parentId", "")? == "test.step@2" }
+            if id != "pw:api@4" { continue }
+            if kind == "before" {
+                started += 1
+                assert event.str_or("title", "")? == "Bounding box"
+                assert event.str_or("parentId", "")? == "hook@1"
+                assert event.field("stack")?.index(0)?.str_or("file", "")? == "/a.ts"
+            }
+            if kind == "after" {
+                ended += 1
+                assert event.opt_field("error")?.is_none()
+            }
+        }
+        assert started == 1
+        assert ended == 1
+    }
+}
+
+test "trace exports complete WebSocket messages and ignores waits from an older chunk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-socket-chunks")?
+        defer dir.close()?
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p"], "ctx", "trace.start", r#"{"snapshots":true}"#)?
+        let wait = store.begin_action(TraceAction { context: "ctx", page_id: "p", method: "waitForEvent", selector: "", value: "console" })
+        store.record_socket("ctx", "p", r#"{"type":"created","id":"a","url":"ws://localhost/ws"}"#)?
+        store.record_socket("ctx", "p", r#"{"type":"framereceived","id":"a","opcode":1,"payload":"one\ntwo"}"#)?
+        let first = "${dir.path()}/first.zip"
+        let second = "${dir.path()}/second.zip"
+        let _ = store.handle_command("chromium", true, [], "ctx", "trace.stopChunk", "{\"path\":${std.json.encode(first)}}")?
+        let _ = store.handle_command("chromium", true, ["p"], "ctx", "trace.startChunk", "{}")?
+        store.end_action(TraceOutcome { context: "ctx", call_id: wait.clone(), result_value: "", error_message: "" })
+        store.record_socket("ctx", "p", r#"{"type":"framesent","id":"a","opcode":2,"payload":"AQI="}"#)?
+        let _ = store.handle_command("chromium", true, [], "ctx", "trace.stop", "{\"path\":${std.json.encode(second)}}")?
+        let a = read_zip_entries(std.sys.Fs.read(first)?.view_of())?
+        let b = read_zip_entries(std.sys.Fs.read(second)?.view_of())?
+        assert zip_text(a, "trace.trace")?.contains(wait)
+        assert !zip_text(b, "trace.trace")?.contains(wait)
+        let network = zip_text(a, "trace.network")?
+        let file = std.json.Cursor.new(jsonl_lines(network)[0]).field("snapshot")?.field("response")?.field("content")?.field("_file")?.as_str()?
+        let one = jsonl_lines(zip_text(a, file)?)
+        let both = jsonl_lines(zip_text(b, file)?)
+        assert one.len() == 1 && both.len() == 2 && both[0] == one[0]
+        assert std.json.Cursor.new(one[0]).field("data")?.as_str()? == "one\ntwo"
+        assert std.json.Cursor.new(both[1]).field("type")?.as_str()? == "send"
+        assert std.json.Cursor.new(both[1]).field("opcode")?.as_u64()? == 2
+    }
+}
+
+test "grouped client calls keep the final outcome and DOM references stay in the chunk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-dom")?
+        defer dir.close()?
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p"], "ctx", "trace.start", r#"{"snapshots":{"dom":true}}"#)?
+        let id = store.begin_action(TraceAction {
+            context: "ctx", page_id: "p", method: "handle.evaluate", selector: "", value: "[redacted]",
+            call: r#"{"id":"pw:api@9","title":"Evaluate"}"#,
+        })
+        store.end_action(TraceOutcome { context: "ctx", call_id: id.clone(), result_value: "", error_message: "retry" })
+        store.end_action(TraceOutcome { context: "ctx", call_id: id, result_value: "27", error_message: "" })
+        let payload = r#"{"html":["HTML",{},["BODY",{},["P",{},"unchanged"]]]}"#
+        for name in ["first", "second", "third"] {
+            store.record_frame_snapshot(TraceFrameSnapshot {
+                context: "ctx", call_id: name.clone(), page_id: "p", frame_id: "f", phase: "before", payload_json: payload.clone(),
+            })
+        }
+        let path = "${dir.path()}/first.zip"
+        let _ = store.handle_command("chromium", true, [], "ctx", "trace.stopChunk", "{\"path\":${std.json.encode(path)}}")?
+        let first = zip_text(read_zip_entries(std.sys.Fs.read(path)?.view_of())?, "trace.trace")?
+        assert first.contains(r#""result":{"value":"27"}"#)
+        assert !first.contains("retry")
+        assert first.contains(r#""html":[[1,3]]"#)
+        assert first.contains(r#""html":[[2,3]]"#)
+        let _ = store.handle_command("chromium", true, ["p"], "ctx", "trace.startChunk", "{}")?
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx", call_id: "fourth", page_id: "p", frame_id: "f", phase: "before", payload_json: payload,
+        })
+        let second_path = "${dir.path()}/second.zip"
+        let _ = store.handle_command("chromium", true, [], "ctx", "trace.stop", "{\"path\":${std.json.encode(second_path)}}")?
+        let second = zip_text(read_zip_entries(std.sys.Fs.read(second_path)?.view_of())?, "trace.trace")?
+        assert second.contains("unchanged")
+        assert !second.contains(r#""html":[["#)
+    }
+}
+
+test "the next evaluation can reference the preceding completed DOM change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-evaluation")?
+        defer dir.close()?
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p"], "ctx", "trace.start", r#"{"snapshots":{"dom":true}}"#)?
+        let id = store.begin_action(TraceAction {
+            context: "ctx", page_id: "p", method: "handle.evaluate", selector: "", value: "",
+            call: r#"{"id":"eval-1","apiName":"page.evaluate"}"#,
+        })
+        let payload = r#"{"html":["HTML",{},["BODY",{},["P",{},"changed"]]]}"#
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx", call_id: id.clone(), page_id: "p", frame_id: "f", phase: "after", payload_json: payload.clone(),
+        })
+        store.end_action(TraceOutcome { context: "ctx", call_id: id, result_value: "", error_message: "" })
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx", call_id: "eval-2", page_id: "p", frame_id: "f", phase: "before", payload_json: payload,
+        })
+        let path = "${dir.path()}/evaluation.zip"
+        let _ = store.handle_command("chromium", true, [], "ctx", "trace.stop", "{\"path\":${std.json.encode(path)}}")?
+        let trace = zip_text(read_zip_entries(std.sys.Fs.read(path)?.view_of())?, "trace.trace")?
+        assert trace.contains(r#""html":[[1,3]]"#)
+    }
+}

@@ -2,7 +2,7 @@ namespace playwright
 
 // A check and its mutation subscription run in the same tab task. This also
 // samples CSS-only changes. Blood owns the deadline across document changes.
-priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, frameVisible = true) {
+priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, scriptsDisabled) {
     const {dom} = this
     const {expression, isNot} = options
     if (options.propertyWire !== undefined) options.expectedValue = this.__bh.decode(options.propertyWire)
@@ -76,7 +76,9 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, 
         if (options.locator) return options.locator
         try { return dom.utils.asLocator('javascript', selector) } catch { return selector }
     }
-    const check = async () => {
+    const failed = (message, locator) => JSON.stringify({error: message, locator})
+    // Return the matched elements, or a string that settles this observation.
+    const locate = () => {
         let elements, element
         const locator = formatLocator()
         try {
@@ -84,8 +86,8 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, 
             element = many ? elements[0] : this.strict(selector, elements)
         } catch (error) {
             if (!options.structured) throw error
-            return JSON.stringify({error: error.message.replace(/^Ambiguous selector: /, ''),
-                locator: error.name === 'SyntaxError' ? selector : locator})
+            return failed(error.message.replace(/^Ambiguous selector: /, ''),
+                error.name === 'SyntaxError' ? selector : locator)
         }
         if (!element && !many) {
             if (['to.be.hidden', 'to.be.detached'].includes(expression) && !isNot) return ''
@@ -94,7 +96,10 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, 
                 ? dom.ariaSnapshotForExpectFailure(document.body, {mode: 'default'}) : undefined
             return JSON.stringify({ok: false, found: false, count: 0, locator, ariaSnapshot, hasReceived: false})
         }
-        const result = await dom.expect(element, options, elements, frameVisible && this.frameVisible(element))
+        return {elements, element, locator}
+    }
+    const compare = ({elements, element, locator}) => {
+        const result = dom.expect(element, options, elements, this.frameVisible(element))
         if (result.matches !== isNot) return ''
         const raw = result.received?.value
         const hasReceived = raw !== undefined
@@ -123,6 +128,24 @@ priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, 
         }
         try { return JSON.stringify(obs) }
         catch { return JSON.stringify({ok: false, found: many ? true : !!element, count: elements.length, locator, preview, hasReceived: false, received: null}) }
+    }
+    const inViewport = expression === 'to.be.in.viewport'
+    // Without page scripts, timers and observers never fire. Firefox also
+    // suppresses promise reactions, so finish before the first await. The
+    // driver spaces the observations.
+    if (scriptsDisabled && (!inViewport || this.browserName === 'firefox')) {
+        const found = locate()
+        if (typeof found === 'string') return found
+        if (!inViewport) return compare(found)
+        const message = 'toBeInViewport() is not supported in Firefox with JavaScript disabled'
+        if (!options.structured) throw Error(message)
+        return failed(message, found.locator)
+    }
+    const check = async () => {
+        const found = locate()
+        if (typeof found === 'string') return found
+        if (inViewport) options.viewportRatio = await dom.viewportRatio(found.element)
+        return compare(found)
     }
     if (timeout === 0) return check()
     let wake
@@ -430,6 +453,7 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
     let has_slice = once || (opts.opt_field("sliceMs")? is .Some(sm) && sm.kind()? == .Number && sm.as_u64()? > 0)
     let slice_ms = if once { 0 } else if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
     let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
+    let scripts_disabled = p.scripts_disabled()
     let start = std.sys.Clock.now()
     let last_outcome: str = ""
     let depth = p.hops.len()
@@ -443,10 +467,12 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         }
         // Resolve the frames again for each slice. They can be replaced meanwhile.
         if has_frame_control(selector) && slice > 100 { slice = 100 }
+        // The page cannot wait by itself. Take single observations instead.
+        if scripts_disabled { slice = 0 }
         let lost = false
         let outcome = try {
             let inner = p.descend(selector, "")?
-            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(inner)},options,$slice,${p.frozen})}"
+            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.
                 let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?
@@ -494,6 +520,10 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         if p.frozen || (timeout != 0 && now_elapsed >= timeout) {
             let message = format_expect_failure(opts, selector, last_outcome, total_timeout)?
             fail BrowserError { message }
+        }
+        if scripts_disabled {
+            let left = if timeout == 0 { 10 } else { timeout - now_elapsed }
+            sleep_ms(if left < 10 { left } else { 10 })
         }
     }
 }

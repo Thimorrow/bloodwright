@@ -5,6 +5,9 @@ import { basename, extname, join } from 'node:path';
 
 const delay = ms => new Promise(done => setTimeout(done, ms));
 const settle = 500;
+const lowerHeaders = headers => Object.fromEntries(Object.entries(headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+const consoleArgsText = args => (args ?? []).map(arg =>
+  arg.value !== undefined ? String(arg.value) : arg.unserializableValue ?? arg.description ?? '').join(' ');
 
 class Tab {
   modal = undefined;
@@ -14,6 +17,12 @@ class Tab {
   firstMessage = 0;
   title = '';
   #waiters = new Set();
+  #swCdp = undefined;
+  #swReady = Promise.resolve();
+  #swSessions = new Set();
+  #swPending = new Set();
+  #swRequests = new Map();
+  #swMsgId = 0;
 
   constructor(session, page, isolated) {
     Object.assign(this, {session, page, isolated});
@@ -36,8 +45,121 @@ class Tab {
     });
     page.on('pageerror', error => this.#log('error', String(error?.stack || error?.message || error)));
     page.on('download', download => session.download(download));
-    page.on('close', () => session.forget(this));
+    page.on('close', () => {
+      this.#swCdp?.detach().catch(() => {});
+      this.#swCdp = undefined;
+      this.#swSessions.clear();
+      session.forget(this);
+    });
+    if (page._driver?.engine === 'chromium') this.#swReady = this.#attachServiceWorkers().catch(() => {});
   }
+  async #attachServiceWorkers() {
+    const context = this.page.context();
+    const cdp = await context.newCDPSession(this.page);
+    this.#swCdp = cdp;
+    const send = (sessionId, method, params = {}) =>
+      cdp.send('Target.sendMessageToTarget', {sessionId, message:JSON.stringify({id:++this.#swMsgId, method, params})});
+    const pendingReplies = new Map();
+    const call = (sessionId, method, params = {}) => new Promise((done, reject) => {
+      const id = ++this.#swMsgId;
+      pendingReplies.set(id, {done, reject});
+      cdp.send('Target.sendMessageToTarget', {sessionId, message:JSON.stringify({id, method, params})})
+        .catch(error => { pendingReplies.delete(id); reject(error); });
+    });
+    cdp.on('Target.attachedToTarget', ({sessionId, targetInfo}) => {
+      if (targetInfo.type !== 'service_worker') {
+        send(sessionId, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+        cdp.send('Target.detachFromTarget', {sessionId}).catch(() => {});
+        return;
+      }
+      this.#swSessions.add(sessionId);
+      const task = (async () => {
+        try {
+          // The context already emits worker console events to in-scope pages.
+          // Keep this second session for the CLI's network response bodies.
+          if (!context._serviceWorkers) await send(sessionId, 'Runtime.enable');
+          await send(sessionId, 'Network.enable');
+        } catch {}
+        finally {
+          await send(sessionId, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+        }
+      })();
+      this.#swPending.add(task);
+      task.finally(() => this.#swPending.delete(task));
+    });
+    cdp.on('Target.detachedFromTarget', ({sessionId}) => {
+      this.#swSessions.delete(sessionId);
+    });
+    cdp.on('Target.receivedMessageFromTarget', ({sessionId, message}) => {
+      let data;
+      try { data = JSON.parse(message); } catch { return; }
+      if (data.id !== undefined) {
+        const entry = pendingReplies.get(data.id);
+        if (!entry) return;
+        pendingReplies.delete(data.id);
+        if (data.error) entry.reject(Error(data.error.message || String(data.error)));
+        else entry.done(data.result);
+        return;
+      }
+      const {method, params} = data;
+      if (method === 'Runtime.consoleAPICalled') {
+        const type = params.type || 'log';
+        const level = type === 'assert' ? 'error' : ['error', 'warning', 'debug'].includes(type) ? type : 'info';
+        const frame = params.stackTrace?.callFrames?.[0];
+        const url = frame?.url ?? '';
+        const line = (frame?.lineNumber ?? 0) + 1;
+        this.#log(level, `[${type.toUpperCase()}] ${consoleArgsText(params.args)} @ ${url}:${line}`);
+      } else if (method === 'Network.requestWillBeSent') {
+        const req = params.request;
+        const reqHeaders = lowerHeaders(req.headers);
+        let reply = null;
+        let failure = null;
+        const resourceType = (params.type || 'fetch').toLowerCase();
+        const key = `${sessionId}:${params.requestId}`;
+        const entry = {
+          isServiceWorker:true,
+          _timestamp:params.timestamp,
+          method:() => req.method,
+          url:() => req.url,
+          resourceType:() => resourceType,
+          isNavigationRequest:() => false,
+          existingResponse:() => reply,
+          failure:() => failure,
+          allHeaders:async () => reqHeaders,
+          headers:() => reqHeaders,
+          postData:() => req.postData ?? null,
+          _setResponse(res) {
+            const resHeaders = lowerHeaders(res.headers);
+            const readBody = async () => {
+              const result = await call(sessionId, 'Network.getResponseBody', {requestId:params.requestId});
+              return result.base64Encoded ? Buffer.from(result.body, 'base64') : Buffer.from(result.body, 'utf8');
+            };
+            reply = {
+              status:() => res.status,
+              statusText:() => res.statusText || '',
+              headers:() => resHeaders,
+              allHeaders:async () => resHeaders,
+              body:readBody,
+              text:async () => (await readBody()).toString('utf8'),
+            };
+          },
+          _setFailure(errorText) { failure = {errorText}; },
+        };
+        this.#swRequests.set(key, entry);
+        this.requests.push(entry);
+        if (this.requests.length > 5000) this.requests[this.requests.length - 5001] = undefined;
+      } else if (method === 'Network.responseReceived') {
+        this.#swRequests.get(`${sessionId}:${params.requestId}`)?._setResponse(params.response);
+      } else if (method === 'Network.loadingFailed') {
+        this.#swRequests.get(`${sessionId}:${params.requestId}`)?._setFailure(params.errorText || 'Failed');
+      }
+    });
+    await cdp.send('Target.setAutoAttach', {
+      autoAttach:true, waitForDebuggerOnStart:true, flatten:false,
+      filter:[{type:'service_worker'}],
+    });
+  }
+  async waitForServiceWorkers() { await this.#swReady; }
   #log(level, text) {
     this.messages.push({level, text});
     // Keep positions stable and memory bounded, as for requests.
@@ -45,7 +167,12 @@ class Tab {
   }
   count(level, all) { return this.messages.slice(all ? 0 : this.firstMessage).filter(message => message?.level === level).length; }
   // A round trip delivers events that arrived since the previous command.
-  async drain() { await this.page.title(); }
+  async drain() {
+    await this.page.title();
+    await this.#swReady;
+    if (this.#swPending.size) await Promise.allSettled([...this.#swPending]);
+    if (this.#swSessions.size) await delay(30);
+  }
   #open(modal) {
     this.modal = modal;
     for (const wake of this.#waiters) wake();
@@ -92,6 +219,10 @@ export class Session {
   tabs = [];
   tab = undefined;
   routes = [];
+  recording = false;
+  recordedActions = [];
+  video = undefined;
+  videoActions = undefined;
   #contexts = new Map();
   #events = [];
   #names = new Set();
@@ -105,6 +236,54 @@ export class Session {
     this.navigationOptions = {timeout:config.timeouts.navigation};
   }
 
+  videoPath(index) {
+    if (!index) return this.video.basePath;
+    const ext = extname(this.video.basePath);
+    return this.video.basePath.slice(0, this.video.basePath.length - ext.length) + `-${index}${ext}`;
+  }
+  async startVideoForTab(tab) {
+    if (!this.video || this.video.active.has(tab)) return;
+    const path = this.videoPath(this.video.nextIndex++);
+    const options = {path};
+    if (this.video.size) options.size = this.video.size;
+    if (this.video.fps !== undefined) options.fps = this.video.fps;
+    if (this.video.cursor && !this.videoActions)
+      await tab.page.screencast.showActions({duration:0, cursor:'pointer', style:{title:'display:none'}});
+    await tab.page.screencast.start(options);
+    this.video.active.set(tab, path);
+    this.video.files.push(path);
+  }
+  async stopVideoForTab(tab) {
+    if (!this.video) return;
+    const path = this.video.active.get(tab);
+    if (!path) return;
+    this.video.active.delete(tab);
+    await tab.page.screencast.stop();
+    if (this.video.cursor && !this.videoActions && !tab.page.isClosed())
+      await tab.page.screencast.hideActions().catch(() => {});
+  }
+  async startVideo({basePath, size, fps, cursor}) {
+    this.video = {basePath, size, fps, cursor, nextIndex:0, files:[], active:new Map()};
+    try {
+      for (const tab of this.tabs) await this.startVideoForTab(tab);
+    } catch (error) {
+      await this.stopVideo().catch(() => {});
+      throw error;
+    }
+  }
+  async stopVideo() {
+    if (!this.video) return [];
+    const current = this.video;
+    const errors = [];
+    for (const tab of [...current.active.keys()]) {
+      try { await this.stopVideoForTab(tab); }
+      catch (error) { errors.push(error); }
+    }
+    this.video = undefined;
+    if (errors.length && !current.files.length) throw errors[0];
+    return current.files;
+  }
+
   // Route handlers from run-code can fail outside of its promise.
   failure() {
     this.stopWaiting?.();
@@ -115,7 +294,9 @@ export class Session {
     const existing = this.#contexts.get(isolated);
     if (existing) return existing;
     const {contextOptions, isolated:inMemory} = this.config.browser;
-    const context = !isolated && !inMemory ? this.browser.contexts()[0] :
+    // A browser attached by server name already has the owner's pages.
+    if (!isolated && !inMemory && !this.browser.contexts().length) await this.browser._attachShared?.();
+    const context = (!isolated && !inMemory ? this.browser.contexts()[0] : undefined) ??
       await this.browser.newContext({acceptDownloads:true, ...contextOptions});
     this.#contexts.set(isolated, context);
     context.on('page', page => this.#adopt(page, isolated));
@@ -136,6 +317,8 @@ export class Session {
     const context = await this.context(isolated);
     const page = await context.newPage();
     const tab = this.#adopt(page, isolated ?? '');
+    if (this.videoActions) await tab.page.screencast.showActions(this.videoActions);
+    if (this.video) await this.startVideoForTab(tab);
     return this.tab = tab;
   }
   async ensureTab() { return this.tab ?? await this.newTab(); }
@@ -152,6 +335,7 @@ export class Session {
   async navigate(tab, url) {
     if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^(about|data|blob|javascript):/i.test(url))
       url = (/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/.test(url) ? 'http://' : 'https://') + url;
+    await tab.waitForServiceWorkers();
     await tab.race(async () => {
       await tab.page.goto(url, {waitUntil:'domcontentloaded', ...this.navigationOptions});
       await tab.page.waitForLoadState('load', {timeout:5000}).catch(() => {});
@@ -197,10 +381,43 @@ export class Session {
     const errors = tab.count('error'), warnings = tab.count('warning');
     if (errors || warnings) lines.push(`- Console: ${errors} errors, ${warnings} warnings`);
     if (tab.isolated) lines.push(`- Isolated context: ${tab.isolated}`);
+    const webmcpCount = await this.webmcpCount(tab);
+    if (webmcpCount) lines.push(`- ${webmcpCount} webmcp tool${webmcpCount === 1 ? '' : 's'} available on the page`);
     const key = JSON.stringify([lines, this.tabLines()]);
     const changed = key !== this.#header;
     this.#header = key;
     return always || changed ? lines : undefined;
+  }
+
+  async webmcpTools(tab) {
+    if (!tab?.page) return [];
+    const results = [];
+    const frames = tab.page.frames();
+    const urlCounts = new Map();
+    for (const frame of frames) {
+      try {
+        const list = await frame.webmcp.tools({timeout:2000});
+        if (list.length) {
+          const url = frame.url();
+          urlCounts.set(url, (urlCounts.get(url) ?? 0) + 1);
+          results.push({frame, url, tools:list, isMain:frame === tab.page.mainFrame()});
+        }
+      } catch {
+        // WebMCP disabled or frame navigated away.
+      }
+    }
+    const urlIndex = new Map();
+    const flat = [];
+    for (const entry of results) {
+      const idx = (urlIndex.get(entry.url) ?? 0) + 1;
+      urlIndex.set(entry.url, idx);
+      const label = (urlCounts.get(entry.url) ?? 0) > 1 ? `${entry.url} (frame ${idx})` : entry.url;
+      for (const tool of entry.tools) flat.push({...tool, frame:entry.frame, frameUrl:entry.url, frameLabel:label, isMain:entry.isMain});
+    }
+    return flat;
+  }
+  async webmcpCount(tab) {
+    return (await this.webmcpTools(tab)).length;
   }
 
   async addRoute(entry) {

@@ -109,7 +109,23 @@ export interface ProxySettings {
   password?: string;
 }
 
+export interface ClientCertificate {
+  /** Exact origin, such as `https://example.test:8443`. Other origins never receive the certificate. */
+  origin: string;
+  /** PEM certificate and key, as files or content. */
+  certPath?: string;
+  cert?: Uint8Array;
+  keyPath?: string;
+  key?: Uint8Array;
+  /** PKCS #12 archive with both, instead of cert and key. */
+  pfxPath?: string;
+  pfx?: Uint8Array;
+  /** For an encrypted key or archive. */
+  passphrase?: string;
+}
+
 export interface APIRequestContextOptions {
+  clientCertificates?: readonly ClientCertificate[];
   baseURL?: string;
   extraHTTPHeaders?: Record<string, string | undefined>;
   timeout?: number;
@@ -126,6 +142,8 @@ export interface APIRequestContextOptions {
 }
 
 export interface APIRequestOptions {
+  /** Stop this request without disposing its context or other requests. */
+  signal?: AbortSignal;
   data?: unknown;
   failOnStatusCode?: boolean;
   /** URL-encoded fields. Use multipart for FormData containing files. */
@@ -166,7 +184,20 @@ export declare class APIResponse {
   toString(): string;
 }
 
+export interface APIRequestTracing {
+  start(options?: {title?: string; snapshots?: boolean}): Promise<void>;
+  stop(options?: {path?: string}): Promise<void>;
+  startHar(path: string, options?: {
+    content?: 'embed' | 'attach' | 'omit';
+    mode?: 'full' | 'minimal';
+    urlFilter?: string | RegExp;
+  }): Promise<{ dispose(): Promise<void>; [Symbol.asyncDispose](): Promise<void> }>;
+  stopHar(): Promise<void>;
+}
+
 export declare class APIRequestContext {
+  /** Trace and HAR recording of the requests of this context. */
+  readonly tracing: APIRequestTracing;
   fetch(urlOrRequest: string | RequestLike, options?: APIRequestOptions): Promise<APIResponse>;
   get(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;
   post(url: string, options?: Omit<APIRequestOptions, 'method'>): Promise<APIResponse>;

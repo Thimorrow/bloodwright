@@ -1,7 +1,7 @@
 namespace playwright
 
 // One request per line. The IDs are always JSON strings, including for errors.
-priv struct Command { id: str, method: str, context: str, page: str, selector: str, value: str }
+priv struct Command { id: str, method: str, context: str, page: str, selector: str, value: str, call: str = "", location: str = "" }
 
 priv fn split_control_budget(method: str) -> (str, u64) {
     if (try std.text.split_once(method, "@")).ok() is .Some(pair) {
@@ -15,9 +15,10 @@ priv fn split_control_budget(method: str) -> (str, u64) {
 priv fn parse_command(line: str) -> Command fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     Command {
+        location: c.str_or("location", "")?,
         id: c.field("id")?.as_str()?, method: c.field("method")?.as_str()?,
         context: c.str_or("context", "")?, page: c.str_or("page", "")?,
-        selector: c.str_or("selector", "")?, value: c.str_or("value", "")?
+        selector: c.str_or("selector", "")?, value: c.str_or("value", "")?, call: c.str_or("call", "")?
     }
 }
 
@@ -62,7 +63,7 @@ pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs {
     p.dom_read(selector, method, "")?
 }
 
-fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.version_cache.is_empty() { return p.version_cache.clone() }
     if p.engine == "webkit" {
@@ -94,6 +95,13 @@ fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio
     version
 }
 
+priv fn trace_number(result: str) -> str {
+    let .Some(val) = (try std.json.Cursor.new(result).field("value")).ok() else { return "" }
+    if (try val.kind()).ok() != .Some(.Number) { return "" }
+    let .Some(raw) = (try val.raw()).ok() else { return "" }
+    std.text.from_utf8_lossy(raw)
+}
+
 priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreenshot>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if c.method == "closeBrowser" {
@@ -120,6 +128,14 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("cdp.") { return p.inspector_command(c.method, c.selector, c.value)? }
     if c.method == "userAgent" { return p.default_user_agent()? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
+    if c.method == "dialog.handle" {
+        p.handle_dialog(c.page, c.value)?
+        return ""
+    }
+    if c.method.starts_with("sw.") {
+        return p.sw_command(c.context, ServiceWorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
+    }
+    if c.method == "context.reset" { p.reset_driver_context(c.context, c.value)?; return "" }
     if c.method == "removeContextScript" { p.remove_context_script(c.context, c.value)?; return "" }
     if c.method == "setHTTPCredentials" { p.set_http_credentials(c.context, c.value)?; return "" }
     if c.method == "setContextHeaders" { p.set_context_headers(c.context, c.value)?; return "" }
@@ -127,12 +143,35 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("download.") {
         return p.download_command(c.context, DownloadCommand { method: c.method.clone(), id: c.selector.clone(), value: c.value.clone() })?
     }
+    if c.method == "trace.begin" || c.method == "trace.instant" {
+        let id = p.tracing.begin_action(TraceAction {
+            context: c.context.clone(), page_id: c.page.clone(), method: c.selector.clone(),
+            selector: c.value.clone(), value: c.value.clone(), location: c.location.clone(),
+        })
+        if c.method == "trace.begin" { return id }
+        p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: id, result_value: "", error_message: "" })
+        return ""
+    }
+    if c.method == "trace.end" {
+        p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: c.selector.clone(), result_value: "", error_message: c.value.clone() })
+        return ""
+    }
     if c.method.starts_with("trace.") { return p.trace_command(c.context, c.method, c.value)? }
     if c.method.starts_with("storage.") { return p.storage_command(c.context, c.method, c.value)? }
     if c.method == "clock.update" { return p.update_context_clock(c.context, c.value)? }
-    if c.method == "newPage" {
-        let session = p.new_page(c.context)?
-        return session
+    if c.method == "newPage" || c.method == "closePage" {
+        let id = p.tracing.begin_action(TraceAction { context: c.context.clone(), page_id: c.page.clone(), method: c.method.clone(), selector: "", value: "", location: c.location.clone(), call: c.call.clone() })
+        if c.method == "closePage" { p.flush_trace_network(c.context, true) }
+        let result = try {
+            if c.method == "newPage" { p.new_page(c.context, c.value == "background")? } else { p.close_page(c.context, c.page)?; "" }
+        } catch {
+            e => {
+                p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: id.clone(), result_value: "", error_message: "Page lifecycle operation failed" })
+                fail e
+            }
+        }
+        p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: id, result_value: "", error_message: "" })
+        return result
     }
     if c.method == "closeContext" { p.close_context(c.context)?; p.downloads.close_context(c.context)?; return "" }
     if c.method == "runBeforeUnload" {
@@ -146,7 +185,6 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         }
         return ""
     }
-    if c.method == "closePage" { p.close_page(c.context, c.page)?; return "" }
     if c.method == "network.resume" {
         let _ = p.validate_tab(c.context, c.page)?
         p.resume_route(c.page, c.value)?
@@ -157,23 +195,62 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         let _ = p.validate_tab(c.context, c.page)?
         // Let listeners request the next buffered message immediately. Keep
         // a turn between messages for callbacks and queued page operations.
-        // An idle listener must not hold the pipe while a test command waits.
-        let wait_ns: u64 = if c.value == "idle" { 500000 } else { 12000000 }
-        if p.pump_within(wait_ns)? && p.has_pending() { return "more" }
+        if p.pump()? && p.has_pending() { return "more" }
         return ""
     }
     if c.method == "page.poll" || c.method == "page.discard" {
         let _ = p.validate_tab(c.context, c.page)?
-        return p.poll_task(c.page, c.value, c.method == "page.discard")?
+        let .Some(id) = (try std.num.parse_u64(c.value)).ok() else { fail BrowserError { message: "Invalid page operation" } }
+        let call_id = if p.page_tasks.get_view(id) is .Some(task) { task.trace_call.clone() } else { "" }
+        let result = try { p.poll_task(c.page, c.value, c.method == "page.discard")? } catch {
+            BrowserError { message } => {
+                p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: message.clone() })
+                fail BrowserError { message }
+            },
+            _ => ?
+        }
+        if !call_id.is_empty() && !result.starts_with("pending:") && c.method == "page.poll" {
+            p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: trace_number(result), serialized_result: if p.trace_evaluations { trace_evaluation_result(result) } else { "" }, error_message: "" })
+            p.tracing.flush_action(c.context)?
+            if p.tracing.is_recording(c.context) {
+                p.select_page(c.context, c.page)?
+                after_reply = .Some(TraceScreenshot { context: c.context.clone(), page_id: c.page.clone(), call_id, phase: "after" })
+            }
+        }
+        return result
     }
     if c.method == "worker.init" || c.method == "worker.evaluate" || c.method == "worker.poll" {
         let _ = p.validate_tab(c.context, c.page)?
         return p.worker_command(c.page, WorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
     }
     p.select_page(c.context, c.page)?
+    if c.method == "page.contentSnapshot" {
+        if p.tabs.get_cloned(c.page) is .Some(tab) && tab.trace_content_marker == c.selector {
+            let call_id = tab.trace_content.clone()
+            tab.trace_content = ""
+            tab.trace_content_marker = ""
+            p.tabs.insert(c.page.clone(), tab)
+            capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id, phase: "after", page_id: c.page.clone() })
+        }
+        return ""
+    }
+    if c.method == "page.navigationSnapshot" {
+        if p.tracing.wants_snapshots(c.context) && p.tabs.get_cloned(c.page) is .Some(tab) {
+            let call_id = tab.trace_navigation.clone()
+            tab.trace_navigation = ""
+            p.tabs.insert(c.page.clone(), tab)
+            capture_trace_dom_snapshot(mut p, TraceScreenshot { context: c.context.clone(), call_id, phase: "after", page_id: c.page.clone() })
+        }
+        return ""
+    }
     if c.method == "page.utilityEvaluate" { return p.utility_evaluate(c.selector, c.value, "evaluate")? }
     if c.method == "page.rawEvaluate" { return p.raw_evaluate(c.selector, c.value)? }
     if c.method == "setHighlights" { p.set_highlights(c.selector, c.value)?; return "" }
+    if c.method == "page.testFocusEmulation" && p.under_test && p.engine == "chromium" {
+        let enabled = std.json.Cursor.new(c.value).as_bool()?
+        let _ = p.call("Emulation.setFocusEmulationEnabled", "{\"enabled\":$enabled}")?
+        return ""
+    }
     if c.method == "page.testCrash" && p.under_test {
         if p.engine == "webkit" {
             p.send_target(c.page, p.document()?.target, WebKitCommand { method: "Page.crash" })?
@@ -188,24 +265,62 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("coverage.") { return p.coverage_command(c.method, c.value)? }
     if c.method == "binding.evaluate" { return p.handle_command("handle.evaluate", "", c.value)? }
     if c.method == "removeInitScript" { p.remove_init_script(c.value)?; return "" }
+    // A failure attachment is a runner diagnostic. Keep user-initiated
+    // ariaSnapshot calls traceable without recording the diagnostic itself.
+    if c.method.starts_with("control.failureAriaSnapshot") {
+        let (_, budget) = split_control_budget(c.method)
+        return p.control_step(c.selector, "ariaSnapshot", c.value, false, budget)?
+    }
     if c.method.starts_with("network.") || c.method == "handle.poll" || c.method.starts_with("capture.screenshot.") || !p.tracing.is_recording(c.context) { return dispatch_page(mut p, c)? }
     // Navigation returns a token before the commit. Taking a synchronous
     // screenshot here can block the very route callback needed for that commit.
     let navigating = c.method == "goto" || c.method == "reload" || c.method == "goBack" || c.method == "goForward"
+    let typed = c.method == "fill" || c.method == "press"
+    let insert = c.method == "input.keyboard.insertText" || c.method == "input.keyboard.type"
+    let key = c.method == "input.keyboard.press" || c.method == "input.keyboard.up" || c.method == "input.keyboard.down"
+    let read = c.method == "handle.elementRead"
+    let op = if read { std.json.Cursor.new(c.value).str_or("op", "")? } else { "" }
+    let element_read = op == "innerText" || op == "innerHTML" || op == "textContent" || op == "inputValue"
+    let method = if element_read { op.clone() } else { c.method.clone() }
+    let selector = if element_read { let handle_id = std.json.Cursor.new(c.value).str_or("id", "")?; "handle:$handle_id" } else { c.selector.clone() }
+    let private = if c.method == "handle.evaluate" { !p.trace_evaluations } else if insert || key { !p.trace_inputs || p.types_secret("", true) }
+        else if typed { !p.trace_inputs || p.types_secret(c.selector) }
+        else { c.method.starts_with("fill") || c.method.starts_with("upload.") || c.method.starts_with("handle.") || c.method.starts_with("input.") || c.method == "setContent" }
+    let first = p.tracing.starts_call(c.context, c.call)
     let call_id = p.tracing.begin_action(TraceAction {
         context: c.context.clone(),
         page_id: c.page.clone(),
-        method: c.method.clone(),
-        selector: c.selector.clone(),
-        value: if c.method.starts_with("fill") || c.method == "press" || c.method.starts_with("upload.") || c.method.starts_with("handle.") || c.method.starts_with("input.") || c.method == "setContent" { "[redacted]" } else { c.value.clone() },
+        method: method.clone(),
+        location: c.location.clone(),
+        selector: selector.clone(),
+        value: if private { "[redacted]" } else if insert || key { std.json.Cursor.new(c.value).str_or(if key { "key" } else { "text" }, "")? } else { c.value.clone() },
+        call: c.call.clone(),
     })
-    capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "before", page_id: c.page.clone() })
+    // The selector field also carries non-selector data for driver commands.
+    // Only resolve it for actions that actually target elements.
+    let target = if p.tracing.wants_snapshots(c.context) && trace_targets_element(method) { selector.clone() } else { "" }
+    if first { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "before", selector: target.clone(), page_id: c.page.clone() }) }
+    if first && !call_id.is_empty() && (c.method == "press" || c.method == "input.mouse.move") {
+        let shot = TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "action", selector: target.clone(), page_id: c.page.clone() }
+        if c.method == "press" {
+            if (try p.read_element(c.selector, "boundingBox")).ok() is .Some(box) && box.starts_with("{") {
+                p.tracing.record_input(shot, "null", box)
+            }
+        } else {
+            let mouse = std.json.Cursor.new(c.value)
+            let x = mouse.field("x")?.as_f64()?
+            let y = mouse.field("y")?.as_f64()?
+            p.tracing.record_input(shot, "{\"x\":$x,\"y\":$y}", "null")
+        }
+        capture_action_shot(mut p, shot)
+    }
+    if first && c.method == "click" { p.tracing.record_log(c.context, call_id, "attempting click action") }
     let result = try {
-        dispatch_page(mut p, c)?
+        dispatch_page(mut p, c, call_id)?
     } catch {
         BrowserError { message } => {
             p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: message.clone() })
-            if !navigating { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }) }
+            if !navigating { capture_action_shot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", selector: target.clone(), page_id: c.page.clone() }) }
             fail BrowserError { message }
         },
         e => {
@@ -213,13 +328,40 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
             fail e
         }
     }
-    if result.starts_with("~") { p.tracing.record_log(c.context, call_id, result) }
-    p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: "" })
-    // An evaluation can itself trigger navigation or wait for a route.
-    // Do not block the next poll on a screenshot of the old document.
-    let pending = c.method == "handle.evaluate" && result.starts_with("pending:")
-    if !navigating && !pending {
-        let shot = TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", page_id: c.page.clone() }
+    if c.method == "expect" && !first && !target.is_empty() {
+        // A successful retry may match a different set of elements.
+        capture_trace_dom_snapshot(mut p, TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "action", selector: target.clone(), page_id: c.page.clone() })
+    }
+    if c.method == "click" && result.is_empty() { p.tracing.record_log(c.context, call_id, "  click action done") }
+    if result.starts_with("~") || (result.contains(" after ") && result.ends_with(" ms")) { p.tracing.record_log(c.context, call_id, result) }
+    // The result belongs to the original action, even when other commands
+    // run before its poll. Never wait here for a route or dialog callback.
+    if c.method == "handle.evaluate" && result.starts_with("pending:") {
+        let .Some(id) = (try std.num.parse_u64(result.replace("pending:", ""))).ok() else { fail BrowserError { message: "Invalid page operation" } }
+        if p.page_tasks.remove(id) is .Some(task) {
+            task.trace_call = call_id
+            p.page_tasks.insert(id, task)
+        }
+        return result
+    }
+    let output = if c.method == "handle.evaluate" { trace_number(result) } else { "" }
+    p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: output, serialized_result: if !call_id.is_empty() && c.method == "handle.evaluate" && p.trace_evaluations { trace_evaluation_result(result) } else { "" }, binary: c.method == "capture.screenshot" || c.method == "screenshot", error_message: "" })
+    if !call_id.is_empty() { p.tracing.flush_action(c.context)? }
+    // Only the client knows when the requested load state has been reached.
+    if c.method == "setContent" && p.tracing.wants_snapshots(c.context) && p.tabs.get_cloned(c.page) is .Some(tab) {
+        if (try std.json.Cursor.new(c.selector).opt_str("marker")).ok() is .Some(.Some(marker)) {
+            tab.trace_content = call_id.clone()
+            tab.trace_content_marker = marker
+            p.tabs.insert(c.page.clone(), tab)
+            return result
+        }
+    }
+    if navigating && p.tracing.wants_snapshots(c.context) && p.tabs.get_cloned(c.page) is .Some(tab) {
+        tab.trace_navigation = call_id.clone()
+        p.tabs.insert(c.page.clone(), tab)
+    }
+    if !navigating {
+        let shot = TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", selector: target.clone(), page_id: c.page.clone() }
         // Return a completed click before taking its diagnostic frame. Routers
         // can commit and replace a URL while the compositor prepares the PNG.
         if c.method == "click" && result.is_empty() { after_reply = .Some(move shot) }
@@ -228,7 +370,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     result
 }
 
-priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if c.method == "bringToFront" { let _ = p.call("Page.bringToFront", "{}")?; return "" }
     if c.method == "tap" { return p.tap_step(c.selector, c.value)? }
@@ -297,7 +439,10 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
     if c.method == "setContent" {
         let options = std.json.Cursor.new(if c.selector.is_empty() { "{}" } else { c.selector.clone() })
         let stop = if options.bool_or("stop", false)? { "window.stop();" } else { "" }
-        let marker = if options.opt_str("marker")? is .Some(tag) { "console.debug(${std.json.encode(tag)});" } else { "" }
+        let marker = if options.opt_str("marker")? is .Some(tag) {
+            p.tracing.set_content_marker(c.context, tag)
+            "console.debug(${std.json.encode(tag)});"
+        } else { "" }
         let source = "$stop document.open();$marker document.write(${std.json.encode(c.value)});document.close();"
         return p.utility_evaluate("", source, "content")?
     }
@@ -340,7 +485,10 @@ priv fn dispatch_page(mut p: Page, c: Command) -> str needs { std.sys.Clock, std
         if c.method == "click" && c.value.starts_with("{") && std.json.Cursor.new(c.value).opt_field("modifiers")?.is_some() {
             return p.modified_click(c.selector, c.value)?
         }
-        return p.action_step(c.selector, c.method, c.value)?
+        let shot: Option<TraceScreenshot> = if !trace_call.is_empty() && (p.tracing.wants_snapshots(c.context) || p.tracing.wants_aria(c.context) || p.tracing.wants_action_screenshots(c.context)) {
+            .Some(TraceScreenshot { context: c.context.clone(), page_id: c.page.clone(), call_id: trace_call.clone(), phase: "action", selector: c.selector.clone() })
+        } else { .None }
+        return p.action_step(c.selector, c.method, c.value, shot)?
     }
     let assertions: Vec<str> = ["count", "value", "visible", "hidden", "checked", "enabled", "disabled"]
     if c.method.starts_with("assert.") && assertions.contains(c.method.replace("assert.", "")) {
@@ -385,7 +533,9 @@ priv fn respond(id: str, ok: bool, value: str) needs { std.sys.Stdio } fails { s
 priv fn handle_command(mut p: Page, request: Command, mut after_reply: Option<TraceScreenshot>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError } {
     let value = try {
-        dispatch(mut p, request, mut after_reply)?
+        let reply = dispatch(mut p, request, mut after_reply)?
+        p.tracing.sync_files()?
+        reply
     } catch {
         BrowserError { message } => { respond(request.id, false, message)?; return false },
         std.json.Bad { .. } => { respond(request.id, false, "Unexpected browser response")?; return false },
@@ -477,23 +627,6 @@ priv fn pump_stdin_feed(move sink: std.sync.Sink<str>, move initial: std.bytes.B
 // Wait for the next client command while proactively pushing browser events.
 priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sys.Stdio, std.sys.Clock }
     fails { std.sys.IoError, BrowserError } {
-    // While page tasks are in flight, Node actively polls them with page.poll
-    // (or discards them). Waiting on stdin avoids pumping a modal dialog event
-    // ahead of the client's next poll for an already-completed task reply.
-    if !browser.page_tasks.is_empty() {
-        loop {
-            if browser.wait_client_line(1000000000)? is .Some(line) {
-                let request = try { parse_command(line)? } catch {
-                    std.json.Bad { .. } => {
-                        respond("", false, "Invalid driver request")?
-                        continue
-                    }
-                }
-                return .Some(request)
-            }
-            if browser.client_eof() { return .None }
-        }
-    }
     // Most sequential client commands arrive within ~0.2 ms of the previous
     // reply. Waiting briefly on stdin avoids blocking on the browser pipe
     // between back-to-back actions while keeping pushed events immediate.
@@ -561,6 +694,8 @@ fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
     let browser = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
     browser.interactive = true
     browser.under_test = std.sys.Env.var("BLOOD_UPSTREAM_URL").is_some()
+    browser.trace_evaluations = std.sys.Env.var("BLOOD_TRACE_EVALUATIONS") == .Some("1")
+    browser.trace_inputs = std.sys.Env.var("BLOOD_TRACE_INPUTS") == .Some("1")
     let ch = std.sync.Channel.unbounded<str>()
     let sink = ch.sink()
     match move std.mem.replace(mut browser.stdin_ch, .Some(move ch)) {

@@ -25,19 +25,11 @@ fn Page.prepare_chromium_offline(mut p: Page, session: str) fails { std.sys.IoEr
 
 // A service worker belongs to the context and can outlive every tab. Its
 // own network stack must switch state independently of the page's network.
-fn Page.attach_service_worker(mut p: Page, params: std.json.Cursor) fails { std.json.Bad, std.sys.IoError } {
+fn Page.attach_service_worker(mut p: Page, parent: str, params: std.json.Cursor)
+    needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
     let session = params.field("sessionId")?.as_str()?
     let context = params.field("targetInfo")?.str_or("browserContextId", "")?
-    if p.contexts.contains(context) {
-        p.service_workers.insert(session.clone(), context.clone())
-        p.send_quietly(session, "Network.enable", "{}")?
-        if p.offline_states.get_cloned(context) ?? false {
-            p.send_quietly(session, "Network.emulateNetworkConditions", chromium_offline_params(true))?
-        }
-    }
-    if params.bool_or("waitingForDebugger", false)? {
-        p.send_quietly(session, "Runtime.runIfWaitingForDebugger", "{}")?
-    }
+    p.sw_attach(parent, session, context, params)?
 }
 
 fn Page.context_service_workers(p: Page, context: str) -> Vec<str> {
@@ -89,6 +81,7 @@ priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) need
             sessions.push(session.clone())
             if p.engine == "chromium" {
                 for worker in p.page_worker_sessions(session) { sessions.push(worker.clone()) }
+                for frame_session in p.page_isolated_sessions(session) { sessions.push(frame_session.clone()) }
             }
         }
     }

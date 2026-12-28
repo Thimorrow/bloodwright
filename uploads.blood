@@ -698,6 +698,9 @@ priv fn Page.set_intercept_file_chooser(mut p: Page, value: str) -> str
     let params = "{\"enabled\":$enabled}"
     if p.engine == "chromium" {
         let _ = p.call("Page.setInterceptFileChooserDialog", params)?
+        for frame_session in p.page_isolated_sessions(p.session) {
+            p.send_quietly(frame_session, "Page.setInterceptFileChooserDialog", params)?
+        }
     } else {
         let _ = p.send_engine("Page.setInterceptFileChooserDialog", params)?
     }

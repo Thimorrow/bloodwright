@@ -79,3 +79,48 @@ Pakete `yauzl`, `get-stream` und `debug`. Der interaktive Test lässt den
 nächsten Callback erst weiterlaufen, wenn der erwartete Text vorliegt.
 Die Ausgabe- und Filterkontrollen für die öffentliche CLI laufen mit
 `node --test tools/only-failures-test.mjs`.
+
+## Offene Dateien prüfen
+
+Nach `./pw install --reference` zeigt `./pw probe` die offenen Kandidaten mit bekannten Imports und Fixtures aus Library, MCP und Playwright Test. Die Auswahl ist eine statische Heuristik. Nur vertrauenswürdige Specs mit `--run` ausführen. Der Befehl überprüft die gewählten Dateien gegen den Referenzcommit, baut einmal und startet je Datei und Browser einen eigenen Runner mit einem Worker.
+
+```sh
+./pw probe --shard 1/5
+./pw probe --run --jobs 2 --seconds 180
+./pw probe --run --browser all library/slowmo.spec.ts
+./pw probe --run --blocker .reference/probe-EXAMPLE.json 1
+```
+
+Standardmäßig läuft Chromium. `--browser all` ergänzt für Library Firefox und WebKit. Für parallele Maschinen in getrennten Checkouts die Teile 1/5 bis 5/5 verwenden. Die Aufteilung gewichtet Dateien nach der bekannten Fallzahl. Lokal laufen mit `--jobs` eine bis fünf Dateien oder Browser gleichzeitig. Bei zeitkritischen Fehlern einzeln gegenprüfen. Das Zeitlimit gilt pro Datei und Browser, standardmäßig 120 Sekunden.
+
+Der erste ausgegebene Berichtspfad unter `.reference/` enthält nach jedem Ergebnis den Zwischenstand. `complete` bedeutet, dass alle geplanten Läufe erfasst sind. Jeder Lauf hat den Status `passed`, `failed` oder `incomplete`. Abbrüche, fehlende Fälle und ausschließlich übersprungene Tests bleiben offen. Bei Fehlern oder unvollständigen Ergebnissen endet der Befehl mit Exitcode 1. Die Liste `blockers` gruppiert ähnliche Meldungen nach Anzahl betroffener Dateien. Mit `--blocker` und der angezeigten Nummer ab 1 lassen sich die noch offenen Kandidaten einer Gruppe auf den betroffenen Browsern erneut prüfen. Eine explizite Auswahl mit `--browser` überschreibt diese Zuordnung. Gleiche Meldungen können verschiedene Ursachen haben. Die Ergebnisse ändern weder das Inventar noch die offizielle Testmatrix.
+
+### MCP-Testumgebung
+
+Der Adapter in `tools/reference-mcp.mjs` verwendet standardmäßig pro Client einen eigenen Blood-Prozess. Er unterstützt ausgewählte Einstellungen für Browserkontext, Medien, Snapshots, Zeitlimits und Fähigkeiten. Die Einstellungen stammen aus einem Konfigurationsobjekt oder einer JSON-Datei, aus den explizit übergebenen MCP-Umgebungsvariablen und aus den CLI-Argumenten. Nicht unterstützte Optionen führen zu einem Fehler. Konfigurationsdateien und gespeicherter Testzustand müssen im Ausgabeverzeichnis des Tests liegen.
+
+Mit `pdf` speichert Chromium ein PDF im Testverzeichnis. `--timeout-navigation` begrenzt die Navigation in Chromium. `saveSession` legt für lokale Testdaten ein eigenes Verzeichnis mit `session.md` an. Das Protokoll kann Seiteninhalte und URLs enthalten. Verwende dafür ausschließlich synthetische Testdaten.
+
+Die Fähigkeit `storage` aktiviert Cookies, Local Storage und Session Storage für Testdaten. Mit `browser_tabs` lassen sich Tabs auflisten, anlegen und auswählen. Ein Name unter `isolatedContext` trennt den Browserkontext vom Standardkontext. Derselbe Name verwendet innerhalb des Clients denselben Kontext. Der öffentliche Befehl `./pw mcp chromium --origin URL` behält seinen bisherigen Werkzeugumfang.
+
+#### Lokale MCP- und CLI-Fixtures
+
+Die geprüften Chromium-Fixtures verwenden für gebundene Browser, Debugger, Aufzeichnung, Video, Tracing, Profile und Seiteninitialisierung den Blood-TypeScript-Client direkt. Ein gebundener Browser bleibt im Besitz seines Erzeugers. Die Aufzeichnung erfasst Navigation, Klicks und Texteingaben der beteiligten Clients im selben Kontext. Die Trace-Dateien stammen aus dem nativen Archiv. Die separate Stack-Tabelle bleibt leer. Die CLI-Debug-Fixture startet den Blood-Runner für die lokalen TypeScript-Tests und steuert den Debugger über einen privaten Socket.
+
+`reference-mcp-init.mjs` liest deklarative Aufrufe mit literalen Werten und Fehler aus der Syntax des Hooks. Die Crash-Fixture erlaubt ausschließlich den gleichzeitigen Aufruf von Navigation und Warten auf das Crash-Ereignis, optional auf einer neuen Seite. Beide Parser führen keinen übergebenen Node-Code aus. Die HTTP-Fixture unterstützt gemeinsame lokale Chromium-Verbindungen und an die Lebensdauer des Clients gebundene Routen mit direktem Antworttext. Ihre Tests verwenden Loopback, auch bei einer Wildcard als Host.
+
+Für `config.spec.ts` benötigt die Prüfung von `chrome://version` den vollständigen Chromium-Build. Die Browserauswahl in derselben Datei benötigt zusätzlich Firefox. Beispiel für Linux x86_64 nach `./pw install --reference` mit dem unveränderten Referenzcheckout und `./pw build`:
+
+```sh
+. ./tools/engines.sh
+node bench/node_modules/playwright-core/cli.js install chromium
+BLOOD_MCP_DRIVER="$PWD/form-test" node --test tools/reference-mcp-{config,http,local}-test.mjs
+for file in devtools library mcp-server-bind remote-endpoint crash init-page config cli-test http recorder tracing video; do
+  (
+    if [ "$file" = config ]; then export CHROMIUM="$PW_BROWSER_DIR/chromium-1260/chrome-linux64/chrome"; fi
+    python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 --report "local-$file" "mcp/$file.spec.ts"
+  )
+done
+```
+
+For the installed Chrome channel on macOS, set both `CHROMIUM="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"` and `BLOOD_REFERENCE_CHANNEL=chrome` before running the MCP config or video specs. On Linux, use the installed Chrome executable and set `CHROME_PATH` when it is outside /opt/google/chrome. The fixture checks the executable path and uses disposable storage. The config response describes requested launch settings. The Blood driver always retains its sandbox.

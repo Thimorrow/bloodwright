@@ -23,8 +23,6 @@ pub struct InspectorStore {
     priv sessions: Map<str, str>
     // Attached by a client session, or closed with messages still in the pipe.
     priv ignored: Set<str>
-    // Sessions whose page is stopped in the debugger.
-    priv paused: Set<str>
     priv calls: Map<u64, InspectorCall>
     priv scripts: Map<str, ScriptCoverage>
     priv styles: Map<str, StyleCoverage>
@@ -33,7 +31,7 @@ pub struct InspectorStore {
 
 fn InspectorStore.new() -> InspectorStore {
     InspectorStore {
-        sessions: Map.new<str, str>(), ignored: Set.new<str>(), paused: Set.new<str>(),
+        sessions: Map.new<str, str>(), ignored: Set.new<str>(),
         calls: Map.new<u64, InspectorCall>(),
         scripts: Map.new<str, ScriptCoverage>(), styles: Map.new<str, StyleCoverage>(),
         sources: Map.new<u64, SourceRequest>()
@@ -67,7 +65,6 @@ priv fn Page.drop_sources(mut p: Page, page: str, style: bool) {
 
 priv fn Page.forget_session(mut p: Page, session: str) {
     let _ = p.inspector.sessions.remove(session)
-    let _ = p.inspector.paused.remove(session)
     let stale: Vec<u64> = []
     for id in p.inspector.calls.keys_view() {
         if p.inspector.calls.get_view(id) is .Some(call) && call.session == session { stale.push(id) }
@@ -145,47 +142,13 @@ fn Page.inspector_command(mut p: Page, method: str, session: str, value: str) ->
     ""
 }
 
-priv fn Page.send_inspector(mut p: Page, session: str, request: std.json.Cursor) fails { std.sys.IoError, BrowserError, std.json.Bad } {
+fn Page.send_inspector(mut p: Page, session: str, request: std.json.Cursor)
+    fails { std.sys.IoError, BrowserError, std.json.Bad } {
     let name = std.json.encode(request.field("method")?.as_str()?)
     let params = raw_json(request.field("params")?)?
     p.id += 1
     p.inspector.calls.insert(p.id, InspectorCall { session: session.clone(), token: request.field("token")?.as_str()? })
     p.process.write_all("{\"id\":${p.id},\"method\":$name,\"params\":$params,\"sessionId\":${std.json.encode(session)}}\0")?
-}
-
-fn Page.debugger_paused(p: Page) -> bool { !p.inspector.paused.is_empty() }
-
-fn Page.receive_paused(mut p: Page) -> Option<str> needs { std.sys.Clock }
-    fails { std.sys.IoError, BrowserError, std.Malformed } {
-    try { .Some(p.receive(std.sys.Clock.now() + 10000000)?) } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => .None,
-        BrowserError { message } => {
-            if message != "Browser response timeout" { fail BrowserError { message } }
-            .None
-        },
-        _ => ?
-    }
-}
-
-// A stopped page answers nothing until the client resumes it, but that command
-// would wait behind the blocked one. Fetch the client's session commands here.
-// Returns true when the client is closing the page which this command needs.
-fn Page.serve_debugger(mut p: Page) -> bool needs { std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    std.sys.Stdio.write_out("{\"event\":\"debugger\"}\n")?
-    let line = p.read_sub_reply("Client ended while paused in the debugger", "Client reply too large while paused in the debugger")?
-    let reply = std.json.Cursor.new(line)
-    let commands = reply.field("commands")?
-    while commands.next_elem()? is .Some(command) {
-        let session = command.field("session")?.as_str()?
-        // The session can close between the client's request and this reply.
-        if !p.inspector.sessions.contains(session) { continue }
-        if command.opt_field("request")? is .Some(request) { p.send_inspector(session, request)?; continue }
-        p.send_quietly("", "Target.detachFromTarget", "{\"sessionId\":${std.json.encode(session)}}")?
-        p.forget_session(session)
-        let _ = p.inspector.ignored.insert(session)
-    }
-    reply.field("cancel")?.as_bool()?
 }
 
 // Returns true when the message belongs to a client session or source request.
@@ -216,8 +179,6 @@ fn Page.observe_inspector(mut p: Page, source: str, method: str, msg: std.json.C
             let _ = p.inspector.ignored.remove(msg.field("params")?.field("sessionId")?.as_str()?)
         }
         if p.inspector.sessions.contains(source) {
-            if method == "Debugger.paused" { let _ = p.inspector.paused.insert(source.clone()) }
-            else if method == "Debugger.resumed" { let _ = p.inspector.paused.remove(source) }
             let params = if msg.opt_field("params")? is .Some(value) { raw_json(value)? } else { "{}" }
             publish(source, "\"method\":${std.json.encode(method)},\"params\":$params")?
         }

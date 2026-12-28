@@ -116,6 +116,21 @@ export function parseLocator(page, text) {
   }
 }
 
+// The page cannot see into a cross-origin or data: frame, but the snapshot
+// numbers its elements. Ask each frame for the reference.
+async function findInFrames(scope, ref, depth = 0) {
+  const owners = scope.locator('iframe, frame');
+  const total = depth < 5 ? await owners.count().catch(() => 0) : 0;
+  for (let index = 0; index < total; index++) {
+    const frame = owners.nth(index).contentFrame();
+    const locator = frame.locator('aria-ref=' + ref);
+    // A frame without a live document has no elements to offer.
+    if (await locator.count().catch(() => 0) === 1) return locator;
+    const nested = await findInFrames(frame, ref, depth + 1);
+    if (nested) return nested;
+  }
+}
+
 export async function resolveTarget(page, text) {
   if (/^(?:f\d+)?e\d+$/.test(text)) {
     const locator = page.getByRef(text);
@@ -123,6 +138,9 @@ export async function resolveTarget(page, text) {
       return {locator, code:(await locator.normalize()).toString()};
     } catch (error) {
       if (!/No element matching/.test(error.message)) throw error;
+      const found = text.startsWith('f') && await findInFrames(page, text);
+      // Naming the element must not capture a snapshot. That would drop the reference.
+      if (found) return {locator:found, code:(await page._normalizeAriaSnapshotRef(found._selector)).toString()};
       throw Error(`Ref ${text} not found in the current page snapshot. Try capturing new snapshot.`);
     }
   }

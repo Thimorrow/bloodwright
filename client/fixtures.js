@@ -7,6 +7,13 @@ export function setFixtureSite(group, location) {
   if (!declarationSites.has(group)) declarationSites.set(group, location);
 }
 
+let runWithContext;
+let getActiveContext;
+export function setFixtureContextRunner(run, get) {
+  runWithContext = run;
+  getActiveContext = get;
+}
+
 const dependencyErrors = [];
 function registrationDependencies(fn) {
   try { return parseFixtureDependencies(fn); }
@@ -570,7 +577,50 @@ async function runFixtureInstance(reg, depsObject, info) {
   const workerInfo = phase && info && {
     config:info.config, project:info.project, workerIndex:info.workerIndex, parallelIndex:info.parallelIndex,
   };
-  const invoke = () => reg.fn(depsObject, use, phase ? workerInfo : info);
+  // A worker fixture can outlive its first test. Its teardown reports to the last one.
+  let current = info;
+  const reportCustom = Boolean(info?._reportStep && reg.location && runWithContext && getActiveContext);
+  const startFixtureStep = () => {
+    if (!reportCustom || reg.box) return null;
+    const ctx = getActiveContext();
+    const step = current._reportStep?.('fixture', 'Fixture "' + (reg.title ?? reg.name) + '"', ctx?.activeStep ?? current._phase, reg.location);
+    if (step?.record && reg.location) step.record.location = reg.location;
+    return step;
+  };
+  let setupStep = startFixtureStep();
+  let teardownStep = null;
+  let teardownDone;
+  const stepHolder = {
+    activeStep: setupStep?.record ?? (reg.box === 'self' ? (getActiveContext()?.activeStep ?? info?._phase) : undefined),
+  };
+  const runInFixtureContext = (fn) => {
+    if (!reportCustom) return fn();
+    const baseCtx = getActiveContext() ?? { info, steps: [] };
+    if (reg.box === true) {
+      // Hide both the fixture step and any nested steps/API calls inside it.
+      const suppressed = Object.create(baseCtx.info ?? info);
+      Object.defineProperty(suppressed, '_reportStep', { value: undefined, configurable: true });
+      Object.defineProperty(suppressed, '_steps', { value: undefined, configurable: true });
+      return runWithContext({ ...baseCtx, info: suppressed, activeStep: undefined }, fn);
+    }
+    const fixtureCtx = {...baseCtx};
+    Object.defineProperties(fixtureCtx, {
+      activeStep: {enumerable:true, get:() => stepHolder.activeStep},
+      ...(phase && {info:{enumerable:true, get:() => current}}),
+    });
+    return runWithContext(fixtureCtx, fn);
+  };
+  const wrappedUse = async (value) => {
+    setupStep?.end();
+    setupStep = null;
+    if (used && process.env.BLOOD_INLINE_PROJECT) throw new Error('Cannot provide fixture value for the second time');
+    if (used) throw new Error(`Fixture "${reg.name}" called use() more than once`);
+    used = true;
+    readyResolve({value});
+    await teardownPromise;
+    if (teardownStep) teardownDone = teardownStep;
+  };
+  const invoke = () => runInFixtureContext(() => reg.fn(depsObject, wrappedUse, phase ? workerInfo : info));
   const finishPromise = Promise.resolve()
     .then(() => phase ? workerPhase.run(phase, invoke) : invoke())
     .then(() => {
@@ -578,10 +628,16 @@ async function runFixtureInstance(reg, depsObject, info) {
         if (process.env.BLOOD_INLINE_PROJECT) throw Error('use() was not called in fixture "' + reg.name + '"');
         throw new Error(`Fixture "${reg.name}" did not call use()`);
       }
+      setupStep?.end();
+      teardownDone?.end();
+      teardownStep?.end();
     })
     .catch(error => {
       hasFinishError = true;
       finishError = error;
+      setupStep?.end(error);
+      teardownDone?.end(error);
+      teardownStep?.end(error);
       if (!used) readyReject(error);
     });
 
@@ -589,10 +645,14 @@ async function runFixtureInstance(reg, depsObject, info) {
   return {
     reg,
     value,
-    teardown: async () => {
+    teardown: async last => {
       if (phase) phase.closing = true;
+      if (phase && last?._reportStep) current = last;
+      teardownStep = startFixtureStep();
+      stepHolder.activeStep = teardownStep?.record ?? (reg.box === 'self' ? (getActiveContext()?.activeStep ?? info?._phase) : undefined);
       teardownStart();
       await finishPromise;
+      teardownStep?.end();
       if (phase) phase.closing = false;
       if (hasFinishError) throw finishError;
     },
@@ -756,7 +816,7 @@ export class FixtureRunner {
     }
   }
 
-  async teardownScope(scope, info) {
+  async teardownScope(scope, info, last) {
     const isWorker = scope === 'worker';
     const stack = isWorker ? this._workerStack : this._testStack;
     const cache = isWorker ? this._workerInstances : this._testInstances;
@@ -765,8 +825,9 @@ export class FixtureRunner {
       const instance = stack.pop();
       if (instance.teardown) {
         try {
-          if (instance.time) await instance.time('teardown', instance.teardown);
-          else await instance.teardown();
+          const teardown = () => instance.teardown(last);
+          if (instance.time) await instance.time('teardown', teardown);
+          else await teardown();
         } catch (error) {
           errors.push(error);
           if (info && info.status !== 'timedOut') info.status = 'failed';

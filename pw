@@ -22,12 +22,15 @@ build_blood() {
 }
 case "${1:-help}" in
     install)
-        if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --reference ]; }; then
-            echo "Usage: ./pw install [--reference]" >&2
+        if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --reference ] && [ "$2" != --headed ]; }; then
+            echo "Usage: ./pw install [--reference | --headed]" >&2
             exit 2
         fi
         npm ci --prefix bench --no-fund --no-audit --ignore-scripts
-        if [ "$#" -eq 2 ]; then
+        if [ "${2:-}" = --headed ]; then
+            # The headless shell cannot open windows.
+            PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --no-shell chromium
+        elif [ "$#" -eq 2 ]; then
             npm ci --prefix tools/reference-deps --ignore-scripts --no-audit --no-fund
         fi
         PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox webkit ;;
@@ -52,9 +55,12 @@ case "${1:-help}" in
         fi
         case "${2:-chromium}" in
             chromium) : "${CHROMIUM:?Run ./pw install or set CHROMIUM}" ;;
+            blood) BLOOD_BROWSER=${BLOOD_BROWSER:-blood-browser}
+                command -v "$BLOOD_BROWSER" >/dev/null || { echo "Install blood-browser or set BLOOD_BROWSER" >&2; exit 2; }
+                export BLOOD_BROWSER ;;
             firefox) : "${FIREFOX:?Run ./pw install or set FIREFOX}" ;;
             webkit) : "${WEBKIT:?Run ./pw install or set WEBKIT}" ;;
-            *) echo "Use chromium, firefox, or webkit" >&2; exit 2 ;;
+            *) echo "Use chromium, firefox, webkit or blood" >&2; exit 2 ;;
         esac
         ensure_driver
         if [ "$1" = mcp ]; then BLOOD_AGENT=mcp; else BLOOD_AGENT=1; fi
@@ -68,6 +74,12 @@ case "${1:-help}" in
         cd "$caller"
         exec node "$root/client/cli/main.js" "$@" ;;
     build) build_blood ;;
+    run-server)
+        ensure_driver
+        root=$PWD
+        cd "$caller"
+        export BLOOD_DRIVER="${BLOOD_DRIVER:-$root/form-test}"
+        exec node "$root/client/run-server.mjs" "$@" ;;
     codegen)
         shift
         ensure_driver
@@ -105,10 +117,16 @@ case "${1:-help}" in
         (cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
         node tools/browser-dom.mjs --check
         node tools/spec-gaps-test.mjs
+        node --test tools/xray/types.test.mjs
+        python3 tools/test_xray.py
+        python3 -m unittest discover -s tools -p "test_gap*.py"
         python3 tools/test_upstream_inventory.py
         python3 tools/test_suite_evidence.py
         bench/node_modules/.bin/tsc -p examples
+        # Automatic proxy discovery on macOS can block the first local request.
+        if [ "$(uname -s)" = Darwin ]; then export BLOOD_VERIFY_DIRECT=1; fi
         node --test --test-concurrency="${BLOOD_TEST_CONCURRENCY:-2}" client/test/*.test.js
+        unset BLOOD_VERIFY_DIRECT
         node tools/runner-test.mjs
         node tools/reuse-test.mjs
         node tools/runner-options-test.mjs
@@ -119,10 +137,16 @@ case "${1:-help}" in
         node tools/runner-report-test.mjs
         node tools/runner-artifacts-test.mjs
         node tools/runner-last-failed-test.mjs
+        node tools/reference-terminal-test.mjs
+        node tools/reference-github-test.mjs
+        node --test tools/reference-images-test.mjs tools/reference-unit-test.mjs tools/reference-setup-test.mjs tools/reference-blob-compat-test.mjs
+        node tools/reference-mcp-config-test.mjs
+        node tools/reference-inline-types-test.mjs
         node tools/reference-inline-test.mjs
-        node tools/reference-inline-report-test.mjs
         node tools/reference-inline-plan-test.mjs
+        node tools/reference-inline-preprocess-test.mjs
         node tools/reference-inline-locks-test.mjs
+        node tools/api-har-test.mjs
         node tools/tracing-test.mjs
         python3 tools/agent-test.py
         python3 tools/mcp-test.py
@@ -142,6 +166,12 @@ case "${1:-help}" in
             exit 2
         fi
         ./pw inventory | python3 tools/suite_discovery.py "$@" ;;
+    xray)
+        shift
+        exec python3 tools/xray.py "$@" ;;
+    probe)
+        shift
+        exec python3 tools/gap_probe.py "$@" ;;
     gaps)
         shift
         ./pw inventory | node tools/spec-gaps.mjs "$@" ;;
@@ -156,6 +186,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [--reference] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | discovery [--suite NAME] | gaps [--json] | conformance" ;;
+        echo "Usage: ./pw install [--reference | --headed] | run-server [options] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

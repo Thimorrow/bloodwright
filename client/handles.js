@@ -1,3 +1,4 @@
+import { customEngines } from './locators.js';
 import { strictQuery, waitForSelector } from './selector-wait.js';
 import { TimeoutError, throwIfAborted } from './errors.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -351,6 +352,8 @@ export function encodeFunctionOrExpression(pageFunction, allowString) {
   if (allowString && typeof pageFunction === 'string') {
     return { fn: pageFunction, isExpr: true };
   }
+  if (allowString && ['number', 'boolean', 'bigint'].includes(typeof pageFunction))
+    return { fn: String(pageFunction), isExpr: true };
   throw new TypeError(allowString ? 'Expected function or expression' : 'Expected function');
 }
 
@@ -629,8 +632,11 @@ export class ElementHandle extends JSHandle {
       try {
         const origin = await owner.#read('boundingBox', true);
         if (!origin) return null;
-        box.x += origin.x;
-        box.y += origin.y;
+        const {scaleX = 1, scaleY = 1} = origin;
+        box.x = origin.x + box.x * scaleX;
+        box.y = origin.y + box.y * scaleY;
+        box.width *= scaleX;
+        box.height *= scaleY;
       } finally { await owner.dispose(); }
     }
     return box;
@@ -738,7 +744,7 @@ export function installHandles(page, request) {
   }
   page._handleRequest = requestFor;
 
-  function frameRequest(frame) {
+  function frameRequest(frame, traceMethod) {
     if (!frame.parentFrame()) return request;
     const send = async (method, selector, value) => {
       if (frame.isDetached()) {
@@ -746,7 +752,7 @@ export function installHandles(page, request) {
         throw Error('Frame was detached');
       }
       try {
-        return await request('handle.inFrame',JSON.stringify({frame:frame._id,method,selector,chain:owners(frame,method,value)}),value);
+        return await request('handle.inFrame',JSON.stringify({frame:frame._id,method,traceMethod,selector,chain:owners(frame,method,value)}),value);
       } catch (error) {
         // Detachment may have happened while the command waited in the queue.
         if (frame.isDetached()) {
@@ -778,6 +784,12 @@ export function installHandles(page, request) {
   }
 
   let nextWait = 0;
+  const activeWaits = new Set();
+  let leaving = false;
+  page._cancelWaits = () => {
+    leaving = true;
+    return Promise.all([...activeWaits].map(key => request('handle.cancelWait','',JSON.stringify({key}))));
+  };
   async function waitForFunction(selector, pageFunction, arg, options = {}, path) {
     const {polling = 'raf', signal} = options;
     throwIfAborted(signal);
@@ -789,9 +801,11 @@ export function installHandles(page, request) {
     const key = String(++nextWait);
     const payload = JSON.stringify({key,...encodeFunctionOrExpression(pageFunction,true),arg:serializeArgument(arg,page),polling,path});
     let finished = false;
+    activeWaits.add(key);
     try {
       while (true) {
         throwIfAborted(signal);
+        if (leaving) throw Error('Target page, context or browser has been closed');
         if (timeout && performance.now()-start >= timeout) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded');
         try {
           const raw = await request('handle.wait',selector,payload);
@@ -806,6 +820,7 @@ export function installHandles(page, request) {
         await delay(timeout ? Math.max(1,Math.min(25,timeout - performance.now()+start)) : 25);
       }
     } finally {
+      activeWaits.delete(key);
       if (!finished && !page.isClosed()) await request('handle.cancelWait','',JSON.stringify({key})).catch(() => {});
     }
   }
@@ -857,16 +872,16 @@ export function installHandles(page, request) {
       const env = await run(frameRequest(frame),method,selector,payload);
       return parseResult(env.value);
     },
-    async _evaluateInFrame(frame, pageFunction, arg, handle, options) {
+    async _evaluateInFrame(frame, pageFunction, arg, handle, options, traceMethod) {
       // The inspector announces a new frame before its execution world.
       // Resolve the new document first to avoid using a stale world.
       if (page._framesDirty) await page._refreshDocument();
       const loading = !page._loadStates.has('load') && page._pendingLoad;
       const payload = {...encodeFunctionOrExpression(pageFunction,true),arg:options?.exposeFunctions ? await evaluationArgument(page, arg, frame) : serializeArgument(arg,page,frame)};
       const method = handle ? 'handle.evaluateHandle' : 'handle.evaluate';
-      const send = frameRequest(frame);
+      const send = frameRequest(frame, traceMethod);
       const env = await run(send,method,'',payload);
-      if (page._framesDirty || frame.childFrames().length) await page._refreshDocument();
+      if ((loading && frame.parentFrame()) || page._framesDirty || frame.childFrames().length) await page._refreshDocument();
       // A subframe action can finish the top-level load. Publish its frame
       // tree and resolve that navigation before returning to the caller.
       if (loading && page._loadStates.has('load')) await loading.catch(() => {});
@@ -905,7 +920,8 @@ export function installHandles(page, request) {
     async $(selector, {strict = false} = {}) {
       if (typeof selector !== 'string') throw new TypeError('selector: expected string, got ' + typeof selector);
       if (strict) return strictQuery(page, selector);
-      return queryHandles(selector, false, {strict:false, timeout:0});
+      const checkWorld = customEngines().some(engine => engine.contentScript);
+      return queryHandles(selector, false, {strict:false, timeout:0, checkWorld});
     },
 
     async $$(selector) {

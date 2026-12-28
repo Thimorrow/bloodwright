@@ -35,6 +35,8 @@ priv struct GroupPlan {
     groups: Vec<TestGroup>
     strategy: str
     workers: u64
+    lifecycle: bool = false
+    stop_ms: u64 = 10000
     first_worker: u64
     max_failures: u64
 }
@@ -191,6 +193,7 @@ priv struct GroupAttempt {
     slot: u64
     interrupted: bool
     worker_error: bool
+    stop_timeout: bool = false
     blocked: u64
     attempt: Attempt
 }
@@ -342,9 +345,32 @@ priv fn next_piece(queue: std.sync.Mutex<Dispatch>, limit: u64, signals: Vec<std
 
 priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals: Vec<std.sync.Semaphore>, initial: Piece,
     worker: u64, slot: u64, failures: std.sync.Atomic<u64>, mut output: Vec<GroupAttempt>)
-    needs { std.sys.Process, std.sys.Clock } {
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let group = plan.groups[initial.group]
     let manifest = plan.projects[group.project].manifest
+    // The config host owns asynchronous artifact operations. Wait for its
+    // acknowledgement before launching any user code, then recheck the budget.
+    let token = "worker-$worker-${group.project}"
+    defer {
+        if plan.lifecycle { let _ = std.sys.write_text("$token.stop", "") ?? () }
+    }
+    if plan.lifecycle {
+        let began = std.sys.Clock.now()
+        let _ = std.sys.write_text("$token.start", "") ?? ()
+        while !(std.sys.Fs.exists("$token.ready") ?? false) {
+            if (std.sys.Fs.exists("$token.error") ?? false) || std.sys.Clock.now() - began > 19000000000 {
+                let result = WarmAttempt {retry: initial.retry, error: "Worker artifact setup failed"}
+                finish_failure(queue, plan, initial, initial.first, mut result, failures)
+                output.push(to_group_attempt(initial, initial.first, worker, slot, move result))
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if max_failures_reached(failures, plan.max_failures) {
+            queue.with { mut state => release_piece(mut state, initial) }
+            return
+        }
+    }
     let cmd = host_command([NODE_CACHE, "TEST_WORKER_INDEX=$worker", "TEST_PARALLEL_INDEX=$slot",
         "BLOOD_INLINE_PROJECT=$manifest", "node", "client/spec-host.mjs", group.path.clone(),
         "serve", "", "chromium", "0"])
@@ -380,13 +406,26 @@ priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals
             }
         } else { Option.None<Piece> }
         let done = !result.ok || result.retire || stopped || (last && follow.is_none())
+        let stop_timeout = false
         if done && !result.timed_out && !result.interrupted {
             child.close_stdin()
-            let exit = child.wait_within(10000000000) ?? .None
+            // The host signals after fixture teardown. Only then does the
+            // process exit watchdog start, independent of artifact cleanup.
+            if plan.lifecycle {
+                let marker = std.bytes.Bytes.new()
+                let _ = child.read_stderr_within(mut marker, 10000000000) ?? 0
+            }
+            let exit = child.wait_within(std.num.min(plan.stop_ms, 20000) * 1000000) ?? .None
             // Code 80 indicates an error after the last callback reply.
             // Report the worker failure separately from the test outcome.
-            if exit == .Some(.Code(80)) { result.worker_error = true }
+            stop_timeout = plan.lifecycle && exit.is_none()
+            if stop_timeout || exit == .Some(.Code(80)) { result.worker_error = true }
             else { apply_teardown(mut result, exit) }
+        } else if result.interrupted && plan.lifecycle {
+            // The host sees the closed pipe, ends the callback and saves what it
+            // has recorded. It gets no more time than that.
+            child.close_stdin()
+            let _ = child.wait_within(std.num.min(plan.stop_ms, 5000) * 1000000) ?? .None
         }
         if !result.ok {
             finish_failure(queue, plan, part, at, mut result, failures)
@@ -400,7 +439,9 @@ priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals
                 }
             }
         }
-        output.push(to_group_attempt(part, at, worker, slot, move result))
+        let attempt = to_group_attempt(part, at, worker, slot, move result)
+        attempt.stop_timeout = stop_timeout
+        output.push(move attempt)
         if done { return }
         if follow is .Some(work) {
             part = work
@@ -410,7 +451,7 @@ priv fn run_group_host(plan: GroupPlan, queue: std.sync.Mutex<Dispatch>, signals
     }
 }
 
-priv fn run_group_plan(plan: GroupPlan) -> GroupReport needs {std.tasks.Tasks, std.sys.Process, std.sys.Clock} {
+priv fn run_group_plan(plan: GroupPlan) -> GroupReport needs {std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs} {
     let state = new_dispatch(plan)
     let capacity = std.num.min(plan.workers, state.pending.len())
     let initial: Vec<Piece> = []

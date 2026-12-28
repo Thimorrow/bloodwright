@@ -239,14 +239,33 @@ export function installWebSocketRoutes(owner) {
     }
     const filter = typeof pattern === 'string' ? compileURLGlob((pattern || '**').replaceAll('\\?', '?')) : pattern;
     const rule = {pattern, handler, filter:filter instanceof RegExp ? [filter.source, filter.flags] : null};
-    rules.unshift(rule);
-    try {
-      await Promise.all((page ? [page] : owner.pages()).map(page => page._setupWebSocketRoutes()));
-    } catch (error) {
-      rules.splice(rules.indexOf(rule), 1);
-      await Promise.allSettled((page ? [page] : owner.pages()).map(page => page._setupWebSocketRoutes()));
-      throw error;
-    }
+    const shared = context._browser?._shared;
+    const register = async () => {
+      const acquired = [];
+      try {
+        if (shared) {
+          for (const target of page ? [page] : [...owner.pages(), context]) {
+            if (await shared.acquire('webSocketRoutes', target, 'Another client is already routing WebSockets'))
+              acquired.push(target);
+          }
+        }
+        rules.unshift(rule);
+        await Promise.all((page ? [page] : owner.pages()).map(page => page._setupWebSocketRoutes()));
+      } catch (error) {
+        const index = rules.indexOf(rule);
+        if (index !== -1) {
+          rules.splice(index, 1);
+          await Promise.allSettled((page ? [page] : owner.pages()).map(page => page._setupWebSocketRoutes()));
+        }
+        await Promise.allSettled(acquired.map(target => shared.release('webSocketRoutes', target)));
+        throw error;
+      }
+    };
+    if (!shared) return register();
+    // A concurrent registration must not borrow a lock that may roll back.
+    const pending = (context._webSocketRegistration ?? Promise.resolve()).then(register);
+    context._webSocketRegistration = pending.catch(() => {});
+    return pending;
   };
   if (!page) return;
 

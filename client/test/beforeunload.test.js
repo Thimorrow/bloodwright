@@ -33,3 +33,22 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.deepEqual(browser.contexts(), [context]);
   });
 }
+
+test('chromium context teardown with a pending beforeunload keeps the browser usable', {
+  skip:!process.env.CHROMIUM, timeout:15000,
+}, async t => {
+  const browser = await engines.chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await page.setContent('<button>Go</button><script>window.onbeforeunload=()=>"Leave?"</script>');
+  await page.click('button');
+  const [dialog] = await Promise.all([
+    page.waitForEvent('dialog'),
+    page.close({runBeforeUnload:true}),
+  ]);
+  assert.equal(dialog.type(), 'beforeunload');
+  await context.close();
+  assert.ok(page.isClosed());
+  assert.equal(await (await browser.newPage()).evaluate(() => document.readyState), 'complete');
+});

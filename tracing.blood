@@ -2,7 +2,16 @@ namespace playwright
 
 priv struct ContextTrace {
     engine: str
+    sdk_language: str = "javascript"
     trace_name: str
+    output_base: str = ""
+    written: Vec<str> = []
+    saved: Map<str, bool>
+    styles: Map<str, str>
+    dom_base: Option<TraceDomBase> = .None
+    dom_distance: u64 = 1
+    stack_files: Vec<str> = []
+    stacks: Vec<str> = []
     title: str
     started: bool = false
     recording: bool = false
@@ -13,27 +22,123 @@ priv struct ContextTrace {
     sources: bool = false
     live: bool = false
     chunk_ordinal: u64 = 0
+    files: LiveTrace = LiveTrace {}
+    network_name: str = ""
     screenshot_seq: u64 = 0
+    content_marker: str = ""
     trace_buf: std.text.Builder
+    pending_console: Vec<str> = []
     network_buf: std.text.Builder
+    socket_frames: Map<str, std.text.Builder>
     chunk_resources: Map<str, Vec<u8>>
     cross_chunk_resources: Map<str, Vec<u8>>
     group_stack: Vec<str>
     active_starts: Map<str, f64>
+    // Actions which the client identified, open until the chunk ends.
+    calls: Map<str, ClientCall>
+    call_order: Vec<str>
+    // An action which the client still retries, keyed by what it does.
+    waiting: Map<str, str>
+    waiting_seen: Map<str, f64>
+    prior_waiting: Map<str, f64>
+    action_keys: Map<str, str>
+    actions: u64 = 0
+    frame_width: u64 = 0
+    frame_height: u64 = 0
+    options_json: str = "{}"
+}
+
+// One call of the client can need several commands. They share its identifier,
+// so that a trace reader finds one action, also in the test runner's trace.
+priv struct ClientCall {
+    single_evaluation: bool = false
+    end: f64
+    error: str = ""
+    // The latest DOM snapshot after a command of this call.
+    after: str = ""
+    result_json: str = ""
 }
 
 pub struct TraceStore {
     priv contexts: Map<str, ContextTrace>
+    priv pending_options: Map<str, str>
     priv next_call_id: u64 = 1
     priv next_trace_id: u64 = 1
+    // Empty unless the caller asked for trace files.
+    priv directory: str = ""
 }
 
 fn TraceStore.new() -> TraceStore {
     TraceStore {
         contexts: Map.new<str, ContextTrace>(),
+        pending_options: Map.new<str, str>(),
         next_call_id: 1,
         next_trace_id: 1,
     }
+}
+
+fn TraceStore.in_directory(directory: str) -> TraceStore {
+    let store = TraceStore.new()
+    store.directory = directory.clone()
+    store
+}
+
+// Write what has been recorded since the last command.
+fn TraceStore.sync_files(mut t: TraceStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.directory.is_empty() { return }
+    let keys: Vec<str> = []
+    for key in t.contexts.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        let .Some(ctx) = t.contexts.remove(key) else { continue }
+        if ctx.recording { sync_context_files(mut ctx, t.directory)? }
+        t.contexts.insert(key.clone(), move ctx)
+    }
+}
+
+priv fn sync_context_files(mut ctx: ContextTrace, directory: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ctx.files.dir.is_empty() {
+        if ctx.network_name.is_empty() { ctx.network_name = ctx.trace_name.replace("/", "_").replace("\\", "_") }
+        let network_bytes = ctx.files.network_bytes
+        ctx.files = LiveTrace.begin(directory, ctx.trace_name, ctx.chunk_ordinal)?
+        ctx.files.network_bytes = network_bytes
+    }
+    if !ctx.files.created || ctx.trace_buf.len() != ctx.files.trace_bytes || ctx.network_buf.len() != ctx.files.network_bytes {
+        ctx.files.append(ctx.trace_buf.to_str(), ctx.network_buf.to_str(), ctx.network_name)?
+    }
+    let count = ctx.chunk_resources.len() + ctx.cross_chunk_resources.len()
+    if count == ctx.files.resources { return }
+    for key in ctx.chunk_resources.keys_view() {
+        if ctx.chunk_resources.get_view_str(key) is .Some(bytes) { ctx.files.add_resource(key, bytes.view_of())? }
+    }
+    for key in ctx.cross_chunk_resources.keys_view() {
+        if ctx.cross_chunk_resources.get_view_str(key) is .Some(bytes) { ctx.files.add_resource(key, bytes.view_of())? }
+    }
+    ctx.files.resources = count
+}
+
+// The chunk is complete. Without an archive its events are of no further use.
+priv fn finish_files(mut ctx: ContextTrace, directory: str, discard: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if directory.is_empty() { return }
+    sync_context_files(mut ctx, directory)?
+    let path = ctx.files.trace_path()
+    if discard && std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    ctx.files = LiveTrace { network_bytes: ctx.files.network_bytes }
+}
+
+fn TraceStore.set_pending_options(mut t: TraceStore, context: str, options_json: str) {
+    t.pending_options.insert(context.clone(), options_json.clone())
+}
+
+fn TraceStore.live_snapshots(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) { return ctx.live && ctx.recording && ctx.want_snapshot_dom }
+    false
+}
+
+fn TraceStore.wants_snapshots(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.recording && ctx.want_snapshot_dom
+    }
+    false
 }
 
 fn TraceStore.is_recording(t: TraceStore, context: str) -> bool {
@@ -48,6 +153,21 @@ fn TraceStore.wants_screenshots(t: TraceStore, context: str) -> bool {
         return ctx.recording && ctx.want_screenshots
     }
     false
+}
+
+fn TraceStore.wants_aria(t: TraceStore, context: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) { return ctx.recording && ctx.want_snapshot_aria }
+    false
+}
+
+fn TraceStore.record_aria(mut t: TraceStore, shot: TraceScreenshot, data: str) needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(shot.context) else { return }
+    let file = "aria/${shot.call_id}-${shot.phase}.json"
+    if !ctx.chunk_resources.contains_str(file) {
+        ctx.chunk_resources.insert(file.clone(), std.bytes.of_str(data))
+        emit_line(mut ctx.trace_buf, "{\"type\":\"aria-snapshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now_mono_ms())},\"file\":${std.json.encode(file)}}")
+    }
+    t.contexts.insert(shot.context.clone(), move ctx)
 }
 
 fn TraceStore.wants_action_screenshots(t: TraceStore, context: str) -> bool {
@@ -154,6 +274,25 @@ priv fn parse_png_size(png: [u8]) -> (u64, u64) {
     (read_u32_be(png, 16), read_u32_be(png, 20))
 }
 
+// Read the size from the first start-of-frame marker.
+priv fn parse_jpeg_size(data: [u8]) -> (u64, u64) {
+    let at: u64 = 2
+    while at + 8 < data.len() && data[at] == 255 {
+        let marker = data[at + 1]
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            let height = (data[at + 5].to_u64() << 8) | data[at + 6].to_u64()
+            let width = (data[at + 7].to_u64() << 8) | data[at + 8].to_u64()
+            return (width, height)
+        }
+        at += 2 + ((data[at + 2].to_u64() << 8) | data[at + 3].to_u64())
+    }
+    (0, 0)
+}
+
+priv fn is_jpeg(data: [u8]) -> bool {
+    data.len() > 3 && data[0] == 255 && data[1] == 216
+}
+
 priv fn mime_extension(mime_type: str) -> str {
     let base = if (try std.text.split_once(mime_type, ";")).ok() is .Some(pair) {
         pair.before.trim()
@@ -229,11 +368,84 @@ priv fn alloc_call_id(mut t: TraceStore) -> str {
     id
 }
 
+priv fn build_context_options(start: std.json.Cursor, emu_json: str) -> str fails { std.json.Bad } {
+    let base_url = ""
+    let has_vp = false
+    let vp_w: u64 = 0
+    let vp_h: u64 = 0
+    let has_scale = false
+    let scale: f64 = 1.0
+    let has_mobile = false
+    let mobile = false
+    let user_agent = ""
+
+    if !emu_json.trim_view().is_empty() {
+        let emu = std.json.Cursor.new(emu_json)
+        if emu.opt_str("baseURL")? is .Some(v) && !v.is_empty() { base_url = v }
+        if emu.opt_field("viewport")? is .Some(vp) && vp.kind()? is .Object {
+            if vp.opt_u64("width")? is .Some(w) {
+                if vp.opt_u64("height")? is .Some(h) {
+                    has_vp = true
+                    vp_w = w
+                    vp_h = h
+                }
+            }
+        }
+        if emu.opt_f64("deviceScaleFactor")? is .Some(v) && v != 1.0 {
+            has_scale = true
+            scale = v
+        }
+        if emu.opt_bool("isMobile")? is .Some(v) {
+            has_mobile = true
+            mobile = v
+        }
+        if emu.opt_str("userAgent")? is .Some(v) && !v.is_empty() { user_agent = v }
+    }
+
+    if start.opt_field("contextOptions")? is .Some(co) && co.kind()? is .Object {
+        if co.opt_str("baseURL")? is .Some(v) && !v.is_empty() { base_url = v }
+        if co.opt_field("viewport")? is .Some(vp) && vp.kind()? is .Object {
+            if vp.opt_u64("width")? is .Some(w) {
+                if vp.opt_u64("height")? is .Some(h) {
+                    has_vp = true
+                    vp_w = w
+                    vp_h = h
+                }
+            }
+        }
+        if co.opt_f64("deviceScaleFactor")? is .Some(v) && v != 1.0 {
+            has_scale = true
+            scale = v
+        }
+        if co.opt_bool("isMobile")? is .Some(v) {
+            has_mobile = true
+            mobile = v
+        }
+        if co.opt_str("userAgent")? is .Some(v) && !v.is_empty() { user_agent = v }
+    }
+
+    let fields: Vec<str> = []
+    if !base_url.is_empty() { fields.push("\"baseURL\":${std.json.encode(base_url)}") }
+    if has_vp { fields.push("\"viewport\":{\"width\":$vp_w,\"height\":$vp_h}") }
+    if has_scale {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, scale, 3)
+        fields.push("\"deviceScaleFactor\":$s")
+    }
+    if has_mobile && (mobile || !fields.is_empty() || !user_agent.is_empty()) {
+        fields.push("\"isMobile\":$mobile")
+    }
+    if !user_agent.is_empty() { fields.push("\"userAgent\":${std.json.encode(user_agent)}") }
+    if fields.is_empty() { return "{}" }
+    "{${std.text.join(fields, ",")}}"
+}
+
 priv fn emit_context_options(mut ctx: ContextTrace) needs { std.sys.Clock } {
     let wall = now_wall_ms()
     let mono = fmt_ms(now_mono_ms())
     let title_field = if ctx.title.is_empty() { "" } else { ",\"title\":${std.json.encode(ctx.title)}" }
-    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":{},\"sdkLanguage\":\"javascript\",\"testIdAttributeName\":\"data-testid\"}"
+    let opts = if ctx.options_json.is_empty() { "{}" } else { ctx.options_json.clone() }
+    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":$opts,\"sdkLanguage\":${std.json.encode(ctx.sdk_language)},\"testIdAttributeName\":\"data-testid\"}"
     emit_line(mut ctx.trace_buf, line)
 }
 
@@ -262,19 +474,146 @@ priv fn close_all_groups(mut ctx: ContextTrace) needs { std.sys.Clock } {
 }
 
 priv fn reset_chunk_state(mut ctx: ContextTrace) {
+    ctx.dom_base = .None
+    ctx.written = []
+    ctx.saved = Map.new<str, bool>()
+    ctx.stack_files = []
+    ctx.stacks = []
     ctx.trace_buf = std.text.Builder.new()
+    ctx.pending_console = []
     ctx.chunk_resources = Map.new<str, Vec<u8>>()
     ctx.group_stack = []
     ctx.active_starts = Map.new<str, f64>()
+    ctx.calls = Map.new<str, ClientCall>()
+    ctx.call_order = []
+    ctx.waiting = Map.new<str, str>()
+    ctx.waiting_seen = Map.new<str, f64>()
+    ctx.action_keys = Map.new<str, str>()
+    ctx.actions = 0
     ctx.recording = false
 }
 
-priv fn write_chunk_zip(ctx: ContextTrace, path: str) needs { std.sys.Fs }
+// Later commands of a call can still change its result. Write it at the end.
+priv fn finish_calls(mut ctx: ContextTrace) {
+    let order = std.mem.take(mut ctx.call_order)
+    for call_id in order {
+        let .Some(call) = ctx.calls.remove(call_id) else { continue }
+        if !call.after.is_empty() { emit_line(mut ctx.trace_buf, call.after) }
+        let error = if call.error.is_empty() { "" } else { ",\"error\":{\"name\":\"Error\",\"message\":${std.json.encode(call.error)}}" }
+        emit_line(mut ctx.trace_buf, "{\"type\":\"after\",\"callId\":${std.json.encode(call_id)},\"endTime\":${fmt_ms(call.end)}$error${call.result_json}}")
+    }
+}
+
+// A console event can arrive before an earlier asynchronous evaluation
+// has been polled. Publish it on the next action or when closing the chunk.
+priv fn drain_console(mut ctx: ContextTrace) {
+    for line in std.mem.take(mut ctx.pending_console) { emit_line(mut ctx.trace_buf, line) }
+}
+
+priv fn finish_waiting(mut ctx: ContextTrace) needs { std.sys.Clock } {
+    drain_console(mut ctx)
+    finish_calls(mut ctx)
+    let now = now_mono_ms()
+    let keys: Vec<str> = []
+    for key in ctx.waiting.keys_view() { keys.push(key.clone()) }
+    for key in keys {
+        if ctx.waiting.remove(key) is .Some(call_id) { emit_group_end(mut ctx, call_id) }
+        let _ = ctx.waiting_seen.remove(key)
+        ctx.prior_waiting.insert(key.clone(), now)
+    }
+}
+
+priv fn source_extension(file: str) -> str {
+    for ext in [".ts", ".tsx", ".mts", ".cts", ".jsx", ".mjs", ".cjs"] {
+        if file.ends_with(ext) { return ext.clone() }
+    }
+    ".js"
+}
+
+// Sources of the files which called the tracing API. A chunk without actions
+// has no call sites to show.
+priv fn add_sources(mut ctx: ContextTrace, stop: std.json.Cursor) fails { std.json.Bad } {
+    if !ctx.sources || ctx.actions == 0 { return }
+    let .Some(sources) = stop.opt_field("sources")? else { return }
+    let index: u64 = 0
+    while index < 64 {
+        let entry = try { sources.index(index)? } catch { std.json.Bad { .. } => break }
+        let file = entry.field("file")?.as_str()?
+        let content = entry.field("content")?.as_str()?
+        let name = "src/${sha1_hex(std.bytes.of_str(file))}${source_extension(file)}"
+        ctx.chunk_resources.insert(name, std.bytes.of_str(content))
+        index += 1
+    }
+}
+
+priv fn stack_json(ctx: ContextTrace) -> str {
+    "{\"files\":[${std.text.join(ctx.stack_files, ",")}],\"stacks\":[${std.text.join(ctx.stacks, ",")}]}"
+}
+
+priv fn save_resource(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return false }
+    if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, data)?
+    true
+}
+
+priv fn discard_files(ctx: ContextTrace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ctx.output_base.is_empty() { return }
+    for path in ctx.written {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    }
+}
+
+priv fn flush_files(mut ctx: ContextTrace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ctx.output_base.is_empty() { return }
+    let .Some(dir) = (try std.path.parent(ctx.output_base)).ok() else { return }
+    for key in ctx.cross_chunk_resources.keys_view() {
+        if ctx.saved.contains_str(key) { continue }
+        if ctx.cross_chunk_resources.get_view_str(key) is .Some(bytes) {
+            let _ = save_resource(std.path.join(dir, key), bytes)?
+            ctx.saved.insert(key.clone(), true)
+        }
+    }
+    for key in ctx.chunk_resources.keys_view() {
+        if ctx.saved.contains_str(key) { continue }
+        if ctx.chunk_resources.get_view_str(key) is .Some(bytes) {
+            let path = std.path.join(dir, key)
+            if save_resource(path, bytes)? { ctx.written.push(path) }
+            ctx.saved.insert(key.clone(), true)
+        }
+    }
+    let trace = "${ctx.output_base}.trace"
+    if !std.sys.Fs.exists(trace)? { ctx.written.push(trace.clone()) }
+    std.sys.Fs.write_atomic(trace, std.bytes.of_str(ctx.trace_buf.to_str()))?
+    std.sys.Fs.write_atomic("${ctx.output_base}.network", std.bytes.of_str(ctx.network_buf.to_str()))?
+    if !ctx.stacks.is_empty() {
+        let path = "${ctx.output_base}.stacks"
+        if !std.sys.Fs.exists(path)? { ctx.written.push(path.clone()) }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(stack_json(ctx)))?
+    }
+}
+
+fn TraceStore.flush_action(mut t: TraceStore, context: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    defer t.contexts.insert(context.clone(), move ctx)
+    if ctx.recording { flush_files(mut ctx)? }
+}
+
+priv fn write_chunk_zip(mut ctx: ContextTrace, path: str) needs { std.sys.Fs }
     fails { std.sys.IoError, BrowserError } {
     try {
         let w = ZipWriter.new()
+        flush_files(mut ctx)?
+        if !ctx.stacks.is_empty() { w.add_text("trace.stacks", stack_json(ctx))? }
         w.add_text("trace.trace", ctx.trace_buf.to_str())?
         w.add_text("trace.network", ctx.network_buf.to_str())?
+        for name in ctx.socket_frames.keys_view() {
+            if ctx.socket_frames.get_view_str(name) is .Some(frames) {
+                w.add_text(name, frames.to_str())?
+            }
+        }
         for key in ctx.chunk_resources.keys_view() {
             if w.has_entry(key) { continue }
             if ctx.chunk_resources.get_view_str(key) is .Some(bytes) {
@@ -349,10 +688,16 @@ priv fn handle_start(
     if c.opt_bool("snapshotScreen")? is .Some(v) { want_screen = v }
     let sources = c.bool_or("sources", false)?
     let live = c.bool_or("live", false)?
+    let emu_json = t.pending_options.remove(context) ?? ""
+    let options_json = build_context_options(c, emu_json)?
 
     let ctx = ContextTrace {
         engine: engine.clone(),
+        sdk_language: c.str_or("sdkLanguage", "javascript")?,
+        styles: Map.new<str, str>(),
+        saved: Map.new<str, bool>(),
         trace_name,
+        output_base: c.str_or("outputBase", "")?,
         title,
         started: true,
         recording: false,
@@ -366,10 +711,18 @@ priv fn handle_start(
         screenshot_seq: 0,
         trace_buf: std.text.Builder.new(),
         network_buf: std.text.Builder.new(),
+        socket_frames: Map.new<str, std.text.Builder>(),
         chunk_resources: Map.new<str, Vec<u8>>(),
         cross_chunk_resources: Map.new<str, Vec<u8>>(),
         group_stack: [],
         active_starts: Map.new<str, f64>(),
+        calls: Map.new<str, ClientCall>(),
+        call_order: [],
+        waiting: Map.new<str, str>(),
+        waiting_seen: Map.new<str, f64>(),
+        prior_waiting: Map.new<str, f64>(),
+        action_keys: Map.new<str, str>(),
+        options_json,
     }
     start_new_chunk(mut ctx, open_pages)
     t.contexts.insert(context.clone(), move ctx)
@@ -381,24 +734,34 @@ priv fn handle_start_chunk(
     open_pages: Vec<str>,
     context: str,
     value: str,
-) needs { std.sys.Clock } fails { BrowserError, std.json.Bad } {
+) needs { std.sys.Clock, std.sys.Fs } fails { BrowserError, std.json.Bad, std.sys.IoError } {
     if !context_exists { fail BrowserError { message: "Unknown or closed browser context" } }
     let json = normalize_json_object(value)?
     let c = std.json.Cursor.new(json)
+    let base = c.str_or("outputBase", "")?
     let new_name = c.str_or("name", "")?
     let new_title = c.str_or("title", "")?
 
     let .Some(ctx) = t.contexts.remove(context) else {
         fail BrowserError { message: "Must start tracing before starting a new chunk" }
     }
+    defer t.contexts.insert(context.clone(), move ctx)
     if !ctx.started {
-        t.contexts.insert(context.clone(), move ctx)
         fail BrowserError { message: "Must start tracing before starting a new chunk" }
     }
+    if ctx.recording { discard_files(ctx)? }
     if !new_name.is_empty() { ctx.trace_name = new_name }
+    ctx.output_base = base
     ctx.title = new_title
     start_new_chunk(mut ctx, open_pages)
-    t.contexts.insert(context.clone(), move ctx)
+}
+
+// Istanbul counters which the client collected for this chunk.
+priv fn add_coverage(mut ctx: ContextTrace, stop: std.json.Cursor) fails { std.json.Bad } {
+    let coverage = stop.str_or("coverage", "")?
+    if !coverage.is_empty() {
+        ctx.chunk_resources.insert("trace.coverage", std.bytes.of_str(coverage))
+    }
 }
 
 priv fn handle_stop_chunk(
@@ -419,24 +782,16 @@ priv fn handle_stop_chunk(
         if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
         return
     }
+    finish_waiting(mut ctx)
     close_all_groups(mut ctx)
-    let result = if !path.is_empty() {
-        try {
-            write_chunk_zip(ctx, path)?
-            ""
-        } catch {
-            e => {
-                reset_chunk_state(mut ctx)
-                t.contexts.insert(context.clone(), move ctx)
-                fail e
-            }
-        }
-    } else {
-        ""
-    }
-    let _ = result
-    reset_chunk_state(mut ctx)
-    t.contexts.insert(context.clone(), move ctx)
+    finish_files(mut ctx, t.directory, path.is_empty())?
+    defer t.contexts.insert(context.clone(), move ctx)
+    defer reset_chunk_state(mut ctx)
+    if !path.is_empty() {
+        add_coverage(mut ctx, c)?
+        add_sources(mut ctx, c)?
+        write_chunk_zip(mut ctx, path)?
+    } else { discard_files(ctx)? }
 }
 
 priv fn handle_stop(
@@ -456,10 +811,14 @@ priv fn handle_stop(
         if !path.is_empty() { fail BrowserError { message: "Must start tracing before stopping" } }
         return
     }
+    finish_waiting(mut ctx)
     close_all_groups(mut ctx)
+    finish_files(mut ctx, t.directory, path.is_empty())?
     if !path.is_empty() {
-        write_chunk_zip(ctx, path)?
-    }
+        add_coverage(mut ctx, c)?
+        add_sources(mut ctx, c)?
+        write_chunk_zip(mut ctx, path)?
+    } else { discard_files(ctx)? }
 }
 
 priv fn handle_group(
@@ -538,6 +897,19 @@ fn TraceStore.handle_command(
         handle_stop(mut t, context, value)?
         return ""
     }
+    if method == "trace.beginWait" {
+        let args = std.json.Cursor.new(value)
+        let kind = args.str_or("kind", "")?
+        if kind != "waitForTimeout" && kind != "waitForNavigation" && kind != "waitForEvent" {
+            fail BrowserError { message: "Invalid wait type" }
+        }
+        return t.begin_action(TraceAction { context: context.clone(), page_id: args.str_or("page", "")?, method: kind, selector: "", value: args.str_or("detail", "")? })
+    }
+    if method == "trace.endWait" {
+        let args = std.json.Cursor.new(value)
+        t.end_action(TraceOutcome { context: context.clone(), call_id: args.str_or("id", "")?, result_value: "", error_message: args.str_or("error", "")? })
+        return ""
+    }
     if method == "trace.group" {
         handle_group(mut t, context, value)?
         return ""
@@ -563,83 +935,205 @@ fn TraceStore.on_page_close(mut t: TraceStore, context: str, page_id: str) needs
 
 fn TraceStore.on_context_close(mut t: TraceStore, context: str) {
     let _ = t.contexts.remove(context)
+    let _ = t.pending_options.remove(context)
 }
 
 fn TraceStore.clear(mut t: TraceStore) {
     t.contexts.clear()
+    t.pending_options.clear()
 }
 
-priv fn action_meta(method: str, selector: str, value: str) -> (str, str, str) {
-    if method == "goto" {
-        return ("Page", "goto", "{\"url\":${std.json.encode(value)}}")
+// Class and method as in Playwright's protocol, which trace readers use to
+// name an action. A title is only needed where those have no entry.
+priv struct ActionMeta {
+    cls: str
+    method: str
+    params: str
+    title: str = ""
+}
+
+priv fn selector_params(selector: str) -> str {
+    "{\"selector\":${std.json.encode(selector)}}"
+}
+
+priv fn frame_call(method: str, params: str) -> ActionMeta {
+    ActionMeta { cls: "Frame", method: method.clone(), params: params.clone() }
+}
+
+priv fn page_call(method: str, params: str) -> ActionMeta {
+    ActionMeta { cls: "Page", method: method.clone(), params: params.clone() }
+}
+
+// Commands which the client sends for its own bookkeeping.
+priv fn is_internal_action(method: str) -> bool {
+    method == "handle.dispose" || method == "handle.releaseAll" || method == "handle.adopt" ||
+    method == "page.poll" || method == "page.discard" || method == "page.rawEvaluate" ||
+    method == "page.utilityEvaluate" || method == "enableBindings" || method == "url" || method == "events" || method == "requestGC"
+}
+
+// The client wire format uses untagged primitives and [key, value] pairs.
+// The trace viewer expects Playwright SerializedValue objects instead.
+priv fn trace_wire(value: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    if depth > 64 { return "{}" }
+    let kind = value.kind()?
+    if kind == .Null { return "{\"v\":\"null\"}" }
+    if kind == .Str { return "{\"s\":${std.json.encode(value.as_str()?)}}" }
+    if kind == .Number { return "{\"n\":${std.text.from_utf8_lossy(value.raw()?)}}" }
+    if kind != .Object { return "{\"b\":${value.as_bool()?}}" }
+    if value.opt_str("v")? is .Some(tag) { return "{\"v\":${std.json.encode(tag)}}" }
+    let fields: Vec<str> = []
+    if value.opt_field("o")? is .Some(array) {
+        let entries = array
+        while entries.next_elem()? is .Some(pair) {
+            let key = std.json.encode(pair.index(0)?.as_str()?)
+            let item = trace_wire(pair.index(1)?, depth + 1)?
+            fields.push("{\"k\":$key,\"v\":$item}")
+        }
+        return "{\"o\":[${std.text.join(fields, ",")}]}"
     }
-    if method == "click" || method == "dblclick" || method == "hover"
-        || method == "focus" || method == "blur" || method == "check" || method == "uncheck" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
+    if value.opt_field("a")? is .Some(array) {
+        let items = array
+        while items.next_elem()? is .Some(item) { fields.push(trace_wire(item, depth + 1)?) }
+        return "{\"a\":[${std.text.join(fields, ",")}]}"
     }
-    if method == "fill" {
-        return ("Page", "fill", "{\"selector\":${std.json.encode(selector)},\"value\":${std.json.encode(value)}}")
+    "{}"
+}
+
+priv fn trace_evaluation_params(raw: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    let expr = std.json.encode(c.field("fn")?.as_str()?)
+    let arg = if (try c.field("arg")).ok() is .Some(input) { trace_wire(input, 0)? } else { "{\"v\":\"undefined\"}" }
+    let callable = !c.bool_or("isExpr", false)?
+    "{\"expression\":$expr,\"arg\":{\"value\":$arg},\"isFunction\":$callable}"
+}
+
+priv fn trace_evaluation_result(raw: str) -> str {
+    let .Some(value) = (try std.json.Cursor.new(raw).field("value")).ok() else { return "" }
+    (try trace_wire(value, 0)).ok() ?? ""
+}
+
+priv fn action_meta(method: str, selector: str, value: str) -> ActionMeta {
+    if method == "goto" || method == "frame.goto" || method == "frame.gotoWithReferer" {
+        return ActionMeta { cls: "Page", method: "goto", params: "{\"url\":${std.json.encode(value)}}", title: "Navigate {url}" }
     }
-    if method == "press" {
-        return ("Page", "press", "{\"selector\":${std.json.encode(selector)},\"key\":${std.json.encode(value)}}")
+    if method == "waitForEvent" {
+        return ActionMeta { cls: "Page", method: "waitForEventInfo", params: "{}", title: "Wait for event ${std.json.encode(value)}" }
     }
+    if method == "dialog.accept" || method == "dialog.dismiss" {
+        return ActionMeta { cls: "Dialog", method: if method == "dialog.accept" { "accept" } else { "dismiss" }, params: "{}" }
+    }
+    if method == "route.fulfill" { return ActionMeta { cls: "Route", method: "fulfill", params: "{}" } }
+    if method.starts_with("clock") {
+        let field = if method == "clockFastForward" || method == "clockRunFor" { "ticksString" } else { "timeString" }
+        let params = if value.is_empty() { "{}" } else { "{\"$field\":${std.json.encode(value)}}" }
+        return ActionMeta { cls: "BrowserContext", method: method.clone(), params }
+    }
+    if method == "route.continue" { return ActionMeta { cls: "Route", method: "continue", params: "{}" } }
+    if method == "registerLocatorHandler" { return page_call(method, selector_params(selector)) }
+    if method == "unregisterLocatorHandler" { return page_call(method, "{}") }
+    if method == "waitForTimeout" { return frame_call(method, "{}") }
+    if method == "reload" || method == "goBack" || method == "goForward" { return page_call(method, "{}") }
+    if method == "setContent" { return frame_call("setContent", "{\"html\":${std.json.encode(value)}}") }
+    if method == "handle.evaluate" && value.starts_with("{") {
+        if (try trace_evaluation_params(value)).ok() is .Some(params) {
+            return frame_call("evaluateExpression", params)
+        }
+    }
+    if method == "evaluate" || method == "handle.evaluate" || method == "handle.evaluateHandle" || method == "handle.callHandle" {
+        return frame_call("evaluateExpression", "{\"expression\":${std.json.encode(value)}}")
+    }
+    if method == "evalOnSelector" || method == "evalOnSelectorAll" || method.starts_with("handle.locatorEvaluate") ||
+        method.starts_with("handle.evalOnElement") {
+        let kind = if method.ends_with("All") { "evalOnSelectorAll" } else { "evalOnSelector" }
+        return frame_call(kind, "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(value)}}")
+    }
+    if method == "handle.elementHandle" { return frame_call("querySelector", selector_params(selector)) }
+    if method == "handle.elementHandles" { return frame_call("querySelectorAll", selector_params(selector)) }
+    if method == "upload.setInputFiles" {
+        let params = if selector.is_empty() || selector.starts_with("handle:") { "{}" } else { selector_params(selector) }
+        return frame_call("setInputFiles", params)
+    }
+    if method == "handle.scrollIntoViewIfNeeded" { return ActionMeta { cls: "ElementHandle", method: "scrollIntoViewIfNeeded", params: "{}" } }
+    if method == "control.scroll" { return frame_call("scrollIntoViewIfNeeded", selector_params(selector)) }
+    if method == "input.mouse.down" { return page_call("mouseDown", "{}") }
+    if method == "input.mouse.up" { return page_call("mouseUp", "{}") }
+    if method == "input.mouse.wheel" { return page_call("mouseWheel", "{}") }
+    if method == "input.keyboard.type" { return page_call("keyboardType", "{\"text\":${std.json.encode(value)}}") }
+    if method == "input.keyboard.press" || method == "input.keyboard.down" || method == "input.keyboard.up" {
+        let name = if method.ends_with(".press") { "keyboardPress" } else if method.ends_with(".down") { "keyboardDown" } else { "keyboardUp" }
+        return page_call(name, "{\"key\":${std.json.encode(value)}}")
+    }
+    if method == "input.mouse.move" { return page_call("mouseMove", "{}") }
+    if method == "input.mouse.click" { return page_call("mouseClick", "{}") }
+    if method == "input.mouse.dblclick" { return frame_call("dblclick", "{}") }
+    if method == "input.keyboard.insertText" { return page_call("keyboardInsertText", "{\"text\":${std.json.encode(value)}}") }
+    if method == "setRoutes" { return page_call("setNetworkInterceptionPatterns", "{\"patterns\":${std.json.encode(value)}}") }
+    if method == "capture.setViewportSize" {
+        let viewport = try { normalize_json_object(value)? } catch { std.json.Bad { .. } => "{}" }
+        return page_call("setViewportSize", "{\"viewportSize\":$viewport}")
+    }
+    if method == "waitForTimeout" { return frame_call(method, "{\"waitTimeout\":${std.json.encode(value)}}") }
+    if method == "waitForLoadState" { return ActionMeta { cls: "Frame", method: method.clone(), params: "{\"state\":${std.json.encode(value)}}", title: "Wait for load state" } }
+    if method == "waitForNavigation" { return ActionMeta { cls: "Frame", method: method.clone(), params: "{}", title: "Wait for navigation" } }
+    if method == "waitForEvent" { return ActionMeta { cls: "Page", method: method.clone(), params: "{}", title: "Wait for event \"$value\"" } }
+    if method == "closePage" { return page_call("close", "{}") }
+    if method == "newPage" || method == "closeContext" {
+        return ActionMeta { cls: "BrowserContext", method: if method == "newPage" { "newPage" } else { "close" }, params: "{}" }
+    }
+    if method == "capture.screenshot" { return page_call("screenshot", "{}") }
     if method == "screenshot" {
-        if value.is_empty() { return ("Page", "screenshot", "{}") }
-        return ("Page", "screenshot", "{\"path\":${std.json.encode(value)}}")
+        return page_call("screenshot", if value.is_empty() { "{}" } else { "{\"path\":${std.json.encode(value)}}" })
     }
-    if method == "setContent" {
-        return ("Page", "setContent", "{\"html\":${std.json.encode(value)}}")
+    if method == "expect" {
+        let (matcher, expression, page, timeout) = try {
+            let args = std.json.Cursor.new(value)
+            let timeout_field = if args.opt_field("totalTimeout")? is .Some(limit) {
+                ",\"timeout\":${limit.as_u64()?}"
+            } else { "" }
+            let label = args.str_or("matcher", method)?
+            let page = args.bool_or("page", false)?
+            // Page expectations carry the API matcher. Locator expectations
+            // also use the selector engine's expression for the call panel.
+            let expression = if page { label.clone() } else { args.str_or("expression", label)? }
+            (label.clone(), expression, page, timeout_field)
+        } catch {
+            std.json.Bad { .. } => (method.clone(), method.clone(), false, "")
+        }
+        let target = if page { "" } else { ",\"selector\":${std.json.encode(selector)}" }
+        let params = "{\"expression\":${std.json.encode(expression)}$target$timeout}"
+        return ActionMeta { cls: "Frame", method: "expect", params, title: "Expect ${std.json.encode(matcher)}" }
     }
-    if method == "title" || method == "url" || method == "content" || method == "snapshot" {
-        return ("Page", method.clone(), "{}")
+    if method == "expectText" || method.starts_with("assert.") {
+        return frame_call("expect", "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(method)},\"expected\":${std.json.encode(value)}}")
     }
-    if method == "evaluate" {
-        return ("Page", "evaluate", "{\"expression\":${std.json.encode(value)}}")
+    if method == "count" { return frame_call("queryCount", selector_params(selector)) }
+    if method == "title" || method == "content" { return frame_call(method, "{}") }
+    if method == "fill" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"value\":${std.json.encode(value)}}") }
+    if method == "press" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"key\":${std.json.encode(value)}}") }
+    if method == "getAttribute" { return frame_call(method, "{\"selector\":${std.json.encode(selector)},\"name\":${std.json.encode(value)}}") }
+    if method == "click" || method == "dblclick" || method == "hover" || method == "tap" || method == "focus" ||
+        method == "blur" || method == "check" || method == "uncheck" || method == "textContent" ||
+        method == "inputValue" || method == "innerHTML" || method == "innerText" || method == "isVisible" ||
+        method == "isChecked" || method == "isEnabled" || method == "isDisabled" || method == "isEditable" {
+        return frame_call(method, selector_params(selector))
     }
-    if method == "evalOnSelector" || method == "evalOnSelectorAll" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expression\":${std.json.encode(value)}}")
+    let fields: Vec<str> = []
+    if !selector.is_empty() { fields.push("\"selector\":${std.json.encode(selector)}") }
+    if !value.is_empty() { fields.push("\"value\":${std.json.encode(value)}") }
+    page_call(method, "{${std.text.join(fields, ",")}}")
+}
+
+// A command for a child frame wraps the method and selector it runs there.
+priv fn unwrap_frame_action(method: str, selector: str) -> (str, str) {
+    if method != "handle.inFrame" { return (method.clone(), selector.clone()) }
+    try {
+        let scope = std.json.Cursor.new(selector)
+        let command = scope.field("method")?.as_str()?
+        let kind = if command == "handle.evaluate" && scope.str_or("traceMethod", "")? == "setContent" { "setContent" } else { command.clone() }
+        (kind, scope.str_or("selector", "")?)
+    } catch {
+        std.json.Bad { .. } => (method.clone(), "")
     }
-    if method == "getAttribute" {
-        return ("Page", "getAttribute", "{\"selector\":${std.json.encode(selector)},\"name\":${std.json.encode(value)}}")
-    }
-    if method == "setRoutes" {
-        return ("Page", "setRoutes", "{\"patterns\":${std.json.encode(value)}}")
-    }
-    if method == "expectText" {
-        return ("Locator", "expectText", "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
-    }
-    if method == "newPage" {
-        return ("BrowserContext", "newPage", "{}")
-    }
-    if method == "closePage" {
-        return ("Page", "close", "{}")
-    }
-    if method == "closeContext" {
-        return ("BrowserContext", "close", "{}")
-    }
-    if method == "textContent" || method == "inputValue" || method == "innerHTML"
-        || method == "innerText" || method == "allInnerTexts" || method == "allTextContents"
-        || method == "boundingBox" || method == "isVisible" || method == "isChecked"
-        || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
-        || method == "count" {
-        return ("Page", method.clone(), "{\"selector\":${std.json.encode(selector)}}")
-    }
-    if method.starts_with("assert.") {
-        return ("Expect", method.clone(), "{\"selector\":${std.json.encode(selector)},\"expected\":${std.json.encode(value)}}")
-    }
-    let b = std.text.Builder.new()
-    b.push_byte(123)
-    let first = true
-    if !selector.is_empty() {
-        b.push_str("\"selector\":${std.json.encode(selector)}")
-        first = false
-    }
-    if !value.is_empty() {
-        if !first { b.push_byte(44) }
-        b.push_str("\"value\":${std.json.encode(value)}")
-    }
-    b.push_byte(125)
-    ("Page", method.clone(), b.finish())
 }
 
 pub struct TraceAction {
@@ -648,16 +1142,38 @@ pub struct TraceAction {
     pub method: str
     pub selector: str
     pub value: str
+    pub location: str = ""
+    // JSON with the id, title and parent of the client's call, if it has any.
+    pub call: str = ""
+}
+
+priv struct CallIdentity { api_name: str = "", id: str = "", parent: str = "", labels: str = "", subtitle: str = "" }
+
+priv fn call_identity(raw: str) -> CallIdentity {
+    if raw.is_empty() { return CallIdentity {} }
+    try {
+        let call = std.json.Cursor.new(raw)
+        let labels = ""
+        if call.opt_str("title")? is .Some(title) { labels.push(",\"title\":${std.json.encode(title)}") }
+        if call.opt_field("stack")? is .Some(stack) { labels.push(",\"stack\":${std.text.from_utf8_slice(stack.raw()?)?}") }
+        CallIdentity { api_name: call.str_or("apiName", "")?, id: call.str_or("id", "")?, parent: call.str_or("parent", "")?, labels, subtitle: call.str_or("subtitle", "")? }
+    } catch {
+        std.json.Bad { .. } => CallIdentity {},
+        std.Malformed { .. } => CallIdentity {}
+    }
 }
 
 pub struct TraceOutcome {
     pub context: str
     pub call_id: str
+    pub binary: bool = false
+    pub serialized_result: str = ""
     pub result_value: str
     pub error_message: str
 }
 
 pub struct TraceScreenshot {
+    pub selector: str = ""
     pub context: str
     pub call_id: str
     pub phase: str
@@ -671,6 +1187,55 @@ pub struct TraceNetwork {
     pub method: str
     pub status: u64
     pub mime_type: str
+    pub headers_size: i64 = -1
+    pub body_size: i64 = -1
+    pub failure_text: str = ""
+    pub was_aborted: bool = false
+    pub socket_file: str = ""
+    pub omit_file: bool = false
+    pub request_headers_json: str = "[]"
+    pub response_headers_json: str = "[]"
+    pub post_data: str = ""
+}
+
+priv fn client_attempt(value: str) -> u64 {
+    if !value.starts_with("{") { return 0 }
+    try {
+        std.json.Cursor.new(value).u64_or("clientAttempt", 0)?
+    } catch {
+        std.json.Bad { .. } => 0
+    }
+}
+
+priv fn trace_stack_frame(mut ctx: ContextTrace, frame: std.json.Cursor) -> str fails { std.json.Bad } {
+    let file = std.json.encode(frame.field("file")?.as_str()?)
+    let row = frame.field("line")?.as_u64()?
+    let column = frame.field("column")?.as_u64()?
+    let name = std.json.encode(frame.str_or("function", "")?)
+    let index: u64 = 0
+    while index < ctx.stack_files.len() && ctx.stack_files[index] != file { index += 1 }
+    if index == ctx.stack_files.len() { ctx.stack_files.push(file) }
+    "[$index,$row,$column,$name]"
+}
+
+priv fn record_action_stack(mut ctx: ContextTrace, call_id: str, location: str) {
+    if !location.is_empty() {
+        let stack: Vec<str> = []
+        let _ = try {
+            let source = std.json.Cursor.new(location)
+            if source.kind()? is .Array {
+                while source.next_elem()? is .Some(frame) {
+                    stack.push(trace_stack_frame(mut ctx, frame)?)
+                }
+            } else {
+                stack.push(trace_stack_frame(mut ctx, source)?)
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+        if !stack.is_empty() {
+            ctx.stacks.push("[${std.json.encode(call_id)},[${std.text.join(stack, ",")}]]")
+        }
+    }
 }
 
 fn TraceStore.begin_action(
@@ -682,18 +1247,83 @@ fn TraceStore.begin_action(
         t.contexts.insert(action.context.clone(), move ctx)
         return ""
     }
-    let call_id = alloc_call_id(mut t)
+    if client_attempt(action.value) > 1 {
+        t.contexts.insert(action.context.clone(), move ctx)
+        return ""
+    }
+    let (method, selector) = unwrap_frame_action(action.method, action.selector)
+    if is_internal_action(method) {
+        t.contexts.insert(action.context.clone(), move ctx)
+        return ""
+    }
+    drain_console(mut ctx)
     let start_ms = now_mono_ms()
-    let (cls, mapped_method, params_json) = action_meta(action.method, action.selector, action.value)
-    let parent = current_parent(ctx)
+    let call = call_identity(action.call)
+    if !call.id.is_empty() {
+        if !ctx.calls.contains_str(call.id) {
+            let meta = action_meta(method, selector, action.value)
+            let parent = if call.parent.is_empty() { current_parent(ctx) } else { call.parent.clone() }
+            let parent_json = if parent.is_empty() { "" } else { ",\"parentId\":${std.json.encode(parent)}" }
+            let page_json = if action.page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(action.page_id)}" }
+            // A reader takes braces for a placeholder. It can name the selector itself.
+            let subtitle = if call.subtitle.is_empty() || call.subtitle.contains("{") { "" } else { ",\"subtitle\":${std.json.encode(call.subtitle)}" }
+            emit_line(mut ctx.trace_buf, "{\"type\":\"before\",\"callId\":${std.json.encode(call.id)},\"startTime\":${fmt_ms(start_ms)}${call.labels}$subtitle,\"class\":${std.json.encode(meta.cls)},\"method\":${std.json.encode(meta.method)},\"params\":${meta.params}$page_json$parent_json}")
+            ctx.calls.insert(call.id.clone(), ClientCall { end: start_ms, single_evaluation: method == "handle.evaluate" && call.api_name == "page.evaluate" })
+            record_action_stack(mut ctx, call.id, action.location)
+            ctx.call_order.push(call.id.clone())
+            ctx.actions += 1
+        }
+        t.contexts.insert(action.context.clone(), move ctx)
+        return call.id
+    }
+    let key = "${action.page_id} $method $selector"
+    if ctx.waiting.get_cloned(key) is .Some(pending) {
+        if start_ms - (ctx.waiting_seen.get_cloned(key) ?? start_ms) < 2000.0 {
+            t.contexts.insert(action.context.clone(), move ctx)
+            return pending
+        }
+        // The client gave up on that attempt. This is a new action.
+        let _ = ctx.waiting.remove(key)
+        let _ = ctx.waiting_seen.remove(key)
+        emit_group_end(mut ctx, pending)
+    }
+    if ctx.prior_waiting.get_cloned(key) is .Some(last_seen) {
+        if start_ms - last_seen < 2000.0 {
+            ctx.prior_waiting.insert(key, start_ms)
+            t.contexts.insert(action.context.clone(), move ctx)
+            return ""
+        }
+        let _ = ctx.prior_waiting.remove(key)
+    }
+    let call_id = alloc_call_id(mut t)
+    let double = method == "click" && action.value.starts_with("{") &&
+        (try std.json.Cursor.new(action.value).u64_or("clickCount", 1)).ok() == .Some(2)
+    let meta = action_meta(if double { "dblclick" } else { method }, selector, action.value)
+    let parent = if call.parent.is_empty() { current_parent(ctx) } else { call.parent.clone() }
     let parent_json = if parent.is_empty() { "" } else { ",\"parentId\":${std.json.encode(parent)}" }
     let page_json = if action.page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(action.page_id)}" }
-    let title = "$cls.$mapped_method"
-    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)},\"title\":${std.json.encode(title)},\"class\":${std.json.encode(cls)},\"method\":${std.json.encode(mapped_method)},\"params\":$params_json$page_json$parent_json}"
+    let title = if meta.title.is_empty() { "" } else { ",\"title\":${std.json.encode(meta.title)}" }
+    let line = "{\"type\":\"before\",\"callId\":${std.json.encode(call_id)},\"startTime\":${fmt_ms(start_ms)}$title,\"class\":${std.json.encode(meta.cls)},\"method\":${std.json.encode(meta.method)},\"params\":${meta.params}$page_json$parent_json}"
     emit_line(mut ctx.trace_buf, line)
     ctx.active_starts.insert(call_id.clone(), start_ms)
+    ctx.action_keys.insert(call_id.clone(), key)
+    record_action_stack(mut ctx, call_id, action.location)
+    ctx.actions += 1
     t.contexts.insert(action.context.clone(), move ctx)
     call_id
+}
+
+priv fn trace_result_fields(outcome: TraceOutcome) -> str {
+    if !outcome.error_message.is_empty() { return "" }
+    if outcome.binary {
+        ",\"result\":{\"binary\":\"<Buffer>\"}"
+    } else if !outcome.serialized_result.is_empty() {
+        ",\"result\":{\"value\":${outcome.serialized_result}}"
+    } else if outcome.result_value.is_empty() {
+        ""
+    } else {
+        ",\"result\":{\"value\":${std.json.encode(outcome.result_value)}}"
+    }
 }
 
 fn TraceStore.end_action(
@@ -702,23 +1332,42 @@ fn TraceStore.end_action(
 ) needs { std.sys.Clock } {
     if outcome.call_id.is_empty() { return }
     let .Some(ctx) = t.contexts.remove(outcome.context) else { return }
-    if !ctx.recording {
+    if !ctx.recording || (!ctx.active_starts.contains_str(outcome.call_id) && !ctx.calls.contains_str(outcome.call_id)) {
         t.contexts.insert(outcome.context.clone(), move ctx)
         return
     }
+    let message = if outcome.error_message.starts_with("__blood_expect_failed__:") { "Expect failed" } else { outcome.error_message.clone() }
     let now = now_mono_ms()
+    if ctx.calls.remove(outcome.call_id) is .Some(call) {
+        call.end = now
+        call.error = message.clone()
+        call.result_json = trace_result_fields(outcome)
+        ctx.calls.insert(outcome.call_id.clone(), move call)
+        t.contexts.insert(outcome.context.clone(), move ctx)
+        return
+    }
+    // An unfinished attempt stays open until a retry succeeds or fails.
+    if ctx.action_keys.get_cloned(outcome.call_id) is .Some(key) {
+        if ctx.waiting.get_cloned(key) == .Some(outcome.call_id.clone()) {
+            if ctx.waiting_seen.get_cloned(key) == .Some(-1.0) {
+                ctx.waiting_seen.insert(key.clone(), now)
+                if outcome.error_message.is_empty() {
+                    t.contexts.insert(outcome.context.clone(), move ctx)
+                    return
+                }
+            }
+            let _ = ctx.waiting.remove(key)
+            let _ = ctx.waiting_seen.remove(key)
+        }
+    }
     let start = ctx.active_starts.remove(outcome.call_id) ?? now
     let end_ms = if now < start { start } else { now }
     let err_json = if outcome.error_message.is_empty() {
         ""
     } else {
-        ",\"error\":{\"name\":\"Error\",\"message\":${std.json.encode(outcome.error_message)}}"
+        ",\"error\":{\"name\":\"Error\",\"message\":${std.json.encode(message)}}"
     }
-    let res_json = if outcome.result_value.is_empty() {
-        ""
-    } else {
-        ",\"result\":{\"value\":${std.json.encode(outcome.result_value)}}"
-    }
+    let res_json = trace_result_fields(outcome)
     let line = "{\"type\":\"after\",\"callId\":${std.json.encode(outcome.call_id)},\"endTime\":${fmt_ms(end_ms)}$err_json$res_json}"
     emit_line(mut ctx.trace_buf, line)
     t.contexts.insert(outcome.context.clone(), move ctx)
@@ -737,34 +1386,266 @@ fn TraceStore.record_screenshot(
     }
     let now = now_mono_ms()
     let wall = now_wall_ms()
-    let is_action = shot.phase == "before" || shot.phase == "action" || shot.phase == "after"
+    let jpeg = is_jpeg(png_bytes)
+    let is_action = !jpeg && !shot.call_id.is_empty() &&
+        (shot.phase == "before" || shot.phase == "action" || shot.phase == "after")
+    let extension = if jpeg { "jpeg" } else { "png" }
     let page_prefix = if shot.page_id.is_empty() { "page" } else { shot.page_id }
-    if is_action {
-        let file = if !shot.call_id.is_empty() {
-            "screenshots/${shot.call_id}-${shot.phase}.png"
-        } else {
-            ctx.screenshot_seq += 1
-            "screenshots/$page_prefix-${ctx.screenshot_seq}.png"
-        }
-        if !ctx.chunk_resources.contains_str(file) {
-            ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
-        }
-        let line = "{\"type\":\"screenshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now)},\"file\":${std.json.encode(file)}}"
-        emit_line(mut ctx.trace_buf, line)
-        if ctx.want_screenshots {
-            let (w, h) = parse_png_size(png_bytes)
-            let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
-            emit_line(mut ctx.trace_buf, frame_line)
-        }
+    let file = if is_action {
+        "screenshots/${shot.call_id}-${shot.phase}.png"
     } else {
         ctx.screenshot_seq += 1
-        let file = "screencast/$page_prefix-${ctx.screenshot_seq}.png"
-        if !ctx.chunk_resources.contains_str(file) {
+        "screencast/$page_prefix-${ctx.screenshot_seq}.$extension"
+    }
+    // Retries of one action capture it again. Keep the first image of a phase,
+    // but show a call of several commands as its last command left the page.
+    if ctx.chunk_resources.contains_str(file) {
+        if shot.phase == "after" && ctx.calls.contains_str(shot.call_id) {
             ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
         }
-        let (w, h) = parse_png_size(png_bytes)
-        let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$w,\"height\":$h,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
+        t.contexts.insert(shot.context.clone(), move ctx)
+        return
+    }
+    ctx.chunk_resources.insert(file.clone(), clone_slice_to_vec(png_bytes))
+    if is_action {
+        let line = "{\"type\":\"screenshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now)},\"file\":${std.json.encode(file)}}"
+        emit_line(mut ctx.trace_buf, line)
+    }
+    if !is_action || ctx.want_screenshots {
+        let (w, h) = if jpeg { parse_jpeg_size(png_bytes) } else { parse_png_size(png_bytes) }
+        // A scaled frame still reports the size of the page it shows.
+        let width = if jpeg && ctx.frame_width > 0 { ctx.frame_width } else { w }
+        let height = if jpeg && ctx.frame_height > 0 { ctx.frame_height } else { h }
+        let frame_line = "{\"type\":\"screencast-frame\",\"pageId\":${std.json.encode(shot.page_id)},\"file\":${std.json.encode(file)},\"width\":$width,\"height\":$height,\"timestamp\":${fmt_ms(now)},\"frameSwapWallTime\":$wall}"
         emit_line(mut ctx.trace_buf, frame_line)
+    }
+    t.contexts.insert(shot.context.clone(), move ctx)
+}
+
+fn TraceStore.set_frame_size(mut t: TraceStore, context: str, width: u64, height: u64) {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    ctx.frame_width = width
+    ctx.frame_height = height
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+pub struct TraceFrameSnapshot {
+    pub extra: Vec<str> = []
+    pub main: bool = true
+    pub context: str
+    pub call_id: str
+    pub phase: str
+    pub page_id: str
+    pub frame_id: str
+    pub payload_json: str
+}
+
+// Index only materialized subtrees. A reference does not occupy a slot in
+// Playwright's post-order node list. Keep one bounded base per context.
+priv struct TraceDomBase {
+    frame: str
+    html: str
+    children: Map<str, u64>
+    count: u64 = 0
+}
+
+priv fn trace_node_count(node: std.json.Cursor, depth: u64) -> u64 fails { std.json.Bad } {
+    if depth > 80 || node.kind()? != .Array { return 1 }
+    let items = node
+    let _ = items.next_elem()?
+    let _ = items.next_elem()?
+    let count: u64 = 1
+    while items.next_elem()? is .Some(child) { count += trace_node_count(child, depth + 1)? }
+    count
+}
+
+priv fn encode_trace_node(node: std.json.Cursor, parent: str, prior: Option<TraceDomBase>, distance: u64, mut base: TraceDomBase, depth: u64) -> str fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(node.raw()?)
+    if depth > 70 || node.kind()? != .Array {
+        base.count += 1
+        return raw
+    }
+    // Preserve the head and document metadata inline. Comparing disjoint
+    // body children avoids keeping a copy of every overlapping subtree.
+    let candidate = parent == "BODY" && raw.len() >= 16
+    if candidate && prior is .Some(prev) && prev.children.get_cloned(raw) is .Some(index) {
+        return "[[$distance,$index]]"
+    }
+    if !parent.is_empty() && parent != "HTML" {
+        base.count += trace_node_count(node, depth)?
+        if candidate { base.children.insert(raw.clone(), base.count - 1) }
+        return raw
+    }
+    let items = std.json.Cursor.new(raw)
+    let .Some(tag) = items.next_elem()? else { return raw }
+    let name = tag.as_str()?
+    let parts: Vec<str> = []
+    parts.push(std.json.encode(name))
+    if items.next_elem()? is .Some(attrs) { parts.push(std.text.from_utf8_lossy(attrs.raw()?)) }
+    while items.next_elem()? is .Some(child) {
+        parts.push(encode_trace_node(child, name, prior, distance, mut base, depth + 1)?)
+    }
+    base.count += 1
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn encode_trace_dom(mut ctx: ContextTrace, frame: str, html: str) -> str {
+    if ctx.dom_base is .Some(prev) && prev.frame == frame && prev.html == html && prev.count > 0 {
+        let ref = "[[${ctx.dom_distance},${prev.count - 1}]]"
+        ctx.dom_distance += 1
+        return ref
+    }
+    let prior = std.mem.take(mut ctx.dom_base)
+    let distance = ctx.dom_distance
+    ctx.dom_distance = 1
+    if html.len() > 1048576 { return html.clone() }
+    let base = TraceDomBase { frame: frame.clone(), html: html.clone(), children: Map.new<str, u64>() }
+    let same_frame = if prior is .Some(old) { old.frame == frame } else { false }
+    let encoded = try {
+        encode_trace_node(std.json.Cursor.new(html), "", if same_frame { prior } else { .None }, distance, mut base, 0)?
+    } catch { std.json.Bad { .. } => return html.clone() }
+    ctx.dom_base = .Some(move base)
+    encoded
+}
+
+// A page evaluation has one traced command. Publish its DOM as soon as
+// it is available so that later snapshots can reference the changed tree.
+// For multi-command actions only the final after-snapshot belongs in the trace.
+priv fn defer_frame_snapshot(ctx: ContextTrace, snap: TraceFrameSnapshot) -> bool {
+    if snap.phase != "after" { return false }
+    if ctx.calls.get_view_str(snap.call_id) is .Some(call) { return !call.single_evaluation }
+    false
+}
+
+priv fn format_frame_snapshot(mut ctx: ContextTrace, snap: TraceFrameSnapshot, ts: str, wall: i64) -> Option<str> {
+    let parsed = try {
+        let cur = std.json.Cursor.new(snap.payload_json)
+        let frame_url = cur.str_or("frameUrl", "")?
+        let doctype = cur.str_or("doctype", "")?
+        let html = if cur.opt_field("html")? is .Some(h) {
+            std.text.from_utf8_slice(h.raw()?)?
+        } else {
+            "[\"HTML\",{}]"
+        }
+        let vp_json = if cur.opt_field("viewport")? is .Some(vp) {
+            std.text.from_utf8_slice(vp.raw()?)?
+        } else {
+            "{\"width\":0,\"height\":0}"
+        }
+        let overrides: Vec<str> = []
+        if cur.opt_field("styles")? is .Some(styles) {
+            let index: u64 = 0
+            while index < 256 {
+                let sheet = try { styles.index(index)? } catch { std.json.Bad { .. } => break }
+                index += 1
+                let url = sheet.field("url")?.as_str()?
+                let css = std.bytes.of_str(sheet.field("css")?.as_str()?)
+                let hash = sha1_hex(css.view_of())
+                let key = "${snap.page_id} $url"
+                if ctx.styles.get_view_str(key) is .Some(initial) {
+                    if initial == hash { continue }
+                    let file = "resources/$hash.css"
+                    ctx.chunk_resources.insert(file.clone(), css)
+                    overrides.push("{\"url\":${std.json.encode(url)},\"file\":${std.json.encode(file)}}")
+                } else { ctx.styles.insert(key, hash) }
+            }
+        }
+        // Deferred after-snapshots are replaceable until the chunk closes.
+        // They are written after all immediate snapshots and must stay full.
+        let deferred = defer_frame_snapshot(ctx, snap)
+        let tree = if snap.main && !deferred { encode_trace_dom(mut ctx, snap.frame_id, html) } else { html.clone() }
+        let dt_field = if doctype.is_empty() { "" } else { ",\"doctype\":${std.json.encode(doctype)}" }
+        .Some("{\"type\":\"frame-snapshot\",\"snapshot\":{\"callId\":${std.json.encode(snap.call_id)},\"phase\":${std.json.encode(snap.phase)},\"pageId\":${std.json.encode(snap.page_id)},\"frameId\":${std.json.encode(snap.frame_id)},\"frameUrl\":${std.json.encode(frame_url)}$dt_field,\"html\":$tree,\"viewport\":$vp_json,\"timestamp\":$ts,\"wallTime\":$wall,\"collectionTime\":0,\"resourceOverrides\":[${std.text.join(overrides, ",")}],\"isMainFrame\":${snap.main}}}")
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    parsed
+}
+
+// Buffer the whole frame tree together. A retried action replaces its
+// previous after-snapshot, including frames that have since been detached.
+priv fn append_trace_frame(mut ctx: ContextTrace, snap: TraceFrameSnapshot, ts: str, wall: i64, doc: std.json.Cursor, mut lines: Vec<str>) fails { std.json.Bad } {
+    let child = TraceFrameSnapshot {
+        context: snap.context.clone(), call_id: snap.call_id.clone(),
+        phase: snap.phase.clone(), page_id: snap.page_id.clone(),
+        frame_id: doc.field("frameId")?.as_str()?, main: false,
+        payload_json: std.text.from_utf8_lossy(doc.raw()?),
+    }
+    if format_frame_snapshot(mut ctx, child, ts, wall) is .Some(line) { lines.push(line) }
+}
+
+priv fn frame_tree_lines(mut ctx: ContextTrace, snap: TraceFrameSnapshot, ts: str, wall: i64, root: str) -> str fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    lines.push(root.clone())
+    if std.json.Cursor.new(snap.payload_json).opt_field("children")? is .Some(array) {
+        let children = array
+        while children.next_elem()? is .Some(doc) {
+            append_trace_frame(mut ctx, snap, ts, wall, doc, mut lines)?
+        }
+    }
+    for raw in snap.extra {
+        let doc = std.json.Cursor.new(raw)
+        append_trace_frame(mut ctx, snap, ts, wall, doc, mut lines)?
+        if doc.opt_field("children")? is .Some(array) {
+            let children = array
+            while children.next_elem()? is .Some(inner) {
+                append_trace_frame(mut ctx, snap, ts, wall, inner, mut lines)?
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn TraceStore.record_input(mut t: TraceStore, shot: TraceScreenshot, point: str, box: str) {
+    let .Some(ctx) = t.contexts.remove(shot.context) else { return }
+    if ctx.recording {
+        emit_line(mut ctx.trace_buf, "{\"type\":\"input\",\"callId\":${std.json.encode(shot.call_id)},\"point\":$point,\"box\":$box}")
+    }
+    t.contexts.insert(shot.context.clone(), move ctx)
+}
+
+fn TraceStore.record_frame_snapshot(
+    mut t: TraceStore,
+    snap: TraceFrameSnapshot,
+) needs { std.sys.Clock } {
+    if snap.call_id.is_empty() || snap.payload_json.is_empty() { return }
+    let .Some(ctx) = t.contexts.remove(snap.context) else { return }
+    if !ctx.recording || !ctx.want_snapshot_dom {
+        t.contexts.insert(snap.context.clone(), move ctx)
+        return
+    }
+    let ts = fmt_ms(now_mono_ms())
+    let wall = now_wall_ms()
+    let context_id = snap.context.clone()
+    if format_frame_snapshot(mut ctx, snap, ts, wall) is .Some(root) {
+        let line = (try frame_tree_lines(mut ctx, snap, ts, wall, root)).ok() ?? root.clone()
+        if defer_frame_snapshot(ctx, snap) && ctx.calls.remove(snap.call_id) is .Some(call) {
+            call.after = line
+            ctx.calls.insert(snap.call_id.clone(), move call)
+        } else { emit_line(mut ctx.trace_buf, line) }
+    }
+    t.contexts.insert(context_id, move ctx)
+}
+
+
+// The first command of a call shows the page before it.
+fn TraceStore.starts_call(t: TraceStore, context: str, raw: str) -> bool {
+    let call = call_identity(raw)
+    if call.id.is_empty() { return true }
+    if t.contexts.get_view_str(context) is .Some(ctx) { return !ctx.calls.contains_str(call.id) }
+    true
+}
+
+fn TraceStore.record_aria_snapshot(mut t: TraceStore, shot: TraceScreenshot, snapshot: str) needs { std.sys.Clock } {
+    let .Some(ctx) = t.contexts.remove(shot.context) else { return }
+    if ctx.recording && !shot.call_id.is_empty() {
+        let file = "aria/${shot.call_id}-${shot.phase}.json"
+        let known = ctx.chunk_resources.contains_str(file)
+        ctx.chunk_resources.insert(file.clone(), std.bytes.of_str(snapshot))
+        if !known {
+            emit_line(mut ctx.trace_buf, "{\"type\":\"aria-snapshot\",\"callId\":${std.json.encode(shot.call_id)},\"phase\":${std.json.encode(shot.phase)},\"pageId\":${std.json.encode(shot.page_id)},\"timestamp\":${fmt_ms(now_mono_ms())},\"file\":${std.json.encode(file)}}")
+        }
     }
     t.contexts.insert(shot.context.clone(), move ctx)
 }
@@ -782,32 +1663,194 @@ fn TraceStore.record_network(
     let mono = fmt_ms(now_mono_ms())
     let started = fmt_iso8601_utc(std.sys.Clock.wall().ns)
     let clean_mime = if entry.mime_type.is_empty() { "x-unknown" } else { entry.mime_type }
-    let body_len = body.len()
-    let file_field = if body_len > 0 {
-        let hash = sha1_hex(body)
-        let ext = mime_extension(clean_mime)
-        let file = "resources/$hash$ext"
-        if !ctx.cross_chunk_resources.contains_str(file) {
-            ctx.cross_chunk_resources.insert(file.clone(), clone_slice_to_vec(body))
-        }
-        ",\"_file\":${std.json.encode(file)}"
-    } else {
-        ""
-    }
-    let headers = if entry.mime_type.is_empty() {
-        "[]"
-    } else {
-        "[{\"name\":\"content-type\",\"value\":${std.json.encode(entry.mime_type)}}]"
-    }
     let page_fields = if entry.page_id.is_empty() {
         ""
     } else {
         ",\"pageref\":${std.json.encode(entry.page_id)},\"_frameref\":${std.json.encode(entry.page_id)}"
     }
-    let status_text = http_status_text(entry.status)
-    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":0},\"response\":{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$body_len,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":$body_len},\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields,\"_monotonicTime\":$mono}}"
+    let req_headers = if entry.request_headers_json.is_empty() { "[]" } else { entry.request_headers_json.clone() }
+    let post_data_field = if entry.post_data.is_empty() {
+        ""
+    } else {
+        let pd_bytes = std.bytes.of_str(entry.post_data)
+        let pd_hash = sha1_hex(pd_bytes.view_of())
+        let pd_file = "resources/$pd_hash.txt"
+        if !ctx.cross_chunk_resources.contains_str(pd_file) {
+            ctx.cross_chunk_resources.insert(pd_file.clone(), pd_bytes)
+        }
+        ",\"postData\":{\"mimeType\":\"text/plain\",\"text\":${std.json.encode(entry.post_data)},\"_file\":${std.json.encode(pd_file)}}"
+    }
+    let req_body_size: u64 = entry.post_data.len()
+    let response_json = if !entry.failure_text.is_empty() {
+        "{\"status\":-1,\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":[],\"content\":{\"size\":0,\"mimeType\":\"x-unknown\"},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":0,\"_failureText\":${std.json.encode(entry.failure_text)}}"
+    } else {
+        let body_len = body.len()
+        let file_field = if !entry.socket_file.is_empty() {
+            ",\"_file\":${std.json.encode(entry.socket_file)}"
+        } else if !entry.omit_file {
+            let hash = sha1_hex(body)
+            let ext = mime_extension(clean_mime)
+            let file = "resources/$hash$ext"
+            if !ctx.cross_chunk_resources.contains_str(file) {
+                ctx.cross_chunk_resources.insert(file.clone(), clone_slice_to_vec(body))
+            }
+            ",\"_file\":${std.json.encode(file)}"
+        } else {
+            ""
+        }
+        let resp_body_size: i64 = if entry.body_size >= 0 { entry.body_size } else { body_len.to_i64() }
+        let content_size: i64 = if body_len > 0 { body_len.to_i64() } else { resp_body_size }
+        let headers = if !entry.response_headers_json.is_empty() && entry.response_headers_json != "[]" {
+            entry.response_headers_json.clone()
+        } else if entry.mime_type.is_empty() {
+            "[]"
+        } else {
+            "[{\"name\":\"content-type\",\"value\":${std.json.encode(entry.mime_type)}}]"
+        }
+        let status_text = http_status_text(entry.status)
+        "{\"status\":${entry.status},\"statusText\":${std.json.encode(status_text)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$headers,\"content\":{\"size\":$content_size,\"mimeType\":${std.json.encode(clean_mime)}$file_field},\"redirectURL\":\"\",\"headersSize\":${entry.headers_size},\"bodySize\":$resp_body_size}"
+    }
+    let resource_type = if entry.socket_file.is_empty() { "" } else { ",\"_resourceType\":\"websocket\"" }
+    let aborted_field = if entry.was_aborted
+        || entry.failure_text == "net::ERR_FAILED"
+        || entry.failure_text == "net::ERR_ABORTED"
+        || entry.failure_text == "net::ERR_BLOCKED_BY_CLIENT" {
+        ",\"_wasAborted\":true"
+    } else {
+        ""
+    }
+    let line = "{\"type\":\"resource-snapshot\",\"snapshot\":{\"startedDateTime\":${std.json.encode(started)},\"time\":0,\"request\":{\"method\":${std.json.encode(entry.method)},\"url\":${std.json.encode(entry.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":$req_headers,\"queryString\":[],\"headersSize\":-1,\"bodySize\":$req_body_size$post_data_field},\"response\":$response_json,\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":0}$page_fields$resource_type$aborted_field,\"_monotonicTime\":$mono}}"
     emit_line(mut ctx.network_buf, line)
     t.contexts.insert(entry.context.clone(), move ctx)
+}
+
+// Network resources span chunks. The driver serializes events and exports, so
+// a ZIP always sees a prefix ending at a complete WebSocket message.
+fn TraceStore.record_socket(mut t: TraceStore, context: str, page: str, event: str)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    if !t.wants_snapshots(context) { return }
+    let c = std.json.Cursor.new(event)
+    let kind = c.field("type")?.as_str()?
+    let id = c.field("id")?.as_str()?
+    let key = std.bytes.of_str("$page:$id")
+    let file = "resources/${sha1_hex(key.view_of())}.jsonl"
+    if kind == "created" {
+        let empty: Vec<u8> = []
+        t.record_network(TraceNetwork {
+            context: context.clone(), page_id: page.clone(), url: c.field("url")?.as_str()?,
+            method: "GET", status: 0, mime_type: "application/jsonl", socket_file: file.clone(),
+        }, empty.view_of())
+        if t.contexts.remove(context) is .Some(ctx) {
+            ctx.socket_frames.insert(file, std.text.Builder.new())
+            t.contexts.insert(context.clone(), move ctx)
+        }
+    } else if kind == "framesent" || kind == "framereceived" {
+        let direction = if kind == "framesent" { "send" } else { "receive" }
+        let opcode = c.field("opcode")?.as_u64()?
+        let data = std.json.encode(c.field("payload")?.as_str()?)
+        let .Some(ctx) = t.contexts.remove(context) else { return }
+        if ctx.socket_frames.remove(file) is .Some(frames) {
+            emit_line(mut frames, "{\"type\":\"$direction\",\"time\":${now_wall_ms()},\"opcode\":$opcode,\"data\":$data}")
+            ctx.socket_frames.insert(file, move frames)
+        }
+        t.contexts.insert(context.clone(), move ctx)
+    }
+}
+
+priv fn trace_console_arg(arg: std.json.Cursor) -> str fails { std.json.Bad } {
+    if arg.opt_field("value")? is .Some(value) {
+        if value.kind()? == .Str { return value.as_str()? }
+        return std.text.from_utf8_lossy(value.raw()?)
+    }
+    if arg.opt_str("unserializableValue")? is .Some(value) { return value }
+    arg.str_or("description", "undefined")?
+}
+
+fn TraceStore.set_content_marker(mut t: TraceStore, context: str, marker: str) {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    ctx.content_marker = marker.clone()
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn TraceStore.record_console(
+    mut t: TraceStore,
+    context: str,
+    page_id: str,
+    method: str,
+    params: std.json.Cursor,
+) needs { std.sys.Clock } fails { std.json.Bad } {
+    let .Some(ctx) = t.contexts.remove(context) else { return }
+    if !ctx.recording {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    if method == "Runtime.exceptionThrown" {
+        let details = params.field("exceptionDetails")?
+        let stack = details.str_or("text", "Uncaught exception")?
+        let name = "Error"
+        if details.opt_field("exception")? is .Some(error) {
+            name = error.str_or("className", "Error")?
+            stack = error.str_or("description", stack)?
+        }
+        let first = stack.split("\n").get_cloned(0) ?? ""
+        let message = first.strip_prefix("$name: ") ?? first
+        let serialized = "{\"name\":${std.json.encode(name)},\"message\":${std.json.encode(message)},\"stack\":${std.json.encode(stack)}}"
+        let line = "{\"type\":\"event\",\"time\":${fmt_ms(now_mono_ms())},\"pageId\":${std.json.encode(page_id)},\"class\":\"BrowserContext\",\"method\":\"pageError\",\"params\":{\"error\":{\"error\":$serialized}}}"
+        ctx.pending_console.push(line)
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let kind = ""
+    let text = ""
+    let url = ""
+    let line_num: u64 = 0
+    let col_num: u64 = 0
+    if method == "Runtime.consoleAPICalled" {
+        let raw_kind = params.str_or("type", "log")?
+        kind = if raw_kind == "warn" { "warning" } else { raw_kind }
+        let parts: Vec<str> = []
+        if params.opt_field("args")? is .Some(array) {
+            let args = array
+            while args.next_elem()? is .Some(arg) { parts.push(trace_console_arg(arg)?) }
+        }
+        text = std.text.join(parts, " ")
+        if params.opt_field("stackTrace")? is .Some(trace) {
+            let frames = trace.field("callFrames")?
+            if frames.next_elem()? is .Some(frame) {
+                url = frame.str_or("url", "")?
+                line_num = frame.u64_or("lineNumber", 0)?
+                col_num = frame.u64_or("columnNumber", 0)?
+            }
+        }
+    } else if method == "Console.messageAdded" {
+        if params.opt_field("message")? is .Some(message) {
+            let raw_kind = message.str_or("level", "log")?
+            kind = if raw_kind == "warn" { "warning" } else { raw_kind }
+            text = message.str_or("text", "")?
+            url = message.str_or("url", "")?
+            line_num = message.u64_or("line", 0)?
+            col_num = message.u64_or("column", 0)?
+        }
+    } else {
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let ts = fmt_ms(now_mono_ms())
+    if !ctx.content_marker.is_empty() && text == ctx.content_marker {
+        ctx.content_marker = ""
+        t.contexts.insert(context.clone(), move ctx)
+        return
+    }
+    let page_field = if page_id.is_empty() { "" } else { ",\"pageId\":${std.json.encode(page_id)}" }
+    let line = "{\"type\":\"console\",\"time\":$ts$page_field,\"messageType\":${std.json.encode(kind)},\"text\":${std.json.encode(text)},\"location\":{\"url\":${std.json.encode(url)},\"lineNumber\":$line_num,\"columnNumber\":$col_num}}"
+    emit_line(mut ctx.trace_buf, line)
+    t.contexts.insert(context.clone(), move ctx)
+}
+
+fn Page.trace_console_event(mut p: Page, source: str, method: str, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { std.json.Bad } {
+    let .Some(tab) = p.tabs.get_view(source) else { return }
+    p.tracing.record_console(tab.context.clone(), source, method, params)?
 }
 
 fn TraceStore.record_log(
@@ -822,19 +1865,129 @@ fn TraceStore.record_log(
         t.contexts.insert(context.clone(), move ctx)
         return
     }
+    // A "~reason" reply (or an action_step retry slice) asks the client to try
+    // the same action again.
+    if (message.starts_with("~") || (message.contains(" after ") && message.ends_with(" ms")))
+        && ctx.action_keys.get_cloned(call_id) is .Some(key) {
+        ctx.waiting.insert(key.clone(), call_id.clone())
+        ctx.waiting_seen.insert(key, -1.0)
+    }
     let ts = fmt_ms(now_mono_ms())
     let line = "{\"type\":\"log\",\"callId\":${std.json.encode(call_id)},\"time\":$ts,\"message\":${std.json.encode(message)}}"
     emit_line(mut ctx.trace_buf, line)
     t.contexts.insert(context.clone(), move ctx)
 }
 
+// Where the viewport is scrolled to, as a clip for a screenshot needs it. An
+// open dialog blocks the answer, so give up quickly.
+priv fn Page.trace_scroll_offset(mut p: Page) -> Option<(f64, f64)> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let active = p.session.clone()
+    p.process.write_all("{\"id\":$expected,\"method\":\"Page.getLayoutMetrics\",\"params\":{},\"sessionId\":${std.json.encode(active)}}\0")?
+    let deadline = std.sys.Clock.now() + 500000000
+    loop {
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { .. } => { let _ = p.quiet.insert(expected); return .None },
+            std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return .None },
+            e => { fail e }
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            if msg.opt_field("error")?.is_some() { return .None }
+            let viewport = msg.field("result")?.field("cssVisualViewport")?
+            return .Some((viewport.field("pageX")?.as_f64()?, viewport.field("pageY")?.as_f64()?))
+        }
+        p.observe(msg)?
+        if active != p.session {
+            let _ = p.quiet.insert(expected)
+            return .None
+        }
+    }
+}
+
+// Screencast frames are JPEG, scaled to fit 800x800 like Playwright's. Action
+// screenshots stay PNG, and then serve as the frames too.
+priv fn Page.trace_capture_params(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(tab) = p.tabs.get_view(p.session) else { return r#"{"format":"png"}"# }
+    let context = tab.context.clone()
+    if p.tracing.wants_action_screenshots(context) { return r#"{"format":"png"}"# }
+    // Firefox can encode a CSS-pixel preview directly. Its screenshot
+    // protocol does not support Chromium's arbitrary clip scale.
+    if p.engine == "firefox" { return r#"{"format":"jpeg","quality":90}"# }
+    if p.engine != "chromium" { return r#"{"format":"png"}"# }
+    let width: u64 = 0
+    let height: u64 = 0
+    let density = 1.0
+    if p.page_sizes.get_cloned(p.session) is .Some(size) {
+        width = size.viewport.width
+        height = size.viewport.height
+    } else if p.context_emulation.get_view(context) is .Some(options) {
+        if options.viewport is .Some(viewport) {
+            width = viewport.width
+            height = viewport.height
+        }
+    }
+    if p.context_emulation.get_view(context) is .Some(options) { density = options.scale }
+    p.tracing.set_frame_size(context, width, height)
+    let longest = std.u64.to_f64(if width > height { width } else { height }) * density
+    if longest <= 800.0 { return r#"{"format":"jpeg","quality":90}"# }
+    let .Some((x, y)) = p.trace_scroll_offset()? else { return r#"{"format":"jpeg","quality":90}"# }
+    let scale = ""
+    std.text.push_f64_trimmed(mut scale, 800.0 / longest, 6)
+    let left = ""
+    std.text.push_f64_trimmed(mut left, x, 3)
+    let top = ""
+    std.text.push_f64_trimmed(mut top, y, 3)
+    "{\"format\":\"jpeg\",\"quality\":90,\"clip\":{\"x\":$left,\"y\":$top,\"width\":$width,\"height\":$height,\"scale\":$scale}}"
+}
+
+// Juggler provides the viewport at CSS resolution only. Downsample large
+// previews in the isolated utility world, never in the inspected document.
+priv const FIT_FIREFOX_TRACE: str = r#"(async data => {
+    const bytes = atob(data);
+    const view = new DataView(new ArrayBuffer(bytes.length));
+    for (let i = 0; i < bytes.length; i++) view.setUint8(i, bytes.charCodeAt(i));
+    const bitmap = await createImageBitmap(new Blob([view], {type:'image/jpeg'}));
+    try {
+        const scale = 800 / Math.max(bitmap.width, bitmap.height);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg', 0.9).split(',')[1];
+    } finally { bitmap.close(); }
+})"#
+
+priv fn Page.fit_firefox_trace(mut p: Page, data: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let world = p.utility_world("")?
+    let expr = "$FIT_FIREFOX_TRACE(${std.json.encode(data)})"
+    let raw = p.send_engine("Runtime.evaluate", "{\"executionContextId\":$world,\"expression\":${std.json.encode(expr)},\"returnByValue\":true,\"userGesture\":false}")?
+    remote_result(raw)?.field("value")?.as_str()?
+}
+
 fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // A click can start a navigation too. Chromium can drop the capture
     // response during the commit. A diagnostic frame must not stall input.
+    let params = p.trace_capture_params()?
     let reply = if p.engine == "chromium" {
-        p.capture_call(r#"{"format":"png"}"#, true)?
-    } else { p.call("Page.captureScreenshot", r#"{"format":"png"}"#)? }
+        p.capture_call(params, true)?
+    } else { p.call("Page.captureScreenshot", params)? }
     let data = std.json.Cursor.new(reply).field("data")?.as_str()?
-    std.enc.base64_decode_vec(data, .Standard)?
+    let bytes = std.enc.base64_decode_vec(data, .Standard)?
+    if p.engine == "firefox" && is_jpeg(bytes.view_of()) && p.tabs.get_view(p.session) is .Some(tab) {
+        let context = tab.context.clone()
+        let (width, height) = parse_jpeg_size(bytes.view_of())
+        p.tracing.set_frame_size(context, width, height)
+        if (width > 800 || height > 800) && data.len() < 4194304 {
+            if (try p.fit_firefox_trace(data)).ok() is .Some(scaled) && !scaled.is_empty() {
+                return std.enc.base64_decode_vec(scaled, .Standard)?
+            }
+        }
+    }
+    bytes
 }

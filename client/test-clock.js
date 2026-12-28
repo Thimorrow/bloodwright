@@ -58,10 +58,23 @@ export class CallbackClock {
     });
   }
 
+  // Time spent under the control of a user or a debugger does not count.
+  pause() {
+    if (this.pausedAt !== undefined || this.debug) return;
+    this.pausedAt = performance.now();
+    this.running?.arm();
+  }
+  resume() {
+    if (this.pausedAt === undefined) return;
+    if (this.running) this.running.start += performance.now() - Math.max(this.pausedAt, this.running.start);
+    this.pausedAt = undefined;
+    this.running?.arm();
+  }
+
   get slot() { return this.special ?? this.cleanup ?? this.main; }
   get duration() { return Math.ceil(this.main.elapsed + (this.cleanup?.elapsed ?? 0)); }
   exhausted(slot = this.slot) {
-    return !this.debug && slot.timeout > 0 && slot.elapsed >= slot.timeout - 1;
+    return !this.debug && this.pausedAt === undefined && slot.timeout > 0 && slot.elapsed >= slot.timeout - 1;
   }
 
   setTimeout(value) {
@@ -97,7 +110,7 @@ export class CallbackClock {
 
   async run(kind, callback, location, fixture, slot = this.slot) {
     if (this.running) throw Error('Concurrent fixture or hook on one test clock');
-    const start = performance.now();
+    const running = {slot, start:performance.now()};
     const info = this.info;
     let timer, reject, timedOut = false;
     const expiry = new Promise((_, fail) => { reject = fail; });
@@ -107,15 +120,15 @@ export class CallbackClock {
     };
     const arm = () => {
       clearTimeout(timer);
-      if (this.debug || !slot.timeout) return this.notify(0);
+      if (this.debug || this.pausedAt !== undefined || !slot.timeout) return this.notify(0);
       // Round up because Node timers truncate fractional milliseconds.
-      const left = slot.timeout - slot.elapsed - (performance.now() - start);
+      const left = slot.timeout - slot.elapsed - (performance.now() - running.start);
       this.notify(Math.min(4294967295, Math.max(1, Math.ceil(left))));
       if (left <= 0) expire();
       else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
     };
-    this.running = {slot, arm};
-    info._startedMono = start - slot.elapsed;
+    this.running = Object.assign(running, {arm});
+    info._startedMono = running.start - slot.elapsed;
     onActiveError = error => {
       this.unhandledError ??= error;
       if (info.expectedStatus === 'failed' && error.matcherResult) return;
@@ -129,7 +142,7 @@ export class CallbackClock {
       task.catch(error => { if (timedOut) this.lateErrors.push(error); });
       const value = await Promise.race([task, expiry]);
       // A synchronous callback can block the timer queue past its deadline.
-      if (!this.debug && slot.timeout && performance.now() - start + slot.elapsed > slot.timeout + 1)
+      if (!this.debug && this.pausedAt === undefined && slot.timeout && performance.now() - running.start + slot.elapsed > slot.timeout + 1)
         throw timeoutError(kind, slot.timeout, fixture, location);
       return value;
     } catch (error) {
@@ -137,7 +150,7 @@ export class CallbackClock {
       throw error;
     } finally {
       clearTimeout(timer);
-      slot.elapsed += performance.now() - start;
+      slot.elapsed += Math.max(0, (this.pausedAt ?? performance.now()) - running.start);
       onActiveError = undefined;
       this.running = undefined;
       // Let timers already due in this turn deliver their final teardown

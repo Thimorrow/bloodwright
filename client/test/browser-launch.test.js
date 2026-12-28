@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+process.env.BLOOD_UPSTREAM_REFERENCE = '1';
+process.env.BLOOD_UPSTREAM_URL = 'http://127.0.0.1';
+const { chromium } = await import('../index.js');
+
+test('launch defaults pass through validation for ordinary and persistent browsers', async t => {
+  const defaults = chromium._playwright._defaultLaunchOptions;
+  t.after(() => { delete defaults.args; });
+  defaults.args = ['--no-sandbox'];
+  await assert.rejects(chromium.launch(), /Unsupported browser argument/);
+  await assert.rejects(chromium.launchPersistentContext(''), /Unsupported browser argument/);
+  assert.deepEqual(defaults.args, ['--no-sandbox']);
+});
+
+test('headed launch checks the requested Linux display before starting the driver', {
+  skip:process.platform !== 'linux',
+}, async () => {
+  await assert.rejects(chromium.launch({headless:false, env:{}}), /XServer.*xvfb-run/);
+  await assert.rejects(chromium.launchServer({headless:false, env:{}}), /XServer.*xvfb-run/);
+});
+
+test('headed mode opens the full Chromium build with its sandbox', {
+  skip:!process.env.CHROMIUM_HEADED || !process.env.DISPLAY, timeout:20000,
+}, async () => {
+  const browser = await chromium.launch({headless:false});
+  try {
+    const page = await browser.newPage();
+    assert.doesNotMatch(await page.evaluate(() => navigator.userAgent), /Headless/);
+    assert.deepEqual(page.viewportSize(), {width:1280, height:720});
+    const commands = readdirSync('/proc').filter(name => /^\d+$/.test(name)).flatMap(pid => {
+      try { return [readFileSync('/proc/' + pid + '/cmdline', 'utf8')]; } catch { return []; }
+    }).filter(line => line.startsWith(process.env.CHROMIUM_HEADED));
+    assert.ok(commands.length);
+    assert.ok(commands.every(line => !line.includes('--no-sandbox')));
+  } finally { await browser.close(); }
+});
+
+test('a launch executable overrides the configured default without changing lookup', {
+  skip:!process.env.CHROMIUM, timeout:15000,
+}, async t => {
+  const executable = chromium.executablePath();
+  const defaults = chromium._playwright._defaultLaunchOptions;
+  defaults.executablePath = join(tmpdir(), 'missing-browser');
+  t.after(() => { delete defaults.executablePath; });
+  const browser = await chromium.launch({executablePath:executable});
+  try {
+    assert.match(browser.version(), /^\d+\./);
+    assert.equal(chromium.executablePath(), executable);
+    assert.equal(defaults.executablePath, join(tmpdir(), 'missing-browser'));
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a stalled close releases the real browser profile and disconnects once', {
+  skip:!process.env.CHROMIUM, timeout:15000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-close-'));
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(dir, {recursive:true, force:true, maxRetries:5});
+  });
+  let attempts = 0;
+  const browser = await chromium.launch({
+    __testHookGracefullyClose() { ++attempts; return new Promise(() => {}); },
+    __testHookBrowserCloseTimeout:50,
+  });
+  let disconnected = 0;
+  browser.on('disconnected', () => ++disconnected);
+  const profiles = () => readdirSync(dir).filter(name => name.includes('blood-browser'));
+  try {
+    assert.equal(profiles().length, 1);
+    await Promise.all([browser.close(), browser.close()]);
+    assert.equal(attempts, 1);
+    assert.equal(disconnected, 1);
+    assert.equal(browser.isConnected(), false);
+    assert.deepEqual(profiles(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Selenium launch rejects unsafe destinations and switches before opening a session', async t => {
+  const { firefox } = await import('../index.js');
+  const previous = process.env.SELENIUM_REMOTE_URL;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SELENIUM_REMOTE_URL;
+    else process.env.SELENIUM_REMOTE_URL = previous;
+  });
+  process.env.SELENIUM_REMOTE_URL = 'http://grid.example:4444/';
+  await assert.rejects(chromium.launch(), /loopback/);
+  process.env.SELENIUM_REMOTE_URL = 'http://127.0.0.1:4444/wd/hub';
+  await assert.rejects(firefox.launch(), /only supported by Chromium/);
+  await assert.rejects(chromium.launch({args:['--no-sandbox']}), /Unsupported browser argument/);
+  await assert.rejects(chromium.launch({args:['--remote-debugging-port=9339']}), /manages the debugging port/);
+});
+
+test('Selenium removes the Grid session if the debugger address is missing', {timeout:5000}, async t => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push([request.method, request.url]);
+    request.resume();
+    response.end(JSON.stringify({value:{sessionId:'test-session', capabilities:{}}}));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const __testHookSeleniumRemoteURL = 'http://127.0.0.1:' + server.address().port + '/wd/hub';
+  await assert.rejects(chromium.launch({__testHookSeleniumRemoteURL}), /Missing Selenium debugger address/);
+  assert.deepEqual(requests, [['POST', '/wd/hub/session'], ['DELETE', '/wd/hub/session/test-session']]);
+});
+
+test('launch timeout reaps a driver stalled at browser.version', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-stuck-launch-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const driverPath = join(import.meta.dirname, '../fixtures/driver.js');
+  const pidFile = join(dir, 'pid');
+  await assert.rejects(chromium.launch({
+    driverPath, executablePath:process.execPath, env:{MOCK_STALL_VERSION:pidFile}, timeout:2000,
+  }), /Timeout 2000ms/);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
+});

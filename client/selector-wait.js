@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { TimeoutError, throwIfAborted } from './errors.js';
+import { TimeoutError } from './errors.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 
 // selectors.blood checks the scope and strictness before retaining a match.
@@ -10,7 +10,7 @@ const contextLost = /Execution context (?:was )?destroyed|Cannot find context|Co
 
 // Release the command queue between probes so another call can attach or
 // navigate a frame. Only the matching handle is transferred to the caller.
-export async function waitForSelector(scope, page, selector, options = {}, locator) {
+export async function waitForSelector(scope, page, selector, options = {}, locator, owner) {
   const {state = 'visible', strict = false, signal, timeout = page._timeout ?? page.context()._timeout ?? 3000} = options;
   if (typeof selector !== 'string') throw TypeError('selector: expected string, got ' + typeof selector);
   if (options.visibility) throw Error('options.visibility is not supported, did you mean options.state?');
@@ -19,31 +19,35 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
     throw Error('state: expected one of (attached|detached|visible|hidden)');
   if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('timeout must be a non-negative finite number');
   const end = timeout ? performance.now() + timeout : Infinity;
-  const failure = new TimeoutError('Timeout ' + timeout + 'ms exceeded.');
+  const api = owner ?? (locator ? 'locator.waitFor' : scope === page ? 'page.waitForSelector' :
+    scope._frame === scope ? 'frame.waitForSelector' : 'elementHandle.waitForSelector');
+  const aborted = () => Object.assign(Error(api + ': The operation was aborted', {cause:signal.reason}), {name:'AbortError'});
+  const failure = new TimeoutError(api + ': Timeout ' + timeout + 'ms exceeded.');
   Error.captureStackTrace(failure, waitForSelector);
   const target = locator ?? page.locator(selector);
   const waiting = 'waiting for ' + target + (state === 'attached' ? '' : ' to be ' + state);
   const observations = [];
   const callLog = () => '\nCall log:\n  - ' + [waiting, ...observations].join('\n  - ');
   const handlerFailure = (_log, reason) => {
-    if (signal?.aborted) return Object.assign(Error('Operation aborted', {cause:signal.reason}), {name:'AbortError'});
+    if (signal?.aborted) return aborted();
     if (reason) return Error(reason + callLog());
     failure.message += callLog();
     return failure;
   };
   const query = waitQuery(selector, strict);
   for (;;) {
-    throwIfAborted(signal);
+    if (signal?.aborted) throw aborted();
     if (scope === page && page._locatorHandlers?.size)
       await runLocatorHandlers(page, end, handlerFailure, {signal, log:observations});
     let handle;
     try {
       handle = await scope.$(query);
-      throwIfAborted(signal);
+      if (signal?.aborted) throw aborted();
       if (!handle) {
         if (state === 'hidden' || state === 'detached') return null;
       } else {
         const visible = state !== 'attached' && await page._selectorVisible(handle);
+        if (signal?.aborted) throw aborted();
         if (state === 'hidden' && !visible) return null;
         if (state === 'attached' || (state === 'visible' && visible)) {
           if (options.__testHookBeforeAdoptNode) {
@@ -52,6 +56,7 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
             if (!await handle.evaluate(node => node.isConnected))
               throw Error('Element is not attached to the DOM');
           }
+          if (signal?.aborted) throw aborted();
           if (locator) return;
           const result = handle;
           handle = undefined;
@@ -65,6 +70,7 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
         }
       }
     } catch (error) {
+      if (signal?.aborted) throw aborted();
       // A detached result can be queried again. A lost scope cannot be rebound.
       const retry = ((scope === page || scope._frame === scope) && contextLost.test(error.message)) ||
         (handle && error.message.includes('Element is not attached to the DOM'));
@@ -82,6 +88,11 @@ export async function waitForSelector(scope, page, selector, options = {}, locat
       failure.message += callLog();
       throw failure;
     }
-    await delay(Math.min(left, 20));
+    try {
+      await delay(Math.min(left, 20), undefined, {signal});
+    } catch (error) {
+      if (signal?.aborted) throw aborted();
+      throw error;
+    }
   }
 }

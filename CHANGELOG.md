@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+- Added local Selenium Grid 3 and 4 support for Chromium and installed Google Chrome channels.
+- Fixed CDP attachment on Chrome versions that reject an explicit default context ID.
+
+- Added the `clientCertificates` option for pages and API requests of browser contexts, persistent contexts and the test runner. It works with HTTP and SOCKS proxies and HTTP/2.
+- Chromium accepts the launch argument `--disable-http2`.
+- Added context-level `bypassCSP` and the Chromium `launch-server` CLI entry point.
+- Fixed page retention after closing contexts, evaluation after a page replaces JSON and subframe navigation ordering.
+
+- Added `./pw xray` to compare declarations, API behavior and selected original test suites.
+- Added cancellation for DOM operations and individual HTTP requests, including queued requests and multipart uploads.
+- Added locator normalization, typed context tracing and service worker events after the last page closes.
+- Fixed a context reuse deadlock and restored a blank page on compatible local BrowserServer reconnects.
+- Added offline reference fixtures for the HTML reporter, test server and local trace archives.
+
+
+- Added browser servers with contexts shared between clients, `./pw run-server` with one browser for each client, `wss://` endpoints and `exposeNetwork`.
+- `video.path()` and `download.path()` fail for a browser connected with `connect()`, as in Playwright. Use `saveAs()`.
+- `connectOverCDP` accepts a transport object, `remote-debugging://` addresses of temporary profiles and a loopback `HTTP_PROXY`. It reports existing child frames and writes trace files into `artifactsDir`.
+- `launch({ channel: 'chromium' })` uses the complete Chromium build if it is installed.
+- Fixed hover timeouts when dragging into or out of an iframe that receives trusted drag events.
+
+- Added action annotations during screencasts and separate HAR recording for API requests.
+- Added a local UI fixture for listing, filtering, running and watching generated test projects.
+- Added headed mode with `headless: false`. Chromium needs the full build from `./pw install --headed`. Browser servers stay headless.
+- Added the `reuseContext` fixture option, which keeps one Chromium context for consecutive tests and clears its pages, storage, cookies and permissions in between.
+- Added `video.show` for test titles and actions in recordings, and page console helpers with `PWDEBUG=console`.
+- Traces join the commands of one client call, include ARIA snapshots and API requests, and cover the worker cleanup of a failed inline test. Set `BLOOD_TRACE_INPUTS=1` to include input values in action parameters for non-password fields.
+- A timed out test reports each call it was waiting for. Time spent in `page.pause()` or a paused debugger no longer counts towards the test timeout.
+- Browsers, contexts and API contexts which a configured test creates itself inherit the options of the test. `import()` works inside functions passed to `page.evaluate()`.
+
+- Added inline reporter preprocessing, Perfetto step details and Git change filtering for local test fixtures.
+- Added page traffic recording with `context.tracing.startHar()` and `stopHar()`.
+
+- Added `page.screencast` overlays with `showOverlay`, `showOverlays` and `hideOverlays`. `toHaveScreenshot` leaves them out.
+- Added `page.webmcp` and `frame.webmcp` to list and call WebMCP tools in Chromium launched with `--enable-features=WebMCP`.
+- Recorded WebSocket handshake metadata in HAR and corrected fixture types and inline worker cleanup.
+- Added browser and context API logging without arguments and opt-in Istanbul coverage for trace chunks.
+- Added ARIA snapshot files and comparison of JPEG and WebP snapshots by decoded pixels. The inline test adapter supports ARIA source updates.
+- Added JSX and TSX test discovery, C# device settings and proxy output for C# library recordings.
+- Fixed CLI clicks inside nested frames and synchronous locator reads in Firefox contexts with JavaScript disabled.
+
+- Added the `locateOnlyVisible` context option, which limits locators to visible elements.
+- Codegen can save HAR recordings with `--save-har` and filter requests with `--save-har-glob`. Generated scripts replay the archive.
+
 ## 0.1.2
 
 - The npm CLI now includes experimental native Windows x64 builds for the driver, runner and API. Windows requires x64 Node and the Visual C++ Redistributable.

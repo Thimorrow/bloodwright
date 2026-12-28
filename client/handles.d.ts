@@ -51,7 +51,7 @@ export interface ElementHandle<T extends Node = Element> extends JSHandle<T> {
   screenshot: Locator['screenshot'];
   /** Search below this element while it remains attached to its original document. */
   waitForSelector: Page['waitForSelector'];
-  setInputFiles(files: import('./uploads.js').InputFiles, options?: import('./uploads.js').SetInputFilesOptions): Promise<void>;
+  setInputFiles(files: import('./uploads.js').InputFiles, options?: import('./uploads.js').SetInputFilesOptions & {signal?: AbortSignal}): Promise<void>;
   $(selector: string): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;
   $eval<R, A = undefined>(selector: string, pageFunction: (node: Element, arg: A) => R | Promise<R>, arg?: A): Promise<R>;
@@ -75,9 +75,11 @@ export interface ElementHandle<T extends Node = Element> extends JSHandle<T> {
 export interface PageHandles {
   evaluate<R>(fn: () => R | Promise<R>): Promise<R>;
   evaluate<A, R>(fn: (arg: ArgumentValue<A>) => R | Promise<R>, arg: A, options?: EvaluationOptions): Promise<R>;
+  evaluate<R extends number | boolean | bigint>(expression: R): Promise<R extends boolean ? boolean : number>;
   evaluate<R = unknown>(expression: string): Promise<R>;
   evaluateHandle<R>(fn: () => R | Promise<R>): Promise<HandleFor<R>>;
   evaluateHandle<A, R>(fn: (arg: ArgumentValue<A>) => R | Promise<R>, arg: A, options?: EvaluationOptions): Promise<HandleFor<R>>;
+  evaluateHandle<R extends number | boolean | bigint>(expression: R): Promise<JSHandle<R extends boolean ? boolean : number>>;
   evaluateHandle<R = unknown>(expression: string): Promise<HandleFor<R>>;
   $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;

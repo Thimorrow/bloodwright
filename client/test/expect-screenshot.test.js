@@ -7,7 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { installCapture } from '../capture.js';
 import { expect } from '../expect.js';
 import { Locator } from '../locators.js';
-import { buildTestInfo, runWithTestContext } from '../test.js';
+import { buildTestInfo, getActiveTestContext, runWithTestContext } from '../test.js';
 
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -239,4 +239,78 @@ test('grayscale baselines with and without alpha are decoded', async t => {
       assert.throws(() => expect(image({changed:1})).toMatchSnapshot('view.png'), /1 pixels/);
     });
   }
+});
+
+test('unstable captures without a baseline are reported and never written', async t => {
+  const f = await fixture(t, image());
+  let changed = 0;
+  const page = installCapture({ mainFrame() {} }, async () => image({changed:++changed}).toString('base64'));
+  const info = {file:f.file, project:{name:'test'}, config:{updateSnapshots:'changed'}, attachments:[], outputPath:() => join(f.file, '..', 'output')};
+  await assert.rejects(runWithTestContext({info}, () => expect(page).toHaveScreenshot('new.png', {timeout:400})), error => {
+    assert.match(error.message, /two consecutive stable screenshots/);
+    assert.match(error.message, /Expect "toHaveScreenshot" with timeout 400ms/);
+    assert.match(error.message, /generating new stable screenshot expectation[^]*Timeout 400ms exceeded/);
+    return true;
+  });
+  assert.deepEqual(info.attachments.map(a => a.name), ['new-previous.png', 'new-actual.png', 'new-diff.png']);
+  await assert.rejects(readFile(join(f.file + '-snapshots', 'new-test.png')), {code:'ENOENT'});
+});
+
+test('an abort signal ends the assertion before and during a capture', async t => {
+  const {run, page, calls} = await fixture(t, image());
+  await assert.rejects(run(() => expect(page).toHaveScreenshot('view.png', {signal:AbortSignal.abort(Error('early'))})),
+    /^Error: The assertion was aborted: early/);
+  assert.deepEqual(calls, []);
+  const hanging = installCapture({ mainFrame() {} }, () => new Promise(() => {}));
+  const controller = new AbortController();
+  const result = run(() => expect(hanging).toHaveScreenshot('view.png', {signal:controller.signal}));
+  setTimeout(() => controller.abort(Error('stop it')), 20);
+  await assert.rejects(result, error => {
+    assert.match(error.message, /operation was aborted: stop it/);
+    assert.doesNotMatch(error.message, /exceeded/);
+    return true;
+  });
+});
+
+test('an unreadable baseline is reported and kept in update mode', async t => {
+  const f = await fixture(t, image());
+  await writeFile(f.expected, 'not a png');
+  const info = {file:f.file, project:{name:'test'}, config:{updateSnapshots:'changed'}, attachments:[], outputPath:() => join(f.file, '..', 'output')};
+  await assert.rejects(runWithTestContext({info}, () => expect(f.page).toHaveScreenshot('view.png')),
+    /Failed to re-generate expected\.\n  Could not decode expected image as PNG\./);
+  assert.equal(await readFile(f.expected, 'utf8'), 'not a png');
+});
+
+test('the configured type names and captures unnamed screenshots', async t => {
+  const webp = Buffer.from('RIFF\0\0\0\0WEBPdata', 'latin1');
+  const {page, calls, file} = await fixture(t, webp);
+  const info = buildTestInfo({scopes:[], annotations:[], title:'view'}, {title:'view', retry:0, file, browserName:'test'});
+  info.outputPath = () => join(file, '..', 'output');
+  info.project.expect = {toHaveScreenshot:{type:'webp', clip:{x:0, y:0, width:1, height:1}}};
+  const path = info.snapshotPath({kind:'screenshot'});
+  assert.match(path, /view-1-.*\.webp$/);
+  await writeFile(path, webp);
+  await runWithTestContext({info}, () => expect(page).toHaveScreenshot());
+  assert.equal(calls[0][2].type, 'webp');
+  assert.equal(calls[0][2].clip, undefined);
+  assert.match(info.snapshotPath({kind:'screenshot'}), /view-2-.*\.webp$/);
+  info.project.expect.toHaveScreenshot.type = 'jpeg';
+  await assert.rejects(runWithTestContext({info}, () => expect(page).toHaveScreenshot()), /type must be one of "png" or "webp"/);
+});
+
+test('attachments belong to the named assertion step', async t => {
+  const {page, file} = await fixture(t, image({changed:4}));
+  const steps = [], attachments = [];
+  const info = {file, project:{name:'test'}, outputPath:() => join(file, '..', 'output'), attachments,
+    _reportStep:(category, title) => { const record = {title}; steps.push(record); return {record, end() {}}; }};
+  attachments.push = function(...items) {
+    (getActiveTestContext().activeStep.names ??= []).push(...items.map(item => item.name));
+    return Array.prototype.push.apply(this, items);
+  };
+  await assert.rejects(runWithTestContext({info}, () => expect(page).toHaveScreenshot({name:'view.png'})), error => {
+    assert.match(error.stack, /expect-screenshot\.test\.js/);
+    assert.doesNotMatch(error.stack, /client\/expect-screenshot\.js/);
+    return true;
+  });
+  assert.deepEqual(steps, [{title:'Expect "toHaveScreenshot(view.png)"', names:['view-expected.png', 'view-actual.png', 'view-diff.png']}]);
 });

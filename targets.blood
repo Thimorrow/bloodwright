@@ -66,6 +66,11 @@ fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
         let _ = p.send_engine("Page.addBinding", r#"{"name":"__blood_notify__","script":""}"#)?
     } else {
         let _ = p.call("Runtime.addBinding", BINDING)?
+        if p.engine == "chromium" {
+            for frame_session in p.page_isolated_sessions(p.session) {
+                p.send_quietly(frame_session, "Runtime.addBinding", BINDING)?
+            }
+        }
     }
     let _ = p.bound.insert(p.session.clone())
 }
@@ -79,7 +84,7 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     if !p.contexts.contains(context) { return false }
     // Modifier-clicks can create independent tabs. Never adopt a newPage()
     // target, a storage helper or a prewarmed tab as an unsolicited page.
-    if opener.is_empty() && (p.creating == context || p.spare.context == context) { return false }
+    if opener.is_empty() && (p.creating == context || p.spare.context == context || p.attachment.multi) { return false }
     let source = ""
     let sibling = ""
     for key in p.tabs.keys_view() {
@@ -137,7 +142,12 @@ fn Page.needs_frame_settings(p: Page, session: str) -> bool {
 // A second setAutoAttach replaces the earlier filter. Listen to both
 // frames and workers even when this page has no emulation overrides.
 fn Page.watch_page_targets(mut p: Page, session: str) fails { std.sys.IoError } {
-    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"exclude":true}]}"#)?
+    // A background tab still needs animation frames for actionability checks.
+    // Chromium applies focus emulation to the entire page, including OOPIFs.
+    if p.tabs.contains(session) {
+        p.send_quietly(session, "Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#)?
+    }
+    p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"},{"type":"worker"},{"type":"service_worker"},{"exclude":true}]}"#)?
 }
 
 // Only accept a renderer attached to a live tab. A nested renderer can
@@ -153,6 +163,20 @@ fn Page.frame_owner_session(p: Page, session: str) -> Option<str> {
     .None
 }
 
+fn Page.page_isolated_sessions(p: Page, owner: str) -> Vec<str> {
+    let sessions: Vec<str> = []
+    let prefix = "$owner "
+    for key in p.isolated.keys_view() {
+        if key.starts_with(prefix) {
+            if p.isolated.get_view(key) is .Some(target) {
+                let id = target.to_owned()
+                if !sessions.contains(id) { sessions.push(id) }
+            }
+        }
+    }
+    sessions
+}
+
 priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target: str) fails { std.sys.IoError } {
     let owner = p.frame_owner_session(parent) ?? parent.clone()
     if p.tabs.contains(owner) {
@@ -162,14 +186,37 @@ priv fn Page.prepare_frame_target(mut p: Page, parent: str, session: str, target
         p.send_quietly(session, "Log.enable", "{}")?
         p.send_quietly(session, "Runtime.enable", "{}")?
         // This renderer can send the first request which the proxy challenges.
-        if p.tabs.get_cloned(owner) is .Some(tab) && p.proxy_login(tab.context).is_some() {
+        let auth_fetch = p.tabs.get_view(owner) is .Some(tab) && (p.proxy_login(tab.context).is_some() || p.answers_challenges(tab.context))
+        if auth_fetch {
             p.send_quietly(session, "Fetch.enable", r#"{"handleAuthRequests":true}"#)?
+        }
+        if p.routing.contains(owner) {
+            p.send_quietly(session, "Network.setCacheDisabled", r#"{"cacheDisabled":true}"#)?
+            if !auth_fetch { p.send_quietly(session, "Fetch.enable", "{}")? }
+        }
+        if p.bound.contains(owner) {
+            p.send_quietly(session, "Runtime.addBinding", BINDING)?
+        }
+        if p.file_choosers.contains(owner) {
+            p.send_quietly(session, "Page.setInterceptFileChooserDialog", r#"{"enabled":true}"#)?
+        }
+        if p.context_offline(owner) {
+            p.send_quietly(session, "Network.emulateNetworkConditions", r#"{"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"#)?
+        }
+        if p.chromium_scripts.get_cloned(owner) is .Some(scripts) {
+            for script in scripts {
+                p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", init_script_params(script.source, false))?
+            }
         }
         if p.needs_frame_settings(owner) {
             for setting in p.page_emulation(owner) { p.send_quietly(session, setting.method, setting.params)? }
             if p.page_has_touch(owner) {
                 p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
             }
+        }
+        if p.tabs.get_view(owner) is .Some(tab) && !tab.media_override.is_empty() {
+            let params = tab.media_override.clone()
+            p.send_quietly(session, "Emulation.setEmulatedMedia", params)?
         }
         p.watch_page_targets(session)?
     }
@@ -185,7 +232,7 @@ fn Page.observe_target(mut p: Page, parent: str, params: std.json.Cursor)
         return p.prepare_frame_target(parent, params.field("sessionId")?.as_str()?, info.field("targetId")?.as_str()?)?
     }
     let waiting = params.bool_or("waitingForDebugger", false)?
-    if p.attachment.enumerating && info.str_or("type", "")? == "page" {
+    if (p.attachment.enumerating || p.attachment.extension) && info.str_or("type", "")? == "page" {
         return p.offer_page(params.field("sessionId")?.as_str()?, info, waiting)?
     }
     if !waiting { return }
@@ -203,7 +250,7 @@ fn Page.prepare_attached_page(mut p: Page, session: str) fails { std.sys.IoError
     for domain in ["Network.enable", "Page.enable", "Runtime.enable", "Log.enable", "Inspector.enable"] {
         p.send_quietly(session, domain, "{}")?
     }
-    p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", utility_world_params())?
+    p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
     p.preload_popup(session)?
     p.send_quietly(session, "Page.getFrameTree", "{}")?
     if p.tabs.get_cloned(session) is .Some(tab) {
@@ -260,7 +307,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
     } else {
         let context = params.field("context")?
         world = "${context.field("id")?.as_u64()?}"
-        utility = context.str_or("name", "")? == UTILITY_WORLD
+        utility = context.str_or("name", "")? == p.utility_world_name()
         if p.engine == "webkit" {
             if context.str_or("type", "normal")? != "normal" && !utility { return }
             frame = context.str_or("frameId", "")?

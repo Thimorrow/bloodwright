@@ -51,8 +51,7 @@ export class CDPSession {
       throwIfAborted(signal);
       if (this.#closed) throw describe(Error(CLOSED));
       const token = String(++this.#next);
-      // Reject unserializable parameters here, not when the driver asks.
-      const request = JSON.parse(JSON.stringify({token, method, params}));
+      const value = JSON.stringify({token, method, params});
       let timer;
       const settle = (done, result) => {
         if (!this.#pending.delete(token)) return;
@@ -67,23 +66,28 @@ export class CDPSession {
       this.#pending.set(token, {method, resolve:result => settle(resolve, result), reject:fail});
       signal?.addEventListener('abort', aborted, {once:true});
       if (timeout) timer = setTimeout(() => fail(new TimeoutError('Timeout ' + timeout + 'ms exceeded.')), timeout);
-      this.#driver.inspect(this.#id, request, () => this.#pending.has(token))
+      if (method === 'Page.handleJavaScriptDialog' && this._page?._dialog?._handleCDP(this.#id, JSON.parse(value))) {
+        void pump(this.#driver);
+        return;
+      }
+      this.#driver.run(() => this.#pending.has(token) ? this.#driver.send('cdp.send', {selector:this.#id, value}) : '')
         .then(() => pump(this.#driver), fail);
     });
   }
 
   async detach() {
-    // The driver reports the session as closed before it confirms the command.
-    let open = false;
-    await this.#driver.inspect(this.#id, undefined, () => open = !this.#closed);
-    if (!open) throw Error('cdpSession.detach: ' + CLOSED);
+    await this.#driver.run(async () => {
+      if (this.#closed) throw Error('cdpSession.detach: ' + CLOSED);
+      await this.#driver.send('cdp.detach', {selector:this.#id});
+    });
     this._didClose();
   }
 
   _active() { return this.#pending.size > 0 || this._eventNames().length > 0; }
 
   _fail(error) {
-    for (const call of [...this.#pending.values()]) call.reject(Error(error.message));
+    const message = /closed the debugging pipe|has been closed/.test(error.message) ? CLOSED : error.message;
+    for (const call of [...this.#pending.values()]) call.reject(Error(message));
     if (this._page) this._page._eventFailure = error;
   }
 
@@ -140,14 +144,23 @@ function flags(options, names) {
 
 export function installCoverage(page, request) {
   page._closeSessions = () => closeSessions(page._driver, page);
+  // Only one client of a shared browser can collect each kind for a page.
+  async function start(kind, value) {
+    const shared = page._context?._browser?._shared;
+    const run = () => request('coverage.start' + kind, '', value);
+    await (shared && !page._coverage?.has(kind) ? shared.exclusively(kind + 'Coverage', page, kind + 'Coverage is already enabled', run) : run());
+    (page._coverage ??= new Set()).add(kind);
+  }
+  async function stop(kind) {
+    const result = JSON.parse(await request('coverage.stop' + kind));
+    page._coverage?.delete(kind);
+    await page._context?._browser?._shared?.release(kind + 'Coverage', page);
+    return result;
+  }
   page.coverage = {
-    async startJSCoverage(options = {}) {
-      await request('coverage.startJS', '', flags(options, ['resetOnNavigation', 'reportAnonymousScripts']));
-    },
-    async stopJSCoverage() { return JSON.parse(await request('coverage.stopJS')); },
-    async startCSSCoverage(options = {}) {
-      await request('coverage.startCSS', '', flags(options, ['resetOnNavigation']));
-    },
-    async stopCSSCoverage() { return JSON.parse(await request('coverage.stopCSS')); },
+    startJSCoverage: async (options = {}) => start('JS', flags(options, ['resetOnNavigation', 'reportAnonymousScripts'])),
+    stopJSCoverage: () => stop('JS'),
+    startCSSCoverage: async (options = {}) => start('CSS', flags(options, ['resetOnNavigation'])),
+    stopCSSCoverage: () => stop('CSS'),
   };
 }

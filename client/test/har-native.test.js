@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import bundle from '../../bench/node_modules/playwright-core/lib/utilsBundle.js';
+import { APIRequestTracing } from '../api-har.js';
 import { ZipArchive } from '../har-zip.js';
 import * as engines from '../index.js';
 
@@ -72,9 +73,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.equal(await get(page, '/data-moved'), '{"live":true}');
     await page.goto(origin + '/moved');
     await context.close();
-    const archive = await lstat(path);
-    assert.ok(archive.isFile());
-    if (process.platform !== 'win32') assert.equal(archive.mode & 0o777, 0o600);
+    assert.equal((await lstat(path)).mode & 0o777, 0o600);
     assert.deepEqual(await readdir(join(dir, 'new')), ['full.har']);
 
     const {version, creator, browser:recorded, pages, entries} = await log(path);
@@ -280,8 +279,12 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.deepEqual([find('/held').response.status, find('/held').response.bodySize], [-1, -1]);
     const socket = find('/ws');
     assert.equal(socket._resourceType, 'websocket');
-    assert.deepEqual(socket._webSocketMessages, [
-      {type:'send', time:-1, opcode:1, data:'hello'}, {type:'receive', time:-1, opcode:1, data:'hello'}]);
+    const messages = socket._webSocketMessages;
+    assert.deepEqual(messages.map(({type, opcode, data}) => ({type, opcode, data})), [
+      {type:'send', opcode:1, data:'hello'}, {type:'receive', opcode:1, data:'hello'}]);
+    assert.ok(messages.every(m => Number.isFinite(m.time) && m.time > 0));
+    assert.ok(messages[1].time >= messages[0].time);
+    assert.equal(socket.time, messages[1].time - messages[0].time);
 
     // A route handler may close its own page.
     const nested = join(dir, 'nested.har');
@@ -344,4 +347,47 @@ test('chromium persistent context records its first page', {skip:!process.env.CH
   assert.deepEqual(pages.map(page => page.title), ['Target']);
   assert.equal(entries.length, 1);
   assert.deepEqual([entries[0].response.content.text, entries[0].response.content.size > 0], [undefined, true]);
+});
+
+test('an API recording reports the certificate and is serialized entry by entry', async t => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'blood-har-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  // A public certificate only, with the common name har-test.
+  const certificates = `-----BEGIN CERTIFICATE-----
+MIIBfTCCASOgAwIBAgIUG9Rn6Zt4i/71s5hgJYHtrl2hsQ4wCgYIKoZIzj0EAwIw
+EzERMA8GA1UEAwwIaGFyLXRlc3QwIBcNMjYxMjI2MjM1NTMzWhgPMjEyNjEyMDIy
+MzU1MzNaMBMxETAPBgNVBAMMCGhhci10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAE/KSy7lRxOU07H5SSm8TmJsxf6KJN402iRPajX3a01lACUguozss/bM1N
+7sFFbNorp2osnkyfuC1X7zahzUObmqNTMFEwHQYDVR0OBBYEFAhHHbrWue5tL1Kl
+tp9kxSI0YoX0MB8GA1UdIwQYMBaAFAhHHbrWue5tL1Kltp9kxSI0YoX0MA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgZyjEup74Nk4nCj/VtRMkNmN0
+5hA+AX7pC+Vli8rnP+wCIQCTWEW6ykm9CK2Ox8csuINj/kkzGqhBLH6TjnQ+hpk7
+sA==
+-----END CERTIFICATE-----`;
+  const worker = {send:async method => method === 'storageState' ? {cookies:[]} :
+    {url:'https://example.com/', status:200, statusText:'OK', headers:[], bodyBase64:'aGk=', tls:{protocol:'TLSv1.3', certificates}}};
+  const tracing = new APIRequestTracing(async () => ({}), '1.0');
+  const stringify = JSON.stringify;
+  for (const name of ['api.har', 'api.har.zip']) {
+    const path = join(dir, name);
+    await tracing.startHar(path);
+    for (let i = 0; i < 2; i++) {
+      await tracing.recording.fetch({worker, context:'', lookup:undefined, decode:async () => {},
+        defaults:{extraHTTPHeaders:[], timeout:0, maxRedirects:0},
+        payload:{url:'https://example.com/', method:'GET', headers:[], params:[]}});
+    }
+    // The whole log in one string would fail beyond the V8 string limit.
+    t.mock.method(JSON, 'stringify', (value, ...rest) => {
+      assert.ok(!value?.log);
+      return stringify(value, ...rest);
+    });
+    await tracing.stopHar();
+    t.mock.restoreAll();
+    const bytes = await readFile(path);
+    const {entries} = JSON.parse(name.endsWith('.zip') ? await (await ZipArchive.open(path)).read('har.har', 1e7) : bytes).log;
+    assert.equal(entries.length, 2);
+    const {validFrom, validTo, ...names} = entries[0]._securityDetails;
+    assert.deepEqual(names, {protocol:'TLSv1.3', subjectName:'har-test', issuer:'har-test'});
+    assert.ok(validTo > validFrom);
+  }
 });

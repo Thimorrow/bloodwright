@@ -7,6 +7,8 @@ namespace playwright
 priv struct VideoSettings { key: str, width: u64, height: u64, in_flight: u64 }
 
 struct VideoStore {
+    priv recording: str = ""
+    priv received_frame: bool = false
     priv contexts: Map<str, VideoSettings>
     // WebKit wants the generation from the start reply in each acknowledgement.
     priv starting: Map<u64, str>
@@ -36,6 +38,7 @@ fn VideoStore.close_page(mut store: VideoStore, session: str) { let _ = store.ge
 // Popups call this before their target resumes to catch the first paint.
 fn Page.start_video(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if p.video.contexts.is_empty() { return }
+    if !p.video.recording.is_empty() && p.video.recording != session { return }
     let .Some(tab) = p.tabs.get_view(session) else { return }
     let .Some(video) = p.video.contexts.get_view(tab.context) else { return }
     let size = "\"width\":${video.width},\"height\":${video.height},\"quality\":90"
@@ -63,6 +66,7 @@ fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool n
     if method != "Page.screencastFrame" && method != "Screencast.screencastFrame" { return false }
     if !p.tabs.contains(session) { return true }
     let params = msg.field("params")?
+    if p.video.recording == session { p.video.received_frame = true }
     // Chromium sends the wall clock, the other engines a monotonic clock.
     let clock = if p.engine == "chromium" { params.field("metadata")? } else { params }
     std.sys.Stdio.write_out("{\"event\":\"frame\",\"page\":${std.json.encode(session)},\"timestamp\":${clock.f64_or("timestamp", 0.0)?},\"data\":")?
@@ -75,4 +79,33 @@ fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool n
         p.send_quietly(session, "Page.screencastFrameAck", ack)?
     }
     true
+}
+
+// An extension has no second debugger session for recording. Stream the
+// approved page through its existing session to the client's WebM encoder.
+fn Page.extension_video(mut p: Page, context: str, video: std.json.Cursor, start: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if start {
+        if !p.video.recording.is_empty() { fail BrowserError { message: "Already recording" } }
+        p.video.configure(context, video)?
+        p.video.recording = p.session.clone()
+        p.video.received_frame = false
+        p.start_video(p.session.clone())?
+        let deadline = std.sys.Clock.now() + 3000000000
+        while !p.video.received_frame && std.sys.Clock.now() < deadline { let _ = p.pump()? }
+        if !p.video.received_frame {
+            p.video.close_context(context)
+            p.video.recording = ""
+            p.send_quietly(p.session.clone(), "Page.stopScreencast", "{}")?
+            fail BrowserError { message: "No screencast frame received" }
+        }
+        return "### Result\nVideo recording started."
+    }
+    if p.video.recording.is_empty() { fail BrowserError { message: "No video recording" } }
+    let tab = std.mem.take(mut p.video.recording)
+    defer p.video.close_context(context)
+    let _ = p.cdp_call(tab, "Page.stopScreencast", "{}")?
+    let file = video.field("video")?.field("key")?.as_str()?
+    "### Result\n[Video](video-$file.webm)"
 }

@@ -4,7 +4,7 @@ import { testId as projectTestId } from './project-results.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, writeFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, extname, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, posix, relative, resolve, sep, win32 } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 // The installed CLI declares playwright-core. In a source checkout it
@@ -22,13 +22,21 @@ export function* cases(report) {
   for (const suite of report.suites) yield* visit(suite, []);
 }
 
-export async function writeBlob(file, report, local) {
+export async function writeBlob(file, report, local, run) {
+  // Shards write equal attachment paths. A salt keeps their entries apart.
+  const salt = randomUUID();
   const zip = new (codecs().yazl.ZipFile)();
   const messages = [], resources = new Set(), ids = new Map();
   const emit = (method, params) => messages.push(JSON.stringify({method, params}));
-  const {rootDir, workers, projects} = report.config;
-  emit('onBlobReportMetadata', {version:2, userAgent:'Bloodwright', pathSeparator:sep});
-  emit('onConfigure', {config:{rootDir, workers, metadata:{}, tags:[], globalTimeout:0, maxFailures:0}});
+  const {rootDir, workers, projects, metadata = {}, globalTimeout = 0, maxFailures = 0,
+    failOnFlakyTests, forbidOnly, version} = report.config;
+  const tags = run?.tags ? [run.tags].flat() : (report.config.tags ?? []);
+  emit('onBlobReportMetadata', {version:2, userAgent:'Bloodwright', pathSeparator:sep, shard:run?.shard ?? undefined});
+  // Merging adds up the workers which really ran, not the configured limit.
+  emit('onConfigure', {config:{rootDir, workers:run?.workers || workers, metadata, tags, globalTimeout, maxFailures,
+    ...(failOnFlakyTests !== undefined && {failOnFlakyTests}),
+    ...(forbidOnly !== undefined && {forbidOnly}),
+    ...(version !== undefined && {version})}});
   for (const project of projects) {
     function suiteJSON(suite, parents) {
       const entries = [];
@@ -50,7 +58,9 @@ export async function writeBlob(file, report, local) {
       return {title:suite.title, location:{file:suite.file, line:suite.line, column:suite.column}, entries};
     }
     const suites = report.suites.map(s => suiteJSON(s, [])).filter(s => s.entries.length);
-    emit('onProject', {project:{...project, suites, testDir:relative(rootDir, project.testDir),
+    if (!suites.length) continue;
+    const {webServer: _webServer, ...projectFields} = project;
+    emit('onProject', {project:{...projectFields, suites, testDir:relative(rootDir, project.testDir),
       outputDir:relative(rootDir, project.outputDir), snapshotDir:'', use:{}, grep:[], grepInvert:[], testMatch:[], testIgnore:[]}});
   }
   emit('onBegin');
@@ -87,7 +97,9 @@ export async function writeBlob(file, report, local) {
           const id = randomUUID();
           if (step.begin) streams(step.begin);
           emit('onStepBegin', {...key, step:{id, parentStepId, title:step.title, category:step.category ?? 'test.step',
-            startTime:step.startTime ? Date.parse(step.startTime) : startTime, location:step.location}});
+            startTime:step.startTime ? Date.parse(step.startTime) : startTime, location:step.location,
+            ...(step.subtitle !== undefined && {subtitle:step.subtitle}),
+            ...(step.params !== undefined && {params:step.params})}});
           steps(step.steps, id);
           if (step.end) streams(step.end);
           emit('onStepEnd', {...key, step:{id, duration:step.duration, error:step.error, annotations:step.annotations ?? [], attachments:step.attachmentIndices}});
@@ -99,7 +111,7 @@ export async function writeBlob(file, report, local) {
         const attachments = result.attachments.map(({body, path, ...data}) => {
           if (!path) return {...data, base64:body};
           const source = local(path);
-          const resource = 'resources/' + digest(source) + extname(source);
+          const resource = 'resources/' + digest(source + salt) + extname(source);
           if (!resources.has(resource) && statSync(source, {throwIfNoEntry:false})?.isFile()) {
             zip.addBuffer(readFileSync(source), resource);
             resources.add(resource);
@@ -152,40 +164,136 @@ async function archive(file) {
   return entries;
 }
 
-export async function mergeBlobs(files, outputDir) {
+function joinWithSeparator(separator, base, rel) {
+  const pkg = separator === '\\' ? win32 : posix;
+  return pkg.normalize(pkg.join(base, rel));
+}
+
+function relocatePath(value, foreignSep, sourceRoot, targetRoot) {
+  if (typeof value !== 'string') return value;
+  const converted = foreignSep ? value.replaceAll(foreignSep, sep) : value;
+  if (!targetRoot || !sourceRoot) return converted;
+  const rel = relative(sourceRoot, converted);
+  if (rel === '') return targetRoot;
+  if (rel.startsWith('..') || rel.startsWith(sep)) return converted;
+  return resolve(targetRoot, rel);
+}
+
+function patchAnnotations(annotations, foreignSep, sourceRoot, targetRoot) {
+  if (!annotations?.length) return annotations;
+  return annotations.map(annotation => annotation?.location?.file
+    ? {...annotation, location:{...annotation.location, file:relocatePath(annotation.location.file, foreignSep, sourceRoot, targetRoot)}}
+    : annotation);
+}
+
+function patchError(error, foreignSep, sourceRoot, targetRoot) {
+  if (!error) return error;
+  const location = error.location?.file
+    ? {...error.location, file:relocatePath(error.location.file, foreignSep, sourceRoot, targetRoot)}
+    : error.location;
+  const cause = error.cause ? patchError(error.cause, foreignSep, sourceRoot, targetRoot) : error.cause;
+  return {...error, ...(location !== undefined && {location}), ...(cause !== undefined && {cause})};
+}
+
+// A "rootDir" option relocates reports recorded under different folders.
+export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, reportConfig} = {}) {
   if (!files.length) throw Error('No blob reports');
-  const projects = new Map(), suites = [], errors = [], seen = new Set();
+  const status = message => onStatus?.(message);
+  const machines = [], projects = [], usedProjectIds = new Set(), suites = [], errors = [], seen = new Set();
   const stats = {expected:0, unexpected:0, flaky:0, skipped:0};
   const streams = {stdout:[], stderr:[]};
-  let start = Infinity, duration = 0, attemptOrder = 0, workers = 0, rootDir;
+  let start = Infinity, end = -Infinity, attemptOrder = 0, workers = 0, workerIndexes = 0, rootDir, mergedConfig, primaryPathSep;
   for (const file of files) {
+    status('extracting: ' + (outputDir ? relative(dirname(outputDir), file) : basename(file)));
     const entries = await archive(file);
     const events = entries.get('report.jsonl').toString().trimEnd().split('\n').map(line => JSON.parse(line));
     const [meta, config] = events;
+    if (meta.method === 'onBlobReportMetadata' && meta.params.version > 2)
+      throw Error('Blob report ' + basename(file) + ' was created with a newer version of Playwright.');
     if (meta.method !== 'onBlobReportMetadata' || meta.params.version !== 2 ||
         config?.method !== 'onConfigure' || events.at(-1)?.method !== 'onEnd')
       throw Error('Incomplete or unsupported blob report');
     const settings = config.params.config;
-    rootDir ??= settings.rootDir;
-    if (rootDir !== settings.rootDir) throw Error('Incompatible blob root directories');
+    rootDir ??= override ?? settings.rootDir;
+    if (!override && rootDir !== settings.rootDir)
+      throw Error('Blob reports being merged were recorded with different test directories. ' +
+        'Specify a merge config file with "-c" and set "testDir" in it.');
+    const prevMeta = mergedConfig?.metadata ?? {};
+    const nextMeta = settings.metadata ?? {};
+    mergedConfig = {
+      ...(mergedConfig ?? {}),
+      ...settings,
+      metadata: {
+        ...prevMeta,
+        ...nextMeta,
+        ...((prevMeta.actualWorkers || nextMeta.actualWorkers) && {
+          actualWorkers: (prevMeta.actualWorkers || 0) + (nextMeta.actualWorkers || 0),
+        }),
+      },
+      shard: null,
+      rootDir,
+      webServer: null,
+    };
     workers += settings.workers;
-    const tests = new Map(), active = new Map(), steps = new Map();
+    const tests = new Map(), active = new Map(), steps = new Map(), local = new Set();
+    // Each report numbers its workers from zero.
+    const firstWorker = workerIndexes;
+    const metaSep = meta.params.pathSeparator;
+    primaryPathSep ??= override ? sep : (metaSep ?? sep);
+    // A relocated report uses this platform's separators. Without --config,
+    // preserve the report's original separator instead of resolving against POSIX cwd.
+    const foreign = override && metaSep && metaSep !== sep ? metaSep : undefined;
+    const preserveForeign = !override && metaSep && metaSep !== sep;
+    const native = path => foreign && typeof path === 'string' ? path.replaceAll(foreign, sep) : path;
+    const sourceRoot = override ? native(settings.rootDir) : undefined;
+    const resolveDir = (base, rel) => preserveForeign ? joinWithSeparator(metaSep, base, rel) : resolve(base, native(rel));
+    const fixFile = path => relocatePath(path, foreign, sourceRoot, override);
+    const errorPrefix = meta.params.name ? '(' + meta.params.name + ') ' :
+      settings.tags?.length ? '(' + settings.tags.join(' ') + ') ' : '';
+    function materializeAttachments(list, result) {
+      for (const {base64, path, ...data} of list) {
+        const resource = path && entries.get(path);
+        if (resource && outputDir) {
+          if (!/^resources\/[a-f0-9]{40}(?:\.[\w-]+)?$/.test(path)) throw Error('Invalid attachment path');
+          const target = resolve(outputDir, path);
+          mkdirSync(dirname(target), {recursive:true});
+          // Reports may share an entry. Never replace different content.
+          try { writeFileSync(target, resource, {flag:'wx'}); }
+          catch (error) {
+            if (error.code !== 'EEXIST' || !readFileSync(target).equals(resource)) throw error;
+          }
+          result.attachments.push({...data, path:target});
+        } else {
+          // Keep archived resources in memory in the public CLI. Never
+          // treat an archived path as a path on the caller's machine.
+          result.attachments.push({...data, body:resource ? resource.toString('base64') : base64});
+        }
+      }
+    }
     function collect(nodes, parent, project) {
       for (const entry of nodes) {
-        const {file, line, column} = entry.location;
+        const {line, column} = entry.location;
+        const file = native(entry.location.file);
         if (entry.entries) {
           const list = parent?.suites ?? suites;
-          let suite = list.find(s => s.title === entry.title && s.file === file && s.line === line && s.column === column);
-          if (!suite) list.push(suite = {title:entry.title, file, line, column, specs:[], suites:[]});
+          const title = native(entry.title);
+          let suite = list.find(s => s.title === title && s.file === file && s.line === line && s.column === column);
+          if (!suite) list.push(suite = {title, file, line, column, specs:[], suites:[]});
           collect(entry.entries, suite, project);
         } else {
-          if (!entry.testId || seen.has(entry.testId)) throw Error('Duplicate or missing blob test id');
-          seen.add(entry.testId);
+          if (!entry.testId || local.has(entry.testId)) throw Error('Duplicate or missing blob test id');
+          local.add(entry.testId);
+          // Shards repeat setup projects, and runs may share a name. Like
+          // Playwright, give a later report's equal test its own id.
+          let id = entry.testId;
+          for (let n = 1; seen.has(id); ++n) id = entry.testId + '-' + n;
+          seen.add(id);
           let spec = parent.specs.find(s => s.title === entry.title && s.line === line && s.column === column);
-          if (!spec) parent.specs.push(spec = {id:entry.testId, title:entry.title, file, line, column,
+          if (!spec) parent.specs.push(spec = {id, title:entry.title, file, line, column,
             parallel:entry.parallel, tags:entry.tags.map(tag => tag.replace(/^@/, '')), tests:[], ok:true});
-          const test = {id:entry.testId, timeout:project.timeout, projectId:project.id, projectName:project.name,
-            repeatEachIndex:entry.repeatEachIndex, annotations:entry.annotations, results:[]};
+          const test = {id, tags:entry.tags, timeout:project.timeout, projectId:project.id, projectName:project.name,
+            repeatEachIndex:entry.repeatEachIndex,
+            annotations:patchAnnotations(entry.annotations, foreign, sourceRoot, override), results:[]};
           spec.tests.push(test);
           tests.set(entry.testId, test);
         }
@@ -194,20 +302,36 @@ export async function mergeBlobs(files, outputDir) {
     let begun = false;
     for (const {method, params:p} of events.slice(2, -1)) {
       if (method === 'onProject' && !begun) {
-        const {suites, ...project} = p.project;
-        project.id ??= project.name;
-        project.testDir = resolve(rootDir, project.testDir);
-        project.outputDir = resolve(rootDir, project.outputDir);
-        projects.set(project.id, project);
+        const {suites, webServer: _webServer, ...project} = p.project;
+        const baseId = project.id ?? project.name;
+        let id = baseId;
+        for (let n = 1; usedProjectIds.has(id); ++n) id = baseId + '-' + n;
+        usedProjectIds.add(id);
+        project.id = id;
+        project.testDir = resolveDir(rootDir, project.testDir);
+        project.outputDir = resolveDir(rootDir, project.outputDir);
+        if (project.snapshotDir) project.snapshotDir = resolveDir(rootDir, project.snapshotDir);
+        project.webServer = [];
+        projects.push(project);
         collect(suites, null, project);
       } else if (method === 'onBegin' && !begun) begun = true;
-      else if (method === 'onError') errors.push(p.error);
-      else if (method === 'onStdIO' && !p.testId && !p.resultId && ['stdout','stderr'].includes(p.type)) {
+      else if (method === 'onError') {
+        const err = patchError(p.error, foreign, sourceRoot, override);
+        errors.push(errorPrefix ? {
+          ...err,
+          ...(err.message !== undefined && {message:errorPrefix + err.message}),
+          ...(err.stack !== undefined && {stack:errorPrefix + err.stack}),
+        } : err);
+      } else if (method === 'onStdIO' && !p.testId && !p.resultId && ['stdout','stderr'].includes(p.type)) {
         streams[p.type].push(p.isBase64 ? {buffer:p.data} : {text:p.data});
       } else if (method === 'onTestBegin' && begun) {
         const {id, startTime, ...rest} = p.result;
         const test = tests.get(p.testId);
         if (!test || active.has(id) || rest.retry !== test.results.length) throw Error('Invalid blob attempt');
+        if (rest.workerIndex >= 0) {
+          rest.workerIndex += firstWorker;
+          workerIndexes = Math.max(workerIndexes, rest.workerIndex + 1);
+        }
         const result = {...rest, order:attemptOrder++, startTime:new Date(startTime).toISOString(), attachments:[], stdout:[], stderr:[]};
         test.results.push(result);
         active.set(id, {test, result});
@@ -219,39 +343,36 @@ export async function mergeBlobs(files, outputDir) {
           throw Error('Unmatched blob event: ' + method);
         const {test, result} = attempt;
         if (end) {
-          const {status, duration, errors} = p.result;
+          const {status, duration, errors, attachments} = p.result;
           if (!['passed','failed','skipped','timedOut','interrupted'].includes(status)) throw Error('Invalid blob status');
-          const annotations = p.result.annotations ?? p.test.annotations ?? test.annotations;
-          Object.assign(result, {status, duration, errors, error:errors[0], annotations});
+          const patchedErrors = (errors ?? []).map(error => patchError(error, foreign, sourceRoot, override));
+          const annotations = patchAnnotations(p.result.annotations ?? p.test.annotations ?? test.annotations, foreign, sourceRoot, override);
+          if (attachments?.length) materializeAttachments(attachments, result);
+          Object.assign(result, {status, duration, errors:patchedErrors, error:patchedErrors[0], annotations});
           Object.assign(test, {expectedStatus:p.test.expectedStatus, annotations});
           active.delete(id);
         } else if (method === 'onStdIO' && ['stdout','stderr'].includes(p.type)) {
           result[p.type].push(p.isBase64 ? {buffer:p.data} : {text:p.data});
         } else if (method === 'onAttach') {
-          for (const {base64, path, ...data} of p.attachments) {
-            const resource = path && entries.get(path);
-            if (resource && outputDir) {
-              if (!/^resources\/[a-f0-9]{40}(?:\.[\w-]+)?$/.test(path)) throw Error('Invalid attachment path');
-              const target = resolve(outputDir, path);
-              mkdirSync(dirname(target), {recursive:true});
-              writeFileSync(target, resource, {flag:'wx'});
-              result.attachments.push({...data, path:target});
-            } else {
-              // Keep archived resources in memory in the public CLI. Never
-              // treat an archived path as a path on the caller's machine.
-              result.attachments.push({...data, body:resource ? resource.toString('base64') : base64});
-            }
-          }
+          materializeAttachments(p.attachments, result);
         } else if (method === 'onStepBegin') {
-          const {id, title, parentStepId, category} = p.step;
+          const {id, title, parentStepId, category, subtitle, params} = p.step;
           const owner = parentStepId ? steps.get(parentStepId) : result;
           if (!owner || steps.has(id)) throw Error('Invalid blob step');
-          const step = {title, category, location:p.step.location, startTime:new Date(p.step.startTime).toISOString(), begin:{stdout:result.stdout.length, stderr:result.stderr.length}};
+          const location = p.step.location?.file
+            ? {...p.step.location, file:fixFile(p.step.location.file)}
+            : p.step.location;
+          const step = {title, category, location,
+            ...(subtitle !== undefined && {subtitle}),
+            ...(params !== undefined && {params}),
+            startTime:new Date(p.step.startTime).toISOString(), begin:{stdout:result.stdout.length, stderr:result.stderr.length}};
           (owner.steps ??= []).push(step);
           steps.set(id, step);
         } else if (method === 'onStepEnd') {
-          const {id, duration, error} = p.step;
-          Object.assign(steps.get(id), {duration, error, attachmentIndices:p.step.attachments, annotations:p.step.annotations,
+          const {id, duration, error, annotations} = p.step;
+          Object.assign(steps.get(id), {duration, error:patchError(error, foreign, sourceRoot, override),
+            attachmentIndices:p.step.attachments,
+            annotations:patchAnnotations(annotations, foreign, sourceRoot, override),
             end:{stdout:result.stdout.length, stderr:result.stderr.length}});
           steps.delete(id);
         } else throw Error('Unsupported blob event: ' + method);
@@ -259,11 +380,26 @@ export async function mergeBlobs(files, outputDir) {
     }
     if (!begun || active.size || steps.size) throw Error('Incomplete blob events');
     const run = events.at(-1).params.result;
+    machines.push({startTime:run.startTime, duration:run.duration, tag:settings.tags ?? [],
+      shardIndex:meta.params.shard?.current ?? settings.shard?.current});
     start = Math.min(start, run.startTime);
-    duration = Math.max(duration, run.duration);
+    // Shards may run one after another. Report the whole span.
+    end = Math.max(end, run.startTime + run.duration);
   }
-  const report = {config:{rootDir, workers, projects:[...projects.values()]}, suites, errors, ...streams,
-    stats:{...stats, startTime:new Date(start).toISOString(), duration}};
+  status('merging events');
+  const report = {
+    config:{
+      ...mergedConfig,
+      ...reportConfig,
+      rootDir,
+      workers,
+      projects,
+      webServer: null,
+      ...(primaryPathSep && {pathSeparator: primaryPathSep}),
+    },
+    suites, errors, machines, ...streams,
+    stats:{...stats, startTime:new Date(start).toISOString(), duration:end - start},
+  };
   for (const {spec, test} of cases(report)) {
     if (test.results.some(r => r.status === 'interrupted')) {
       test.status = 'unexpected';
@@ -277,5 +413,7 @@ export async function mergeBlobs(files, outputDir) {
     if (test.status === 'unexpected') spec.ok = false;
     ++report.stats[test.status];
   }
+  status('building final report');
+  status('finished building report');
   return report;
 }
