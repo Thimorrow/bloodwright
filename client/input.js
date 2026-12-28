@@ -163,15 +163,20 @@ export function installInput(page, request) {
   // a cancellation can take effect between them and release the button.
   async function drag(source, target, options, timeout) {
     const end = timeout ? performance.now() + timeout : Infinity;
-    const {signal, strict, trial, force, steps} = options;
-    const point = (selector, position, steps) =>
-      page._dragPoint(selector, {signal, strict, trial, force, position, steps}, timeout, end);
+    const {signal, strict, trial, force, scroll, steps} = options;
+    const point = (selector, position, extra) =>
+      page._dragPoint(selector, {signal, strict, trial, force, scroll, position, ...extra}, timeout, end);
     try {
       await point(source, options.sourcePosition);
       if (trial) return void await point(target, options.targetPosition);
       await settled(async () => {
         await request('input.mouse.down', '', '{}');
-        try { await point(target, options.targetPosition, steps); }
+        try {
+          // Check the target before the move. The page may keep the dragged
+          // element under the cursor, which then covers the target.
+          if (!force) await point(target, options.targetPosition, {trial:true});
+          await point(target, options.targetPosition, {force:true, steps});
+        }
         finally { await request('input.mouse.up', '', '{}'); }
       });
       await page._bindingDispatch;

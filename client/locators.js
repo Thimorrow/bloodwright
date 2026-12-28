@@ -250,6 +250,7 @@ export class Locator extends Queries {
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
   async _evaluate(method, fn, arg, options) {
     const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 30000;
+    if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
     // A native wait would hold the driver, and still run the callback after a cancellation.
     const end = timeout ? performance.now() + timeout : Infinity;
     for (;;) {

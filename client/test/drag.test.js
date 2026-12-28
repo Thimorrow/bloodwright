@@ -9,7 +9,7 @@ test('drag options stay data and invalid calls never start a gesture', async () 
   const page = installInput({ _timeout: 420 }, async (method, selector, value) => {
     calls.push([method, selector, JSON.parse(value)]);
   });
-  page._dragPoint = async (selector, {strict, steps}, timeout) => { calls.push([selector, strict, steps, timeout]); };
+  page._dragPoint = async (selector, {strict, trial, steps}, timeout) => { calls.push([selector, strict, trial, steps, timeout]); };
   const frame = { page: () => page };
   const source = new Locator(frame, 'text="a\\\"b"');
   const target = new Locator(frame, 'css=.target');
@@ -20,8 +20,8 @@ test('drag options stay data and invalid calls never start a gesture', async () 
   await assert.rejects(source.dragTo('b'), /Locator/);
   assert.equal(calls.length, 0);
   assert.equal(await source.dragTo(target, { steps: 3, strict: false }), undefined);
-  assert.deepEqual(calls, [[source._selector, true, undefined, 420], ['input.mouse.down', '', {}],
-    ['css=.target', true, 3, 420], ['input.mouse.up', '', {}]]);
+  assert.deepEqual(calls, [[source._selector, true, undefined, undefined, 420], ['input.mouse.down', '', {}],
+    ['css=.target', true, true, undefined, 420], ['css=.target', true, undefined, 3, 420], ['input.mouse.up', '', {}]]);
 });
 
 const boxes = `<!doctype html><style>
@@ -128,6 +128,51 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         await assert.rejects(page.dragAndDrop('#a', '#missing', { timeout: 150 }), /Timeout 150ms exceeded[^]*#missing/);
         await page.mouse.move(201, 80);
         assert.deepEqual(await page.evaluate(() => window.buttons), [0, 0, 0, 0]);
+      });
+      await t.test('the dragged element may stay under the cursor', async () => {
+        await page.setContent(boxes);
+        await page.evaluate(() => {
+          const a = document.querySelector('#a');
+          a.style.position = 'relative';
+          let start;
+          a.onmousedown = e => { start = e; };
+          document.onmousemove = e => {
+            if (start) Object.assign(a.style, {left:e.clientX - start.clientX + 'px', top:e.clientY - start.clientY + 'px'});
+          };
+          document.onmouseup = e => { window.dropped = document.elementsFromPoint(e.clientX, e.clientY).some(el => el.id === 'b'); };
+        });
+        for (const run of drag) {
+          await page.evaluate(() => { window.dropped = false; document.querySelector('#a').style.left = '0'; document.querySelector('#a').style.top = '0'; });
+          await run({ timeout: 2000 });
+          assert.equal(await page.evaluate(() => window.dropped), true);
+        }
+      });
+      await t.test('the timeout also limits the moves and prevents the drop', async () => {
+        await page.setContent(boxes);
+        await page.evaluate(() => {
+          window.events = [];
+          const a = document.querySelector('#a'), b = document.querySelector('#b');
+          a.draggable = true;
+          a.ondragstart = e => e.dataTransfer.setData('text/plain', 'late');
+          b.ondragover = e => e.preventDefault();
+          b.ondrop = () => window.events.push('drop');
+        });
+        const started = performance.now();
+        await assert.rejects(page.dragAndDrop('#a', '#b', { steps: 100000, timeout: 700, force: true }), /Timeout 700ms exceeded/);
+        assert.ok(performance.now() - started < 5000);
+        assert.deepEqual(await page.evaluate(() => window.events), []);
+      });
+      await t.test('scroll none leaves an endpoint outside the viewport alone', async () => {
+        await page.setContent(boxes + '<p style="height:3000px"></p><div id="far">Far</div>');
+        await assert.rejects(page.dragAndDrop('#a', '#far', { scroll: 'none', timeout: 400 }), /Timeout 400ms exceeded/);
+        assert.equal(await page.evaluate(() => scrollY), 0);
+      });
+      await t.test('locator.evaluate rejects invalid timeouts before running the callback', async () => {
+        await page.setContent('<div id="a"></div>');
+        for (const timeout of [NaN, Infinity, -1])
+          for (const method of ['evaluate', 'evaluateHandle'])
+            await assert.rejects(page.locator('#a')[method](el => { el.title = 'ran'; }, null, { timeout }), TypeError);
+        assert.equal(await page.locator('#a').getAttribute('title'), null);
       });
     } finally {
       await browser.close();

@@ -336,7 +336,7 @@ fn Page.frame_action(mut p: Page, probe: str, local: str, options: str) -> str n
             defer p.go_to(here)
             let main = p.hops[0].clone()
             p.go_to(main)
-            p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, 1)?
+            p.move_pointer(point, options)?
         }
     }
     // Always confirm, to remove the listeners of this attempt.
