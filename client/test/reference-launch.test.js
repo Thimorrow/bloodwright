@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-function runReference(t, source, titles, engine = 'chromium') {
+function runReference(t, source, titles, engine = 'chromium', reference = '0') {
   const dir = mkdtempSync(join(tmpdir(), 'blood-reference-launch-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const spec = join(dir, 'spec.mjs');
@@ -19,7 +19,7 @@ function runReference(t, source, titles, engine = 'chromium') {
   `, {mode:0o700});
   writeFileSync(spec, "import { test } from '@playwright/test';\n" + source);
   const result = spawnSync(process.execPath, [join(import.meta.dirname, '../spec-host.mjs'), spec, 'serve', '', engine, '0'], {
-    env:{...process.env, BLOOD_UPSTREAM_URL:'http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE:'0',
+    env:{...process.env, BLOOD_UPSTREAM_URL:'http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE:reference,
       BLOOD_DRIVER:driver, MOCK_LOG:log, CHROMIUM:'mock-chromium', FIREFOX:'mock-firefox'},
     encoding:'utf8', timeout:15000,
     input:titles.map(title => JSON.stringify({title, retry:0}) + '\n').join(''),
@@ -71,3 +71,20 @@ test('reference launch rejects unsupported options and unsafe arguments before s
     assert.deepEqual(commands, []);
   }
 });
+
+// The full reference mode replaces the playwright fixture before each case.
+// Its servers need the upstream checkout, which CI does not have.
+const checkout = existsSync(new URL('../../.reference/playwright/tests/config/testserver/index.ts', import.meta.url));
+for (const [mode, reference] of [['basic', '0'], ['full', '1']]) {
+  test(`${mode} reference specs under Blood Browser never reach Chromium`, {
+    skip:reference === '1' && !checkout && 'Run ./pw install --reference',
+  }, t => {
+    const {cases} = runReference(t, `
+      test('engine', async ({playwright, browserName, browserType}) => {
+        if (browserName !== 'chromium' || playwright.chromium.name() !== 'blood' || browserType.name() !== 'blood')
+          throw Error([browserName, playwright.chromium.name(), browserType.name()].join());
+      });
+    `, ['engine'], 'blood', reference);
+    assert.ok(cases[0].ok, cases[0].stderr);
+  });
+}

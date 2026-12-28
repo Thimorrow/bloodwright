@@ -250,7 +250,7 @@ def main():
                             help=f'Run {len(files)} complete files ({scope})')
     parser.add_argument('--channel', choices=['msedge'], help='Run explicit Chromium specs against installed Microsoft Edge')
     parser.add_argument('--headed', action='store_true', help='Run reference browser fixtures in a visible window')
-    parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'all'])
+    parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'blood', 'all'])
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int)
     parser.add_argument('--filter')
@@ -305,6 +305,10 @@ def main():
     env = dict(os.environ, BLOOD_UPSTREAM_URL='http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE='1',
                BLOOD_UPSTREAM_HEADED='1' if args.headed else '0')
     env.pop('BLOOD_UPSTREAM_CHANNEL', None)
+    if args.browser == 'blood':
+        # Specs that start Chromium another way must fail here, not pass as Blood Browser.
+        env.update(CHROMIUM='/not-used-with-blood/headless-shell', BLOOD_CHROMIUM_FULL='/not-used-with-blood/chromium',
+                   CHROMIUM_HEADED='/not-used-with-blood/chromium')
     if args.channel:
         script = "import {channelExecutable} from './client/channels.js'; console.log(channelExecutable('chromium', process.argv[1]))"
         executable = subprocess.check_output(['node', '--input-type=module', '-e', script, args.channel], text=True).strip()

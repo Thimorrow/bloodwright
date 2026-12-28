@@ -22,8 +22,12 @@ build_blood() {
 }
 case "${1:-help}" in
     install)
+        if [ "$#" -eq 2 ] && [ "$2" = blood ]; then
+            export PW_BROWSER_DIR
+            NODE_USE_ENV_PROXY=1 exec node client/install-blood-browser.mjs
+        fi
         if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --reference ] && [ "$2" != --headed ]; }; then
-            echo "Usage: ./pw install [--reference | --headed]" >&2
+            echo "Usage: ./pw install [blood | --reference | --headed]" >&2
             exit 2
         fi
         npm ci --prefix bench --no-fund --no-audit --ignore-scripts
@@ -56,7 +60,7 @@ case "${1:-help}" in
         case "${2:-chromium}" in
             chromium) : "${CHROMIUM:?Run ./pw install or set CHROMIUM}" ;;
             blood) BLOOD_BROWSER=${BLOOD_BROWSER:-blood-browser}
-                command -v "$BLOOD_BROWSER" >/dev/null || { echo "Install blood-browser or set BLOOD_BROWSER" >&2; exit 2; }
+                command -v "$BLOOD_BROWSER" >/dev/null || { echo "Run ./pw install blood or set BLOOD_BROWSER" >&2; exit 2; }
                 export BLOOD_BROWSER ;;
             firefox) : "${FIREFOX:?Run ./pw install or set FIREFOX}" ;;
             webkit) : "${WEBKIT:?Run ./pw install or set WEBKIT}" ;;
@@ -186,6 +190,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [--reference | --headed] | run-server [options] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
+        echo "Usage: ./pw install [blood | --reference | --headed] | run-server [options] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

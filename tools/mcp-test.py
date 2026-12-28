@@ -143,8 +143,8 @@ with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Fixture, directory=
                                 env={**os.environ, 'BLOOD_MCP_REFERENCE':'{}', 'BLOOD_MCP_ORIGIN':'http://localhost:1'},
                                 text=True, stdout=subprocess.PIPE, timeout=60, check=True)
         reference_storage(f'http://127.0.0.1:{server.server_port}')
-        for engine in ['chromium', 'firefox', 'webkit']:
-            if engine == 'chromium' or os.environ.get(engine.upper()):
+        for engine in ['chromium', 'firefox', 'webkit', 'blood']:
+            if engine == 'chromium' or os.environ.get('BLOOD_BROWSER' if engine == 'blood' else engine.upper()):
                 local_tools(engine, f'http://127.0.0.1:{server.server_port}')
     finally:
         server.shutdown()

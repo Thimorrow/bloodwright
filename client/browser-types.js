@@ -30,6 +30,8 @@ const PINNED_REVISIONS = {
   webkit: 2413,
 };
 
+export const BLOOD_BROWSER_VERSION = '0.1.12';
+
 function browserCacheRoots(repoBrowserDir = fileURLToPath(new URL('../.reference/browsers', import.meta.url))) {
   const mac = process.platform === 'darwin';
   const home = process.env.HOME !== undefined ? process.env.HOME : homedir();
@@ -148,7 +150,9 @@ function headedChromium(repoBrowserDir) {
 
 export function _browserExecutablePathForTest(engine, headed = false, { repoBrowserDir } = {}) {
   if (engine === 'blood') {
-    const command = process.env.BLOOD_BROWSER || 'blood-browser';
+    const installed = () => browserCacheRoots(repoBrowserDir)
+      .map(root => join(root, 'blood-browser-' + BLOOD_BROWSER_VERSION, 'blood-browser')).find(isExecutableFile);
+    const command = process.env.BLOOD_BROWSER || installed() || 'blood-browser';
     return findExecutable(command) ?? command;
   }
   if (headed && engine === 'chromium') return headedChromium(repoBrowserDir);

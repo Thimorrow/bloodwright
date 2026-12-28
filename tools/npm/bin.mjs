@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { windowsEnvironment } from './windows.mjs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -9,7 +9,7 @@ const root = import.meta.dirname;
 const native = join(root,'native',process.platform + '-' + process.arch);
 const [command, ...args] = process.argv.slice(2);
 const engines = ['chromium','firefox','webkit'];
-const usage = 'Usage: bloodwright install [chromium|firefox|webkit] | test [options] [files...] | merge-reports [options] [dir] | cli [args...] | codegen [args...] | agent [engine] | mcp [engine] [--origin URL]';
+const usage = 'Usage: bloodwright install [chromium|firefox|webkit|blood] | test [options] [files...] | merge-reports [options] [dir] | cli [args...] | codegen [args...] | agent [engine] | mcp [engine] [--origin URL]';
 function fail(message) {
   console.error(message);
   process.exit(2);
@@ -41,10 +41,18 @@ function launch(program, ...argv) {
 }
 switch (command) {
   case 'install': {
-    if (args.some(arg => !engines.includes(arg))) fail(usage);
+    if (args.some(arg => arg !== 'blood' && !engines.includes(arg))) fail(usage);
+    // Blood Browser is experimental, so only install it when asked by name.
+    if (args.includes('blood')) {
+      const {status} = spawnSync(process.execPath, [join(root,'client/install-blood-browser.mjs')],
+        {stdio:'inherit', env:{...env, NODE_USE_ENV_PROXY:'1'}});
+      if (status !== 0) process.exit(status ?? 1);
+    }
+    const rest = args.filter(arg => arg !== 'blood');
+    if (args.length && !rest.length) break;
     const core = dirname(createRequire(import.meta.url).resolve('playwright-core/package.json'));
     env.PLAYWRIGHT_BROWSERS_PATH = env.PW_BROWSER_DIR;
-    launch(process.execPath, join(core,'cli.js'),'install','--only-shell',...args.length ? args : engines);
+    launch(process.execPath, join(core,'cli.js'),'install','--only-shell',...rest.length ? rest : engines);
     break;
   }
   case 'merge-reports':
@@ -62,7 +70,11 @@ switch (command) {
     delete env.BLOOD_MCP_REFERENCE;
     delete env.BLOOD_MCP_ORIGIN;
     const [engine = 'chromium',flag,origin] = args;
-    if (!engines.includes(engine)) fail(usage);
+    if (engine !== 'blood' && !engines.includes(engine)) fail(usage);
+    if (engine === 'blood') {
+      const {browserExecutablePath, findExecutable} = await import('./client/browser-types.js');
+      if (!findExecutable(browserExecutablePath('blood'))) fail('Run bloodwright install blood or set BLOOD_BROWSER');
+    }
     if (args.length > 1) {
       if (command !== 'mcp' || args.length !== 3 || flag !== '--origin' ||
           !/^https?:\/\/(localhost|127\.0\.0\.1):[1-9]\d{0,4}$/.test(origin) ||

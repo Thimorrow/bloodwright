@@ -9,6 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 FORM = (ROOT / 'examples' / 'fixture.html').as_uri()
+# Blood Browser is optional, so only test it when the caller names it.
+ENGINES = ("chromium", "firefox", "webkit") + (("blood",) if os.environ.get("BLOOD_BROWSER") else ())
 
 
 @contextmanager
@@ -51,7 +53,7 @@ def find(page, role):
 
 class AgentTests(unittest.TestCase):
     def test_interactive(self):
-        for engine in ("chromium", "firefox", "webkit"):
+        for engine in ENGINES:
             with self.subTest(engine=engine), session(engine) as p:
                 first = send(p, {"id":"one","actions":[{"op":"goto", "url":FORM}]})
                 self.assertTrue(first["ok"], first)
@@ -89,7 +91,7 @@ class AgentTests(unittest.TestCase):
             first, second = Path(work, 'order.html'), Path(work, 'next.html')
             first.write_text('<meta charset=utf-8>' + page, encoding='utf-8')
             second.write_text('<h1>Done</h1><script>setInterval(()=>document.title=performance.now(),20)</script>', encoding='utf-8')
-            for engine in ("chromium", "firefox", "webkit"):
+            for engine in ENGINES:
                 with self.subTest(engine=engine), session(engine) as p:
                     go = {"op":"goto", "url":first.as_uri()}
                     self.assertNotIn("text", send(p, {"actions":[go]})["observation"]["page"])
