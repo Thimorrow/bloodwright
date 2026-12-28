@@ -191,8 +191,10 @@ try {
 
   // Executable tests: --max-failures stops scheduling unstarted specs in parallel mode.
   const pmfLog = join(dir, 'mf-par.log')
-  const p1 = await makeScript('p1', `echo p1 >> "${pmfLog}"\nexit 1`)
-  const p2 = await makeScript('p2', `while [ ! -f "${pmfLog}" ]; do sleep 0.01; done\nsleep 0.1\necho p2 >> "${pmfLog}"\nexit 0`)
+  // p1 fails only once p2 runs. Otherwise the runner may rightly never start p2.
+  const p2Started = join(dir, 'p2-started')
+  const p1 = await makeScript('p1', `while [ ! -f "${p2Started}" ]; do sleep 0.01; done\necho p1 >> "${pmfLog}"\nexit 1`)
+  const p2 = await makeScript('p2', `: > "${p2Started}"\nwhile [ ! -f "${pmfLog}" ]; do sleep 0.01; done\nsleep 0.1\necho p2 >> "${pmfLog}"\nexit 0`)
   const p3 = await makeScript('p3', `echo p3 >> "${pmfLog}"\nexit 0`)
   const pmfRes = run(['--json', '--workers', '2', '--max-failures', '1', p1, p2, p3], 1)
   const pmfJson = JSON.parse(pmfRes.stdout)
