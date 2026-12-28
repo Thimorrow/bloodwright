@@ -6,6 +6,7 @@ pub struct BrowserError { message: str }
 pub struct Page {
     priv stdin_ch: Option<std.sync.Channel<str>> = .None
     priv deferred_commands: Vec<str> = []
+    priv open_dialogs: Set<str> = Set.new()
     priv page_tasks: Map<u64, PageTask>
     priv utility_worlds: Map<str, str>
     priv workers: Map<str, WorkerTarget>
@@ -369,6 +370,7 @@ fn Page.read_sub_reply(mut p: Page, eof_msg: str, size_msg: str) -> str
             }
             if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
             if line.len() > 16777216 { fail BrowserError { message: size_msg.clone() } }
+            if p.take_dialog_reply(line)? { continue }
             let cursor = std.json.Cursor.new(line)
             if cursor.opt_str("method")?.is_some() && cursor.opt_str("context")?.is_some() {
                 p.deferred_commands.push(move line)
@@ -394,7 +396,20 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
         start = p.pending.len()
         let now = std.sys.Clock.now()
         if now >= deadline { fail BrowserError { message: "Browser response timeout" } }
-        if p.process.read_stdout_within(mut p.pending, deadline - now)? == 0 {
+        let wait = deadline - now
+        if !p.open_dialogs.is_empty() {
+            // The answer to an open dialog has to overtake the command it blocks.
+            if p.stdin_ch is .Some(ch) && ch.try_recv() is .Ok(line) {
+                if !p.take_dialog_reply(line)? { p.deferred_commands.push(move line) }
+                continue
+            }
+            if wait > 5000000 { wait = 5000000 }
+        }
+        let count = try { p.process.read_stdout_within(mut p.pending, wait)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } if !p.open_dialogs.is_empty() => continue,
+            _ => ?
+        }
+        if count == 0 {
             // The transport of a connected browser ends with the connection.
             fail BrowserError { message: if p.attachment.connected { "Target page, context or browser has been closed" } else { "Browser closed the debugging pipe" } }
         }
@@ -556,6 +571,8 @@ fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = 
     let started = std.sys.Clock.now()
     let deadline = started + limit_ns
     loop {
+        // The client dismisses an unanswered dialog after 30 seconds.
+        if !p.open_dialogs.is_empty() && p.call_timeout_ms == 0 { deadline = std.sys.Clock.now() + 40000000000 }
         if unless_after is .Some(before) && before != p.navigations && std.sys.Clock.now() > started + 50000000 {
             let _ = p.quiet.insert(expected)
             fail BrowserError { message: "Execution context was destroyed" }

@@ -158,19 +158,25 @@ export function installInput(page, request) {
     } finally { await page._driver?._doSlowMo?.(page); }
   };
 
-  // The native gesture waits for both endpoints in one command. Split it so
-  // that a cancellation can take effect between them and release the button.
-  async function cancellableDrag(source, target, options, timeout) {
+  // The native gesture waits for both endpoints in one command and holds the
+  // driver meanwhile. Split it so that other calls can prepare the target and
+  // a cancellation can take effect between them and release the button.
+  async function drag(source, target, options, timeout) {
     const end = timeout ? performance.now() + timeout : Infinity;
-    const {signal, strict, trial, force, steps} = options;
-    const point = (selector, position, steps) =>
-      page._dragPoint(selector, {signal, strict, trial, force, position, steps}, timeout, end);
+    const {signal, strict, trial, force, scroll, steps} = options;
+    const point = (selector, position, extra) =>
+      page._dragPoint(selector, {signal, strict, trial, force, scroll, position, ...extra}, timeout, end);
     try {
       await point(source, options.sourcePosition);
       if (trial) return void await point(target, options.targetPosition);
       await settled(async () => {
         await request('input.mouse.down', '', '{}');
-        try { await point(target, options.targetPosition, steps); }
+        try {
+          // Check the target before the move. The page may keep the dragged
+          // element under the cursor, which then covers the target.
+          if (!force) await point(target, options.targetPosition, {trial:true});
+          await point(target, options.targetPosition, {force:true, steps});
+        }
         finally { await request('input.mouse.up', '', '{}'); }
       });
       await page._bindingDispatch;
@@ -181,14 +187,13 @@ export function installInput(page, request) {
     assertString(source, 'source');
     assertString(target, 'target');
     assertOptionsObject(options, 'dragAndDrop');
-    const timeout = options.timeout ?? page._timeout ?? page._context?._timeout ?? 3000;
+    const timeout = options.timeout ?? page._timeout ?? page._context?._timeout ?? 30000;
     assertFiniteNumber(timeout, 'timeout');
     if (timeout < 0 || !Number.isSafeInteger(Math.ceil(timeout)))
       throw new RangeError('timeout must be a non-negative safe number of milliseconds');
     const payload = { source, target, timeout: Math.ceil(timeout), ...assertOptionalPositiveInt(options, 'steps') };
     copyPointerOptions(payload, options, ['sourcePosition', 'targetPosition'], ['strict', 'trial', 'force']);
-    if (options.signal) return abortable(options.signal, () => cancellableDrag(source, target, options, payload.timeout), source);
-    await send('input.dragAndDrop', payload);
+    return abortable(options.signal, () => drag(source, target, options, payload.timeout), source);
   };
 
   page.keyboard = {

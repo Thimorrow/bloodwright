@@ -11,7 +11,7 @@ const contextLost = /Execution context (?:was )?destroyed|Cannot find context|Co
 // Release the command queue between probes so another call can attach or
 // navigate a frame. Only the matching handle is transferred to the caller.
 export async function waitForSelector(scope, page, selector, options = {}, locator, owner) {
-  const {state = 'visible', strict = false, signal, timeout = page._timeout ?? page.context()._timeout ?? 3000} = options;
+  const {state = 'visible', strict = false, signal, timeout = page._timeout ?? page.context()._timeout ?? 30000} = options;
   if (typeof selector !== 'string') throw TypeError('selector: expected string, got ' + typeof selector);
   if (options.visibility) throw Error('options.visibility is not supported, did you mean options.state?');
   if (options.waitFor && options.waitFor !== 'visible') throw Error('options.waitFor is not supported, did you mean options.state?');

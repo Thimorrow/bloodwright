@@ -950,7 +950,7 @@ export function installHandles(page, request) {
     async _locatorEvaluate(selector, pageFunction, arg, options) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
-      const timeout = validateTimeout(options?.timeout, 3000);
+      const timeout = validateTimeout(options?.timeout, 30000);
       const payload = { fn, arg: options?.exposeFunctions ? await evaluationArgument(page, arg) : serializeArgument(arg, page), strict: true, timeout };
       const env = await run(request, 'handle.locatorEvaluate', selector, payload);
       return parseResult(env.value);
@@ -967,16 +967,10 @@ export function installHandles(page, request) {
     async _locatorEvaluateHandle(selector, pageFunction, arg, options) {
       if (typeof selector !== 'string') throw new TypeError('Expected string selector');
       const { fn } = encodeFunctionOrExpression(pageFunction, false);
-      const timeout = validateTimeout(options?.timeout, 3000);
+      const timeout = validateTimeout(options?.timeout, 30000);
       const payload = { fn, arg: options?.exposeFunctions ? await evaluationArgument(page, arg) : serializeArgument(arg, page), strict: true, timeout };
       const env = await run(request, 'handle.locatorEvaluateHandle', selector, payload);
       return wrapHandle(page, await requestFor(env, request), env.handle);
-    },
-
-    async _locatorElementHandle(selector, options) {
-      if (typeof selector !== 'string') throw new TypeError('Expected string selector');
-      const timeout = validateTimeout(options?.timeout, 3000);
-      return queryHandles(selector, false, {strict:true, timeout});
     },
 
     async _locatorElementHandles(selector) {

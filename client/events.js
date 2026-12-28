@@ -134,11 +134,9 @@ class Dialog {
     if (dismissClose) page._unloading = false;
     if (this._deferred) {
       const target = this._targetPage ?? page;
-      if (target && !target.isClosed()) {
-        const value = JSON.stringify({accept, promptText, type:this._event.type, dialogId:this._event.dialogId});
-        await target._driver.run(() => target.isClosed() ? undefined :
-          target._driver.send('dialog.handle', {context:target._context._id, page:target._id, value}));
-      }
+      // The command which opened the dialog can hold the driver queue.
+      if (target && !target.isClosed())
+        this._reply({dialogReply:target._id, accept, promptText, type:this._event.type, dialogId:this._event.dialogId});
     } else {
       this._reply({id:this._event.id,accept,promptText});
     }

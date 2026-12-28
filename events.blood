@@ -23,7 +23,7 @@ fn Page.dialog(mut p: Page, source: str, params: std.json.Cursor)
         let line = p.read_sub_reply("Client ended while handling dialog", "Dialog reply too large")?
         let reply = std.json.Cursor.new(line)
         if reply.field("id")?.as_str()? != id { fail BrowserError { message: "Mismatched dialog reply" } }
-        if reply.bool_or("defer", false)? { return }
+        if reply.bool_or("defer", false)? { let _ = p.open_dialogs.insert(source.clone()); return }
         // The serialized command queue is blocked by this dialog. A second
         // debugger can answer over the decision pipe using its own CDP id.
         if reply.opt_str("session")? is .Some(session) {
@@ -57,9 +57,21 @@ priv fn Page.send_dialog_reply(mut p: Page, source: str, kind: str, accept: bool
     p.process.write_all(cmd)?
 }
 
-fn Page.handle_dialog(mut p: Page, source: str, value: str)
+// The client answers a deferred dialog outside the serialized command queue.
+fn Page.take_dialog_reply(mut p: Page, line: str) -> bool fails { std.sys.IoError, BrowserError } {
+    if !line.starts_with("{\"dialogReply\":") { return false }
+    try { p.handle_dialog(line)? } catch {
+        std.json.Bad { .. } => fail BrowserError { message: "Invalid dialog reply" },
+        _ => ?
+    }
+    true
+}
+
+priv fn Page.handle_dialog(mut p: Page, value: str)
     fails { std.sys.IoError, std.json.Bad } {
     let data = std.json.Cursor.new(value)
+    let source = data.field("dialogReply")?.as_str()?
+    let _ = p.open_dialogs.remove(source)
     let accept = data.field("accept")?.as_bool()?
     let kind = data.str_or("type", "alert")?
     let dialog_id = data.str_or("dialogId", "")?
@@ -127,6 +139,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     p.observe_console(source, method, params)?
     p.observe_network(source, method, params)?
     if method == "Page.javascriptDialogClosed" || method == "Page.dialogClosed" || method == "Dialog.javascriptDialogClosed" {
+        let _ = p.open_dialogs.remove(source)
         if p.mcp_dialogs && !p.interactive {
             p.mcp_modal_kind = ""
             p.mcp_modal_message = ""

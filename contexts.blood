@@ -329,6 +329,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.routing.remove(session)
     let _ = p.file_choosers.remove(session)
     let _ = p.tabs.remove(session)
+    let _ = p.open_dialogs.remove(session)
     let _ = p.helpers.remove(session)
     let _ = p.inputs.remove(session)
     let _ = p.scripts.remove(session)

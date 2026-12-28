@@ -249,23 +249,16 @@ export class Locator extends Queries {
   }
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
   async _evaluate(method, fn, arg, options) {
-    const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 3000;
-    if (options?.signal) {
-      // The native wait would still run the callback after a cancellation.
-      const end = timeout ? performance.now() + timeout : Infinity;
-      for (;;) {
-        try { return await this._page[method](this._target, fn, arg, {...options, timeout:0}); }
-        catch (error) { if (!isNoMatch(error)) throw error; }
-        const left = end - performance.now();
-        if (left <= 0) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
-        await pause(Math.min(left, 20));
-      }
-    }
-    try {
-      return await this._page[method](this._target, fn, arg, {...options,timeout});
-    } catch (error) {
-      if (error.message !== 'Locator ' + this._target + ' matched no elements after ' + timeout + ' ms') throw error;
-      throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
+    const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 30000;
+    if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
+    // A native wait would hold the driver, and still run the callback after a cancellation.
+    const end = timeout ? performance.now() + timeout : Infinity;
+    for (;;) {
+      try { return await this._page[method](this._target, fn, arg, {...options, timeout:0}); }
+      catch (error) { if (!isNoMatch(error)) throw error; }
+      const left = end - performance.now();
+      if (left <= 0) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
+      await pause(Math.min(left, 20));
     }
   }
   evaluate(fn, arg, options) {
@@ -275,8 +268,7 @@ export class Locator extends Queries {
   evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._target, fn, arg); }
   evaluateHandle(fn, arg, options) { return this._evaluate('_locatorEvaluateHandle', fn, arg, options); }
   elementHandle(options) {
-    if (options?.signal) return waitForSelector(this._page, this._page, this._target, {...options, strict:true, state:'attached'});
-    return this._page._locatorElementHandle(this._target, options);
+    return waitForSelector(this._page, this._page, this._target, {...options, strict:true, state:'attached'});
   }
   elementHandles() { return this._page._locatorElementHandles(this._target); }
   screenshot(options) { return this._page._locatorScreenshot(this._target, options); }
@@ -296,7 +288,7 @@ export class Locator extends Queries {
       return await this._page.innerText(this._target, options);
     } catch (error) {
       if (!/^innerText: (Error: )?waiting for /.test(error.message)) throw error;
-      await this.waitFor({state:'attached', timeout:options?.timeout ?? this._page._timeout ?? this._page._context?._timeout ?? 3000});
+      await this.waitFor({state:'attached', timeout:options?.timeout ?? this._page._timeout ?? this._page._context?._timeout ?? 30000});
       return this._page.innerText(this._target, options);
     }
   }

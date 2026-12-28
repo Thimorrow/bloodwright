@@ -491,6 +491,15 @@ fn Page.scripts_disabled(p: Page) -> bool {
     p.script_disabled.contains(tab.context)
 }
 
+// Move to an action point within the time which is left for the action.
+fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let c = std.json.Cursor.new(if options.starts_with("{") { options } else { "{}" })
+    let remaining = c.u64_or("remaining", 0)?
+    let deadline = if remaining > 0 { std.sys.Clock.now() / 1000000 + remaining } else { 0 }
+    p.mouse_move_until(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, c.u64_or("steps", 1)?, deadline)?
+}
+
 priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.probe()?
@@ -499,7 +508,7 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
     let point = std.json.Cursor.new(state)
     if !point.bool_or("trial", false)? {
-        p.mouse_move(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, point.u64_or("steps", 1)?)?
+        p.move_pointer(point, options)?
     }
     if p.scripts_disabled() { sleep_ms(32) }
     p.guard = PressGuard { place: p.place(), probe: id.clone() }
