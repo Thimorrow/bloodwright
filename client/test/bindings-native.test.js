@@ -61,6 +61,29 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
   });
 }
 
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' an evaluation keeps its result when a binding closes the page right after it', {
+    skip:!process.env[name.toUpperCase()], timeout:60000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    for (let i = 0; i < 25; i++) {
+      // A page with its own context closes through the context.
+      const page = i % 2 ? await context.newPage() : await browser.newPage();
+      const closed = page.waitForEvent('close');
+      await page.exposeFunction('leave', () => page.close());
+      assert.equal(await page.evaluate(i => { setTimeout(() => window.leave(), 0); return i; }, i), i);
+      await closed;
+      await assert.rejects(page.evaluate('1 + 1'), /Target page, context or browser has been closed/);
+    }
+    const page = await context.newPage();
+    const pending = assert.rejects(page.evaluate(() => new Promise(() => {})), /Target page, context or browser has been closed/);
+    await page.close();
+    await pending;
+  });
+}
+
 test('Chromium sends plain records with the binding notification and preserves richer values', {
   skip:!process.env.CHROMIUM, timeout:10000,
 }, async t => {
