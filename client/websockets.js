@@ -78,6 +78,7 @@ export function installWebSockets(page, installEvents) {
     } else if (name === 'requestfailed' || name === 'requestfinished') {
       // Firefox can announce the socket after its request finished.
       if (!request.response) handshakes.delete(id);
+      else setTimeout(() => handshakes.delete(id), 10_000).unref();
     }
   }
 
