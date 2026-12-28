@@ -28,12 +28,12 @@ try {
   writeFileSync(join(cwd,'package.json'), '{"private":true,"type":"module"}');
   for (const file of ['guest.spec.ts','fixture.html'])
     copyFileSync(join(root,'examples',file), join(cwd,file));
-  copyFileSync(join(root,'artifacts/bloodwright-0.1.2.tgz'), join(cwd,'local.tgz'));
+  copyFileSync(join(root,'artifacts/bloodwright-0.1.3.tgz'), join(cwd,'local.tgz'));
   run('npm.cmd install --ignore-scripts --no-fund --no-audit -D local.tgz');
   const cli = 'node_modules\\.bin\\bloodwright.cmd ';
   assert.match(run('node_modules\\bloodwright\\native\\win32-x64\\curl.exe -V'), /curl 8\.24\.0 .*LibreSSL/);
   run(cli + 'install');
-  assert.match(run(cli + 'cli --version'), /0\.1\.2/);
+  assert.match(run(cli + 'cli --version'), /0\.1\.3/);
   env.PWTEST_DAEMON_SESSION_DIR = join(cwd,'sessions');
   run(cli + 'cli open about:blank');
   try {

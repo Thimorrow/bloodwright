@@ -20,7 +20,7 @@ node tools/npm/pack.mjs
 node tools/npm/smoke.mjs
 # Requires the pinned upstream tree from ./pw inventory for its Chromium seccomp profile.
 tools/npm/smoke-linux.sh
-npm publish --dry-run --access public ./artifacts/bloodwright-0.1.2.tgz
+npm publish --dry-run --access public ./artifacts/bloodwright-0.1.3.tgz
 ```
 
 The archive contains executables for macOS and glibc Linux on arm64 and x64. The Intel macOS cross-build requires full LTO. Linux builds use checksum-verified Blood archives and offline build containers. Browser tests require a host that permits Chromium sandboxing. The archive also includes Windows x64. Windows ARM64 is unsupported.

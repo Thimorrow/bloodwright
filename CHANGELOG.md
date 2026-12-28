@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.
+- Chromium accepts common Linux and container launch arguments such as `--disable-dev-shm-usage` and `--use-gl=angle`. `--no-sandbox` works only if you pass it yourself. The sandbox stays on by default.
+- Bloodwright finds browsers in the standard Playwright caches. If no cache has the pinned revision, it uses the newest one in the first cache with that browser.
+- A browser that exits early is reported with its exit code or signal. Slow browser starts under load get 30 seconds instead of 10, and an aborted start no longer leaves browser processes behind.
+- Fixed stalled runs when browsers wrote a lot of error output with several workers.
 - `browser_step` and the agent protocol accept `includeText` for visible page text and `settleMs` to wait until the page stops changing.
 - Actions wait up to 30 seconds for an element by default instead of 3. In tests only the test timeout limits them, as in Playwright, and the error names the waiting line.
 - Numeric matchers such as `toBeGreaterThan` reject `null`, strings and other non-numeric values instead of converting them.
@@ -12,6 +16,8 @@
 - An evaluation that finished right before its page closed returns its result instead of failing with "Target page, context or browser has been closed".
 - Fixed Firefox navigations that failed as interrupted when the error page of an earlier failed navigation arrived late.
 - Fixed Firefox resources that were reported as aborted when they started just before their document was committed. HAR recordings lost these responses and stalled when replayed.
+- Fixed rejected Firefox WebSockets that were sometimes reported as `CLOSE_ABNORMAL` instead of with their HTTP status.
+- A fixture teardown that ends at the same moment as its timeout no longer loses its last output under load.
 - Added local Selenium Grid 3 and 4 support for Chromium and installed Google Chrome channels.
 - Fixed CDP attachment on Chrome versions that reject an explicit default context ID.
 

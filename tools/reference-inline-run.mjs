@@ -279,7 +279,10 @@ export async function executePhase(runtime, phase, settings) {
         if (attempt.stderr) attempt.stderr = normalizeChangedError(attempt.stderr);
         // As upstream, a test stopped by the failure limit shows no error of its
         // own, even if it was about to fail. Its host only saves the artifacts.
-        if (interrupted && record) Object.assign(record, {details:[], tail:undefined});
+        if (interrupted && record) {
+          Object.assign(record, {details:[], tail:undefined});
+          attempt.error = attempt.stderr = '';
+        }
         const details = record?.details?.map(detail => detail.message ? {...detail, message:normalizeChangedError(detail.message)} : detail);
         if (worker_error) {
           const errors = record?.tail?.workerErrors;

@@ -2,6 +2,9 @@
 // deadline independently, including synchronous loops that block Node.
 export class CallbackTimeout extends Error {}
 
+// Tests can replace the global timer.
+const nativeTimeout = globalThis.setTimeout;
+
 // Each inline host runs one callback at a time. Rejections that surface
 // after its last callback are worker errors, never silently lost on exit.
 let onActiveError;
@@ -153,9 +156,9 @@ export class CallbackClock {
       slot.elapsed += Math.max(0, (this.pausedAt ?? performance.now()) - running.start);
       onActiveError = undefined;
       this.running = undefined;
-      // Let timers already due in this turn deliver their final teardown
-      // output before the worker replies and exits. No additional budget.
-      if (timedOut && fixture?.phase === 'teardown') await new Promise(resolve => setImmediate(resolve));
+      // A teardown that ends together with its deadline still delivers its
+      // output before the worker exits. The native watchdog allows 250 ms.
+      if (timedOut && fixture?.phase === 'teardown') await new Promise(resolve => nativeTimeout(resolve, 50));
     }
   }
 }
