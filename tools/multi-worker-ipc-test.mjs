@@ -50,9 +50,10 @@ function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    // A container's first process may leave killed orphans as zombies.
+    return process.platform !== 'linux' || !readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
   } catch (error) {
-    return error?.code !== 'ESRCH';
+    return error?.code !== 'ESRCH' && error?.code !== 'ENOENT';
   }
 }
 

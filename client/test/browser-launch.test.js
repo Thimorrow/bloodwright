@@ -172,12 +172,23 @@ test('a driver stops with the process group of a killed test worker', {
       executablePath:process.execPath, env:{MOCK_STALL_VERSION:${JSON.stringify(pidFile)}}});
   `], {detached:true, stdio:'ignore'});
   const exited = once(worker, 'exit');
-  while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8')) await new Promise(resolve => setTimeout(resolve, 20));
+  t.after(() => { try { process.kill(-worker.pid, 'SIGKILL'); } catch {} });
+  while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8')) {
+    t.signal.throwIfAborted();
+    assert.equal(worker.exitCode ?? worker.signalCode, null, 'the worker stopped before its driver started');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
   const pid = Number(readFileSync(pidFile, 'utf8'));
   t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch {} });
   process.kill(-worker.pid, 'SIGKILL');
   await exited;
-  const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      // A container's first process may leave killed orphans as zombies.
+      return process.platform !== 'linux' || !readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
+    } catch { return false; }
+  };
   for (const end = Date.now() + 2000; alive() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(alive(), false);
 });
