@@ -35,6 +35,8 @@ To supply a separate test profile, use `--profile=PATH` or `browser.userDataDir`
 
 The daemon reads `~/.playwright/cli.config.json`, then `.playwright/cli.config.json` or `--config`. It supports `browser.browserName`, `browser.contextOptions`, `browser.launchOptions.executablePath`, `outputDir` and `timeouts`. Context options are limited to those of the [client](../README.md).
 
+Saved snapshots, screenshots, PDFs and storage states are readable and writable only by the owner (`0600`). Missing output directories are created with owner-only access (`0700`) while keeping existing directory permissions. Saving over an existing path replaces that entry, including a symbolic link at that path.
+
 `eval` runs JavaScript in the page. `run-code` runs trusted code in the daemon with your user's permissions. Never pass text from a web page to either command. Snapshots, traces and saved storage states can contain credentials.
 
 ## Limits

@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bindArguments, commands, parseArgv } from '../cli/commands.js';
-import { errorText, terminalSafe } from '../cli/response.js';
+import { errorText, Response, terminalSafe } from '../cli/response.js';
 import { parseLocator } from '../cli/targets.js';
 import { channelListing, extensionError, findServer, listServers, renderServers } from '../cli/registry.js';
 import { chromium } from '../index.js';
@@ -46,6 +46,49 @@ test('CLI output removes terminal control sequences and driver frames', () => {
   assert.equal(terminalSafe('a\x1b]0;title\x07\x1b[31mb\x9bc', false), 'abc');
   assert.equal(terminalSafe('"\x9b"', true), '"\\u009b"');
   assert.equal(errorText(Error('check: Error: Not a checkbox\n    at run (<anonymous>:1:1)')), 'Error: Not a checkbox');
+});
+
+test('CLI exports stay private under a permissive umask, including overwrites and symlinks', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'pwb-cli-export-'));
+  const umask = process.umask(0);
+  const mode = async file => (await stat(file)).mode & 0o777;
+  try {
+    const outputDir = join(cwd, 'exports', 'nested');
+    const response = new Response({outputDir}, {cwd});
+    const options = {title:'Storage state', prefix:'storage-state', ext:'json'};
+    const state = JSON.stringify({cookies:[], origins:[]});
+    const saved = await response.save(state, options);
+    assert.match(saved.name, /^exports\/nested\/storage-state-.*\.json$/);
+    assert.equal(await readFile(join(cwd, saved.name), 'utf8'), state);
+    assert.equal(await mode(join(cwd, saved.name)), 0o600);
+    assert.equal(await mode(outputDir), 0o700);
+    assert.equal(await mode(join(cwd, 'exports')), 0o700);
+
+    const shared = join(cwd, 'shared');
+    const file = join(shared, 'state.json');
+    await mkdir(shared, {mode:0o755});
+    await writeFile(file, '{}');
+    await chmod(file, 0o644);
+    assert.deepEqual(await response.save(state, {...options, filename:'shared/state.json'}), {
+      name:'shared/state.json', link:'- [Storage state](shared/state.json)',
+    });
+    assert.equal(await readFile(file, 'utf8'), state);
+    assert.equal(await mode(file), 0o600);
+    assert.equal(await mode(shared), 0o755);
+
+    const target = join(shared, 'untouched.json');
+    const link = join(shared, 'link.json');
+    await writeFile(target, 'keep');
+    await symlink(target, link);
+    await response.save(state, {...options, filename:'shared/link.json'});
+    assert.equal((await lstat(link)).isSymbolicLink(), false);
+    assert.equal(await readFile(link, 'utf8'), state);
+    assert.equal(await readFile(target, 'utf8'), 'keep');
+    assert.equal(await mode(link), 0o600);
+  } finally {
+    process.umask(umask);
+    await rm(cwd, {recursive:true, force:true});
+  }
 });
 
 test('CLI session survives between processes and cleans up', async t => {
