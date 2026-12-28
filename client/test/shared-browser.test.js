@@ -246,3 +246,21 @@ test('the run-server command ends with its input', native, async () => {
   assert.equal(code, 0);
   await until(() => !browser.isConnected());
 });
+
+test('failed WebSocket routing releases only newly acquired page locks', native, async t => {
+  const connect = await shared(t);
+  const a = await connect();
+  const context = await a.newContext();
+  const pages = await Promise.all([context.newPage(), context.newPage(), context.newPage()]);
+  for (const [i, page] of pages.entries()) await page.goto('data:text/html,' + i);
+  const b = await connect();
+  const peer = page => b.contexts()[0].pages().find(other => other.url() === page.url());
+  const route = owner => owner.routeWebSocket('**', () => {});
+  await route(pages[0]);
+  await route(peer(pages[2]));
+  await assert.rejects(route(context), /already routing WebSockets/);
+  await route(peer(pages[1]));
+  await assert.rejects(route(peer(pages[0])), /already routing WebSockets/);
+  await b.close();
+  await a.close();
+});

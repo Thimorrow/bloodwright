@@ -583,6 +583,12 @@ test('trace snapshot rendering, nested frame resolution, stylesheet replay, and 
       // Sub-resource stylesheet replay
       const cssRes = await fetch(`${server.url}/__pwsnapshot/resource?url=${encodeURIComponent('http://127.0.0.1:4567/style.css')}&method=GET`);
       assert.equal(cssRes.status, 200);
+      assert.equal(cssRes.headers.get('access-control-allow-origin'), null);
+      const origin = new URL(server.url).origin;
+      assert.notEqual(origin, server.url);
+      assert.equal((await fetch(cssRes.url.replace(server.url, origin))).status, 404);
+      assert.equal((await fetch(cssRes.url, {headers:{Origin:'https://unrelated.test'}})).status, 403);
+      assert.equal((await fetch(server.url)).status, 200);
       assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
       assert.equal(await cssRes.text(), cssBody.toString('utf8'));
     } finally {

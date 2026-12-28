@@ -1013,16 +1013,16 @@ self.addEventListener('fetch', event => {
       url: event.request.url,
       method: event.request.method,
     });
-    return fetch('/__pwsnapshot/resource?' + params.toString());
+    return fetch(new URL('__pwsnapshot/resource?' + params.toString(), self.registration.scope));
   })());
 });
 `;
 }
 
-function bootstrapSnapshotHtml(swUrl, snapshotUrl) {
+function bootstrapSnapshotHtml(swUrl, snapshotUrl, scope) {
   return `<!DOCTYPE html><html><body><script>
 (async () => {
-  await navigator.serviceWorker.register(${JSON.stringify(swUrl)}, { scope: '/' });
+  await navigator.serviceWorker.register(${JSON.stringify(swUrl)}, { scope: ${JSON.stringify(scope)} });
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller)
     await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
@@ -1055,9 +1055,25 @@ export async function startSnapshotServer(trace, callId, phase) {
     return mime.includes('text/html') || mime.includes('application/xhtml');
   };
 
+  const prefix = '/' + randomBytes(32).toString('hex');
   let serverOrigin = '';
   const server = createServer(async (req, res) => {
-    const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+    const origin = 'http://127.0.0.1:' + req.socket.localPort;
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.headers.host !== '127.0.0.1:' + req.socket.localPort ||
+        (req.headers.origin !== undefined && req.headers.origin !== origin) ||
+        !['GET', 'HEAD'].includes(req.method)) {
+      res.writeHead(403).end();
+      return;
+    }
+    const parsed = URL.parse(req.url, origin);
+    if (!parsed || parsed.origin !== origin || !parsed.pathname.startsWith(prefix + '/')) {
+      if (req.url === prefix) res.writeHead(302, {Location:prefix + '/'}).end();
+      else res.writeHead(404).end();
+      return;
+    }
+    parsed.pathname = parsed.pathname.slice(prefix.length);
     if (parsed.pathname === '/snapshot-frame') {
       const targetUrl = parsed.searchParams.get('url') || '';
       const match = findResource(targetUrl, 'GET');
@@ -1083,7 +1099,7 @@ export async function startSnapshotServer(trace, callId, phase) {
     if (parsed.pathname === '/__pwsnapshot/sw.js') {
       res.writeHead(200, {
         'Content-Type': 'application/javascript',
-        'Service-Worker-Allowed': '/',
+        'Service-Worker-Allowed': prefix + '/',
       });
       res.end(snapshotServiceWorkerSource());
       return;
@@ -1099,7 +1115,7 @@ export async function startSnapshotServer(trace, callId, phase) {
       }
       if (match.override) {
         const body = await trace.readResource(join('resources', match.override.sha1));
-        res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Length': String(body?.length ?? 0) });
+        res.writeHead(200, { 'Content-Length': String(body?.length ?? 0) });
         res.end(body ?? Buffer.alloc(0));
         return;
       }
@@ -1116,10 +1132,11 @@ export async function startSnapshotServer(trace, callId, phase) {
       if (contentType && contentType !== 'x-unknown') headers['content-type'] = contentType;
       for (const h of r.response?.headers || []) {
         const lower = h.name.toLowerCase();
-        if (['content-encoding', 'content-length', 'access-control-allow-origin'].includes(lower)) continue;
+        // Recorded headers must not set cookies, enable CORS or redirect the viewer.
+        if (!['content-type', 'content-language', 'content-range', 'accept-ranges'].includes(lower)) continue;
         headers[lower] = h.value;
       }
-      headers['access-control-allow-origin'] = '*';
+      headers['content-security-policy'] = "default-src 'none'; sandbox";
       headers['content-length'] = String(body.length);
       const status = r.response?.status ?? 200;
       const nullBody = status === 101 || status === 204 || status === 205 || status === 304;
@@ -1157,9 +1174,9 @@ export async function startSnapshotServer(trace, callId, phase) {
       res.end(html);
       return;
     }
-    const snapshotUrl = `/snapshot/${encodeURIComponent(callId)}?phase=${encodeURIComponent(phase)}`;
+    const snapshotUrl = `${prefix}/snapshot/${encodeURIComponent(callId)}?phase=${encodeURIComponent(phase)}`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(bootstrapSnapshotHtml(`/__pwsnapshot/sw.js?v=${startStamp}`, snapshotUrl));
+    res.end(bootstrapSnapshotHtml(`${prefix}/__pwsnapshot/sw.js?v=${startStamp}`, snapshotUrl, prefix + '/'));
   });
 
   await new Promise((resolveListen, rejectListen) => {
@@ -1167,7 +1184,7 @@ export async function startSnapshotServer(trace, callId, phase) {
     server.listen(0, '127.0.0.1', resolveListen);
   });
   const addr = server.address();
-  const url = `http://127.0.0.1:${addr.port}`;
+  const url = `http://127.0.0.1:${addr.port}${prefix}`;
   serverOrigin = url;
   return {
     url,
@@ -1695,7 +1712,7 @@ async function cmdSnapshot(actionId, opts, browserArgs, cwd) {
     const session = new Session(browser, config);
     const tab = await session.ensureTab();
     await tab.page.goto(server.url);
-    await tab.page.waitForURL(url => new URL(url).pathname.startsWith('/snapshot/'));
+    await tab.page.waitForURL(url => String(url).startsWith(server.url + '/snapshot/'));
     await tab.page.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
 
     const cmdArgv = browserArgs.length ? browserArgs : ['snapshot'];

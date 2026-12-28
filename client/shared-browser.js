@@ -90,8 +90,9 @@ export class SharedClient {
   setViewport(page, size) { return this.#session.send('Blood.setViewport', {page:page._id, size}); }
 
   async acquire(name, owner, message) {
-    const {acquired} = await this.#session.send('Blood.acquire', {name, ...this.#scope(owner)});
+    const {acquired, fresh} = await this.#session.send('Blood.acquire', {name, ...this.#scope(owner)});
     if (!acquired) throw Error(message);
+    return fresh;
   }
   async release(name, owner) {
     if (!owner.isClosed()) await this.#session.send('Blood.release', {name, ...this.#scope(owner)}).catch(() => {});

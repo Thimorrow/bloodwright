@@ -223,6 +223,15 @@ function instrumentContextForReuse(context, options) {
   contextReuse.set(context, state);
   context._forReuse = true;
 
+  // Only restore settings touched by the test. Most reuses need no extra IPC.
+  const changed = state.changedSettings = new Set();
+  for (const name of ['setOffline', 'setExtraHTTPHeaders', 'grantPermissions', 'clearPermissions', 'setGeolocation']) {
+    const original = context[name];
+    context[name] = function(...args) {
+      changed.add(name);
+      return original.apply(this, args);
+    };
+  }
   wrapClock(context.clock, state);
 
   // Guard and track context-level bindings.
@@ -394,8 +403,15 @@ async function resetForReuse(context, state, options) {
   // Reset mutable network state before restoring storage for the next user.
   // Page headers take precedence over context headers, even after navigation.
   if (page?._headers && !page.isClosed()) await page.setExtraHTTPHeaders({});
-  await context.setExtraHTTPHeaders(options.extraHTTPHeaders ?? {});
-  await context.setOffline(options.offline ?? false);
+  const changed = state.changedSettings;
+  if (changed.has('setExtraHTTPHeaders')) await context.setExtraHTTPHeaders(options.extraHTTPHeaders ?? {});
+  if (changed.has('setOffline')) await context.setOffline(options.offline ?? false);
+  if (changed.has('grantPermissions') || changed.has('clearPermissions')) {
+    await context.clearPermissions();
+    if (options.permissions?.length) await context.grantPermissions(options.permissions);
+  }
+  if (changed.has('setGeolocation')) await context.setGeolocation(options.geolocation ?? null);
+  changed.clear();
 
   // 7. Dispose tracked context and page bindings / init scripts.
   await disposeAllTracked(state);

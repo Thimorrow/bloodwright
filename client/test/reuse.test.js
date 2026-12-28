@@ -483,3 +483,20 @@ test('reuse restores offline mode and headers on surviving and new pages', async
     });
   });
 });
+
+test('reuse restores geolocation and permissions after overrides', async () => {
+  await withServer({'/': (req, res) => res.end('ok')}, async ({origin}) => {
+    await withLaunchScenario(async ({reusedContext}) => {
+      const options = {permissions:['geolocation'], geolocation:{latitude:12, longitude:34}};
+      const first = await reusedContext(options);
+      const page = await first.newPage();
+      await first.clearPermissions();
+      await first.setGeolocation({latitude:50, longitude:60});
+      assert.equal(await reusedContext(options), first);
+      await page.goto(origin);
+      assert.equal(await page.evaluate(async () => (await navigator.permissions.query({name:'geolocation'})).state), 'granted');
+      assert.equal(await page.evaluate(() => new Promise((resolve, reject) =>
+        navigator.geolocation.getCurrentPosition(p => resolve(p.coords.latitude), reject))), 12);
+    });
+  });
+});

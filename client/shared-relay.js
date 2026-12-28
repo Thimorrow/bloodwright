@@ -259,7 +259,7 @@ export class SharedBrowser {
         const owner = this.#locks.get(key);
         if (owner !== undefined && owner !== client) return {acquired:false};
         this.#locks.set(key, client);
-        return {acquired:true};
+        return {acquired:true, fresh:owner === undefined};
       }
       case 'release': {
         const key = JSON.stringify([params.name, params.page === undefined ? params.context : target()]);
