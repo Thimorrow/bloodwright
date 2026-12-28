@@ -1,6 +1,6 @@
 // Collects one command's result and renders it as text or JSON.
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { mkdir, mkdtemp, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const quote = text => "'" + String(text).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r') + "'";
 
@@ -46,8 +46,20 @@ export class Response {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const file = filename ? (isAbsolute(filename) ? filename : resolve(this.cwd, filename))
       : resolve(this.session.outputDir, `${prefix}-${stamp}.${ext}`);
-    await mkdir(dirname(file), {recursive:true});
-    await writeFile(file, data);
+    const parent = dirname(file);
+    await mkdir(parent, {recursive:true, mode:0o700});
+    // Replace the destination so new data never inherits an existing file's permissions or follows symlinks.
+    const staging = await mkdtemp(join(parent, '.pwb-export-'));
+    const staged = join(staging, 'export');
+    let moved = false;
+    try {
+      await writeFile(staged, data, {flag:'wx', mode:0o600});
+      await rename(staged, file);
+      moved = true;
+    } finally {
+      if (!moved) await unlink(staged).catch(() => {});
+      await rmdir(staging).catch(() => {});
+    }
     return {name:this.link(file), link:`- [${title}](${this.link(file)})`};
   }
   // Text is printed unless the user asked for a file. Binary data always gets one.
