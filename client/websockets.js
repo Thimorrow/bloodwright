@@ -76,7 +76,8 @@ export function installWebSockets(page, installEvents) {
       request.response = {status:data.status, statusText:data.statusText, headers:data.headers};
       if (data.status >= 400) request.error = data.statusText + ': ' + data.status;
     } else if (name === 'requestfailed' || name === 'requestfinished') {
-      if (!request.response || ![...sockets.values()].some(entry => matches(entry, request))) handshakes.delete(id);
+      // Firefox can announce the socket after its request finished.
+      if (!request.response) handshakes.delete(id);
     }
   }
 
@@ -115,7 +116,6 @@ export function installWebSockets(page, installEvents) {
     if (type === 'close') {
       sockets.delete(id);
       const error = closeError(entry, data.error);
-      if (!sockets.size) handshakes.clear();
       if (error) entry.socket.dispatch({type:'socketerror', error});
     }
     entry.socket.dispatch(data);
