@@ -541,6 +541,15 @@ async function verifyOK(value, isNot, message) {
   throw error;
 }
 
+// A comparison would coerce null to 0, so a missing measurement could pass.
+function numeric(received, expected, types = ['number', 'bigint']) {
+  for (const [name, value] of Object.entries({received, expected}))
+    if (!types.includes(typeof value))
+      throw TypeError('Matcher error: ' + name + ' value must be a ' + types.join(' or ') + '\n\n' +
+        (name === 'received' ? 'Received' : 'Expected') + ' has value: ' + display(value));
+  return true;
+}
+
 const predicates = {
   toBe: Object.is,
   toEqual: (a, b) => matches(a, b),
@@ -557,9 +566,9 @@ const predicates = {
     return a.length === b;
   },
   toBeInstanceOf: (a, b) => a instanceof b,
-  toBeGreaterThan: (a, b) => a > b, toBeGreaterThanOrEqual: (a, b) => a >= b,
-  toBeLessThan: (a, b) => a < b, toBeLessThanOrEqual: (a, b) => a <= b,
-  toBeCloseTo: (a, b, n = 2) => a === b || Math.abs(a - b) < 0.5 * 10 ** -n,
+  toBeGreaterThan: (a, b) => numeric(a, b) && a > b, toBeGreaterThanOrEqual: (a, b) => numeric(a, b) && a >= b,
+  toBeLessThan: (a, b) => numeric(a, b) && a < b, toBeLessThanOrEqual: (a, b) => numeric(a, b) && a <= b,
+  toBeCloseTo: (a, b, n = 2) => numeric(a, b, ['number']) && (a === b || Math.abs(a - b) < 0.5 * 10 ** -n),
   toMatch: (a, b) => {
     if (typeof a !== 'string') throw TypeError('Matcher value must be a string');
     if (typeof b !== 'string' && !(b instanceof RegExp)) throw TypeError('Expected value must be a string or regular expression');

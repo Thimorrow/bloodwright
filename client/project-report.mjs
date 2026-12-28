@@ -58,13 +58,17 @@ export function jsonReport(config, report, start) {
     if (spec.outcome === 'unexpected' || spec.error) item.ok = false;
     item.tests.push(testResult(spec, projectFor(config, spec)));
   }
+  // Discovery can fail before any attempt exists to carry the reason.
+  const errors = [...report.errors ?? [], ...report.specs
+    .filter(spec => spec.error && !spec.attempts?.some(attempt => attempt.error || attempt.errors?.length))
+    .map(spec => ({message:spec.error, location:location(spec)}))];
   // Never serialize the entire config. It can contain credentials and webServer.env.
   return {
     config:{configFile:config.configFile, rootDir:config.rootDir, workers:config.workers,
       maxFailures:config.maxFailures, globalTimeout:config.globalTimeout,
       projects:config.projects.map(({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}) =>
         ({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}))},
-    suites, errors:report.errors ?? [],
+    suites, errors,
     stats:{startTime:start.toISOString(), duration:Date.now()-start.getTime(), expected:0, skipped:0,
       unexpected:0, flaky:0, ...report.stats},
   };

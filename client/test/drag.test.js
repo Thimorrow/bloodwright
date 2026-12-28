@@ -9,6 +9,7 @@ test('drag options stay data and invalid calls never start a gesture', async () 
   const page = installInput({ _timeout: 420 }, async (method, selector, value) => {
     calls.push([method, selector, JSON.parse(value)]);
   });
+  page._dragPoint = async (selector, {strict, steps}, timeout) => { calls.push([selector, strict, steps, timeout]); };
   const frame = { page: () => page };
   const source = new Locator(frame, 'text="a\\\"b"');
   const target = new Locator(frame, 'css=.target');
@@ -19,9 +20,8 @@ test('drag options stay data and invalid calls never start a gesture', async () 
   await assert.rejects(source.dragTo('b'), /Locator/);
   assert.equal(calls.length, 0);
   assert.equal(await source.dragTo(target, { steps: 3, strict: false }), undefined);
-  assert.deepEqual(calls, [['input.dragAndDrop', '', {
-    source: source._selector, target: 'css=.target', timeout: 420, steps: 3, strict: true,
-  }]]);
+  assert.deepEqual(calls, [[source._selector, true, undefined, 420], ['input.mouse.down', '', {}],
+    ['css=.target', true, 3, 420], ['input.mouse.up', '', {}]]);
 });
 
 const boxes = `<!doctype html><style>
@@ -125,7 +125,7 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         });
         await assert.rejects(page.locator('#a').dragTo(page.locator('div')), /strict mode violation/);
         await page.mouse.move(200, 80);
-        await assert.rejects(page.dragAndDrop('#a', '#missing', { timeout: 150 }), /target/);
+        await assert.rejects(page.dragAndDrop('#a', '#missing', { timeout: 150 }), /Timeout 150ms exceeded[^]*#missing/);
         await page.mouse.move(201, 80);
         assert.deepEqual(await page.evaluate(() => window.buttons), [0, 0, 0, 0]);
       });

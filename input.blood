@@ -258,11 +258,6 @@ pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys
 
 pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    p.mouse_move_until(x, y, steps, 0)?
-}
-
-fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target_x = normalize_f64(x, "x")?
     let target_y = normalize_f64(y, "y")?
     if steps == 0 { fail BrowserError { message: "steps must be at least 1" } }
@@ -274,13 +269,6 @@ fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u
     let mods = compute_modifiers(state.pressed_keys)
     let force: f64 = if buttons > 0 { 0.5 } else { 0.0 }
     for i in 1..=steps {
-        if deadline_ms > 0 && std.sys.Clock.now() / 1000000 >= deadline_ms {
-            // A release during an active drag can drop on an intermediate element.
-            if i > 1 && (p.engine != "chromium" || !state.drag_data.is_empty()) {
-                p.keyboard_press("Escape", 0)?
-            }
-            fail BrowserError { message: "dragAndDrop timed out during mouse movement" }
-        }
         let t = i.to_f64() / steps.to_f64()
         let mx = if i == steps { target_x } else { normalize_f64(from_x + (target_x - from_x) * t, "x")? }
         let my = if i == steps { target_y } else { normalize_f64(from_y + (target_y - from_y) * t, "y")? }
@@ -398,10 +386,6 @@ pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { s
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let payload = if value.is_empty() { "{}" } else { value }
     let c = std.json.Cursor.new(payload)
-    if method == "input.dragAndDrop" {
-        p.drag_and_drop(payload, parse_positive_u64(c, "steps", 1)?)?
-        return ""
-    }
     if method == "input.keyboard.down" {
         p.keyboard_down(c.field("key")?.as_str()?)?
         return ""

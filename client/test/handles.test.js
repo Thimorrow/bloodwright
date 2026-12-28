@@ -183,7 +183,6 @@ test('installHandles validates ownership, disposal, and request framing with moc
 
   await assert.rejects(() => p2.evaluate(x => x, { nested: h1 }), /same|context they were created/i);
   await assert.rejects(() => p1.evaluate({}), TypeError);
-  await assert.rejects(() => p1._locatorElementHandle('div', { timeout: -1 }), TypeError);
   await assert.rejects(() => h1.getProperty(42), TypeError);
 
   const props = await h1.getProperties();
@@ -330,7 +329,7 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       assert.equal(await page.evaluate(g => g.n + g.list[0].count + (g.self === g ? 1 : 0), argGraph), 48);
 
       // Locator evaluate / evaluateAll / evaluateHandle / elementHandle(s).
-      const appHandle = await page._locatorElementHandle('#app');
+      const appHandle = await page.locator('#app').elementHandle();
       assert.ok(appHandle instanceof ElementHandle);
       assert.equal(appHandle.asElement(), appHandle);
       assert.equal(await appHandle.getAttribute('data-role'), 'root');
@@ -365,8 +364,9 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       assert.equal(await locHandle.jsonValue(), 2);
 
       // ElementHandle waiting and strict mode violation.
-      await assert.rejects(() => page._locatorElementHandle('.item', { timeout: 100 }), /strict mode violation/i);
-      await assert.rejects(() => page._locatorElementHandle('.never-there', { timeout: 80 }), /no match/i);
+      await assert.rejects(() => page.locator('.item').elementHandle({ timeout: -1 }), TypeError);
+      await assert.rejects(() => page.locator('.item').elementHandle({ timeout: 100 }), /strict mode violation/i);
+      await assert.rejects(() => page.locator('.never-there').elementHandle({ timeout: 80 }), /Timeout 80ms exceeded/);
       await page.evaluate(() => {
         setTimeout(() => {
           const el = document.createElement('p');
@@ -375,7 +375,7 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
           document.body.append(el);
         }, 40);
       });
-      const lateHandle = await page._locatorElementHandle('#late', { timeout: 1000 });
+      const lateHandle = await page.locator('#late').elementHandle({ timeout: 1000 });
       assert.equal(await lateHandle.textContent(), 'arrived');
 
       // Host objects, DOMRect, document vs ElementHandle, null-prototype objects, and invalid CSS.

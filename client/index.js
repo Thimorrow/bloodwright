@@ -398,8 +398,8 @@ class Browser {
     const id = reused?.id ?? await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
     try {
-      if (defaults?.actionTimeout) context.setDefaultTimeout(defaults.actionTimeout);
-      if (defaults?.navigationTimeout) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
+      if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
+      if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
       const initial = [...(headers ?? []), ...context._proxyLogin];
@@ -931,8 +931,7 @@ class Page extends Queries {
     installCoverage(this, request);
     installUploads(this, request);
     const {setInputFiles} = this;
-    this.setInputFiles = (selector, files, options) => options?.signal ?
-      this.#setInputFiles(setInputFiles, selector, files, options) : setInputFiles(selector, files, options);
+    this.setInputFiles = (selector, files, options = {}) => this.#setInputFiles(setInputFiles, selector, files, options);
     installBindings(this);
     installRoutes(this);
     installHar(this);
@@ -1022,9 +1021,20 @@ class Page extends Queries {
           wait(() => !!this._generation || !!request.failure() || !!request._download));
     }
     if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
-    const response = this._driver.run(() => this.#send(method, selector, value));
-    if (method === 'handle.evaluate') return this.#finishTask(await response, () => {});
-    return response;
+    try {
+      const response = await this._driver.run(() => this.#send(method, selector, value));
+      return method === 'handle.evaluate' ? await this.#finishTask(response, () => {}) : response;
+    } catch (error) {
+      // A closed driver rejects from its own event. Add the waiting callers.
+      if (error instanceof Error) {
+        const callers = {}, limit = Error.stackTraceLimit;
+        Error.stackTraceLimit = 30;
+        Error.captureStackTrace(callers);
+        Error.stackTraceLimit = limit;
+        error.stack += callers.stack.slice(callers.stack.indexOf('\n'));
+      }
+      throw error;
+    }
   }
 
   // Never hold Driver.run while waiting for the browser to answer. In
@@ -1335,11 +1345,11 @@ class Page extends Queries {
       throw error;
     }
   }
-  // Native waits hold the driver until they finish. With a signal, wait here
-  // for a match first, so that a cancellation never leaves one behind.
+  // Native waits hold the driver until they finish. Wait here for a match, so
+  // that another call can add the element and a cancellation leaves none behind.
   async #waitForMatch(selector, options) {
     if (typeof selector !== 'string') throw TypeError('Expected string selector');
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     for (;;) {
       try { if (await this.count(selector)) return end; }
@@ -1376,9 +1386,9 @@ class Page extends Queries {
     });
   }
   async press(selector, key, options = {}) {
+    if (typeof key !== 'string') throw TypeError('Expected a key');
+    await this.#waitForMatch(selector, options);
     if (options.signal) {
-      if (typeof key !== 'string') throw TypeError('Expected a key');
-      await this.#waitForMatch(selector, options);
       await this.#focusForKeys(selector);
       if (options.delay) await this.#holdKeys(splitKeys(key), options.delay);
       else await this.#request('input.keyboard.press', '', JSON.stringify({key}));
@@ -1389,8 +1399,8 @@ class Page extends Queries {
   }
   async type(selector, text, {delay=0, ...options} = {}) {
     if (typeof text !== 'string') throw TypeError('Expected text');
+    await this.#waitForMatch(selector, options);
     if (options.signal) {
-      await this.#waitForMatch(selector, options);
       await this.#focusForKeys(selector);
       for (const char of text) {
         if (!delay) { await this.#request('input.keyboard.type', '', JSON.stringify({text:char})); continue; }
@@ -1556,7 +1566,7 @@ class Page extends Queries {
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
   async #control(method, selector, payload, options) {
-    const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     const precheck = method === 'control.drop' || method === 'fill' || method === 'control.selectOption' || method === 'control.selectText';
     const log = [];
@@ -1813,7 +1823,7 @@ class Page extends Queries {
     return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
   }
   async _readControl(frame, method, selector, options = {}, arg) {
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     const target = (options.strict ?? this._context._strictSelectors) ? selector : this.locator(selector).first()._selector;
     for (;;) {
@@ -1861,7 +1871,7 @@ class Page extends Queries {
   getAttribute(selector, name, options) { return this._readControl(null, 'getAttribute', selector, options, name); }
   async boundingBox(selector) { return JSON.parse(await this.#request('boundingBox', selector)); }
   async #elementAction(method, selector, options = {}) {
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     await this.#action(method, selector, options, timeout, timeout ? performance.now() + timeout : Infinity);
   }
   // A drag endpoint which releases the driver queue while it is not ready.

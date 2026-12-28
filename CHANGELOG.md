@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Actions wait up to 30 seconds for an element by default instead of 3. In tests only the test timeout limits them, as in Playwright, and the error names the waiting line.
+- Numeric matchers such as `toBeGreaterThan` reject `null`, strings and other non-numeric values instead of converting them.
+- The JSON report includes errors raised before the first attempt of a test.
+- A dialog handler can wait before it calls `accept()` or `dismiss()`. Before, the click which opened the dialog blocked the answer and the page.
+- Fixed Firefox resources that were reported as aborted when they started just before their document was committed. HAR recordings lost these responses and stalled when replayed.
 - Added local Selenium Grid 3 and 4 support for Chromium and installed Google Chrome channels.
 - Fixed CDP attachment on Chrome versions that reject an explicit default context ID.
 

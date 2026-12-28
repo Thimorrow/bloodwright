@@ -88,7 +88,6 @@ export interface PageHandles {
   _locatorEvaluate<R, A = undefined>(selector: string, fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: HandleWaitOptions): Promise<R>;
   _locatorEvaluateAll<R, A = undefined>(selector: string, fn: (nodes: Element[], arg: A) => R | Promise<R>, arg?: A): Promise<R>;
   _locatorEvaluateHandle<R, A = undefined>(selector: string, fn: (node: Element, arg: A) => R | Promise<R>, arg?: A, options?: HandleWaitOptions): Promise<HandleFor<R>>;
-  _locatorElementHandle(selector: string, options?: HandleWaitOptions): Promise<ElementHandle>;
   _locatorElementHandles(selector: string): Promise<ElementHandle[]>;
   _releaseAllHandles(): Promise<void>;
 }

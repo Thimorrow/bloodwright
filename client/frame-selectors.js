@@ -11,9 +11,9 @@ const waiting = locator => '\nCall log:\n  - waiting for ' + locator;
 // The driver reports this before it runs any page callback or sends input.
 const replaced = /while resolving a frame/;
 
-function deadline(locator, options, fallback) {
+function deadline(locator, options) {
   const page = locator._page;
-  const timeout = options?.timeout ?? page._timeout ?? page.context()._timeout ?? fallback;
+  const timeout = options?.timeout ?? page._timeout ?? page.context()._timeout ?? 30000;
   if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('timeout must be a non-negative finite number');
   return {timeout, end: timeout ? performance.now() + timeout : Infinity};
 }
@@ -37,7 +37,7 @@ export function installFrameSelectors(Locator) {
     const attempt = () => this._page[method](this._target, fn, arg, {...options, timeout:0});
     // Only repeat the attempt while there is no element. The callback itself
     // must never run twice, even if it navigates its own frame.
-    return retry(this, deadline(this, options, 3000), attempt, isNoMatch);
+    return retry(this, deadline(this, options), attempt, isNoMatch);
   };
   Locator.prototype.elementHandle = async function(options) {
     if (!entersFrame(this)) return elementHandle.call(this, options);
@@ -58,7 +58,7 @@ export function installFrameSelectors(Locator) {
       const attempt = method === 'textContent' || method === 'inputValue' || method === 'getAttribute'
         ? () => this._page._readControlOnce(null, method, this._target, method === 'getAttribute' ? args[0] : '')
         : () => this._page[method](this._target, ...args);
-      return retry(this, deadline(this, options, 3000), attempt, error =>
+      return retry(this, deadline(this, options), attempt, error =>
         /^\w+: (Error: )?waiting for /.test(error.message) || /Execution context was destroyed/.test(error.message));
     };
   }

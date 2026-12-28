@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { jsonReport } from '../project-report.mjs';
+
+test('the JSON report keeps an error raised before the first attempt', () => {
+  const config = {rootDir:'/work', projects:[{id:'p', name:'p'}]};
+  const spec = {projectId:'p', path:'/work/a.spec.ts', title:'example', outcome:'unexpected', error:'setup failed', attempts:[]};
+  const report = jsonReport(config, {specs:[spec]}, new Date());
+  assert.equal(report.suites[0].specs[0].ok, false);
+  assert.deepEqual(report.errors.map(error => error.message), ['setup failed']);
+});
+
+test('actions wait for late elements and the test timeout names the waiting line', {
+  skip:!process.env.CHROMIUM, timeout:60000,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-timeout-'));
+  try {
+    writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(dir, 'playwright.config.ts'), `import { defineConfig } from '@playwright/test';
+export default defineConfig({workers:4});`);
+    writeFileSync(join(dir, 'late.spec.ts'), `import { test, expect } from '@playwright/test';
+const late = '<script>setTimeout(() => document.body.innerHTML = "<input><p>x</p>", 3500)</script>';
+test('late', async ({ page }) => {
+  await page.setContent(late);
+  await Promise.all([page.fill('input', 'a'), page.locator('p').hover()]);
+  await expect(page.locator('input')).toHaveValue('a');
+});
+test('late key', async ({ page }) => { await page.setContent(late); await page.locator('input').press('a'); });
+test('never fill', async ({ page }) => {
+  test.setTimeout(4000);
+  await page.fill('i', 'x');
+});
+test('never drag', async ({ page }) => {
+  test.setTimeout(4000);
+  await page.setContent('<b>a</b>');
+  await page.dragAndDrop('b', 'i');
+});`);
+    const result = spawnSync(process.execPath, ['client/project-cli.mjs', dir, '--json'], {
+      encoding:'utf8', timeout:50000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir, 'last.json')},
+    });
+    assert.ifError(result.error);
+    const specs = JSON.parse(result.stdout).specs;
+    const outcome = title => specs.find(spec => spec.title === title);
+    for (const title of ['late', 'late key']) assert.equal(outcome(title).outcome, 'expected', result.stdout);
+    for (const [title, line] of [['never fill', 11], ['never drag', 16]]) {
+      const text = JSON.stringify(outcome(title));
+      assert.match(text, /Test timeout of 4000ms exceeded/);
+      assert.match(text, new RegExp('late\\.spec\\.ts:' + line + ':'));
+    }
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});

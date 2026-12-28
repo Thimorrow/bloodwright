@@ -780,7 +780,7 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           colorScheme, reducedMotion, contrast, forcedColors, proxy, clientCertificates,
         };
         if (managedBrowser) info._contextDefaults = {
-          options, actionTimeout, navigationTimeout, trace,
+          options, actionTimeout:actionTimeout || 0, navigationTimeout:navigationTimeout || 0, trace,
           capture: context => {
             watchPauses(context, info);
             return info._captures?.start(context, trace, screenshot);
@@ -804,8 +804,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           const context = await fixtureOperation('context', undefined, () => browser._newWorkerContextForReuse(_combinedContextOptions));
           if (info?._reportStep) _instrumentContext(context, info);
           try {
-            if (actionTimeout) context.setDefaultTimeout(actionTimeout);
-            if (navigationTimeout) context.setDefaultNavigationTimeout(navigationTimeout);
+            context.setDefaultTimeout(actionTimeout || 0);
+            context.setDefaultNavigationTimeout(navigationTimeout || 0);
             watchPauses(context, info);
             await info?._captures?.start(context, trace, screenshot);
             await use(context);
@@ -822,8 +822,9 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         try {
           recording?.follow(context);
           await configureReferenceClock(context);
-          if (actionTimeout) context.setDefaultTimeout(actionTimeout);
-          if (navigationTimeout) context.setDefaultNavigationTimeout(navigationTimeout);
+          // The test timeout bounds actions which have no timeout of their own.
+          context.setDefaultTimeout(actionTimeout || 0);
+          context.setDefaultNavigationTimeout(navigationTimeout || 0);
           await recording?.showTitles?.(context);
           watchPauses(context, info);
           const stop = await info?._captures?.start(context, trace, screenshot);

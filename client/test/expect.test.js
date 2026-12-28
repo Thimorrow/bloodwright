@@ -304,3 +304,15 @@ test('mergeExpects preserves builtin matcher overrides without mutating base exp
   await expect(baseLocator).toBeVisible();
   assert.deepEqual(calls, ['base', 'merged', 'base']);
 });
+
+test('numeric matchers reject other types instead of converting them', () => {
+  for (const matcher of ['toBeGreaterThan', 'toBeGreaterThanOrEqual', 'toBeLessThan', 'toBeLessThanOrEqual', 'toBeCloseTo'])
+    for (const value of [null, undefined, '500', new Date(0)]) {
+      assert.throws(() => expect(value)[matcher](600), /received value must be a number/);
+      assert.throws(() => expect(value).not[matcher](600), /received value must be a number/);
+      assert.throws(() => expect(500)[matcher](value), /expected value must be a number/);
+    }
+  expect(500n).toBeLessThan(600);
+  expect(500).toBeLessThan(600n);
+  assert.throws(() => expect(5n).toBeCloseTo(5), /must be a number/);
+});
