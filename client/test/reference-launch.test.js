@@ -60,7 +60,7 @@ test('reference overrides inherit worker options and restart the browser at scop
 test('reference launch rejects unsupported options and unsafe arguments before spawning', t => {
   for (const [engine, options, message] of [
     ['firefox', {executablePath:'/bin/sh'}, /Unsupported reference launchOptions\.executablePath/],
-    ['chromium', {args:['--no-sandbox']}, /Unsupported browser argument --no-sandbox/],
+    ['chromium', {args:['--remote-debugging-address=0.0.0.0']}, /Unsupported browser argument --remote-debugging-address=0\.0\.0\.0/],
   ]) {
     const {cases, commands} = runReference(t, `
       test.use({launchOptions: async ({launchOptions}, use) => use({...launchOptions, ...${JSON.stringify(options)}})});

@@ -77,12 +77,79 @@ priv fn local_resolver_rules(arg: str) -> bool {
     true
 }
 
-// Only switches which leave the sandbox and web security alone. Everything
-// else is refused, including another debugging address or profile directory.
+priv const USE_GL_FLAG: str = "--use-gl="
+priv const USE_ANGLE_FLAG: str = "--use-angle="
+priv const WINDOW_SIZE_FLAG: str = "--window-size="
+priv const LANG_FLAG: str = "--lang="
+priv const COLOR_PROFILE_FLAG: str = "--force-color-profile="
+
+priv fn is_allowed_use_gl(value: str) -> bool {
+    value == "angle" || value == "egl" || value == "swiftshader" || value == "swiftshader-webgl"
+        || value == "desktop" || value == "disabled" || value == "osmesa" || value == "vulkan"
+}
+
+priv fn is_allowed_use_angle(value: str) -> bool {
+    value == "swiftshader" || value == "swiftshader-webgl" || value == "gl" || value == "gles"
+        || value == "vulkan" || value == "d3d11" || value == "metal" || value == "default"
+}
+
+priv fn is_allowed_color_profile(value: str) -> bool {
+    value == "srgb" || value == "scrgb-linear" || value == "display-p3-d65"
+        || value == "generic-rgb" || value == "color-spin-gamma24" || value == "rec2020"
+}
+
+priv fn is_window_dimension(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    let first = s.byte(0)
+    if first < 49 || first > 57 { return false }
+    let value: u64 = (first - 48).to_u64()
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return false }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    value >= 1 && value <= 16384
+}
+
+priv fn is_valid_window_size(value: str) -> bool {
+    let parts = value.split(",")
+    parts.len() == 2 && is_window_dimension(parts[0]) && is_window_dimension(parts[1])
+}
+
+priv fn is_valid_lang(value: str) -> bool {
+    if value.is_empty() || value.len() > 35 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 95 && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+// Allowlisted Chromium switches. The sandbox stays enabled by default; callers
+// may explicitly opt into standard Linux/CI/container flags and --disable-web-security.
+// Everything else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
     if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
     if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
         || arg == "--test-third-party-cookie-phaseout" || arg == "--disable-http2" || local_resolver_rules(arg) { return true }
+    // Explicit container/CI sandbox opt-in (never enabled by default).
+    if arg == "--no-sandbox" || arg == "--disable-setuid-sandbox" || arg == "--no-zygote" { return true }
+    // Shared memory, GPU, and headless Linux switches.
+    if arg == "--disable-dev-shm-usage" || arg == "--disable-gpu" || arg == "--disable-gpu-compositing"
+        || arg == "--disable-software-rasterizer" || arg == "--enable-unsafe-swiftshader"
+        || arg == "--headless=new" || arg == "--headless=old" { return true }
+    // Standard Playwright/CI switches.
+    if arg == "--disable-extensions" || arg == "--disable-background-networking" || arg == "--disable-default-apps"
+        || arg == "--disable-sync" || arg == "--disable-translate" || arg == "--metrics-recording-only"
+        || arg == "--mute-audio" || arg == "--no-first-run" || arg == "--no-default-browser-check"
+        || arg == "--hide-scrollbars" || arg == "--single-process" { return true }
+    if arg.starts_with(USE_GL_FLAG) { return is_allowed_use_gl(arg[USE_GL_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(USE_ANGLE_FLAG) { return is_allowed_use_angle(arg[USE_ANGLE_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(WINDOW_SIZE_FLAG) { return is_valid_window_size(arg[WINDOW_SIZE_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(LANG_FLAG) { return is_valid_lang(arg[LANG_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(COLOR_PROFILE_FLAG) { return is_allowed_color_profile(arg[COLOR_PROFILE_FLAG.len()..arg.len()].clone()) }
     if arg.starts_with("--user-agent=") {
         let start = "--user-agent=".len()
         for i in start..arg.len() {
@@ -202,11 +269,19 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     let profile = if setup.profile.is_empty() { private_profile.clone() } else { setup.profile.clone() }
     let args: Vec<str> = []
     let extensions = false
-    for arg in setup.args { if arg.starts_with("--load-extension=") { extensions = true } }
+    let custom_headless = false
+    let custom_color_profile = false
+    for arg in setup.args {
+        if arg.starts_with("--load-extension=") { extensions = true }
+        if arg == "--headless=new" || arg == "--headless=old" { custom_headless = true }
+        if arg.starts_with(COLOR_PROFILE_FLAG) { custom_color_profile = true }
+    }
     for i in 0..cmd.args.len() {
         let arg = cmd.args[i].clone()
         if i < 4 { args.push(arg); continue }
         if extensions && arg == "--disable-extensions" { continue }
+        if custom_headless && arg == "--headless" { continue }
+        if custom_color_profile && arg.starts_with(COLOR_PROFILE_FLAG) { continue }
         if setup.persistent && arg == "--no-startup-window" { continue }
         if setup.show_scrollbars && arg == "--hide-scrollbars" { continue }
         if setup.ignore_default_args.contains(arg) { continue }
@@ -227,6 +302,8 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     for arg in setup.args {
         if arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS
             || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
+        if extensions && arg == "--disable-extensions" { continue }
+        if args.contains(arg) && !arg.starts_with(PORT_FLAG) { continue }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
             attachment.shared = true
@@ -633,10 +710,50 @@ test "browser arguments accept known Chromium options" {
     for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--disable-http2", "--enable-features=WebMCP", CLASSIC_SCROLLBARS, "--disable-web-security"] {
         assert check_browser_argument(arg)
     }
-    for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox",
+    for arg in ["", "about:blank", "http://127.0.0.1/", "--disable-gpu-sandbox", "--unknown-switch",
         "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=65536", "--remote-debugging-port=1e3",
         "--remote-debugging-port=9339 --no-sandbox", "--remote-debugging-address=0.0.0.0", "--user-data-dir=/tmp/other",
-        "--remote-allow-origins=*", "--site-per-process=1", "--enable-features=WebMCP,Other", "--disable-features=Other"] {
+        "--remote-allow-origins=*", "--site-per-process=1", "--enable-features=WebMCP,Other", "--disable-features=Other",
+        "--no-sandbox --foo"] {
+        assert !check_browser_argument(arg)
+    }
+}
+
+test "browser arguments accept explicit Linux and container Chromium flags with strict validation" {
+    for arg in [
+        "--no-sandbox", "--disable-setuid-sandbox", "--no-zygote",
+        "--disable-dev-shm-usage", "--disable-gpu", "--disable-gpu-compositing",
+        "--disable-software-rasterizer", "--enable-unsafe-swiftshader",
+        "--headless=new", "--headless=old",
+        "--use-gl=angle", "--use-gl=egl", "--use-gl=swiftshader", "--use-gl=swiftshader-webgl",
+        "--use-gl=desktop", "--use-gl=disabled", "--use-gl=osmesa", "--use-gl=vulkan",
+        "--use-angle=swiftshader", "--use-angle=swiftshader-webgl", "--use-angle=gl",
+        "--use-angle=gles", "--use-angle=vulkan", "--use-angle=d3d11", "--use-angle=metal", "--use-angle=default",
+        "--disable-extensions", "--disable-background-networking", "--disable-default-apps",
+        "--disable-sync", "--disable-translate", "--metrics-recording-only",
+        "--mute-audio", "--no-first-run", "--no-default-browser-check",
+        "--hide-scrollbars", "--single-process",
+        "--window-size=1,1", "--window-size=1280,720", "--window-size=16384,16384",
+        "--lang=en-US", "--lang=it", "--lang=zh_CN",
+        "--force-color-profile=srgb", "--force-color-profile=scrgb-linear",
+        "--force-color-profile=display-p3-d65", "--force-color-profile=generic-rgb",
+        "--force-color-profile=color-spin-gamma24", "--force-color-profile=rec2020",
+    ] {
+        assert check_browser_argument(arg)
+    }
+    for arg in [
+        "--use-gl=", "--use-gl=foo;bar", "--use-gl=angle --no-sandbox",
+        "--use-angle=", "--use-angle=foo",
+        "--headless=foo", "--headless=",
+        "--window-size=", "--window-size=0,0", "--window-size=0,720", "--window-size=1280,0",
+        "--window-size=01280,720", "--window-size=16385,720", "--window-size=1280", "--window-size=1280,720,1",
+        "--window-size=1280x720", "--window-size=-1,720", "--window-size=1280,720 --foo",
+        "--lang=", "--lang=en US", "--lang=en;rm", "--lang=en/US",
+        "--lang=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--force-color-profile=", "--force-color-profile=hdr",
+        "--disable-gpu-sandbox", "--remote-debugging-address=0.0.0.0", "--user-data-dir=/tmp/x",
+        "--no-sandbox --foo", "--disable-setuid-sandbox=1",
+    ] {
         assert !check_browser_argument(arg)
     }
 }
@@ -645,10 +762,46 @@ test "extension arguments require one matching pair on a persistent profile" {
     let load = "--load-extension=/tmp/a,/tmp/b"
     let only = "--disable-extensions-except=/tmp/a,/tmp/b"
     assert check_extension_args([only.clone(), load.clone(), "--remote-debugging-port=0"], true)
+    assert check_extension_args([load.clone(), only.clone(), "--no-sandbox"], true)
     assert !check_extension_args([load.clone(), only.clone()], false)
-    assert !check_extension_args([load.clone(), only.clone(), "--no-sandbox"], true)
+    assert !check_extension_args([load.clone(), only.clone(), "--remote-debugging-address=0.0.0.0"], true)
+    assert !check_extension_args([load.clone(), only.clone(), "--disable-gpu-sandbox"], true)
     assert !check_extension_args([load.clone(), only, load.clone()], true)
     assert !check_extension_args([load.clone()], true)
     assert !check_extension_args([load, "--disable-extensions-except=/tmp/a"], true)
     assert !check_extension_args(["--load-extension=/tmp/a,rel", "--disable-extensions-except=/tmp/a,rel"], true)
+}
+
+test "BrowserSetup.apply deduplicates default switches and honors explicit overrides" {
+    provide { std.sys.Host } {
+        let setup = BrowserSetup {
+            args: ["--no-sandbox", "--disable-dev-shm-usage", "--use-gl=angle", "--headless=new", "--force-color-profile=display-p3-d65", "--disable-dev-shm-usage"],
+        }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec", "chromium", "chrome", "--remote-debugging-pipe", "--headless", "--disable-dev-shm-usage", "--force-color-profile=srgb", "--disable-extensions", "--user-data-dir=/tmp/old"]
+        let _ = setup.apply("chromium", "/tmp/new", mut cmd)?
+        assert cmd.args.contains("--no-sandbox")
+        assert cmd.args.contains("--use-gl=angle")
+        assert cmd.args.contains("--headless=new")
+        assert !cmd.args.contains("--headless")
+        assert cmd.args.contains("--force-color-profile=display-p3-d65")
+        assert !cmd.args.contains("--force-color-profile=srgb")
+        let shm_count: u64 = 0
+        for arg in cmd.args { if arg == "--disable-dev-shm-usage" { shm_count += 1 } }
+        assert shm_count == 1
+    }
+}
+
+test "BrowserSetup.apply omits disable-extensions when loading an extension" {
+    provide { std.sys.Host } {
+        let setup = BrowserSetup {
+            args: ["--load-extension=/tmp/a", "--disable-extensions-except=/tmp/a", "--disable-extensions"],
+            persistent: true,
+        }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec", "chromium", "chrome", "--remote-debugging-pipe", "--headless", "--disable-extensions", "--user-data-dir=/tmp/old"]
+        let _ = setup.apply("chromium", "/tmp/new", mut cmd)?
+        assert cmd.args.contains("--load-extension=/tmp/a")
+        assert !cmd.args.contains("--disable-extensions")
+    }
 }

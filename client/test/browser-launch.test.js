@@ -11,10 +11,10 @@ const { chromium } = await import('../index.js');
 test('launch defaults pass through validation for ordinary and persistent browsers', async t => {
   const defaults = chromium._playwright._defaultLaunchOptions;
   t.after(() => { delete defaults.args; });
-  defaults.args = ['--no-sandbox'];
+  defaults.args = ['--remote-debugging-address=0.0.0.0'];
   await assert.rejects(chromium.launch(), /Unsupported browser argument/);
   await assert.rejects(chromium.launchPersistentContext(''), /Unsupported browser argument/);
-  assert.deepEqual(defaults.args, ['--no-sandbox']);
+  assert.deepEqual(defaults.args, ['--remote-debugging-address=0.0.0.0']);
 });
 
 test('headed launch checks the requested Linux display before starting the driver', {
@@ -99,7 +99,7 @@ test('Selenium launch rejects unsafe destinations and switches before opening a 
   await assert.rejects(chromium.launch(), /loopback/);
   process.env.SELENIUM_REMOTE_URL = 'http://127.0.0.1:4444/wd/hub';
   await assert.rejects(firefox.launch(), /only supported by Chromium/);
-  await assert.rejects(chromium.launch({args:['--no-sandbox']}), /Unsupported browser argument/);
+  await assert.rejects(chromium.launch({args:['--remote-debugging-address=0.0.0.0']}), /Unsupported browser argument/);
   await assert.rejects(chromium.launch({args:['--remote-debugging-port=9339']}), /manages the debugging port/);
 });
 

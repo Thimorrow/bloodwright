@@ -36,11 +36,12 @@ const cdpEndpoint = (value, name) => {
   return value;
 };
 
-// The launch arguments the harness passes to Chromium. A debugging port and
-// disabled web security stay recorded only.
+// The launch arguments the harness passes to Chromium. Debugging ports,
+// disabled web security and sandbox-weakening flags stay recorded only.
+const mcpBlockedArgs = new Set(['--disable-web-security', '--no-sandbox', '--disable-setuid-sandbox', '--no-zygote', '--single-process']);
 export function forwardableArgs(args) {
   return args.filter(arg => {
-    if (arg.startsWith('--remote-debugging-port') || arg === '--disable-web-security') return false;
+    if (arg.startsWith('--remote-debugging-port') || mcpBlockedArgs.has(arg)) return false;
     try { checkLaunchArgs('chromium', [arg]); return true; }
     catch { return false; }
   });
