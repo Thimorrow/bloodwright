@@ -38,7 +38,6 @@ if (!requestedEngines.length || requestedEngines.some(name => !['chromium', 'web
 }
 const skipMocks = args.includes('--skip-mocks');
 const skipBrowsers = args.includes('--skip-browsers');
-const allowNoSandbox = args.includes('--allow-no-sandbox') || process.env.IPC_TEST_ALLOW_NO_SANDBOX === '1';
 
 function writeMockScript(dir, name, source) {
   const path = join(dir, name);
@@ -160,8 +159,10 @@ for (;;) {
     // 4. Stalled launch timeout must reap the browser child process tree and never hang.
     const pidFile = join(dir, 'stall.pid');
     const stallChrome = writeMockScript(dir, 'stall-chrome.mjs', `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+writeFileSync(${JSON.stringify(pidFile)}, process.pid + ' ' + child.pid);
 setInterval(() => {}, 1000);
 `);
     const started = Date.now();
@@ -171,13 +172,14 @@ setInterval(() => {}, 1000);
     );
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 10000, `launch timeout took too long to abort: ${elapsed}ms`);
-    const stalledPid = Number(readFileSync(pidFile, 'utf8'));
+    const stalledPids = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+    assert.equal(stalledPids.length, 2);
     // Wait briefly for the kernel to deliver SIGKILL and reap the exited process.
     const reapDeadline = Date.now() + 2000;
-    while (isPidAlive(stalledPid) && Date.now() < reapDeadline) {
+    while (stalledPids.some(isPidAlive) && Date.now() < reapDeadline) {
       await new Promise(resolve => setTimeout(resolve, 25));
     }
-    assert.equal(isPidAlive(stalledPid), false, `stalled browser pid ${stalledPid} survived launch timeout`);
+    assert.deepEqual(stalledPids.filter(isPidAlive), [], 'stalled browser processes survived launch timeout');
     console.log(`mock stalled-launch-reaps-child (${elapsed}ms): ok`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -185,12 +187,9 @@ setInterval(() => {}, 1000);
 }
 
 async function runBrowserRound(name, launcher, baseUrl, workerCount, contextsPerWorker, roundIndex) {
-  const launchOptions = name === 'chromium' && allowNoSandbox
-    ? { args: ['--no-sandbox', '--disable-dev-shm-usage'] }
-    : {};
   const results = await Promise.allSettled(
     Array.from({ length: workerCount }, async (_, workerIndex) => {
-      const browser = await launcher.launch(launchOptions);
+      const browser = await launcher.launch();
       try {
         for (let c = 0; c < contextsPerWorker; c++) {
           const context = await browser.newContext();
@@ -235,8 +234,8 @@ async function runBrowserChecks() {
     ].filter(([name]) => requestedEngines.includes(name));
 
     for (const [name, launcher] of candidates) {
-      if (name === 'chromium' && process.platform === 'linux' && process.getuid?.() === 0 && !allowNoSandbox) {
-        console.log('chromium: skipped (running as root without --allow-no-sandbox; run as an unprivileged user to keep sandbox enabled)');
+      if (name === 'chromium' && process.platform === 'linux' && process.getuid?.() === 0) {
+        console.log('chromium: skipped (the sandbox needs an unprivileged user)');
         continue;
       }
       const exe = browserExecutablePath(name);

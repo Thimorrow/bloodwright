@@ -154,7 +154,6 @@ export class Driver {
     const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
       env,
       stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
-      detached: process.platform !== 'win32',
     });
     if (process.platform !== 'win32') {
       const onExit = () => this.#killTree();
@@ -657,11 +656,12 @@ export class Driver {
   }
 
   #killTree() {
-    if (this.#child?.exitCode !== null || this.#child?.signalCode !== null)
+    if (this.#child.exitCode !== null || this.#child.signalCode !== null)
       return;
     if (process.platform !== 'win32') {
-      // Blood spawns the browser child in its own process group, so signaling
-      // only the driver's group would leave stalled browsers orphaned.
+      // Blood spawns the browser child in its own process group, so killing
+      // only the driver would leave stalled browsers orphaned. The driver stays
+      // in our group, so a runner which kills that group stops it as well.
       // Connected transports (e.g. Selenium) must survive driver exit so they
       // can clean up any late remote session on EOF.
       if (this.#browserPid && !this.#hasTransport) {
@@ -671,15 +671,8 @@ export class Driver {
           }
         }
       }
-      const pid = this.#child?.pid;
-      if (pid) {
-        try { process.kill(-pid, 'SIGKILL'); return; }
-        catch (error) { if (error?.code === 'ESRCH') return; }
-      }
     }
-    if (this.#child?.exitCode === null && this.#child?.signalCode === null) {
-      try { this.#child.kill('SIGKILL'); } catch {}
-    }
+    this.#child.kill('SIGKILL');
   }
 
   // Give up on a driver which cannot answer in time.

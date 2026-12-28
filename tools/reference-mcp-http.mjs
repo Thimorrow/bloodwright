@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, openSync, closeSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resolveConfig } from './reference-mcp-config.mjs';
+import { resolveConfig, sandboxArgs } from './reference-mcp-config.mjs';
 
 const DEFAULT_DRIVER = fileURLToPath(new URL('../form-test', import.meta.url));
 const DEFAULT_PING_TIMEOUT_MS = 5000;
@@ -278,7 +278,8 @@ export class DriverProcess {
       const setup = {};
       if (config.endpoint) Object.assign(setup, {endpoint:config.endpoint,
         node:process.execPath, transport:fileURLToPath(new URL('../client/browser-transport.js', import.meta.url))});
-      if (Array.isArray(config.launchArgs) && config.launchArgs.length) setup.args = config.launchArgs;
+      const args = Array.isArray(config.launchArgs) ? config.launchArgs.filter(arg => !sandboxArgs.has(arg)) : [];
+      if (args.length) setup.args = args;
       if (Array.isArray(config.ignoreDefaultArgs) && config.ignoreDefaultArgs.length) setup.ignoreDefaultArgs = config.ignoreDefaultArgs;
       else if (config.ignoreDefaultArgs === true) setup.ignoreAllDefaultArgs = true;
       if (persistent && userDataDir) {

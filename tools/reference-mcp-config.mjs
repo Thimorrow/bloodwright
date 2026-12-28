@@ -38,10 +38,10 @@ const cdpEndpoint = (value, name) => {
 
 // The launch arguments the harness passes to Chromium. Debugging ports,
 // disabled web security and sandbox-weakening flags stay recorded only.
-const mcpBlockedArgs = new Set(['--disable-web-security', '--no-sandbox', '--disable-setuid-sandbox', '--no-zygote', '--single-process']);
+export const sandboxArgs = new Set(['--no-sandbox', '--disable-setuid-sandbox', '--no-zygote', '--single-process']);
 export function forwardableArgs(args) {
   return args.filter(arg => {
-    if (arg.startsWith('--remote-debugging-port') || mcpBlockedArgs.has(arg)) return false;
+    if (arg.startsWith('--remote-debugging-port') || arg === '--disable-web-security' || sandboxArgs.has(arg)) return false;
     try { checkLaunchArgs('chromium', [arg]); return true; }
     catch { return false; }
   });
@@ -561,7 +561,8 @@ export function resolveConfig(options, {origin, cwd, browser, args = [], caps = 
   // An isolated context never uses a profile on disk.
   if ((out['browser.isolated'] ?? out.isolated) === true) delete config.userDataDir;
   // Launch settings are enforced for Chromium as far as the driver accepts them.
-  if (engine === 'chromium') {
+  // A browser reached over CDP was started by its owner.
+  if (engine === 'chromium' && !config.cdpEndpoint) {
     const applied = name => unenforced.includes(name) && unenforced.splice(unenforced.indexOf(name), 1);
     applied('ignoreDefaultArgs');
     if (config.launchArgs && forwardableArgs(config.launchArgs).length === config.launchArgs.length) applied('launchArgs');

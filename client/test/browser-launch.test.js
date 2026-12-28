@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -155,4 +157,27 @@ test('a driver that stays alive after losing its pipe or browser cannot block th
       assert.equal(browser.isConnected(), false);
     })(),
   ]);
+});
+
+test('a driver stops with the process group of a killed test worker', {
+  skip:process.platform === 'win32', timeout:20000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-killed-worker-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const pidFile = join(dir, 'pid');
+  // The runner starts each worker as a group leader and kills that group.
+  const worker = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { chromium } = await import(${JSON.stringify(new URL('../index.js', import.meta.url).href)});
+    await chromium.launch({driverPath:${JSON.stringify(join(import.meta.dirname, '../fixtures/driver.js'))},
+      executablePath:process.execPath, env:{MOCK_STALL_VERSION:${JSON.stringify(pidFile)}}});
+  `], {detached:true, stdio:'ignore'});
+  const exited = once(worker, 'exit');
+  while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8')) await new Promise(resolve => setTimeout(resolve, 20));
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch {} });
+  process.kill(-worker.pid, 'SIGKILL');
+  await exited;
+  const alive = () => { try { return process.kill(pid, 0); } catch { return false; } };
+  for (const end = Date.now() + 2000; alive() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(alive(), false);
 });
