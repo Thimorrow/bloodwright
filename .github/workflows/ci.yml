@@ -92,6 +92,11 @@ jobs:
           python3 tools/test_suite_evidence.py
           bench/node_modules/.bin/tsc -p examples
 
+      - name: Allow the Chromium sandbox on GitHub runners
+        # Ubuntu 24.04 blocks the user namespaces which the sandbox needs.
+        if: runner.environment == 'github-hosted'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Test the client, runner and guest form in sandboxed Chromium
         timeout-minutes: 10
         run: |
