@@ -2,7 +2,7 @@
 set -eu
 for arch in arm64 amd64; do
   docker run --rm --security-opt "seccomp=$PWD/.reference/playwright/utils/docker/seccomp_profile.json" --platform "linux/$arch" --user node -w /tmp \
-    -v "$PWD/artifacts/bloodwright-0.1.2.tgz:/package.tgz:ro" \
+    -v "$PWD/artifacts/bloodwright-0.1.3.tgz:/package.tgz:ro" \
     -v "$PWD/examples/guest.spec.ts:/guest.spec.ts:ro" \
     -v "$PWD/examples/fixture.html:/fixture.html:ro" \
     "bloodwright-build:$arch" sh -ec '
