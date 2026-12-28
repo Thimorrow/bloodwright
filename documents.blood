@@ -14,12 +14,13 @@ priv const FRAME_TREE: str = r#"function(inspectOwners) {
             for (const owner of root.querySelectorAll('*')) {
                 if (owner.shadowRoot) scan(owner.shadowRoot)
                 if (!['iframe','frame'].includes(owner.localName) || !owner.contentWindow) continue
-                const inner = owner.contentDocument
+                const sandboxed = owner.hasAttribute('sandbox') && !(owner.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin')
+                const inner = sandboxed ? null : owner.contentDocument
                 const slot = Array.prototype.indexOf.call(view.frames, owner.contentWindow)
                 const id = owners.push(owner)
                 const url = inner?.URL || (owner.hasAttribute('srcdoc') ? 'about:srcdoc' : owner.src) || 'about:blank'
                 frames.push({parent, index:index++, slot, name:owner.name || owner.id || '', url,
-                    opaque:!inner, nested:!inner && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
+                    opaque:!inner, nested:!inner && !sandboxed && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
                 if (inner) visit(inner, id)
             }
         }
