@@ -7,6 +7,8 @@
 - Numeric matchers such as `toBeGreaterThan` reject `null`, strings and other non-numeric values instead of converting them.
 - The JSON report includes errors raised before the first attempt of a test.
 - A dialog handler can wait before it calls `accept()` or `dismiss()`. Before, the click which opened the dialog blocked the answer and the page.
+- An evaluation that finished right before its page closed returns its result instead of failing with "Target page, context or browser has been closed".
+- Fixed Firefox navigations that failed as interrupted when the error page of an earlier failed navigation arrived late.
 - Fixed Firefox resources that were reported as aborted when they started just before their document was committed. HAR recordings lost these responses and stalled when replayed.
 - Added local Selenium Grid 3 and 4 support for Chromium and installed Google Chrome channels.
 - Fixed CDP attachment on Chrome versions that reject an explicit default context ID.

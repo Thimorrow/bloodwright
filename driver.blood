@@ -196,8 +196,9 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         return ""
     }
     if c.method == "page.poll" || c.method == "page.discard" {
-        let _ = p.validate_tab(c.context, c.page)?
         let .Some(id) = (try std.num.parse_u64(c.value)).ok() else { fail BrowserError { message: "Invalid page operation" } }
+        let finished = p.page_tasks.get_view(id) is .Some(task) && task.context == c.context && task.page == c.page && !task.reply.is_empty()
+        if !finished { let _ = p.validate_tab(c.context, c.page)? }
         let call_id = if p.page_tasks.get_view(id) is .Some(task) { task.trace_call.clone() } else { "" }
         let result = try { p.poll_task(c.page, c.value, c.method == "page.discard")? } catch {
             BrowserError { message } => {
@@ -209,7 +210,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         if !call_id.is_empty() && !result.starts_with("pending:") && c.method == "page.poll" {
             p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: trace_number(result), serialized_result: if p.trace_evaluations { trace_evaluation_result(result) } else { "" }, error_message: "" })
             p.tracing.flush_action(c.context)?
-            if p.tracing.is_recording(c.context) {
+            if p.tracing.is_recording(c.context) && p.tabs.contains(c.page) {
                 p.select_page(c.context, c.page)?
                 after_reply = .Some(TraceScreenshot { context: c.context.clone(), page_id: c.page.clone(), call_id, phase: "after" })
             }

@@ -955,8 +955,17 @@ class Page extends Queries {
   // Retain running commands until they settle and stop queued ones on abort.
   #send(method, selector, value) { return command(method, selector, () => this.#dispatch(method, selector, value)); }
   async #dispatch(method, selector, value) {
-    if (this.isClosed())
-      throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
+    if (this.isClosed()) {
+      const closed = new Error(this._closeReason ?? 'Target page, context or browser has been closed');
+      if (method !== 'page.poll' && method !== 'page.discard') throw closed;
+      // The operation may have finished before the page closed. The driver
+      // keeps such a reply until it is collected.
+      try { return await this._driver.send(method, {context:this._context._id, page:this._id, value}); }
+      catch (error) {
+        if (/Unknown or closed page|Target page, context or browser has been closed/.test(error.message) || documentReplaced(error)) throw closed;
+        throw error;
+      }
+    }
     if (this._crashed && method !== 'closePage') throw Error('Page crashed');
     if (this._eventFailure && method !== 'closePage') {
       const error = this._eventFailure;
@@ -1049,8 +1058,11 @@ class Page extends Queries {
       }
       return result;
     } finally {
-      if (result.startsWith('pending:') && !this._closing)
-        await this.#request('page.discard', '', token).catch(() => {});
+      if (result.startsWith('pending:')) {
+        const discarded = this.#request('page.discard', '', token).catch(() => {});
+        // The close may itself wait for this operation.
+        if (!this._closing) await discarded;
+      }
     }
   }
 
@@ -1254,6 +1266,9 @@ class Page extends Queries {
             // Chromium can commit the previous request's error document after
             // the next request has started. Its load cannot satisfy this goto.
             if (previous?.failure() && this._loader === previous._loader && !failed) return false;
+            // Firefox gives the error document its own navigation id.
+            if (this._driver.engine === 'firefox' && previous?.failure() && !failed && this._generation === generation + 1 &&
+                this.url().split('#')[0] === previous.url().split('#')[0]) return false;
             throw Error('Navigation to "' + value + '" is interrupted by another navigation to "' + this.url() + '"');
           }
           if (failure && (!loader || !request._loader || request._loader === loader))

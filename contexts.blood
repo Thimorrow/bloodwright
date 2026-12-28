@@ -320,7 +320,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     }
     p.forget_inspector(session)
     p.video.close_page(session)
-    p.forget_tasks(session)
+    p.forget_tasks(session, true)
     let _ = p.docs.remove(session)
     let _ = p.page_sizes.remove(session)
     let _ = p.popup_sizes.remove(session)
