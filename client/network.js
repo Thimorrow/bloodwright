@@ -597,6 +597,11 @@ export function installNetwork(page, command) {
       if (workerSession || frameSession) request._bodySession = workerSession ?? frameSession;
       if (workerSession) request._frameId ||= workerFrame;
       redirects.delete(prevId);
+      const incoming = page._documentRequest;
+      // Firefox names no document for a resource and can report the first ones
+      // of a document before its commit. Its response tells them apart.
+      if (page._driver.engine === 'firefox' && mainFrame && !request.isNavigationRequest() &&
+          incoming?._response && incoming._generation === page._generation) request._generation++;
       request._initialPopup = !!(page._opener && !page._generation && request.isNavigationRequest());
       if (mainFrame && request.isNavigationRequest()) page._documentRequest = request;
       const pending = page._pendingNavigation;

@@ -322,6 +322,33 @@ test('late Firefox aborts cannot unlock an inspector read during a replacement n
   }
 });
 
+test('Firefox keeps resources announced before the commit of their document', async t => {
+  const browser = await firefox.launch({ driverPath, executablePath:'/my firefox' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const signal = (name, requestId, resource = 'stylesheet', data = {}) =>
+    page._signal({name, resource, mainFrame:true, data:{requestId, method:'GET', url:'http://example.test/' + requestId, ...data}});
+  const commit = navigationId => page._signal({name:'navigation', mainFrame:true, data:{navigationId, url:'http://example.test/'}});
+  const failures = async () => Object.fromEntries((await page.requests()).map(r => [new URL(r.url()).pathname.slice(1), !!r.failure()]));
+  signal('request', 'first', 'document', {navigationId:'n1'});
+  signal('response', 'first', 'document', {status:200, headers:[]});
+  commit('n1');
+  signal('request', 'old');
+  signal('request', 'second', 'document', {navigationId:'n2'});
+  signal('request', 'old-late');
+  signal('response', 'second', 'document', {status:200, headers:[]});
+  signal('request', 'early');
+  commit('n2');
+  signal('response', 'early', 'stylesheet', {status:200, headers:[]});
+  signal('requestfinished', 'early');
+  assert.deepEqual(await failures(), {first:true, old:true, second:false, 'old-late':true, early:false});
+  signal('request', 'open');
+  signal('request', 'third', 'document', {navigationId:'n3'});
+  signal('response', 'third', 'document', {status:200, headers:[]});
+  commit('n3');
+  assert.equal((await failures()).open, true);
+});
+
 test('hidden preflights do not evict a real route or its pending response headers', async t => {
   const { browser } = await setup(t);
   const page = await browser.newPage();
