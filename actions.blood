@@ -358,19 +358,25 @@ const PROBE: str = r#"({
         // Start observing immediately. Mouse movement happens between these
         // samples and the final synchronous hit test, before the button goes down.
         let frame, timer, tick
+        // Without a frame rate limit two frames can be less than a millisecond
+        // apart, so a target moved by a timer looks still in both of them. Make
+        // the samples span a 60 Hz frame. Virtual time does not advance here.
+        const span = probe.browserName === 'chromium' && !frozen ? 16 : 0
         const sampleFrames = duration => new Promise((resolve, reject) => {
-            let samples = 0
+            let samples = 0, first
             // Background tabs can suspend animation frames indefinitely.
             // Still sample geometry twice and verify the actual hit target.
             function schedule() {
                 if (document.hidden) tick = clock.setTimeout(sample, 16)
                 else frame = clock.requestAnimationFrame(sample)
             }
-            function sample() {
+            function sample(time = clock.performance.now()) {
                 try {
                     const reason = check()
                     if (reason === 'resized') samples = 0
-                    else if (reason || ++samples === 2) return resolve(reason)
+                    else if (reason) return resolve(reason)
+                    else if (++samples === 1) first = time
+                    else if (time - first >= span) return resolve()
                     schedule()
                 } catch (error) {
                     reject(error)
@@ -731,17 +737,19 @@ priv fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) ne
         // A slow renderer can acknowledge the probe after the client's
         // deadline. Never begin a press then, and always finish an active one.
         if deadline > 0 && std.sys.Clock.now() / 1000000 >= deadline { fail BrowserError { message: "Pointer action timed out" } }
-        p.mouse_down(button, count)?
+        let ahead = p.mouse_down_ahead(button, count)?
         let session = p.session.clone()
         try { p.mouse_up(button, count)? } catch {
             BrowserError { message } => {
                 // A click handler can close its own page before the browser
                 // acknowledges the final release. Earlier failures still fail.
-                if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" { return }
+                if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" &&
+                    !p.press_rejected(ahead)? { return }
                 fail BrowserError { message }
             },
             _ => ?
         }
+        p.finish_press(ahead)?
     }
 }
 
