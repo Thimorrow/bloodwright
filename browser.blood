@@ -409,14 +409,20 @@ priv fn format_exit_status(status: std.sys.Exit) -> str {
     }
 }
 
-fn Page.pipe_closed_error(mut p: Page) -> BrowserError {
+fn Page.pipe_closed_error(mut p: Page) -> BrowserError needs { std.sys.Clock } {
     if p.attachment.connected {
         return BrowserError { message: "Target page, context or browser has been closed" }
     }
     if p.exit_status is .None {
-        p.exit_status = match (try p.process.try_wait()).ok() {
-            .Some(.Some(status)) => .Some(status),
-            _ => .None,
+        // The pipe can close just before the process has exited.
+        let deadline = std.sys.Clock.now() + 250000000
+        loop {
+            p.exit_status = match (try p.process.try_wait()).ok() {
+                .Some(.Some(status)) => .Some(status),
+                _ => .None,
+            }
+            if p.exit_status is .Some(_) || std.sys.Clock.now() >= deadline { break }
+            std.time.sleep(std.time.millis(5))
         }
     }
     if p.exit_status is .Some(status) {
@@ -425,7 +431,7 @@ fn Page.pipe_closed_error(mut p: Page) -> BrowserError {
     BrowserError { message: "Browser closed the debugging pipe" }
 }
 
-fn Page.write_pipe(mut p: Page, data: str) fails { std.sys.IoError, BrowserError } {
+fn Page.write_pipe(mut p: Page, data: str) needs { std.sys.Clock } fails { std.sys.IoError, BrowserError } {
     try { p.process.write_all(data)? } catch {
         std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
         e => fail e,
