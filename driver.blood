@@ -649,19 +649,10 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
         }
         if browser.client_eof() { return .None }
         if !browser.pipe_closed.is_empty() {
-            // Wait for the next client command so it receives the real browser
-            // exit diagnostic instead of an unexpected stdout EOF.
-            let line = browser.wait_client_line(25000000)?
-            if line is .Some(raw) {
-                let request = try { parse_command(raw)? } catch {
-                    std.json.Bad { .. } => {
-                        respond("", false, "Invalid driver request")?
-                        continue
-                    }
-                }
-                return .Some(request)
-            }
-            continue
+            // Notify the client immediately so disconnected/isConnected update
+            // and unwind serve() into active.close() to release temporary files.
+            std.sys.Stdio.write_out("{\"event\":\"browserClosed\",\"message\":${std.json.encode(browser.pipe_closed)}}\n")?
+            return .None
         }
         // Drain any already-buffered browser frames immediately, yielding as
         // soon as a client command arrives.
@@ -669,7 +660,7 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
         while browser.has_pending() && !browser.has_client_line() {
             let ok = try { browser.pump_within(500000)? } catch {
                 BrowserError { message } => {
-                    if message.starts_with("Browser closed the debugging pipe") {
+                    if message.starts_with("Browser closed the debugging pipe") || message == "Target page, context or browser has been closed" {
                         browser.pipe_closed = message
                         break
                     }
@@ -690,7 +681,7 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
         let slice_ns: u64 = if idle_us < 20000 { 500000 } else if idle_us < 100000 { 1000000 } else if idle_us < 300000 { 4000000 } else { 12000000 }
         let got = try { browser.pump_within(slice_ns)? } catch {
             BrowserError { message } => {
-                if message.starts_with("Browser closed the debugging pipe") {
+                if message.starts_with("Browser closed the debugging pipe") || message == "Target page, context or browser has been closed" {
                     browser.pipe_closed = message
                     false
                 } else {

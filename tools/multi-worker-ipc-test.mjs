@@ -24,13 +24,18 @@ function optionValue(name, fallback) {
 }
 
 const rounds = parsePositiveInt(optionValue('rounds', process.env.IPC_TEST_ROUNDS), 10);
-const maxWorkers = parsePositiveInt(optionValue('workers', process.env.IPC_TEST_WORKERS), 4);
+const rawWorkers = optionValue('workers', process.env.IPC_TEST_WORKERS);
+const maxWorkers = rawWorkers === undefined ? 4 : Number(rawWorkers);
+if (!Number.isInteger(maxWorkers) || maxWorkers < 2) {
+  throw new RangeError(`--workers must be an integer >= 2 (got ${rawWorkers})`);
+}
 const requestedEngines = optionValue('engines', process.env.IPC_TEST_ENGINES || 'chromium,webkit')
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
 const skipMocks = args.includes('--skip-mocks');
 const skipBrowsers = args.includes('--skip-browsers');
+const allowNoSandbox = args.includes('--allow-no-sandbox') || process.env.IPC_TEST_ALLOW_NO_SANDBOX === '1';
 
 function writeMockScript(dir, name, source) {
   const path = join(dir, name);
@@ -109,7 +114,8 @@ exit 17
     }
     console.log('mock webkit-early-exit-diagnostic: ok');
 
-    // 3. Chromium exiting after browser.version must report its exit code cleanly on newContext.
+    // 3. Chromium exiting after browser.version must emit disconnected, mark
+    // isConnected() false, and report its exit code cleanly on newContext.
     const dyingAfterVersion = writeMockScript(dir, 'dying-after-version.mjs', `#!/usr/bin/env node
 import { readSync, writeSync } from 'node:fs';
 const chunk = Buffer.alloc(4096);
@@ -133,7 +139,12 @@ for (;;) {
 `);
     const dyingCr = await chromium.launch({ executablePath: dyingAfterVersion, timeout: 10000 });
     try {
-      await new Promise(resolve => setTimeout(resolve, 150));
+      const disconnected = once(dyingCr, 'disconnected');
+      await Promise.race([
+        disconnected,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('disconnected event did not fire')), 3000)),
+      ]);
+      assert.equal(dyingCr.isConnected(), false);
       await assert.rejects(
         dyingCr.newContext(),
         /Browser closed the debugging pipe.*exit code 42/
@@ -171,7 +182,7 @@ setInterval(() => {}, 1000);
 }
 
 async function runBrowserRound(name, launcher, baseUrl, workerCount, contextsPerWorker, roundIndex) {
-  const launchOptions = name === 'chromium' && process.platform === 'linux' && process.getuid?.() === 0
+  const launchOptions = name === 'chromium' && allowNoSandbox
     ? { args: ['--no-sandbox', '--disable-dev-shm-usage'] }
     : {};
   const results = await Promise.allSettled(
@@ -221,6 +232,10 @@ async function runBrowserChecks() {
     ].filter(([name]) => requestedEngines.includes(name));
 
     for (const [name, launcher] of candidates) {
+      if (name === 'chromium' && process.platform === 'linux' && process.getuid?.() === 0 && !allowNoSandbox) {
+        console.log('chromium: skipped (running as root without --allow-no-sandbox; run as an unprivileged user to keep sandbox enabled)');
+        continue;
+      }
       const exe = browserExecutablePath(name);
       if (!exe || !findExecutable(exe)) {
         console.log(`${name}: skipped (executable not found)`);

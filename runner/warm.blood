@@ -154,10 +154,16 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64, 
 
 // Keep the worker's stderr pipe drained during long requests so chatty
 // browsers (e.g. WebKit/Firefox inheriting fd 2) never stall on a full 64 KiB pipe.
-priv fn drain_stderr(mut worker: std.sys.IoChild, mut kept: std.bytes.Bytes, max_bytes: u64) {
+// Bound each drain pass by both read count and wall-clock time so continuous
+// stderr output cannot starve test deadlines or cancellation checks.
+priv fn drain_stderr(mut worker: std.sys.IoChild, mut kept: std.bytes.Bytes, max_bytes: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 20000000
     let chunk = std.bytes.Bytes.new()
-    loop {
-        let got = try { worker.read_stderr_within(mut chunk, 1000000)? } catch {
+    for _ in 0..16 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let wait = std.num.min(deadline - now, 1000000)
+        let got = try { worker.read_stderr_within(mut chunk, wait)? } catch {
             std.sys.IoError { .. } => break,
         }
         if got == 0 { break }

@@ -210,8 +210,14 @@ export class Driver {
       });
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    for (const stream of [child, child.stdin, lines])
+    for (const stream of [child, lines])
       stream.on('error', error => this.#fail(error));
+    child.stdin.on('error', error => {
+      // On EPIPE the driver may have already written a final browserClosed
+      // diagnostic on stdout before exiting; let stdout drain before failing.
+      if (error?.code !== 'EPIPE' && error?.code !== 'ERR_STREAM_DESTROYED')
+        this.#fail(error);
+    });
     lines.on('line', line => this.#receive(line));
     lines.on('close', () => {
       if (!this.#shutdownAcknowledged)
@@ -376,7 +382,10 @@ export class Driver {
     const reply = { id, method, page, ...Promise.withResolvers() };
     this.#pending = reply;
     const written = new Promise((resolve, reject) => {
-      this.#child.stdin.write(JSON.stringify(request) + '\n', error => error ? reject(error) : resolve());
+      this.#child.stdin.write(JSON.stringify(request) + '\n', error => {
+        if (!error || error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') resolve();
+        else reject(error);
+      });
     });
     const [result] = await Promise.all([reply.promise, written]);
     // Deliver the notification in the caller's async context. The pipe
@@ -402,6 +411,17 @@ export class Driver {
     }
     if (response?.event === 'browserPid') {
       if (Number.isInteger(response.pid) && response.pid > 0) this.#browserPid = response.pid;
+      return;
+    }
+    if (response?.event === 'browserClosed') {
+      // Browser has already exited; clear its PID before reporting closure so
+      // #killTree() never signals a reused process group while letting the
+      // driver unwind and clean up its temporary profile.
+      this.#browserPid = undefined;
+      const message = typeof response.message === 'string' && response.message
+        ? response.message
+        : 'Browser closed the debugging pipe';
+      this.#fail(new Error(message), { preserveChild: true });
       return;
     }
     const allowEvent = Boolean(pending || this.pushEvents);
@@ -663,9 +683,15 @@ export class Driver {
   // Give up on a driver which cannot answer in time.
   abort(error) { this.#fail(error); }
 
-  #fail(error) {
-    if (this.#failure)
+  #fail(error, { preserveChild = false } = {}) {
+    if (this.#failure) {
+      if (!preserveChild) {
+        this.#killTree();
+        this.#child.stdout?.destroy();
+        this.#child.stderr?.destroy();
+      }
       return;
+    }
     this.#failure = error;
     for (const wake of [...this.#eventWaiters]) wake(error);
     this.#eventWaiters.clear();
@@ -674,6 +700,11 @@ export class Driver {
     this.#onClose();
     this.#pending?.reject(error);
     this.#pending = undefined;
+    if (preserveChild) {
+      // Let the driver finish unwinding active.close() (profile/downloads cleanup).
+      this.#child.stdin?.end();
+      return;
+    }
     this.#killTree();
     // Release inherited stdio handles so close() cannot hang on escaped descendants.
     this.#child.stdout?.destroy();

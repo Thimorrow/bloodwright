@@ -303,7 +303,14 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         if arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS
             || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         if extensions && arg == "--disable-extensions" { continue }
-        if args.contains(arg) && !arg.starts_with(PORT_FLAG) { continue }
+        if !arg.starts_with(PORT_FLAG) && args.contains(arg) {
+            // Preserve Chromium's last-switch-wins semantics by dropping earlier duplicates.
+            let kept: Vec<str> = []
+            for i in 0..args.len() {
+                if i < 4 || args[i] != arg { kept.push(args[i].clone()) }
+            }
+            args = kept
+        }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
             attachment.shared = true
@@ -789,6 +796,22 @@ test "BrowserSetup.apply deduplicates default switches and honors explicit overr
         let shm_count: u64 = 0
         for arg in cmd.args { if arg == "--disable-dev-shm-usage" { shm_count += 1 } }
         assert shm_count == 1
+    }
+}
+
+test "BrowserSetup.apply preserves last-switch-wins order when deduplicating repeated switches" {
+    provide { std.sys.Host } {
+        let setup = BrowserSetup {
+            args: ["--user-agent=A", "--user-agent=B", "--user-agent=A"],
+        }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec", "chromium", "chrome", "--remote-debugging-pipe", "--headless", "--user-data-dir=/tmp/old"]
+        let _ = setup.apply("chromium", "/tmp/new", mut cmd)?
+        let uas: Vec<str> = []
+        for arg in cmd.args {
+            if arg.starts_with("--user-agent=") { uas.push(arg.clone()) }
+        }
+        assert uas == ["--user-agent=B", "--user-agent=A"]
     }
 }
 

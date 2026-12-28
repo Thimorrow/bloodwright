@@ -30,20 +30,21 @@ const PINNED_REVISIONS = {
   webkit: 2413,
 };
 
-function browserCacheRoots() {
+function browserCacheRoots(repoBrowserDir = fileURLToPath(new URL('../.reference/browsers', import.meta.url))) {
   const mac = process.platform === 'darwin';
   const home = process.env.HOME !== undefined ? process.env.HOME : homedir();
-  const macCache = home ? join(home, 'Library', 'Caches', 'ms-playwright') : '';
-  const xdgCache = process.env.XDG_CACHE_HOME
-    ? join(process.env.XDG_CACHE_HOME, 'ms-playwright')
-    : (home ? join(home, '.cache', 'ms-playwright') : '');
+  const osCache = mac
+    ? (home ? join(home, 'Library', 'Caches', 'ms-playwright') : '')
+    : (process.env.XDG_CACHE_HOME
+      ? join(process.env.XDG_CACHE_HOME, 'ms-playwright')
+      : (home ? join(home, '.cache', 'ms-playwright') : ''));
   const raw = [
     process.env.PW_BROWSER_DIR || '',
     process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== '0'
       ? process.env.PLAYWRIGHT_BROWSERS_PATH
       : '',
-    fileURLToPath(new URL('../.reference/browsers', import.meta.url)),
-    ...(mac ? [macCache, xdgCache] : [xdgCache, macCache]),
+    repoBrowserDir || '',
+    osCache,
   ];
   const seen = new Set();
   const roots = [];
@@ -58,32 +59,43 @@ function browserCacheRoots() {
 }
 
 function headlessShellCandidates() {
-  const mac = process.platform === 'darwin';
   const arm = process.arch === 'arm64';
-  const macPlats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64', 'mac-arm64'];
-  const linuxPlats = arm ? ['linux-arm64', 'linux64'] : ['linux64', 'linux-arm64'];
-  const plats = mac ? [...macPlats, ...linuxPlats] : [...linuxPlats, ...macPlats];
-  return [
-    ...plats.map(p => `chrome-headless-shell-${p}/chrome-headless-shell`),
-    ...plats.map(p => `chrome-${p}/headless_shell`),
-    'chrome-linux/headless_shell',
-  ];
+  if (process.platform === 'darwin') {
+    // Apple Silicon macOS can also execute x64 builds under Rosetta.
+    const plats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64'];
+    return [
+      ...plats.map(p => `chrome-headless-shell-${p}/chrome-headless-shell`),
+      ...plats.map(p => `chrome-${p}/headless_shell`),
+    ];
+  }
+  if (process.platform === 'linux') {
+    const plats = arm ? ['linux-arm64'] : ['linux64'];
+    return [
+      ...plats.map(p => `chrome-headless-shell-${p}/chrome-headless-shell`),
+      ...plats.map(p => `chrome-${p}/headless_shell`),
+      ...(arm ? [] : ['chrome-linux/headless_shell']),
+    ];
+  }
+  return [];
 }
 
 function fullChromiumCandidates() {
-  const mac = process.platform === 'darwin';
   const arm = process.arch === 'arm64';
-  const macPlats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64', 'mac-arm64'];
-  const linuxPlats = arm ? ['linux-arm64', 'linux64', 'linux'] : ['linux64', 'linux-arm64', 'linux'];
-  const macPaths = macPlats.map(p => `chrome-${p}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`);
-  const linuxPaths = linuxPlats.map(p => `chrome-${p}/chrome`);
-  return mac ? [...macPaths, ...linuxPaths] : [...linuxPaths, ...macPaths];
+  if (process.platform === 'darwin') {
+    const plats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64'];
+    return plats.map(p => `chrome-${p}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`);
+  }
+  if (process.platform === 'linux') {
+    const plats = arm ? ['linux-arm64', 'linux'] : ['linux64', 'linux'];
+    return plats.map(p => `chrome-${p}/chrome`);
+  }
+  return [];
 }
 
 function firefoxCandidates() {
-  return process.platform === 'darwin'
-    ? ['firefox/Nightly.app/Contents/MacOS/firefox', 'firefox/firefox']
-    : ['firefox/firefox', 'firefox/Nightly.app/Contents/MacOS/firefox'];
+  if (process.platform === 'darwin') return ['firefox/Nightly.app/Contents/MacOS/firefox'];
+  if (process.platform === 'linux') return ['firefox/firefox'];
+  return [];
 }
 
 function findInDir(dir, candidates) {
@@ -124,26 +136,26 @@ function findRevisionExecutable(roots, prefix, pinnedRevision, candidates) {
 
 // The headless shell cannot open windows. Playwright downloads the full
 // Chromium build of the same revision separately.
-function headedChromium() {
+function headedChromium(repoBrowserDir) {
   const configured = process.env.CHROMIUM_HEADED ||
     process.env.BLOOD_CHROMIUM_FULL ||
     (/(?:headless[-_]shell)/.test(process.env.CHROMIUM || 'headless_shell') ? undefined : process.env.CHROMIUM);
   if (configured) return findExecutable(configured) ?? configured;
-  const path = findRevisionExecutable(browserCacheRoots(), 'chromium', PINNED_REVISIONS.chromium, fullChromiumCandidates());
+  const path = findRevisionExecutable(browserCacheRoots(repoBrowserDir), 'chromium', PINNED_REVISIONS.chromium, fullChromiumCandidates());
   if (!path) throw Error('Headed mode requires the full Chromium build of Playwright 1.66.1. Run ./pw install --headed or set CHROMIUM_HEADED.');
   return path;
 }
 
-export function browserExecutablePath(engine, headed = false) {
+export function _browserExecutablePathForTest(engine, headed = false, { repoBrowserDir } = {}) {
   if (engine === 'blood') {
     const command = process.env.BLOOD_BROWSER || 'blood-browser';
     return findExecutable(command) ?? command;
   }
-  if (headed && engine === 'chromium') return headedChromium();
+  if (headed && engine === 'chromium') return headedChromium(repoBrowserDir);
 
   const configured = process.env[engine.toUpperCase()];
   if (configured) return findExecutable(configured) ?? configured;
-  const roots = browserCacheRoots();
+  const roots = browserCacheRoots(repoBrowserDir);
   if (engine === 'chromium') {
     return findRevisionExecutable(roots, 'chromium_headless_shell', PINNED_REVISIONS.chromium_headless_shell, headlessShellCandidates())
       ?? findRevisionExecutable(roots, 'chromium', PINNED_REVISIONS.chromium, fullChromiumCandidates())
@@ -157,6 +169,10 @@ export function browserExecutablePath(engine, headed = false) {
     return findRevisionExecutable(roots, 'webkit', PINNED_REVISIONS.webkit, ['pw_run.sh']) ?? '';
   }
   return '';
+}
+
+export function browserExecutablePath(engine, headed = false) {
+  return _browserExecutablePathForTest(engine, headed);
 }
 
 export function createInstrumentation() {
