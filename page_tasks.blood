@@ -35,10 +35,12 @@ fn Page.task_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json.B
     true
 }
 
-fn Page.forget_tasks(mut p: Page, page: str) {
+// An operation can finish right before its page closes. Its owner still
+// collects that reply, so only drop it when the caller does not keep it.
+fn Page.forget_tasks(mut p: Page, page: str, keep_finished: bool = false) {
     let closing: Vec<u64> = []
     for id in p.page_tasks.keys_view() {
-        if p.page_tasks.get_view(id) is .Some(task) && task.page == page { closing.push(id) }
+        if p.page_tasks.get_view(id) is .Some(task) && task.page == page && (!keep_finished || task.reply.is_empty()) { closing.push(id) }
     }
     for id in closing { let _ = p.page_tasks.remove(id) }
 }

@@ -143,3 +143,32 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await assert.rejects(child.evaluate(() => 1), /detached/i);
   });
 }
+
+// Firefox commits an error document after a failed navigation and gives it an
+// id of its own. Hold it back until the next navigation has started.
+test('firefox a late error document does not interrupt the next navigation', {
+  skip:!process.env.FIREFOX, timeout:45000,
+}, async t => {
+  const {baseURL, context, page} = await fixture(t, 'firefox');
+  await context.setOffline(true);
+  const signal = page._signal, held = [];
+  let failed = false, released = false;
+  page._signal = (event, reply) => {
+    if (!released && failed && ['navigationpending', 'navigation', 'DOMContentLoaded', 'load'].includes(event.name)) {
+      held.push([event, reply]);
+      return;
+    }
+    if (event.name === 'navigationaborted') failed = true;
+    return signal(event, reply);
+  };
+  await assert.rejects(page.goto('/blocked'), /Navigation failed/);
+  while (!held.some(([event]) => event.name === 'DOMContentLoaded')) await page.evaluate('0').catch(() => {});
+  await context.setOffline(false);
+  const next = page.goto('/first');
+  await new Promise(resolve => setImmediate(resolve));
+  released = true;
+  for (const args of held) signal(...args);
+  assert.equal((await next).url(), baseURL + '/first');
+  assert.equal(page.url(), baseURL + '/first');
+  assert.equal(await page.title(), '/first');
+});
