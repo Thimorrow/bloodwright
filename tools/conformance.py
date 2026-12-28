@@ -305,6 +305,10 @@ def main():
     env = dict(os.environ, BLOOD_UPSTREAM_URL='http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE='1',
                BLOOD_UPSTREAM_HEADED='1' if args.headed else '0')
     env.pop('BLOOD_UPSTREAM_CHANNEL', None)
+    if args.browser == 'blood':
+        # Specs that start Chromium another way must fail here, not pass as Blood Browser.
+        env.update(CHROMIUM='/not-used-with-blood/headless-shell', BLOOD_CHROMIUM_FULL='/not-used-with-blood/chromium',
+                   CHROMIUM_HEADED='/not-used-with-blood/chromium')
     if args.channel:
         script = "import {channelExecutable} from './client/channels.js'; console.log(channelExecutable('chromium', process.argv[1]))"
         executable = subprocess.check_output(['node', '--input-type=module', '-e', script, args.channel], text=True).strip()

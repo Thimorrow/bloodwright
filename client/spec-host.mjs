@@ -475,6 +475,9 @@ function formatErrors(errors) {
 // A call which timed out fails once more when its page closes.
 const lateErrors = info => info._clock.lateErrors.splice(0).filter(error => !info._reported?.has(error));
 
+// Upstream specs launch `playwright.chromium` directly. Never let that start Chromium in a Blood Browser run.
+const upstreamPlaywright = (playwright, engine) => engine === 'blood' ? {...playwright, chromium:engines.blood} : playwright;
+
 class WorkerSession {
   constructor(engineName) {
     this.engineName = engineName;
@@ -490,7 +493,7 @@ class WorkerSession {
     this.fixtureRunner.setExternal('browserName', engineName);
     const upstream = buildUpstreamFixtures(engineName);
     if (project || inline || upstream) {
-      let playwright = upstream && engineName === 'blood' ? {...engines, chromium:engines.blood} : engines;
+      let playwright = upstream ? upstreamPlaywright(engines, engineName) : engines;
       if (inline || project) {
         const persistent = type => async (directory, options) => {
           const defaults = this.attemptInfo?._contextDefaults;
@@ -742,12 +745,12 @@ class WorkerSession {
         this.fixtureRunner.setExternal('httpsServer',this.servers.httpsServer);
         this.fixtureRunner.setExternal('proxyServer',this.servers.proxyServer);
         this.fixtureRunner.setExternal('socksPort',this.servers.socksPort);
-        this.fixtureRunner.setExternal('playwright',(await import('../tools/reference-playwright.mjs')).playwright);
+        this.fixtureRunner.setExternal('playwright', upstreamPlaywright((await import('../tools/reference-playwright.mjs')).playwright, this.engineName));
       }
       this.servers.reset();
     }
     if (selectorRegistration)
-      this.fixtureRunner.setExternal('playwright', (await import('../tools/reference-playwright.mjs')).playwright);
+      this.fixtureRunner.setExternal('playwright', upstreamPlaywright((await import('../tools/reference-playwright.mjs')).playwright, this.engineName));
     const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,

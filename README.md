@@ -92,11 +92,11 @@ Results with 0.1.12 on an Apple silicon Mac, December 2026:
 | Check | Result |
 | --- | --- |
 | Agent and MCP tests: open, read, click, type, origin policy | Passed |
-| 190 original Playwright files, 3,523 cases | 3,421 passed, 65 failed, 31 skipped, 2 failed as expected, 4 passed although Chromium is expected to fail |
+| 190 original Playwright files, 3,523 cases | 3,428 passed, 58 failed, 31 skipped, 2 failed as expected, 4 passed although Chromium is expected to fail |
 | First page in an agent session, median | 24 ms, Chromium 145 ms |
 | Memory of the process tree after one form | 48 MB, Chromium 297 MB |
 
-30 of the 65 failures are recorder and inspector tests that need Chromium itself. Five hit the 10 second limit of that run and passed alone with 30 seconds. The other 30 are differences in Blood Browser or its integration, mainly resource timing, offline service workers, a few macOS shortcuts, user agent client hints and `page.url()` lagging briefly after a script changes the URL. The run hid Chromium so that no case could pass with it. Repeat it with `python3 tools/conformance.py --browser blood --extended`. Upstream specs then see the browser name `chromium`, because they fall back to Firefox expectations for unknown names.
+30 of the 58 failures are recorder and inspector tests that need Chromium itself. The other 28 are differences in Blood Browser or its integration, mainly resource timing, offline service workers, a few macOS shortcuts, user agent client hints and closing pages with a loading frame. `page.url()` can lag briefly after a script changes the URL, so two more cases fail in some runs. The run hides Chromium so that no case can pass with it. Repeat it with `python3 tools/conformance.py --browser blood --extended --timeout 30000`. Upstream specs then see the browser name `chromium`, because they fall back to Firefox expectations for unknown names.
 
 ## Android emulator tests
 
