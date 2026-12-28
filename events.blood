@@ -55,6 +55,13 @@ priv fn Page.send_dialog_reply(mut p: Page, source: str, kind: str, accept: bool
     if p.attachment.shared { let _ = p.quiet.insert(p.id) }
     let cmd = "{\"id\":${p.id},\"method\":\"$method\",\"$session_key\":${std.json.encode(source)},\"params\":{\"accept\":$accept$prompt$extra}}\0"
     p.process.write_all(cmd)?
+    // Chromium reports the dialog as closed before its renderer has returned
+    // from the handler, and drops a new close until then. Wait for the renderer.
+    if p.engine == "chromium" && p.interactive && kind == "beforeunload" && !accept {
+        p.id += 1
+        p.dismissals.insert(source.clone(), p.id)
+        p.process.write_all("{\"id\":${p.id},\"method\":\"Runtime.evaluate\",\"sessionId\":${std.json.encode(source)},\"params\":{\"expression\":\"0\"}}\0")?
+    }
 }
 
 // The client answers a deferred dialog outside the serialized command queue.
@@ -114,8 +121,9 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     // Firefox sends dialogClosed from inside removeTab. Page.handleDialog
     // only returns after the nested event loop has unwound. A new close
     // before then can discard the tab without dispatching beforeunload.
-    if p.engine == "firefox" && p.dismissals.get_cloned(source) is .Some(id) {
-        if method == "Page.dialogClosed" { return }
+    // Chromium answers the evaluation sent after the reply.
+    if p.dismissals.get_cloned(source) is .Some(id) {
+        if method == "Page.dialogClosed" || method == "Page.javascriptDialogClosed" { return }
         if msg.u64_or("id", 0)? == id {
             let _ = p.dismissals.remove(source)
             return std.sys.Stdio.write_out("{\"event\":\"signal\",\"name\":\"dialogclosed\",\"page\":${std.json.encode(source)},\"data\":{}}\n")?
