@@ -66,7 +66,7 @@ try {
   const manifest = {
     name:'bloodwright', version, ...(windows ? {private:true} : {}), description:'Experimental Blood browser driver and TypeScript test runner', license:'Apache-2.0',
     repository:{type:'git', url:'git+https://github.com/Thimorrow/bloodwright.git'},
-    os:windows ? ['win32'] : ['darwin','linux','win32'], cpu:windows ? ['x64'] : ['arm64','x64'], engines:{node:'>=25.9.0'},
+    os:windows ? ['win32'] : ['darwin','linux','win32'], cpu:windows ? ['x64'] : ['arm64','x64'], engines:{node:'^24.11.0 || >=25.9.0'},
     bin:{bloodwright:'bin.mjs'},
     files:['NOTICE','package.blood','libexec','bin.mjs','windows.mjs','tools/engines.sh','native','licenses','client'],
     dependencies:{'playwright-core':deps['playwright-core'], typescript:deps.typescript, json5:deps.json5},

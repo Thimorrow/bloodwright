@@ -95,7 +95,7 @@ test('HTTPS proxy receives ALPN offer containing http/1.1 and rejects failed han
     key,
     ALPNCallback: info => {
       offered = info.protocols;
-      return false;
+      return undefined;
     },
   });
   const port = await listen(proxy);
