@@ -2,7 +2,7 @@ namespace playwright
 
 // Evaluate on the same remote object as actions. Only the latest bounded set
 // holds nodes strongly. A weak reverse index preserves identity across reorders.
-priv const SNAPSHOT: str = r#"function(serial) {
+priv const SNAPSHOT: str = r#"function(serial, textLimit) {
     const elements = [], refs = new Map()
     const ids = this.ids ??= new WeakMap()
     let truncated = false
@@ -12,10 +12,12 @@ priv const SNAPSHOT: str = r#"function(serial) {
         return s.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
     }
     function compact(s, limit = 120) {
-        // A title or link label can echo the URL even without reading href.
-        const clean = bound(s || '', 2048).replace(/[\s\u200b]+/g, ' ').trim()
-            .replace(/\b(?:[a-z][\w+.-]*:\/\/|data:|blob:|mailto:|javascript:|www\.)\S+/gi, '…')
+        const clean = hideUrls(bound(s || '', 2048).replace(/[\s\u200b]+/g, ' ').trim())
         return bound(clean, limit).toWellFormed()
+    }
+    // A title or link label can echo the URL even without reading href.
+    function hideUrls(s) {
+        return s.replace(/\b(?:[a-z][\w+.-]*:\/\/|data:|blob:|mailto:|javascript:|www\.)\S+/gi, '…')
     }
 
     const namedByText = new Set(['heading','link','button','tab','checkbox','radio','switch',
@@ -46,8 +48,9 @@ priv const SNAPSHOT: str = r#"function(serial) {
         el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})
     // Never use a control's value, selected option, or editable text as a
     // name, including when a label wraps the control or points at it by ID.
-    const privateText = 'script,style,noscript,textarea,select,option,output,[contenteditable]:not([contenteditable=false i]),' +
+    const editable = 'script,style,noscript,textarea,select,option,[contenteditable]:not([contenteditable=false i]),' +
         '[role~=textbox i],[role~=searchbox i],[role~=combobox i],[role~=listbox i],[role~=spinbutton i]'
+    const privateText = 'output,' + editable
     function text(root) {
         if (!root) return ''
         const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
@@ -84,6 +87,31 @@ priv const SNAPSHOT: str = r#"function(serial) {
             compact(el.getAttribute('placeholder')) || compact(el.getAttribute('title'))
     }
 
+    // Visible text of the document, one line per block. Leaves out what the
+    // user typed, like the names above.
+    function pageText(limit) {
+        const walk = document.createTreeWalker(document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
+        let result = '', block, visited = 0, cut = false
+        for (let node; (node = walk.nextNode());) {
+            if (++visited > 20000 || result.length > 2 * limit + 4096) { cut = true; break }
+            if (node.nodeName === 'BR') result += '\n'
+            if (node.nodeType !== Node.TEXT_NODE) continue
+            if (!node.data.trim()) { result += ' '; continue }
+            let el = node.parentElement
+            if (el.closest(editable)) continue
+            // An element with display: contents has no box of its own.
+            while (el.parentElement && getComputedStyle(el).display === 'contents') el = el.parentElement
+            if (!visible(el)) continue
+            const spaces = getComputedStyle(el).whiteSpace.startsWith('pre') ? /[^\S\n]+/g : /\s+/g
+            while (el.parentElement && /^(inline|contents)/.test(getComputedStyle(el).display)) el = el.parentElement
+            if (el !== block) result += '\n'
+            block = el
+            result += node.data.replace(spaces, ' ')
+        }
+        const clean = hideUrls(result).replace(/\s*\n\s*/g, '\n').replace(/ +/g, ' ').trim()
+        return {text:clean.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').toWellFormed(), textTruncated:cut || clean.length > limit}
+    }
+
     const title = compact(document.title, 160)
     const walk = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT)
     let visited = 0
@@ -104,13 +132,19 @@ priv const SNAPSHOT: str = r#"function(serial) {
         elements.push(item)
     }
     this.refs = refs
-    return JSON.stringify({title, elements, truncated})
+    return JSON.stringify({title, elements, truncated, ...textLimit && pageText(textLimit)})
 }"#
 
 pub fn Page.snapshot(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.snapshot_text(0)?
+}
+
+// Includes up to `limit` UTF-16 code units of visible page text. 0 leaves it out.
+fn Page.snapshot_text(mut p: Page, limit: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.open()?
     let id = p.probe()?
     // Command IDs increase across all tabs and navigations in this browser.
-    p.invoke(id, "function(){return ($SNAPSHOT).call(this,'${p.id}')}")?
+    p.invoke(id, "function(){return ($SNAPSHOT).call(this,'${p.id}',$limit)}")?
 }

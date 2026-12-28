@@ -23,6 +23,8 @@ References belong to the current document and identify nodes rather than positio
 - `id` is an optional string. A request can contain up to 32 ordered `actions`. Input is limited to 1 MiB per line.
 - Use `goto` with an absolute HTTP(S) URL. The direct JSON protocol also accepts `file:///` URLs. For `click`, `dblclick`, `hover`, `fill`, `press` and `expectText`, pass exactly one of `ref` or `selector`. The last three require a string `value`.
 - `observe` defaults to `delta`. The first observation, a navigation, a reset or an explicit `"observe":"full"` returns a full page. Use `"observe":"none"` for no observation. A bare `{}` asks for a fresh observation.
+- `includeText` adds up to that many characters of visible page text as `text`, for example `"includeText":4000`. The maximum is 20,000. It is off by default. `textTruncated` tells you if text is missing. A delta leaves out `text` if it did not change since the previous observation that asked for it. Text in frames and shadow roots, typed values and full URLs are omitted.
+- `settleMs` waits before the observation until title, elements and requested text stay the same for that many milliseconds, for example `"settleMs":500`. The maximum is 5,000. A page that keeps changing is observed after ten seconds. Choose a value above the longest expected pause. If you know the result, `expectText` is faster.
 - A delta carries `base` and `revision`. Apply `removed` IDs and `upsert` elements, then apply `order` when present. Keep omitted fields unchanged. If revisions differ from your local state, ask for a full response. A large delta can be replaced by a full response.
 - Actions run in sequence. Invalid requests fail before action execution. An execution error reports the number of completed actions. Previous side effects remain. Do not retry the whole batch blindly. `elapsedUs` counts driver processing time and excludes browser startup.
 - `{"reset":true}` starts a fresh browser context. `{"close":true}` or EOF closes the session. A closed session cannot be restored.
@@ -42,7 +44,7 @@ Configure a local MCP client to start the absolute path of `pw` with arguments `
 }
 ```
 
-The [stdio server](mcp.blood) handles initialization, ping, tool discovery and `browser_step`. Pass `actions`, `observe` or `reset` as tool arguments. Read the resulting JSON from the first text block. EOF ends the session. The tool does not expose arbitrary JavaScript evaluation or a filesystem-write operation. Direct file navigation is disabled in this mode. This is not a network sandbox. Only connect trusted clients and keep authorization for consequential actions outside the driver.
+The [stdio server](mcp.blood) handles initialization, ping, tool discovery and `browser_step`. Pass `actions`, `observe`, `includeText`, `settleMs` or `reset` as tool arguments. Read the resulting JSON from the first text block. EOF ends the session. The tool does not expose arbitrary JavaScript evaluation or a filesystem-write operation. Direct file navigation is disabled in this mode. This is not a network sandbox. Only connect trusted clients and keep authorization for consequential actions outside the driver.
 
 ### Named tools for a local application
 

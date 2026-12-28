@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,6 +79,34 @@ class AgentTests(unittest.TestCase):
                 self.assertEqual(stale["completed"], 0)
                 self.assertNotIn("never-echo-this", json.dumps(stale))
                 self.assertTrue(send(p, {"close":True})["ok"])
+
+    def test_text_and_settling(self):
+        page = """<title>Order</title><p>Arrives on <b>3 May</b>.</p><div style="display:contents">Paid</div>
+            <p hidden>secret-a</p><textarea>secret-b</textarea><div contenteditable>secret-c</div><p>See https://x.test/?token=1</p>
+            <button onclick="setTimeout(()=>this.textContent='Saved',300)">Save</button>
+            <a href="next.html" onclick="event.preventDefault();setTimeout(()=>location=this.href,200)">Next</a>"""
+        with tempfile.TemporaryDirectory() as work:
+            first, second = Path(work, 'order.html'), Path(work, 'next.html')
+            first.write_text('<meta charset=utf-8>' + page, encoding='utf-8')
+            second.write_text('<h1>Done</h1><script>setInterval(()=>document.title=performance.now(),20)</script>', encoding='utf-8')
+            for engine in ("chromium", "firefox", "webkit"):
+                with self.subTest(engine=engine), session(engine) as p:
+                    go = {"op":"goto", "url":first.as_uri()}
+                    self.assertNotIn("text", send(p, {"actions":[go]})["observation"]["page"])
+                    seen = send(p, {"actions":[go], "includeText":1000})["observation"]["page"]
+                    self.assertEqual(seen["text"], "Arrives on 3 May.\nPaid\nSee …\nSave Next")
+                    self.assertFalse(seen["textTruncated"])
+                    self.assertNotIn("text", send(p, {"includeText":1000})["observation"])
+                    short = send(p, {"includeText":7})["observation"]
+                    self.assertEqual((short["text"], short["textTruncated"]), ("Arrives", True))
+                    click = {"op":"click", "selector":"button"}
+                    self.assertNotIn("Saved", json.dumps(send(p, {"actions":[click]})))
+                    send(p, {"actions":[go]})
+                    self.assertIn("Saved", json.dumps(send(p, {"actions":[click], "settleMs":600})))
+                    # The document changes while settling and the next one never rests.
+                    moved = send(p, {"actions":[{"op":"click", "selector":"a"}], "settleMs":400})
+                    self.assertIn("Done", json.dumps(moved))
+                    self.assertGreater(moved["elapsedUs"], 9_000_000)
 
     def test_preflight_and_framing(self):
         with session("chromium") as p:
