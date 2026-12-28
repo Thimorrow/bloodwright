@@ -11,7 +11,7 @@ Der Quellcode steht unter der [Apache-2.0-Lizenz](LICENSE). Beachte auch die [Hi
 
 [Website](https://bloodwright.thimofej.de) · [npm](https://www.npmjs.com/package/bloodwright)
 
-Das Paket enthält die Programme für macOS und Linux mit glibc, jeweils für arm64 und x64. Du brauchst Node 25.9.0 oder neuer mit npm. Unter [Windows x64](RELEASING.md#windows-x64) läuft Bloodwright experimentell ohne WSL. Dafür brauchst du Node x64 und das Visual C++ Redistributable.
+Das Paket enthält die Programme für macOS und Linux mit glibc, jeweils für arm64 und x64. Du brauchst Node 24 LTS (ab 24.11.0) oder Node ab 25.9.0, jeweils mit npm. Unter [Windows x64](RELEASING.md#windows-x64) läuft Bloodwright experimentell ohne WSL. Dafür brauchst du Node x64 und das Visual C++ Redistributable.
 
 ```sh
 npm install -D bloodwright

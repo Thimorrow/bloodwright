@@ -1,6 +1,6 @@
 # Playwright-Client für Blood
 
-Der Client setzt Node ab 22.18 und den kompilierten Blood-Treiber voraus. Getestet wurde mit Node 25.9.0. Er benötigt keine installierten npm-Pakete, außer `playwright-core` für den Vergleich von JPEG- und WebP-Vorlagen. Für den Bildvergleich enthält er eine ISC-lizenzierte Kopie von [pixelmatch](third_party/pixelmatch.js) und eine Portierung von Playwrights [SSIM-Vergleich](third_party/ssim-cie94.js). Die Typen stehen in [index.d.ts](index.d.ts) und [test.d.ts](test.d.ts). Die Browser-Builds kommen aus Playwright 1.66.1.
+Der Client setzt Node 24 LTS (ab 24.11.0) oder Node ab 25.9.0 und den kompilierten Blood-Treiber voraus. Er benötigt keine installierten npm-Pakete, außer `playwright-core` für den Vergleich von JPEG- und WebP-Vorlagen. Für den Bildvergleich enthält er eine ISC-lizenzierte Kopie von [pixelmatch](third_party/pixelmatch.js) und eine Portierung von Playwrights [SSIM-Vergleich](third_party/ssim-cie94.js). Die Typen stehen in [index.d.ts](index.d.ts) und [test.d.ts](test.d.ts). Die Browser-Builds kommen aus Playwright 1.66.1.
 
 Für isolierte Testseiten lässt sich `bypassCSP: true` beim Anlegen eines Browserkontexts setzen. Standardmäßig bleibt die Content Security Policy der Seite aktiv. Die Option ändert die Browser-Sandbox nicht.
 

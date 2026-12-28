@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
@@ -187,7 +187,7 @@ test('snapshot lookup refuses linked roots, folders and baseline files', {skip: 
 
   symlinkSync(outside, f.snapshots);
   f.run(() => assert.throws(() => expect('private').toMatchSnapshot('status.txt'), /regular snapshot directory/));
-  rmSync(f.snapshots);
+  unlinkSync(f.snapshots);
   mkdirSync(f.snapshots);
   symlinkSync(outside, join(f.snapshots, 'nested'));
   symlinkSync(outsideFile, join(f.snapshots, 'status-chromium.txt'));

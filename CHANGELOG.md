@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.
 - `browser_step` and the agent protocol accept `includeText` for visible page text and `settleMs` to wait until the page stops changing.
 - Actions wait up to 30 seconds for an element by default instead of 3. In tests only the test timeout limits them, as in Playwright, and the error names the waiting line.
 - Numeric matchers such as `toBeGreaterThan` reject `null`, strings and other non-numeric values instead of converting them.

@@ -4,7 +4,7 @@ An experimental browser driver and TypeScript test runner written in Blood. Runs
 
 ## Install
 
-Use Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64), or x64 Node on Windows. The experimental Windows build requires the Microsoft Visual C++ x64 runtime. Windows ARM64 and Alpine Linux are unsupported.
+Use Node 24 LTS (24.11.0 or later) or Node 25.9.0 or later on macOS or glibc Linux (arm64 or x64), or x64 Node on Windows. The experimental Windows build requires the Microsoft Visual C++ x64 runtime. Windows ARM64 and Alpine Linux are unsupported.
 
 ```sh
 npm install -D bloodwright

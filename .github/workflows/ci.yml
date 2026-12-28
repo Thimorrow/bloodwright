@@ -42,7 +42,8 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '25.9.0'
+          # The oldest supported version. Development and releases use .node-version.
+          node-version: '24.11.0'
           package-manager-cache: false
 
       - name: Install Blood
