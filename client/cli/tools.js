@@ -236,8 +236,15 @@ async function requests(session, tab, params, response) {
   const filter = params.filter && new RegExp(params.filter);
   const lines = [];
   let hidden = 0;
+  // Page and service worker events arrive over different CDP sessions.
+  // Sort their shared monotonic timestamps without renumbering request IDs.
+  const entries = [];
   tab.requests.forEach((request, index) => {
-    if (!request || (!params.all && index < tab.firstRequest)) return;
+    if (request && (params.all || index >= tab.firstRequest)) entries.push({request, index});
+  });
+  if (entries.some(({request}) => request.isServiceWorker))
+    entries.sort((a, b) => a.request._timestamp - b.request._timestamp || a.index - b.index);
+  entries.forEach(({request, index}) => {
     const reply = request.existingResponse();
     if (!params.static && !['fetch', 'xhr'].includes(request.resourceType()) && reply && reply.status() < 400) { hidden++; return; }
     if (filter && !filter.test(request.url())) return;

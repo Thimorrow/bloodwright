@@ -9,6 +9,7 @@ import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '../index.js';
+import { tools } from '../cli/tools.js';
 
 const main = fileURLToPath(new URL('../cli/main.js', import.meta.url));
 const ffmpeg = fileURLToPath(new URL(
@@ -180,4 +181,16 @@ test('CLI highlight, recording, video, and service worker devtools', async t => 
   assert.ok((missing.stdout + missing.stderr).includes(`expected executable at ${emptyBrowsers}`));
   assert.match(missing.stdout + missing.stderr, /playwright-cli install-browser ffmpeg/);
   assert.doesNotMatch(missing.stdout + missing.stderr, /npx playwright install ffmpeg/);
+});
+
+test('CLI orders late page events by start time and keeps their request IDs', async () => {
+  const request = (name, time, worker) => ({
+    _timestamp:time, isServiceWorker:worker, method:() => 'GET', url:() => 'http://localhost/' + name,
+    resourceType:() => 'fetch', existingResponse:() => ({status:() => 200, statusText:() => 'OK'}),
+  });
+  const requests = [request('worker', 2, true), request('page', 1, false)];
+  let output;
+  await tools.requests({}, {requests, firstRequest:0, drain:async () => {}}, {}, {text:value => output = value});
+  assert.equal(output, '2. [GET] http://localhost/page => [200] OK\n1. [GET] http://localhost/worker => [200] OK (service worker)');
+  assert.equal(requests[0].url(), 'http://localhost/worker');
 });

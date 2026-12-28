@@ -118,6 +118,7 @@ class Tab {
         const key = `${sessionId}:${params.requestId}`;
         const entry = {
           isServiceWorker:true,
+          _timestamp:params.timestamp,
           method:() => req.method,
           url:() => req.url,
           resourceType:() => resourceType,

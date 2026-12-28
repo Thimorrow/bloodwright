@@ -35,8 +35,11 @@ export class SharedBrowser {
       evaluations:new Map(), offers:new Map(), acknowledged:new Map(), left:false};
     this.#clients.add(client);
     const upstream = client.upstream = this.#open(text => this.#fromBrowser(client, text), () => {
-      this.#forget(client);
-      closed();
+      if (client.finishLeave) void this.#forget(client).finally(client.finishLeave);
+      else {
+        void this.#forget(client);
+        closed();
+      }
     });
     return {
       send:text => this.#fromClient(client, text),
@@ -96,13 +99,18 @@ export class SharedBrowser {
   }
 
   #fromClient(client, text) {
+    if (client.left) return;
     const message = JSON.parse(text);
     const {id, method, params = {}, sessionId} = message;
-    const reply = (result = {}) => { if (!client.left) client.deliver(JSON.stringify({id, sessionId, result})); };
+    const reply = (result = {}) => { if (!client.left || method === 'Blood.leave') client.deliver(JSON.stringify({id, sessionId, result})); };
     if (typeof method === 'string' && method.startsWith('Blood.')) {
       const refuse = error => { if (!client.left) client.deliver(JSON.stringify({id, sessionId, error:{code:-32000, message:error.message}})); };
       return void Promise.resolve().then(() => this.#command(client, method.slice(6), params, sessionId)).then(reply, refuse);
     }
+    if (method === 'Emulation.setDeviceMetricsOverride' && client.sessions.get(sessionId)?.type === 'page')
+      client.sessions.get(sessionId).metrics = params;
+    if (method === 'Emulation.clearDeviceMetricsOverride' && client.sessions.has(sessionId))
+      delete client.sessions.get(sessionId).metrics;
     if (method === 'Target.createBrowserContext' && params.disposeOnDetach) {
       // The context stays for the other clients, and for later ones.
       delete params.disposeOnDetach;
@@ -138,10 +146,14 @@ export class SharedBrowser {
   }
 
   // A command of the relay itself on a session of this client.
-  #request(client, sessionId, method, params) {
+  #request(client, sessionId, method, params, timeout) {
     const id = this.#nextId++;
     return new Promise(resolve => {
-      client.evaluations.set(id, resolve);
+      const timer = timeout && setTimeout(() => {
+        client.evaluations.delete(id);
+        resolve();
+      }, timeout);
+      client.evaluations.set(id, () => { clearTimeout(timer); resolve(); });
       client.upstream.send(JSON.stringify({id, sessionId, method, params}));
     });
   }
@@ -242,6 +254,15 @@ export class SharedBrowser {
       return info.target;
     };
     switch (method) {
+      case 'leave': {
+        // Keep the control channel open until Chromium has detached the page
+        // sessions and acknowledged the survivors' viewport overrides.
+        return new Promise(resolve => {
+          if (client.left) return resolve();
+          client.finishLeave = resolve;
+          void this.#leave(client);
+        });
+      }
       case 'shareContext': return this.#shareContext(client, params);
       case 'contextReady': {
         client.acknowledged.get(params.id)?.();
@@ -324,7 +345,7 @@ export class SharedBrowser {
   }
 
   // The browser connection has ended, and with it all session state.
-  #forget(client) {
+  async #forget(client) {
     if (!this.#clients.delete(client)) return;
     client.left = true;
     for (const resolve of client.acknowledged.values()) resolve();
@@ -334,7 +355,17 @@ export class SharedBrowser {
       this.#withdraw(client, session);
     }
     for (const [key, owner] of [...this.#locks]) if (owner === client) this.#locks.delete(key);
+    const targets = new Set([...client.sessions.values()].filter(info => info.metrics).map(info => info.target));
+    const pending = [];
+    for (const other of this.#clients) {
+      if (other.left) continue;
+      for (const [session, info] of other.sessions) {
+        if (!info.metrics || !targets.delete(info.target)) continue;
+        pending.push(this.#request(other, session, 'Emulation.setDeviceMetricsOverride', info.metrics, CLEANUP_TIMEOUT));
+      }
+    }
     this.#broadcast(client, 'Blood.clientLeft', {});
+    await Promise.all(pending);
   }
 }
 

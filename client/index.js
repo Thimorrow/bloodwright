@@ -574,6 +574,7 @@ class Browser {
     if (this._shared && !this.#closed && !this._closing)
       await Promise.race([Promise.allSettled([...this._contexts].flatMap(context => [...context._pages]).map(page => page._cancelWaits())),
         new Promise(resolve => setTimeout(resolve, 1000).unref())]);
+    if (this._shared && !this.#closed && !this._closing) await this._shared.leave();
     await this.#close();
     await this._ended;
   }
