@@ -1,35 +1,135 @@
 import { scopeRoot } from './scope-state.js';
-import { accessSync, constants, statSync } from 'node:fs';
-import { delimiter, resolve } from 'node:path';
+import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // A conformance worker may own extra browsers launched by the spec itself.
 // Do not retain browser objects in applications using the library directly.
 export const fixtureBrowsers = process.env.BLOOD_UPSTREAM_REFERENCE === '1' ? new Set() : null;
 
+function isExecutableFile(path) {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function findExecutable(command) {
   const candidates = command.includes('/') ? [resolve(command)] :
     (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).map(directory => resolve(directory, command));
-  return candidates.find(path => {
-    try {
-      accessSync(path, constants.X_OK);
-      return statSync(path).isFile();
-    } catch {
-      return false;
+  return candidates.find(isExecutableFile);
+}
+
+const PINNED_REVISIONS = {
+  chromium_headless_shell: 1260,
+  chromium: 1260,
+  firefox: 1589,
+  webkit: 2413,
+};
+
+function browserCacheRoots() {
+  const mac = process.platform === 'darwin';
+  const home = process.env.HOME !== undefined ? process.env.HOME : homedir();
+  const macCache = home ? join(home, 'Library', 'Caches', 'ms-playwright') : '';
+  const xdgCache = process.env.XDG_CACHE_HOME
+    ? join(process.env.XDG_CACHE_HOME, 'ms-playwright')
+    : (home ? join(home, '.cache', 'ms-playwright') : '');
+  const raw = [
+    process.env.PW_BROWSER_DIR || '',
+    process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.PLAYWRIGHT_BROWSERS_PATH !== '0'
+      ? process.env.PLAYWRIGHT_BROWSERS_PATH
+      : '',
+    fileURLToPath(new URL('../.reference/browsers', import.meta.url)),
+    ...(mac ? [macCache, xdgCache] : [xdgCache, macCache]),
+  ];
+  const seen = new Set();
+  const roots = [];
+  for (const entry of raw) {
+    if (!entry) continue;
+    const resolved = resolve(entry);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    roots.push(resolved);
+  }
+  return roots;
+}
+
+function headlessShellCandidates() {
+  const mac = process.platform === 'darwin';
+  const arm = process.arch === 'arm64';
+  const macPlats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64', 'mac-arm64'];
+  const linuxPlats = arm ? ['linux-arm64', 'linux64'] : ['linux64', 'linux-arm64'];
+  const plats = mac ? [...macPlats, ...linuxPlats] : [...linuxPlats, ...macPlats];
+  return [
+    ...plats.map(p => `chrome-headless-shell-${p}/chrome-headless-shell`),
+    ...plats.map(p => `chrome-${p}/headless_shell`),
+    'chrome-linux/headless_shell',
+  ];
+}
+
+function fullChromiumCandidates() {
+  const mac = process.platform === 'darwin';
+  const arm = process.arch === 'arm64';
+  const macPlats = arm ? ['mac-arm64', 'mac-x64'] : ['mac-x64', 'mac-arm64'];
+  const linuxPlats = arm ? ['linux-arm64', 'linux64', 'linux'] : ['linux64', 'linux-arm64', 'linux'];
+  const macPaths = macPlats.map(p => `chrome-${p}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`);
+  const linuxPaths = linuxPlats.map(p => `chrome-${p}/chrome`);
+  return mac ? [...macPaths, ...linuxPaths] : [...linuxPaths, ...macPaths];
+}
+
+function firefoxCandidates() {
+  return process.platform === 'darwin'
+    ? ['firefox/Nightly.app/Contents/MacOS/firefox', 'firefox/firefox']
+    : ['firefox/firefox', 'firefox/Nightly.app/Contents/MacOS/firefox'];
+}
+
+function findInDir(dir, candidates) {
+  for (const rel of candidates) {
+    const exe = join(dir, rel);
+    if (isExecutableFile(exe)) return exe;
+  }
+  return undefined;
+}
+
+function findRevisionExecutable(roots, prefix, pinnedRevision, candidates) {
+  // Phase A: prefer the pinned revision across all roots first.
+  const pinnedDir = `${prefix}-${pinnedRevision}`;
+  for (const root of roots) {
+    const hit = findInDir(join(root, pinnedDir), candidates);
+    if (hit) return hit;
+  }
+  // Phase B: fall back to the highest numeric revision in the first matching root.
+  const pattern = new RegExp(`^${prefix}-(\\d+)$`);
+  for (const root of roots) {
+    let entries;
+    try { entries = readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    const matches = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const match = pattern.exec(entry.name);
+      if (!match) continue;
+      matches.push({ name: entry.name, revision: BigInt(match[1]) });
     }
-  });
+    matches.sort((a, b) => (b.revision > a.revision ? 1 : b.revision < a.revision ? -1 : 0));
+    for (const match of matches) {
+      const hit = findInDir(join(root, match.name), candidates);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
 }
 
 // The headless shell cannot open windows. Playwright downloads the full
 // Chromium build of the same revision separately.
 function headedChromium() {
-  const configured = process.env.CHROMIUM_HEADED ??
-    (/(?:headless[-_]shell)/.test(process.env.CHROMIUM ?? 'headless_shell') ? undefined : process.env.CHROMIUM);
+  const configured = process.env.CHROMIUM_HEADED ||
+    process.env.BLOOD_CHROMIUM_FULL ||
+    (/(?:headless[-_]shell)/.test(process.env.CHROMIUM || 'headless_shell') ? undefined : process.env.CHROMIUM);
   if (configured) return findExecutable(configured) ?? configured;
-  const [folder, name] = process.platform === 'darwin' ?
-    [process.arch === 'arm64' ? 'chrome-mac-arm64' : 'chrome-mac-x64', 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'] :
-    [process.arch === 'arm64' ? 'chrome-linux-arm64' : 'chrome-linux64', 'chrome'];
-  const path = findExecutable(fileURLToPath(new URL('../.reference/browsers/chromium-1260/' + folder + '/' + name, import.meta.url)));
+  const path = findRevisionExecutable(browserCacheRoots(), 'chromium', PINNED_REVISIONS.chromium, fullChromiumCandidates());
   if (!path) throw Error('Headed mode requires the full Chromium build of Playwright 1.66.1. Run ./pw install --headed or set CHROMIUM_HEADED.');
   return path;
 }
@@ -43,16 +143,20 @@ export function browserExecutablePath(engine, headed = false) {
 
   const configured = process.env[engine.toUpperCase()];
   if (configured) return findExecutable(configured) ?? configured;
-  const mac = process.platform === 'darwin';
-  const arm = process.arch === 'arm64';
-  const platform = mac ? (arm ? 'mac-arm64' : 'mac-x64') : (arm ? 'linux-arm64' : 'linux64');
-  const binary = {
-    chromium: `chromium_headless_shell-1260/chrome-headless-shell-${platform}/chrome-headless-shell`,
-    firefox: 'firefox-1589/firefox/' + (mac ? 'Nightly.app/Contents/MacOS/firefox' : 'firefox'),
-    webkit: 'webkit-2413/pw_run.sh',
-  }[engine];
-  const local = fileURLToPath(new URL('../.reference/browsers/' + binary, import.meta.url));
-  return findExecutable(local) ?? (engine === 'chromium' ? findExecutable('chromium') : undefined) ?? '';
+  const roots = browserCacheRoots();
+  if (engine === 'chromium') {
+    return findRevisionExecutable(roots, 'chromium_headless_shell', PINNED_REVISIONS.chromium_headless_shell, headlessShellCandidates())
+      ?? findRevisionExecutable(roots, 'chromium', PINNED_REVISIONS.chromium, fullChromiumCandidates())
+      ?? findExecutable('chromium')
+      ?? '';
+  }
+  if (engine === 'firefox') {
+    return findRevisionExecutable(roots, 'firefox', PINNED_REVISIONS.firefox, firefoxCandidates()) ?? '';
+  }
+  if (engine === 'webkit') {
+    return findRevisionExecutable(roots, 'webkit', PINNED_REVISIONS.webkit, ['pw_run.sh']) ?? '';
+  }
+  return '';
 }
 
 export function createInstrumentation() {
