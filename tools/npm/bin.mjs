@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
 import { windowsEnvironment } from './windows.mjs';
-import { createRequire } from 'node:module';
+import { createRequire, enableCompileCache } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const root = import.meta.dirname;
 const native = join(root,'native',process.platform + '-' + process.arch);
@@ -39,6 +41,69 @@ function launch(program, ...argv) {
   process.execve('/bin/sh', ['sh','-ec','. "$1"; shift; exec "$@"','bloodwright',
     join(root,'tools/engines.sh'),program,...argv],env);
 }
+function executable(path) {
+  try { accessSync(path, constants.X_OK); return statSync(path).isFile(); }
+  catch { return false; }
+}
+// The same search as tools/engines.sh, without starting a shell.
+function findEngines() {
+  const mac = process.platform === 'darwin', arm = process.arch === 'arm64';
+  const shells = mac ? arm ? ['mac-arm64','mac-x64'] : ['mac-x64'] : [arm ? 'linux-arm64' : 'linux64'];
+  const osCache = mac ? env.HOME && join(env.HOME,'Library/Caches/ms-playwright') :
+    env.XDG_CACHE_HOME ? join(env.XDG_CACHE_HOME,'ms-playwright') : env.HOME && join(env.HOME,'.cache/ms-playwright');
+  const roots = [env.PW_BROWSER_DIR, env.PLAYWRIGHT_BROWSERS_PATH === '0' ? '' : env.PLAYWRIGHT_BROWSERS_PATH,
+    resolve('.reference/browsers'), osCache].filter(Boolean);
+  const listings = new Map();
+  const list = root => {
+    if (!listings.has(root)) {
+      let names = [];
+      try { names = readdirSync(root); } catch {}
+      listings.set(root, names);
+    }
+    return listings.get(root);
+  };
+  function find(key, prefix, pinned, files) {
+    if (env[key]) return;
+    const inside = (root, name) => files.map(file => join(root,name,file)).find(executable);
+    // Prefer the pinned revision in any root, then the newest one in the first root with a match.
+    for (const root of roots) {
+      const path = inside(root, prefix + '-' + pinned);
+      if (path) { env[key] = path; return; }
+    }
+    for (const root of roots) {
+      const names = list(root).filter(name => name.startsWith(prefix + '-') && /^\d+$/.test(name.slice(prefix.length + 1)))
+        .sort((a,b) => b.slice(prefix.length + 1) - a.slice(prefix.length + 1));
+      for (const name of names) {
+        const path = inside(root, name);
+        if (path) { env[key] = path; return; }
+      }
+    }
+  }
+  find('CHROMIUM','chromium_headless_shell',1260,[...shells.map(p => 'chrome-headless-shell-' + p + '/chrome-headless-shell'),
+    ...shells.map(p => 'chrome-' + p + '/headless_shell'), ...mac ? [] : ['chrome-linux/headless_shell']]);
+  find('BLOOD_CHROMIUM_FULL','chromium',1260, mac ?
+    shells.map(p => 'chrome-' + p + '/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing') :
+    [...shells,'linux'].map(p => 'chrome-' + p + '/chrome'));
+  if (env.BLOOD_CHROMIUM_FULL) {
+    env.CHROMIUM ||= env.BLOOD_CHROMIUM_FULL;
+    env.CHROMIUM_HEADED ||= env.BLOOD_CHROMIUM_FULL;
+  }
+  find('FIREFOX','firefox',1589,[mac ? 'firefox/Nightly.app/Contents/MacOS/firefox' : 'firefox/firefox']);
+  find('WEBKIT','webkit',2413,['pw_run.sh']);
+  find('BLOOD_FFMPEG','ffmpeg',1013,[mac ? 'ffmpeg-mac' : 'ffmpeg-linux']);
+  env.PLAYWRIGHT_BROWSERS_PATH ||= env.PW_BROWSER_DIR;
+}
+// Run a Node entry point in this process instead of starting a second one.
+async function load(file, ...argv) {
+  const path = join(root,file);
+  if (windows) return launch(process.execPath, path, ...argv);
+  findEngines();
+  // Workers of a configured project already use this folder. Do not set the
+  // environment variable, which web servers and other children would inherit.
+  if (!env.NODE_V8_COVERAGE) enableCompileCache(join(root,'.blood/node-cache'));
+  process.argv = [process.execPath, path, ...argv];
+  await import(pathToFileURL(path).href);
+}
 switch (command) {
   case 'install': {
     if (args.some(arg => arg !== 'blood' && !engines.includes(arg))) fail(usage);
@@ -56,14 +121,14 @@ switch (command) {
     break;
   }
   case 'merge-reports':
-    launch(process.execPath,join(root,'client/merge-reports.mjs'),...args);
+    await load('client/merge-reports.mjs',...args);
     break;
   case 'test':
-    launch(process.execPath,join(root,'client/project-cli.mjs'),process.cwd(),...args);
+    await load('client/project-cli.mjs',process.cwd(),...args);
     break;
   case 'cli':
   case 'codegen':
-    launch(process.execPath,join(root,command === 'cli' ? 'client/cli/main.js' : 'client/codegen-cli.mjs'),...args);
+    await load(command === 'cli' ? 'client/cli/main.js' : 'client/codegen-cli.mjs',...args);
     break;
   case 'agent':
   case 'mcp': {

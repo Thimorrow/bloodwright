@@ -107,7 +107,8 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
     if p.task_reply(msg)? || p.worker_reply(msg)? { return "{}" }
     let key = if p.engine == "webkit" { msg.str_or("pageProxyId", "")? } else { msg.str_or("sessionId", "")? }
     if p.video_message(key, msg)? { return "{}" }
-    if msg.str_or("method", "")? == "Target.dispatchMessageFromTarget" {
+    let method = msg.str_or("method", "")?
+    if method == "Target.dispatchMessageFromTarget" {
         let params = msg.field("params")?
         let inner = params.field("message")?.as_str()?
         p.popup_tree(key, std.json.Cursor.new(inner))?
@@ -122,20 +123,20 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
         }
         return inner
     }
-    if msg.str_or("method", "")? == "Playwright.provisionalLoadFailed" {
+    if method == "Playwright.provisionalLoadFailed" {
         key = msg.field("params")?.field("pageProxyId")?.as_str()?
     }
     if p.engine == "firefox" && p.wrapped_worker(key, "", msg)? { return "{}" }
     // Firefox can send workerDestroyed after the next document's load.
     // Retire workers of the replaced frame before publishing its commit.
-    if p.engine == "firefox" && !p.workers.is_empty() && msg.str_or("method", "")? == "Page.navigationCommitted" {
+    if p.engine == "firefox" && !p.workers.is_empty() && method == "Page.navigationCommitted" {
         let frame = msg.field("params")?.field("frameId")?.as_str()?
         if !frame.is_empty() { p.remove_page_workers(key, "", frame)? }
     }
     p.record_world(key, msg)?
     p.relay(key, msg)?
     p.record(msg, key)?
-    if p.engine == "firefox" && msg.str_or("method", "")? == "Network.requestWillBeSent" {
+    if p.engine == "firefox" && method == "Network.requestWillBeSent" {
         let event = msg.field("params")?
         if event.bool_or("isIntercepted", false)? { p.intercept(key, event, "")? }
     }

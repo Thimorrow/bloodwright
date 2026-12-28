@@ -33,20 +33,16 @@ import { installCloseHook, launchOptions, checkLaunchArgs, checkLaunchOnly, igno
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
-import { openCertificateProxy } from './client-certificates.js';
 import { Screencast } from './screencast.js';
 import { installScreencastActions } from './screencast-actions.js';
 import { hooks } from './instrumentation.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 import { WebMCP } from './webmcp.js';
 import { logCalls } from './logger.js';
-import { launchSelenium, seleniumURL } from './selenium.js';
 import { channelExecutable } from './channels.js';
-import { bind, connect, launchServer, unbind } from './browser-server.js';
 import { disconnectFromReusedContext, newContextForReuse, rememberReuseShape } from './reuse.js';
-import { chromium, firefox, webkit, blood, _registerBrowserImpl } from './browser-types.js';
-export { chromium, firefox, webkit, blood };
-export { _android } from './android.js';
+import { chromium, firefox, webkit, blood, _android, _registerBrowserImpl } from './browser-types.js';
+export { chromium, firefox, webkit, blood, _android };
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -74,8 +70,8 @@ export function _browserTypeImpl(type, engine) {
         throw Error('userDataDir option is not supported in `browserType.launch`. Use `browserType.launchPersistentContext` instead');
       if (engine === 'blood' && options.headless === false)
         throw Error('Blood Browser only supports headless launches');
-      const grid = seleniumURL(options);
-      if (grid) return launchSelenium(Browser, type, grid, options);
+      const grid = (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && options.__testHookSeleniumRemoteURL) || process.env.SELENIUM_REMOTE_URL || '';
+      if (grid) return (await import('./selenium.js')).launchSelenium(Browser, type, grid, options);
       const channel = !options.executablePath && channelExecutable(engine, options.channel);
       if (channel) options = {...options, executablePath:channel};
       const args = checkLaunchArgs(engine, options.args);
@@ -110,8 +106,8 @@ export function _browserTypeImpl(type, engine) {
       return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));
     },
     connectOverCDP: (endpoint, options) => connectCDP(Browser, type, endpoint, options),
-    connect: (endpoint, options) => connect(Browser, type, endpoint, options),
-    launchServer: async options => launchServer(type, launchOptions(type, options)),
+    connect: async (endpoint, options) => (await import('./browser-server.js')).connect(Browser, type, endpoint, options),
+    launchServer: async options => (await import('./browser-server.js')).launchServer(type, launchOptions(type, options)),
   };
 }
 _registerBrowserImpl(_browserTypeImpl);
@@ -382,7 +378,9 @@ class Browser {
       throw Error('WebKit on macOS can bypass the client certificate proxy. Use Chromium or Firefox.');
     if (options.clientCertificates?.length && (this._remote || this._shared))
       throw Error('Client certificates require a local, unshared browser');
-    const certificates = await openCertificateProxy(options, this._proxy);
+    const certificates = options.clientCertificates !== undefined
+      ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
+      : undefined;
     try { return await this.#openContext(owned, options, defaults, certificates, reused); }
     catch (error) {
       certificates?.close();
@@ -528,8 +526,8 @@ class Browser {
   get _instrumentation() { return this.#type._instrumentation; }
   _newContextForReuse(options = {}) { return newContextForReuse(this, options); }
   _disconnectFromReusedContext(reason) { return disconnectFromReusedContext(this, reason); }
-  bind(title, options) { return bind(this, title, options); }
-  unbind() { return unbind(this); }
+  async bind(title, options) { return (await import('./browser-server.js')).bind(this, title, options); }
+  async unbind() { return (await import('./browser-server.js')).unbind(this); }
   [Symbol.asyncDispose]() { return this.close(); }
   [Symbol.dispose]() { void this.close().catch(() => {}); }
 
@@ -1164,7 +1162,8 @@ class Page extends Queries {
         const result = await this.#finishTask(started, check);
         if (result === 'content') {
           await wait(() => opened || started === 'content');
-          await this._refreshDocument();
+          if (this.frames().length > 1 || this._framesDirty || /<i?frame\b|<frameset\b|createElement/i.test(html))
+            await this._refreshDocument();
           if (this._context._liveSnapshot || this._context.tracing._snapshots)
             await this.#request('page.contentSnapshot', marker);
         }
@@ -1293,10 +1292,6 @@ class Page extends Queries {
             committedRequest === this._documentRequest && /^https?:/.test(address) && address === committedRequest.url() &&
             !this._framesDirty && !this._children?.length && !this._framePaths.size) {
           this._document({url:address, main:committedRequest._frameId, groups:[]});
-        } else if ((options?.waitUntil === 'commit' && !this._loadStates.has('load')) || this._dialog) {
-          // A modal opened by the document can block frame inspection.
-          // The commit already supplied the URL. Resolve the tree on demand.
-          this._framesDirty = true;
         } else if ((options?.waitUntil === 'commit' && !this._loadStates.has('load')) || this._dialog) {
           // A modal opened by the document can block frame inspection.
           // The commit already supplied the URL. Resolve the tree on demand.

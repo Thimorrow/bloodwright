@@ -679,7 +679,9 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             continue
         }
         if browser.has_client_line() { continue }
-        let slice_ns: u64 = if idle_us < 20000 { 500000 } else if idle_us < 100000 { 1000000 } else if idle_us < 300000 { 4000000 } else { 12000000 }
+        // Browser output ends this wait at once. A client command has to wait
+        // for the slice to expire, so the slice bounds its queueing delay.
+        let slice_ns: u64 = if idle_us < 20000 { 250000 } else if idle_us < 100000 { 500000 } else if idle_us < 300000 { 2000000 } else { 4000000 }
         let got = try { browser.pump_within(slice_ns)? } catch {
             BrowserError { message } => {
                 if message.starts_with("Browser closed the debugging pipe") || message == "Target page, context or browser has been closed" {

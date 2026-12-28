@@ -442,3 +442,11 @@ test('a child with no current world reads the next browser event before probing 
   assert.equal(probes, 2);
   assert.equal(events, 1);
 });
+
+test('driver line framing preserves raw U+2028 and U+2029 inside JSON payloads', async t => {
+  const { browser } = await setup(t);
+  const page = await browser.newPage();
+  const text = 'line\u2028sep\u2029end';
+  await page.setContent(text);
+  assert.equal(await page.content(), text);
+});

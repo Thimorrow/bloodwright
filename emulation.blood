@@ -199,10 +199,26 @@ priv fn webkit_screen(size: PageSize) -> WebKitCommand {
 // Resize it before the viewport override, as Playwright does.
 priv fn Page.fit_window(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let .Some(tab) = p.tabs.get_cloned(p.session) else { return }
-    let reply = p.call("Browser.getWindowForTarget", "{\"targetId\":${std.json.encode(tab.target)}}")?
-    let window = std.json.Cursor.new(reply).field("windowId")?.as_u64()?
-    let _ = p.call("Browser.setWindowBounds", "{\"windowId\":$window,\"bounds\":{${size_fields(viewport)}}}")?
+    if !p.tabs.contains(p.session) { return }
+    let step = window_bounds(p.page_window()?, viewport)
+    let _ = p.call(step.method, step.params)?
+}
+
+fn window_query(target: str) -> CdpStep {
+    CdpStep { method: "Browser.getWindowForTarget", params: "{\"targetId\":${std.json.encode(target)}}" }
+}
+
+fn window_id(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("windowId")?.as_u64()? }
+
+priv fn window_bounds(window: u64, viewport: ViewportSize) -> CdpStep {
+    CdpStep { method: "Browser.setWindowBounds", params: "{\"windowId\":$window,\"bounds\":{${size_fields(viewport)}}}" }
+}
+
+priv fn Page.page_window(mut p: Page) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(tab) = p.tabs.get_cloned(p.session) else { fail BrowserError { message: "Unknown or closed page" } }
+    let query = window_query(tab.target)
+    window_id(p.call(query.method, query.params)?)?
 }
 
 fn Page.resize_page(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
@@ -320,12 +336,48 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
     settings
 }
 
+// Apply the context's settings to a Chromium page along with the final step of
+// its setup. All of them take one round trip once the window is known.
+fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpStep)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let session = p.session.clone()
+    let metrics = p.page_metrics(session)
+    let settings = p.page_emulation(session)
+    let emulated = !metrics.is_empty() || !settings.is_empty()
+    try {
+        let steps: Vec<CdpStep> = []
+        if !p.is_blood && p.page_size(session) is .Some(size) {
+            // The window has to fit the page before the viewport override.
+            let known = if window == 0 { p.page_window()? } else { window }
+            steps.push(window_bounds(known, size.viewport))
+        }
+        for setting in metrics { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }
+        for setting in settings { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }
+        steps.push(last.clone())
+        let replies = p.call_together(steps)?
+        for i in 0..replies.len() {
+            if !replies[i].error.is_empty() { p.reject_page_emulation(context, "${steps[i].method}: ${replies[i].error}")? }
+        }
+    } catch {
+        e => {
+            // Never close a page of an attached browser over the final step alone.
+            if !emulated { fail e }
+            try { p.close_page(context, session)? } catch {
+                _ => { std.sys.Stdio.eprintln("Failed to close a page after emulation setup failed") }
+            }
+            fail e
+        }
+    }
+}
+
+// Firefox applies these settings to the whole context, see
+// configure_context_emulation(). Chromium uses finish_chromium_page().
 fn Page.initialize_page_emulation(mut p: Page, context: str)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
     try {
-        if p.engine == "chromium" && p.page_size(session) is .Some(size) { p.fit_window(size.viewport)? }
         for setting in p.page_metrics(session) { p.apply_page_emulation(context, setting)? }
         for setting in p.page_emulation(session) {
             p.apply_page_emulation(context, setting)?
@@ -344,20 +396,22 @@ priv fn Page.apply_page_emulation(mut p: Page, context: str, setting: WebKitComm
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     try {
-        let _ = if p.engine == "chromium" { p.call(setting.method, setting.params)? }
-            else { p.send_engine(setting.method, setting.params)? }
+        let _ = p.send_engine(setting.method, setting.params)?
     } catch {
-        BrowserError { message } => {
-            // Chromium applies these two overrides to the renderer shared by
-            // same-context pages. A second attachment can already have them.
-            if message.contains("Another locale override is already in effect") ||
-                message.contains("Timezone override is already in effect") { return }
-            if message.contains("Invalid timezone") || message.contains("Invalid time zone") {
-                let zone = (p.context_emulation.get_cloned(context) ?? ContextEmulation {}).timezone
-                fail BrowserError { message: "Invalid timezone ID: $zone" }
-            }
-            fail BrowserError { message }
-        },
+        BrowserError { message } => p.reject_page_emulation(context, message)?,
         _ => ?
     }
+}
+
+// Returns without an error if the setting is in effect anyway.
+priv fn Page.reject_page_emulation(p: Page, context: str, message: str) fails { BrowserError } {
+    // Chromium applies these two overrides to the renderer shared by
+    // same-context pages. A second attachment can already have them.
+    if message.contains("Another locale override is already in effect") ||
+        message.contains("Timezone override is already in effect") { return }
+    if message.contains("Invalid timezone") || message.contains("Invalid time zone") {
+        let zone = (p.context_emulation.get_cloned(context) ?? ContextEmulation {}).timezone
+        fail BrowserError { message: "Invalid timezone ID: $zone" }
+    }
+    fail BrowserError { message: message.clone() }
 }

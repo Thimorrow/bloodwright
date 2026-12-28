@@ -317,12 +317,18 @@ const PROBE: str = r#"({
                 e.stopImmediatePropagation()
             }
             const submitted = e => { activations[Math.max(0, activations.length - 1)] = e }
+            // Failed validation cancels a submission without a submit event.
+            // One which follows after all replaces this entry again.
+            const rejected = e => { if (e.isTrusted) submitted({defaultPrevented:true}) }
+            const submits = navigable && control.tagName !== 'A'
             probe.release()
             win.addEventListener('submit', submitted, true)
+            if (submits) win.addEventListener('invalid', rejected, true)
             for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
             probe.guard = () => {
                 for (const type of types) win.removeEventListener(type, observe, {capture:true})
                 win.removeEventListener('submit', submitted, true)
+                win.removeEventListener('invalid', rejected, true)
                 return miss || (activations.length && activations.every(e => e.defaultPrevented) ? 'default prevented' : '')
             }
         }
@@ -476,10 +482,17 @@ fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock
     p.remote_object_json(std.json.encode(expression))?
 }
 
-fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
-    if p.helpers.get_cloned(key) is .Some(cached) { return cached }
+    if p.helpers.get_cloned(key) is .Some(cached) {
+        if !cached.starts_with(WARMING) {
+            // A pointer action has a better moment for this, see probe_action().
+            if !pointer { p.warm_spare_probe()? }
+            return cached
+        }
+        if p.collect_warm_probe(key, cached)? is .Some(warm) { return warm }
+    }
     let expr = p.dom_expression_json()
     let handle = p.remote_object_json(expr)?
     p.helpers.insert(key, handle.clone())
@@ -502,7 +515,7 @@ fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { 
 
 priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = p.probe()?
+    let id = p.probe(true)?
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
     if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
@@ -512,6 +525,8 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     }
     if p.scripts_disabled() { sleep_ms(32) }
     p.guard = PressGuard { place: p.place(), probe: id.clone() }
+    // The page now waits for two animation frames. Prepare the next one meanwhile.
+    p.warm_spare_probe()?
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
@@ -701,7 +716,9 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
     if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
         let until = std.sys.Clock.now() + 50000000
         while before == p.navigations && same_document == p.same_document_commits && std.sys.Clock.now() < until {
-            let _ = p.pump()?
+            let now = std.sys.Clock.now()
+            let left = if until > now { until - now } else { 0 }
+            let _ = p.pump_within(if left < 12000000 { left } else { 12000000 })?
         }
     }
     ""

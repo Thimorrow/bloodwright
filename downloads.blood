@@ -17,12 +17,17 @@ struct DownloadRecord {
 struct DownloadStore {
     dirs: Map<str, DownloadDirectory>
     items: Map<str, DownloadRecord>
+    resolved_roots: Map<str, str>
     mcp_mode: bool = false
     mcp_order: Vec<str> = []
 }
 
 fn DownloadStore.new() -> DownloadStore {
-    DownloadStore { dirs: Map.new<str, DownloadDirectory>(), items: Map.new<str, DownloadRecord>() }
+    DownloadStore {
+        dirs: Map.new<str, DownloadDirectory>(),
+        items: Map.new<str, DownloadRecord>(),
+        resolved_roots: Map.new<str, str>(),
+    }
 }
 
 fn DownloadStore.close_context(mut store: DownloadStore, context: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
@@ -76,8 +81,14 @@ fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) nee
     let accept = options.bool_or("acceptDownloads", true)?
     let flat = options.bool_or("downloadsFlat", false)?
     let root = options.str_or("downloadsPath", p.profile.path())?
-    std.sys.Fs.make_dir_all(root)?
-    let resolved = std.sys.Fs.resolve(root)?
+    let resolved = if p.downloads.resolved_roots.get_cloned(root) is .Some(cached) {
+        cached
+    } else {
+        std.sys.Fs.make_dir_all(root)?
+        let r = std.sys.Fs.resolve(root)?
+        p.downloads.resolved_roots.insert(root.clone(), r.clone())
+        r
+    }
     let (path, public_path) = if flat {
         (resolved.clone(), if root.starts_with("/") { root.clone() } else { resolved })
     } else {
@@ -98,7 +109,7 @@ fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) nee
         // The default session is implicit. Electron reports its id but does
         // not accept it as an incognito browserContextId.
         let prefix = if p.attachment.context == context { "" } else { "$ctx," }
-        let _ = p.call("Browser.setDownloadBehavior", "{${prefix}\"behavior\":\"$behavior\",\"downloadPath\":$dest,\"eventsEnabled\":true}")?
+        p.send_quietly("", "Browser.setDownloadBehavior", "{${prefix}\"behavior\":\"$behavior\",\"downloadPath\":$dest,\"eventsEnabled\":true}")?
     } else if p.engine == "firefox" {
         let behavior = if accept { "saveToDisk" } else { "cancel" }
         let _ = p.send_engine("Browser.setDownloadOptions", "{$ctx,\"downloadOptions\":{\"behavior\":\"$behavior\",\"downloadsDir\":$dest}}")?

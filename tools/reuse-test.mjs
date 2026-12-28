@@ -53,6 +53,29 @@ try {
   assert.equal(new Set(pids.slice(0, 4)).size, 1)
   assert.equal(new Set(pids.slice(4)).size, 1)
   assert.notEqual(pids[0], pids[4])
+  // Three files with two workers should reuse the two warm hosts across files.
+  const third = join(dir, 'third.spec.mts')
+  await writeFile(third, `import { test } from '@playwright/test'
+    for (let n=0; n<2; n++) test('third ' + n, () => console.log(process.pid + ':' + n))
+  `)
+  const packed = run(0, '--workers', '2', second, third)
+  assert.equal(packed.stats.expected, 10)
+  const packedPids = new Set(packed.specs.map(s => s.attempts[0].stdout.trim().split(':')[0]))
+  assert.equal(packedPids.size, 2)
+  // Duplicate test titles across two files sharing one worker must execute each file's own test.
+  const dupA = join(dir, 'dup-a.spec.mts')
+  const dupB = join(dir, 'dup-b.spec.mts')
+  await writeFile(dupA, `import { test } from '@playwright/test'\n test('same title', () => console.log('from-a'))\n`)
+  await writeFile(dupB, `import { test } from '@playwright/test'\n test('same title', () => { throw Error('from-b') })\n`)
+  const dup = spawnSync('./runner/runner', ['--json', '--reuse-browser', '--workers', '1', dupA, dupB], {
+    encoding: 'utf8', env: { ...process.env, TMPDIR: dir }, timeout: 45000
+  })
+  assert.equal(dup.status, 1, dup.stderr)
+  const dupReport = JSON.parse(dup.stdout)
+  assert.equal(dupReport.specs[0].outcome, 'expected')
+  assert.match(dupReport.specs[0].attempts[0].stdout, /from-a/)
+  assert.equal(dupReport.specs[1].outcome, 'unexpected')
+  assert.match(dupReport.specs[1].attempts[0].stderr, /from-b/)
   await writeFile(spec, `import { test, expect } from '@playwright/test'
     test('retry in a clean process', async (_, info) => {
       console.log(process.pid)

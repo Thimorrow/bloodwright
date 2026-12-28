@@ -119,6 +119,8 @@ pub struct Page {
     priv frame_commits: u64 = 0
     priv frozen: bool = false
     priv tick_done: bool = false
+    priv warm_from_first: bool = false
+    priv is_blood: bool = false
     priv pending: std.bytes.Bytes
     priv pending_pos: u64 = 0
     priv profile: std.r#test.TempDir
@@ -163,12 +165,17 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--use-mock-keychain", "--password-store=basic", "--force-color-profile=srgb",
         "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding", "--disable-back-forward-cache", "--disable-field-trial-config",
-        "--disable-component-extensions-with-background-pages", "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-breakpad",
+        "--disable-component-extensions-with-background-pages", "--disable-component-update", "--disable-sync",
+        "--disable-default-apps", "--disable-extensions", "--disable-breakpad", "--disable-search-engine-choice-screen",
         "--disable-dev-shm-usage", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
-        "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input",
+        "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input", "--no-service-autorun",
         "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
-        "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
-        "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
+        if !std.os.macos() && !std.os.windows() {
+            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2"
+        } else {
+            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies"
+        },
+        "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying,WebUIOmniboxPopup,WebUIOmniboxAimPopup,AimEnabled,PreconnectToSearch,TcpPortRandomizationWin"]
     let ff_profile = if engine == "firefox" && setup.persistent && !setup.profile.is_empty() { setup.profile.clone() } else { dir.path().clone() }
     if backend == "blood" {
         cmd.args = ["-c", wrapper, "blood", std.sys.Env.var("BLOOD_BROWSER") ?? "blood-browser",
@@ -222,9 +229,12 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
             fail e
         }
     }
+    let warm_from_first = std.sys.Env.var("TEST_WORKER_INDEX").is_some()
+    let is_blood = backend == "blood"
     Page {
         proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
+        warm_from_first, is_blood,
         page_tasks: Map.new<u64, PageTask>(),
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
@@ -453,7 +463,7 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
                 if !p.take_dialog_reply(line)? { p.deferred_commands.push(move line) }
                 continue
             }
-            if wait > 5000000 { wait = 5000000 }
+            if wait > 1000000 { wait = 1000000 }
         }
         let count = try { p.process.read_stdout_within(mut p.pending, wait)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => {
@@ -513,16 +523,19 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         p.web_reply = std.text.from_utf8_slice(msg.field("params")?.raw()?)?
         return
     }
-    if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
     let id = msg.u64_or("id", 0)?
+    if p.spare.waiting != 0 && id == p.spare.waiting { return p.advance_spare(msg)? }
     if p.quiet.remove(id) {
         if p.task_reply(msg)? { return }
         p.record_clock_script(id, msg)?
         p.preload_reply(source, msg)?
         return p.popup_tree(source, msg)?
     }
-    if p.worker_reply(msg)? { return }
-    if p.sw_reply(msg)? { return }
+    // Events have no id. Looking for one scans the whole message.
+    if id != 0 {
+        if p.worker_reply(msg)? { return }
+        if p.sw_reply(msg)? { return }
+    }
     if p.mcp_console && p.observe_mcp_worker(source, method, msg)? { return }
     // Mirror actual CDP attachments for the reference inspector, including
     // sessions owned by another session and those outside the page registry.

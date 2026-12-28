@@ -40,7 +40,7 @@ import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { fastResolve, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const engines = { chromium, firefox, webkit, blood, selectors, request: lazyRequest, errors: clientErrors, devices: clientDevices };
 
@@ -362,7 +362,7 @@ registerHooks({
     // resolver and probe paths outside the read-only discovery boundary.
     if (action === 'list' && process.permission && process.env.BLOOD_UPSTREAM_REFERENCE === '1')
       return next(specifier, context);
-    const result = resolveProject(specifier, context, next);
+    const result = resolveProject(specifier, context, project && !inline ? fastResolve(next) : next);
     if (loadingTestFile && inlineTestFiles.size && result?.url?.startsWith('file:')) {
       const target = safeRealpath(fileURLToPath(result.url.split('?')[0]));
       const current = safeRealpath(loadingTestFile);
@@ -527,7 +527,18 @@ class WorkerSession {
 
   async ensureBrowser(options, engine = this.engineName) {
     if (this.engineName === 'blood' && process.env.BLOOD_UPSTREAM_URL) engine = 'blood';
-    if (this.browser?.isConnected()) return this.browser;
+    if (this.prelaunched && (engine !== this.engineName || (options && Object.keys(options).length > 0))) {
+      this.prelaunched = false;
+      const pending = this.browserLaunchPromise;
+      this.browserLaunchPromise = null;
+      const existing = this.browser ?? await pending?.catch(() => null);
+      this.browser = null;
+      await existing?.close().catch(() => {});
+    }
+    if (this.browser?.isConnected()) {
+      this.prelaunched = false;
+      return this.browser;
+    }
     if (project && this.browser) {
       this.browser = null;
       this.browserLaunchPromise = null;
@@ -678,6 +689,9 @@ class WorkerSession {
     await this.closeActiveScopes(0, info, errors);
     errors.push(...await this.fixtureRunner.teardownScope('worker', undefined, info));
     if (info?._clock) errors.push(...lateErrors(info));
+    if (this.browserLaunchPromise && !this.browser) {
+      await this.browserLaunchPromise.catch(() => {});
+    }
     if (this.browser) {
       const step = info?._phase && info._reportStep?.('fixture', 'Fixture "browser"');
       try {
@@ -717,8 +731,8 @@ class WorkerSession {
       if (project) {
         const info = this.lastInfo;
         info._captures.finish(result);
-        const errors = failures(result.errors).map(error => serialize(error));
-        writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
+        const errors = (!project.noResults || project.liveFile) ? failures(result.errors).map(error => serialize(error)) : [];
+        if (!project.noResults) writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
         if (project.liveFile) {
           const label = (project.name ? '[' + project.name + '] › ' : '') +
             relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
@@ -1362,18 +1376,35 @@ async function serve() {
   // Cache their registries separately, just like their Node module instances.
   const modules = new Map();
   async function switchModule(file) {
-    if ((!inline && !project) || !file) return;
+    if (!file) return;
     file = resolvePath(file);
     if (file === specFile) return;
     inline?.selectFile(file);
     modules.set(specFile, new Map(registry));
     resetRegistry();
     specFile = file;
+    selectSpec(specFile);
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      globalThis.__filename = specFile;
+      globalThis.__dirname = specFile.endsWith('/.reference/playwright/tests/library/playwright-client.spec.ts')
+        ? fileURLToPath(new URL('../tools/installation/tests/library/', import.meta.url))
+        : dirname(specFile);
+      if (!specURL.includes('/tests/extension/')) globalThis.require = createRequire(specFile);
+    }
     if (modules.has(file)) {
       for (const [title, entry] of modules.get(file)) registry.set(title, entry);
     } else await loadSpec();
   }
   const session = new WorkerSession(engine);
+  const prelaunch = process.env.BLOOD_PRELAUNCH === '1' && !inline &&
+    !process.env.BLOOD_UPSTREAM_REFERENCE && !process.env.PW_TEST_CONNECT_WS_ENDPOINT &&
+    (engine === 'chromium' || engine === 'blood') &&
+    !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
+  delete process.env.BLOOD_PRELAUNCH;
+  if (prelaunch) {
+    session.prelaunched = true;
+    session.ensureBrowser({}).catch(() => {});
+  }
   let closing = false;
   const workerErrors = [];
   const stopCapture = inline && captureWorkerErrors(workerErrors);
@@ -1388,7 +1419,7 @@ async function serve() {
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {
-          writeCatalog(project.resultsDir, specFile, registry);
+          if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
           titles = projectTitles(titles);
         }
         const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
@@ -1491,7 +1522,7 @@ async function listProject() {
       if (inline) {
         results.push({path, titles:inline.titles(registry), error:''});
       } else {
-        writeCatalog(project.resultsDir, specFile, registry);
+        if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
         const all = listTitles();
         const titles = projectTitles(all).map(title => {
           const entry = registry.get(title);
@@ -1525,7 +1556,7 @@ async function listBatch() {
       let titles = listTitles();
       const beforeFilter = titles.length;
       if (project) {
-        writeCatalog(project.resultsDir, specFile, registry);
+        if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
         titles = projectTitles(titles);
       }
       const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
@@ -1560,6 +1591,15 @@ if (action === 'project-list' && (inline || project)) {
     process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
+  const prelaunch = process.env.BLOOD_PRELAUNCH === '1' && !inline &&
+    !process.env.BLOOD_UPSTREAM_REFERENCE && !process.env.PW_TEST_CONNECT_WS_ENDPOINT &&
+    (engine === 'chromium' || engine === 'blood') &&
+    !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
+  delete process.env.BLOOD_PRELAUNCH;
+  if (prelaunch) {
+    session.prelaunched = true;
+    session.ensureBrowser({}).catch(() => {});
+  }
     let result;
     try {
       result = await session.invoke(title, retry, { singleRun: true, repeat:Number(process.argv[7] ?? 0) });

@@ -422,14 +422,101 @@ fn start_and_discover_warm(path: str, engine: str) -> (Option<PrewarmedHost>, Wa
         .Titles { items: move reply.titles, filtered: reply.filtered })
 }
 
+// A booted host waiting for its first file. It holds the worker index and
+// parallel index equal to its slot, and has not loaded any user code yet.
+struct StandbyHost {
+    slot: u64
+    child: std.sys.IoChild
+}
+
+// Already part of the host's own import graph, so loading it runs nothing new.
+const NEUTRAL_MODULE: str = "client/errors.js"
+
+priv fn nearest_config(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.sys.Fs.resolve(path) ?? ""
+    while !dir.is_empty() {
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        for name in ["tsconfig.json", "jsconfig.json"] {
+            let file = std.path.join(parent, name)
+            let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))
+            if found is .Ok(info) && info.kind is .File { return file }
+        }
+        dir = move parent
+    }
+    ""
+}
+
+// The host validates the config nearest to its first module. Boot on the
+// neutral module only if discovery is certain to validate that config too.
+priv fn standby_allowed(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let config = nearest_config(NEUTRAL_MODULE)
+    if config.is_empty() { return true }
+    for path in paths {
+        if nearest_config(path) == config { return true }
+    }
+    false
+}
+
+// Boot configured workers while discovery runs. The first request makes the
+// host switch to its real file, exactly as between two files of one worker.
+fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    found is .Ok(info) && info.kind is .Dir
+}
+
+fn start_standby(paths: Vec<str>, engine: str, workers: u64) -> Vec<StandbyHost>
+    needs { std.sys.Process, std.sys.Fs } {
+    let hosts: Vec<StandbyHost> = []
+    if !standby_allowed(paths) { return move hosts }
+    let has_dir = for path in paths {
+        if is_dir_path(path) { break true }
+    } else { false }
+    let count = if has_dir { workers } else { std.num.min(workers, paths.len()) }
+    let prelaunch = engine == "chromium" || engine == "blood"
+    for slot in 0..count {
+        let cmd = if prelaunch {
+            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "BLOOD_PRELAUNCH=1", "node", "client/spec-host.mjs", NEUTRAL_MODULE, "serve", "", engine.clone(), "0"])
+        } else {
+            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", NEUTRAL_MODULE, "serve", "", engine.clone(), "0"])
+        }
+        // A regular launch later reports the same failure for its test.
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        hosts.push(StandbyHost { slot, child: move child })
+    }
+    hosts
+}
+
+// Signal every unused host to exit cleanly so any pre-launched browser closes
+// without leaving orphan processes behind.
+fn drop_standby(move hosts: Vec<StandbyHost>) needs { std.sys.Process } {
+    let items = move hosts
+    for host in mut items {
+        host.child.close_stdin()
+    }
+    for host in move items {
+        let StandbyHost { child, .. } = move host
+        defer child.abort()
+        let _ = child.wait_within(2000000000) ?? .None
+    }
+}
+
+// `more` supplies further files once the current ones are finished. A
+// healthy host continues with them, otherwise a replacement does.
 fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32, retries: u32,
     max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64,
-    move prewarmed: Option<std.sys.IoChild> = .None)
+    move prewarmed: Option<std.sys.IoChild>, more: () -> Vec<WarmCase>)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
     let at: u64 = 0
     let warm_child = move prewarmed
-    while at < cases.len() {
+    loop {
         if max_failures_reached(failures, max_failures) { break }
+        if at == cases.len() {
+            for item in move more() { cases.push(move item) }
+            if at == cases.len() { break }
+        }
         let start = std.sys.Clock.now()
         let next_warm = move warm_child
         warm_child = .None
@@ -459,6 +546,9 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
             } else { "" }
             let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
             let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
+            if result.ok && at + 1 == cases.len() && !max_failures_reached(failures, max_failures) {
+                for item in move more() { cases.push(move item) }
+            }
             let last = at + 1 == cases.len()
             let stop_after = !result.ok || last || max_failures_reached(failures, max_failures)
             if stop_after {
@@ -488,4 +578,100 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
         if !item.attempts.is_empty() { executed.push(move item) }
     }
     executed
+}
+
+priv struct FinishedFiles {
+    indices: Vec<u64>
+    results: Vec<Spec>
+}
+
+// Each group keeps its planned files. Once every group has started, a worker
+// without work takes the last untouched file from the longest compatible one.
+priv struct FileQueue {
+    pending: Vec<Vec<Vec<u64>>>
+    pools: Vec<str>
+    started: u64 = 0
+}
+
+priv fn file_queue(jobs: Vec<Job>, groups: Vec<Vec<u64>>) -> FileQueue {
+    let queue = FileQueue { pending: [], pools: [] }
+    for group in groups {
+        let files: Vec<Vec<u64>> = []
+        let current = ""
+        let pool = ""
+        for index in group {
+            if jobs[index] is .Run { path, browser, repeat, worker, .. } {
+                if files.is_empty() || path != current { files.push([]) }
+                current = path.clone()
+                // Programs and discovery errors never share a worker.
+                pool = if browser.is_empty() { "" } else { "$browser/$repeat/$worker" }
+            } else { files.push([]) }
+            files[files.len() - 1].push(index)
+        }
+        queue.pending.push(move files)
+        queue.pools.push(move pool)
+    }
+    queue
+}
+
+priv fn first_file(mut queue: FileQueue, group: u64) -> Vec<u64> {
+    queue.started += 1
+    queue.pending[group].remove(0) ?? []
+}
+
+priv fn next_file(mut queue: FileQueue, group: u64) -> Vec<u64> {
+    if !queue.pending[group].is_empty() { return queue.pending[group].remove(0) ?? [] }
+    if queue.pools[group].is_empty() || queue.started < queue.pending.len() { return [] }
+    let victim = group
+    let most: u64 = 0
+    for i in 0..queue.pending.len() {
+        if queue.pools[i] != queue.pools[group] { continue }
+        let count: u64 = 0
+        for file in queue.pending[i] { count += file.len() }
+        if count > most { victim = i; most = count }
+    }
+    queue.pending[victim].pop() ?? []
+}
+
+test "idle workers take whole untouched files, but only from started compatible groups" {
+    let jobs: Vec<Job> = []
+    for (path, pool) in [("a", "x"), ("a", "x"), ("b", "x"), ("c", "x"), ("d", "x"), ("d", "x"), ("e", "y"), ("f", "y")] {
+        jobs.push(.Run {path:"$path.ts", title:"t${jobs.len()}", browser:"chromium", locks:[], worker:pool.clone()})
+    }
+    let queue = file_queue(jobs, [[2], [0, 1, 3, 4, 5], [6, 7]])
+    assert first_file(mut queue, 0) == [2]
+    assert first_file(mut queue, 1) == [0, 1]
+    // The third group still needs a worker of its own.
+    assert next_file(mut queue, 0).is_empty()
+    assert first_file(mut queue, 2) == [6]
+    assert next_file(mut queue, 0) == [4, 5]
+    assert next_file(mut queue, 1) == [3]
+    assert next_file(mut queue, 0).is_empty() && next_file(mut queue, 1).is_empty()
+    assert next_file(mut queue, 2) == [7]
+    assert next_file(mut queue, 2).is_empty()
+}
+
+test "programs and discovery errors keep their own group" {
+    let jobs: Vec<Job> = [
+        .Run {path:"./one", title:"", browser:"", locks:[]},
+        .DiscoveryError {path:"two.ts", error:"broken"},
+        .Run {path:"./three", title:"", browser:"", locks:[]}
+    ]
+    let queue = file_queue(jobs, [[0], [1], [2]])
+    for i in 0..3 { assert first_file(mut queue, i) == [i] }
+    for i in 0..3 { assert next_file(mut queue, i).is_empty() }
+}
+
+test "workers boot early only if discovery validates the same config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/client")?
+        std.sys.Fs.make_dir_all("/work/tests/nested")?
+        std.sys.write_text("/work/tests/nested/a.spec.ts", "")?
+        assert nearest_config("/work/tests/nested/a.spec.ts") == ""
+        std.sys.write_text("/work/jsconfig.json", "{")?
+        assert nearest_config("/work/tests/nested/a.spec.ts") == "/work/jsconfig.json"
+        assert nearest_config("/work/client/errors.js") == "/work/jsconfig.json"
+        std.sys.write_text("/work/tests/tsconfig.json", "{}")?
+        assert nearest_config("/work/tests/nested/a.spec.ts") == "/work/tests/tsconfig.json"
+    }
 }

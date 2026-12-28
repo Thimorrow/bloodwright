@@ -570,7 +570,7 @@ priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Pro
         }
         items.push(SpecInput { path: path.clone() })
     }
-    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser { discover_js_batch(js_paths) } else { .None }
+    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser || options.list { discover_js_batch(js_paths) } else { .None }
     let js_idx: u64 = 0
     for item in items {
         let path = item.path
@@ -685,6 +685,10 @@ priv fn worker_groups(jobs: Vec<Job>, lanes: Vec<Lane>, width: u64) -> Vec<Vec<u
             pools.clear()
             continue
         }
+        if browser.is_empty() {
+            groups.push(lane_indices(lane))
+            continue
+        }
         let key = "$browser/$repeat/$worker"
         let slots = pools.remove(key) ?? []
         let index = groups.len()
@@ -707,8 +711,25 @@ priv fn failure_limit(options: Options) -> u64 {
     if options.fail_fast { 1 } else { options.max_failures.to_u64() }
 }
 
+priv fn lane_cases(jobs: Vec<Job>, indices: Vec<u64>) -> Vec<WarmCase> {
+    let cases: Vec<WarmCase> = []
+    for i in indices {
+        if jobs[i] is .Run { title, path, .. } {
+            cases.push(WarmCase { path: path.clone(), title: title.clone(), attempts: [] })
+        }
+    }
+    cases
+}
+
 priv fn run_lane(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: std.sync.Atomic<u64>,
-    next_worker: std.sync.Atomic<u64>, slot: u64, move prewarmed: Option<std.sys.IoChild> = .None) -> Vec<Spec>
+    next_worker: std.sync.Atomic<u64>, slot: u64) -> Vec<Spec>
+    needs { std.sys.Process, std.sys.Clock } {
+    run_files(jobs, indices, options, failures, next_worker, slot, .None) { [] }
+}
+
+priv fn run_files(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: std.sync.Atomic<u64>,
+    next_worker: std.sync.Atomic<u64>, slot: u64, move prewarmed: Option<std.sys.IoChild>,
+    more: () -> Vec<WarmCase>) -> Vec<Spec>
     needs { std.sys.Process, std.sys.Clock } {
     let warm = move prewarmed
     let max_failures = failure_limit(options)
@@ -729,14 +750,9 @@ priv fn run_lane(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures: 
         if spec.outcome is .Unexpected { let _ = failures.fetch_add(1, .AcqRel) }
         return [spec]
     }
-    let cases: Vec<WarmCase> = []
-    for i in indices {
-        if jobs[i] is .Run { title, path, .. } {
-            cases.push(WarmCase { path: path.clone(), title: title.clone(), attempts: [] })
-        }
-    }
+    let cases = lane_cases(jobs, indices)
     let specs: Vec<Spec> = []
-    for item in move warm_cases(move cases, browser, repeat, options.timeout, options.retries, max_failures, failures, next_worker, slot, move warm) {
+    for item in move warm_cases(move cases, browser, repeat, options.timeout, options.retries, max_failures, failures, next_worker, slot, move warm, more) {
         let attempts: Vec<Attempt> = []
         let outcome = Outcome.Unexpected
         for a in move item.attempts {
@@ -767,7 +783,8 @@ priv fn collect_jobs(options: Options, shard: Option<Shard>) -> (Vec<Job>, u64)
     apply_shard(move raw, shard)
 }
 
-priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = false, move prewarmed: Option<PrewarmedHost> = .None) -> Report
+priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = false, move prewarmed: Option<PrewarmedHost> = .None,
+    move standby: Vec<StandbyHost> = []) -> Report
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let stats = Stats {}
     let specs: Vec<Spec> = []
@@ -778,6 +795,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
         if job is .Run { locks, .. } && !locks.is_empty() { break true }
     } else { false }
     if has_locks && options.workers > 1 {
+        drop_standby(move standby)
         if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
             let spec = run_spec(.DiscoveryError { path, error }, options)
             record(mut stats, spec)
@@ -793,12 +811,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
     } else if options.reuse_browser {
         let failures = std.sync.Atomic.new<u64>(0)
         let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
-        let groups: Vec<Vec<u64>> = []
-        if configured {
-            groups = worker_groups(jobs, lanes, options.workers.to_u64())
-        } else {
-            for lane in lanes { groups.push(lane_indices(lane)) }
-        }
+        let groups = worker_groups(jobs, lanes, options.workers.to_u64())
         let use_warm = false
         let warm_children: Vec<std.sys.IoChild> = []
         match move warm_host {
@@ -822,37 +835,68 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
             }
             .None => {}
         }
-        let next_worker = std.sync.Atomic.new<u64>(if use_warm { 1 } else { 0 })
-        let warm_pool = std.sync.Mutex.new(move warm_children)
+        // A booted host owns the slot matching its parallel index. Only
+        // groups of tests take one, the remaining slots go to new hosts.
+        let runnable: u64 = 0
+        for group in groups {
+            if jobs[group[0]] is .Run { browser, .. } && !browser.is_empty() { runnable += 1 }
+        }
+        let hosts: Vec<StandbyHost> = []
+        let spare: Vec<StandbyHost> = []
+        for child in move warm_children { hosts.push(StandbyHost { slot: 0, child: move child }) }
+        for host in move standby {
+            if hosts.len() < runnable { hosts.push(move host) } else { spare.push(move host) }
+        }
+        drop_standby(move spare)
+        let reserved = hosts.len()
+        let next_worker = std.sync.Atomic.new<u64>(reserved)
+        let warm_pool = std.sync.Mutex.new(move hosts)
         let slots: Vec<u64> = []
-        for i in 0..options.workers.to_u64() { slots.push(options.workers.to_u64() - i - 1) }
+        for i in reserved..options.workers.to_u64() { slots.push(options.workers.to_u64() + reserved - i - 1) }
         let available = std.sync.Mutex.new(move slots)
-        let batches = std.tasks.for_n_bounded<Vec<Spec>>(groups.len(), options.workers.to_u64()) { i =>
-            // A slot stays with its lane when a failed host is replaced.
-            let initial_child = if i == 0 && use_warm {
-                warm_pool.with { mut pool => try { Option.Some(pool.pop()?) } catch { std.NotFound { .. } => Option.None<std.sys.IoChild> } }
-            } else { Option.None<std.sys.IoChild> }
-            let slot = available.with { mut pool => pool.pop() ?? 0 }
-            let batch = run_lane(jobs, groups[i], options, failures, next_worker, slot, move initial_child)
-            available.with { mut pool => pool.push(slot) }
-            move batch
+        let files = std.sync.Mutex.new(file_queue(jobs, groups))
+        let batches = std.tasks.for_n_bounded<FinishedFiles>(groups.len(), options.workers.to_u64()) { i =>
+            let taken = files.with { mut queue => first_file(mut queue, i) }
+            let testing = jobs[taken[0]] is .Run { browser, .. } && !browser.is_empty()
+            if !testing {
+                FinishedFiles { results: run_lane(jobs, taken, options, failures, next_worker, 0), indices: move taken }
+            } else {
+                // The first group's host may already have loaded its file.
+                let ready = if use_warm && i != 0 { Option.None<StandbyHost> } else {
+                    warm_pool.with { mut pool => try { Option.Some(pool.remove(0)?) } catch { std.NotFound { .. } => Option.None<StandbyHost> } }
+                }
+                // A slot stays with its lane when a failed host is replaced.
+                let (slot, child) = match move ready {
+                    .Some(host) => {
+                        let StandbyHost { slot, child } = move host
+                        (slot, Option.Some(move child))
+                    }
+                    .None => (available.with { mut pool => pool.pop() ?? 0 }, Option.None<std.sys.IoChild>),
+                }
+                let first = taken.clone()
+                let results = run_files(jobs, first, options, failures, next_worker, slot, move child) {
+                    let following = files.with { mut queue => next_file(mut queue, i) }
+                    for index in following { taken.push(index) }
+                    lane_cases(jobs, following)
+                }
+                available.with { mut pool => pool.push(slot) }
+                FinishedFiles { results: move results, indices: move taken }
+            }
         }
         let _ = std.sync.Mutex.into_inner(move available)
-        for unused in move std.sync.Mutex.into_inner(move warm_pool) {
-            let _ = close_warm_child(.Some(move unused))
-        }
+        let _ = std.sync.Mutex.into_inner(move files)
+        drop_standby(move std.sync.Mutex.into_inner(move warm_pool))
         // Fixture groups can span nonadjacent files. Report the original
         // indices, including when a failure limit stopped a group early.
         let ordered: Vec<Option<Spec>> = []
         for _ in jobs { ordered.push(.None) }
-        let group: u64 = 0
         for batch in move batches {
+            let FinishedFiles { indices, results } = move batch
             let at: u64 = 0
-            for spec in move batch {
-                ordered[groups[group][at]] = .Some(move spec)
+            for spec in move results {
+                ordered[indices[at]] = .Some(move spec)
                 at += 1
             }
-            group += 1
         }
         for result in move ordered {
             if result is .Some(spec) {
@@ -864,6 +908,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
             stopped = true
         }
     } else if options.workers == 1 {
+        drop_standby(move standby)
         if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
             let spec = run_spec(.DiscoveryError { path, error }, options)
             record(mut stats, spec)
@@ -879,6 +924,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, configured: bool = 
             specs.push(move spec)
         }
     } else {
+        drop_standby(move standby)
         if close_opt_prewarmed(move warm_host) is .Some((path, error)) {
             let spec = run_spec(.DiscoveryError { path, error }, options)
             record(mut stats, spec)
@@ -1035,6 +1081,13 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         let n = r.specs.len()
         (r, n)
     } else {
+        // Node boots (and default Chromium/Blood launches) can overlap with discovery.
+        let engines = project_browsers(options)
+        let multi_unconfigured = !configured && (options.specs.len() > 1 ||
+            (options.specs.len() == 1 && is_dir_path(options.specs[0])))
+        let standby = if (configured || multi_unconfigured) && options.reuse_browser && !options.list && engines.len() == 1 {
+            start_standby(options.specs, engines[0], options.workers.to_u64())
+        } else { [] }
         let (jobs, total, prewarmed) = if configured && options.reuse_browser {
             let (j, t) = apply_shard(project_jobs(options), shard)
             (move j, t, Option.None<PrewarmedHost>)
@@ -1047,10 +1100,11 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         // Keep the same shard boundaries as in the original run.
         let selected = filter_last_failed(move jobs, previous_failures)
         if options.list {
+            drop_standby(move standby)
             let _ = close_opt_prewarmed(move prewarmed)
             return list_jobs(move selected, options, shard, total)?
         }
-        (run_with_jobs(move selected, options, configured, move prewarmed), total)
+        (run_with_jobs(move selected, options, configured, move prewarmed, move standby), total)
     }
     let stats = report.stats
     std.sys.Stdio.eprintln(summary_text(stats))

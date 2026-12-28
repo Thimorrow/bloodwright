@@ -24,21 +24,31 @@ function ignoreRules(parent, entries) {
       const pattern = negate ? rule.slice(1) : rule;
       const body = pattern.replace(/\/$/, '');
       const glob = body.includes('/') ? body.replace(/^\//, '') : '**/' + body;
-      return {parent, negate, glob, directory: pattern.endsWith('/')};
+      // Files in one folder share their parent paths. Match each path once per rule.
+      return {parent, negate, glob, directory: pattern.endsWith('/'), folders:new Map()};
     });
+}
+
+function matchesFolder(folder, {glob, folders}) {
+  let match = folders.get(folder);
+  if (match === undefined) folders.set(folder, match = matchesGlob(folder, glob));
+  return match;
 }
 
 function excluded(path, rules) {
   let ignored = false;
-  for (const {parent, negate, glob, directory} of rules) {
-    if (ignored !== negate || !glob) continue;
-    const parts = relative(parent, path).split(sep);
-    for (let i = 1; i <= parts.length - Number(directory); ++i) {
-      if (matchesGlob(parts.slice(0, i).join('/'), glob)) {
-        ignored = !negate;
-        break;
-      }
+  let parent, file, folders;
+  for (const rule of rules) {
+    if (ignored !== rule.negate || !rule.glob) continue;
+    // Rules of one ignore file are adjacent and see the same relative path.
+    if (parent !== rule.parent) {
+      parent = rule.parent;
+      const parts = relative(parent, path).split(sep);
+      file = parts.join('/');
+      folders = parts.slice(1).map((_, i) => parts.slice(0, i + 1).join('/'));
     }
+    if (folders.some(folder => matchesFolder(folder, rule)) || (!rule.directory && matchesGlob(file, rule.glob)))
+      ignored = !rule.negate;
   }
   return ignored;
 }
