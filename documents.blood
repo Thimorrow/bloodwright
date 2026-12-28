@@ -17,7 +17,7 @@ priv const FRAME_TREE: str = r#"function(inspectOwners) {
                 const inner = owner.contentDocument
                 const slot = Array.prototype.indexOf.call(view.frames, owner.contentWindow)
                 const id = owners.push(owner)
-                const url = inner?.URL || owner.src || 'about:blank'
+                const url = inner?.URL || (owner.hasAttribute('srcdoc') ? 'about:srcdoc' : owner.src) || 'about:blank'
                 frames.push({parent, index:index++, slot, name:owner.name || owner.id || '', url,
                     opaque:!inner, nested:!inner && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
                 if (inner) visit(inner, id)
@@ -100,7 +100,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
     let reply = p.call("Runtime.evaluate", "{\"expression\":${std.json.encode("($FRAME_TREE)($inspect_owners)")}$world$gesture}")?
     let reference = remote_result(reply)?
     if reference.opt_str("value")? is .Some(url) {
-        groups.push("{\"main\":${std.json.encode(main)},\"ids\":[],\"frames\":[]}")
+        groups.push("{\"main\":${std.json.encode(main)},\"url\":${std.json.encode(url)},\"ids\":[],\"frames\":[]}")
         return url
     }
     let snapshot = reference.field("objectId")?.as_str()?
@@ -126,7 +126,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
         ids.push(id)
     }
     let frames = std.text.from_utf8_slice(info.field("frames")?.raw()?)?
-    groups.push("{\"main\":${std.json.encode(main)},\"ids\":${std.json.encode(ids)},\"frames\":$frames}")
+    groups.push("{\"main\":${std.json.encode(main)},\"url\":${std.json.encode(url)},\"ids\":${std.json.encode(ids)},\"frames\":$frames}")
     for child in nested {
         let key = "${p.session} $child"
         if p.engine != "chromium" && !p.worlds.contains(key) { continue }

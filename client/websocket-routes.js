@@ -239,6 +239,11 @@ export function installWebSocketRoutes(owner) {
     }
     const filter = typeof pattern === 'string' ? compileURLGlob((pattern || '**').replaceAll('\\?', '?')) : pattern;
     const rule = {pattern, handler, filter:filter instanceof RegExp ? [filter.source, filter.flags] : null};
+    // A page has one replacement of its WebSocket class, owned by one client.
+    if (context._browser?._shared) {
+      for (const target of page ? [page] : [...owner.pages(), context])
+        await context._browser._shared.acquire('webSocketRoutes', target, 'Another client is already routing WebSockets');
+    }
     rules.unshift(rule);
     try {
       await Promise.all((page ? [page] : owner.pages()).map(page => page._setupWebSocketRoutes()));

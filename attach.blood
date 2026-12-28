@@ -5,15 +5,21 @@ namespace playwright
 // private browser, whose only connection is the debugging pipe.
 struct BrowserSetup {
     args: Vec<str>
+    ignore_default_args: Vec<str> = []
+    ignore_all_default_args: bool = false
     show_scrollbars: bool = false
+    // Open visible windows. The sandbox and all other switches stay the same.
+    headed: bool = false
     profile: str = ""
+    traces_dir: str = ""
+    world: str = ""
     persistent: bool = false
     node: str = ""
     transport: str = ""
     proxy: ProxySettings = ProxySettings {}
 }
 
-struct AttachedPage { session: str, target: str, url: str, opener: str = "", waiting: bool = false, probe: u64 = 0 }
+struct AttachedPage { session: str, target: str, url: str, context: str, opener: str = "", waiting: bool = false, probe: u64 = 0 }
 
 struct Attachment {
     // Chromium's own ID for the default context. Empty for an ordinary launch.
@@ -22,15 +28,22 @@ struct Attachment {
     connected: bool = false
     // A debugging port lets other clients see, open and close targets.
     shared: bool = false
+    // The server announces every context. Each page belongs to its own one.
+    multi: bool = false
+    // Distinguishes the isolated worlds of clients of the same browser.
+    world: str = ""
     persistent: bool = false
     port_file: str = ""
     port: str = ""
     // The connected socket is open.
     open: bool = false
+    handshake: str = ""
     enumerating: bool = false
     creating: bool = false
     // The target this client created last. It already has its own session.
     created: str = ""
+    extension: bool = false
+    created_session: str = ""
     offered: Vec<AttachedPage>
     // Unresponsive pages. Report each one once its renderer answers.
     late: Vec<AttachedPage>
@@ -67,9 +80,16 @@ priv fn local_resolver_rules(arg: str) -> bool {
 // Only switches which leave the sandbox and web security alone. Everything
 // else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
-    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS { return true }
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
     if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
-        || arg == "--test-third-party-cookie-phaseout" || local_resolver_rules(arg) { return true }
+        || arg == "--test-third-party-cookie-phaseout" || arg == "--disable-http2" || local_resolver_rules(arg) { return true }
+    if arg.starts_with("--user-agent=") {
+        let start = "--user-agent=".len()
+        for i in start..arg.len() {
+            if arg.byte(i) < 32 || arg.byte(i) > 126 { return false }
+        }
+        return arg.len() > start
+    }
     if !arg.starts_with(PORT_FLAG) { return false }
     let digits = arg[PORT_FLAG.len()..arg.len()].clone()
     if digits.is_empty() || digits.len() > 5 { return false }
@@ -82,6 +102,30 @@ fn check_browser_argument(arg: str) -> bool {
     port <= 65535
 }
 
+// Limit unpacked extensions to the same explicit list on both switches.
+fn check_extension_args(args: Vec<str>, persistent: bool) -> bool {
+    let load = "--load-extension="
+    let only = "--disable-extensions-except="
+    let loaded = ""
+    let allowed = ""
+    for arg in args {
+        if arg.starts_with(load) {
+            if !persistent || !loaded.is_empty() || arg.len() == load.len() { return false }
+            loaded = arg[load.len()..arg.len()].clone()
+        } else if arg.starts_with(only) {
+            if !persistent || !allowed.is_empty() || arg.len() == only.len() { return false }
+            allowed = arg[only.len()..arg.len()].clone()
+        } else if !check_browser_argument(arg) { return false }
+    }
+    if loaded != allowed { return false }
+    if loaded.is_empty() { return true }
+    if loaded.ends_with(",") || loaded.contains("\n") || loaded.contains("\r") || loaded.contains("\0") { return false }
+    for path in loaded.split(",") {
+        if !path.starts_with("/") { return false }
+    }
+    true
+}
+
 fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.IoError } {
     // Only the client sends this value. Agents always start a private browser.
     if std.sys.Env.var("BLOOD_DRIVER_MODE") != .Some("1") { return BrowserSetup { args: [] } }
@@ -91,15 +135,27 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
         let args: Vec<str> = []
         if options.opt_field("args")? is .Some(list) {
             for arg in list.decode<Vec<str>>()? {
-                if !check_browser_argument(arg) { fail std.sys.io(.Invalid, "Unsupported browser argument $arg") }
                 args.push(arg.clone())
+            }
+        }
+        let persistent = options.bool_or("persistent", false)?
+        if !check_extension_args(args, persistent) { fail std.sys.io(.Invalid, "Unsupported browser arguments") }
+        let ignore_default_args: Vec<str> = []
+        if options.opt_field("ignoreDefaultArgs")? is .Some(list) {
+            for arg in list.decode<Vec<str>>()? {
+                ignore_default_args.push(arg.clone())
             }
         }
         BrowserSetup {
             args,
+            ignore_default_args,
+            ignore_all_default_args: options.bool_or("ignoreAllDefaultArgs", false)?,
             show_scrollbars: options.bool_or("showScrollbars", false)?,
+            headed: options.bool_or("headed", false)?,
             profile: options.str_or("profile", "")?,
-            persistent: options.bool_or("persistent", false)?,
+            world: options.str_or("world", "")?,
+            traces_dir: options.str_or("tracesDir", "")?,
+            persistent,
             node: options.str_or("node", "")?,
             transport: options.str_or("transport", "")?,
             proxy: read_proxy(options)?,
@@ -116,21 +172,21 @@ fn BrowserSetup.connects(setup: BrowserSetup) -> bool { !setup.transport.is_empt
 fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mut cmd: std.sys.Command) -> Attachment
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let attachment = Attachment.new()
-    if engine != "chromium" {
-        if setup.connects() || setup.show_scrollbars || !setup.args.is_empty() {
-            fail std.sys.io(.Invalid, "Browser arguments and CDP endpoints require Chromium")
-        }
-        if !setup.persistent { return attachment }
-        attachment.persistent = true
-        let profile = if setup.profile.is_empty() { private_profile.clone() } else { setup.profile.clone() }
-        let args: Vec<str> = []
+    if setup.headed && !setup.connects() {
+        let visible: Vec<str> = []
         for arg in cmd.args {
-            if arg == "-silent" { args.push("about:blank") }
-            else if arg == "--no-startup-window" { args.push("--user-data-dir=$profile") }
-            else if engine == "firefox" && arg == private_profile { args.push(profile.clone()) }
-            else { args.push(arg.clone()) }
+            if arg != "--headless" && arg != "-headless" && (arg != "--hide-scrollbars" || engine != "chromium") { visible.push(arg.clone()) }
         }
-        cmd.args = args
+        cmd.args = visible
+    }
+    if setup.connects() || setup.show_scrollbars || !setup.args.is_empty() {
+        if engine != "chromium" { fail std.sys.io(.Invalid, "Browser arguments, profiles and CDP endpoints require Chromium") }
+    }
+    if setup.persistent && engine != "chromium" && engine != "firefox" {
+        fail std.sys.io(.Invalid, "Browser arguments, profiles and CDP endpoints require Chromium")
+    }
+    if engine == "firefox" {
+        attachment.persistent = setup.persistent
         return attachment
     }
     if setup.connects() {
@@ -139,25 +195,37 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         cmd = std.sys.command(setup.node)
         cmd.args = [setup.transport.clone()]
         attachment.connected = true
+        attachment.world = setup.world.clone()
         attachment.shared = true
         return attachment
     }
     let profile = if setup.profile.is_empty() { private_profile.clone() } else { setup.profile.clone() }
     let args: Vec<str> = []
-    for arg in cmd.args {
+    let extensions = false
+    for arg in setup.args { if arg.starts_with("--load-extension=") { extensions = true } }
+    for i in 0..cmd.args.len() {
+        let arg = cmd.args[i].clone()
+        if i < 4 { args.push(arg); continue }
+        if extensions && arg == "--disable-extensions" { continue }
         if setup.persistent && arg == "--no-startup-window" { continue }
         if setup.show_scrollbars && arg == "--hide-scrollbars" { continue }
+        if setup.ignore_default_args.contains(arg) { continue }
+        if setup.ignore_all_default_args && arg != "--remote-debugging-pipe" && !arg.starts_with("--headless") && !arg.starts_with("--user-data-dir=") { continue }
         // Chromium only honors the last switch of each kind. Preserve
         // the defaults when enabling or disabling additional features.
-        if arg.starts_with("--enable-features=") && setup.args.contains("--enable-features=WebMCP") {
-            args.push("$arg,WebMCP")
+        if arg.starts_with("--enable-features=") {
+            let merged = arg.clone()
+            if setup.args.contains("--enable-features=AllowDevtoolsConnectedDiscard") { merged.push(",AllowDevtoolsConnectedDiscard") }
+            if setup.args.contains("--enable-features=WebMCP") { merged.push(",WebMCP") }
+            if setup.args.contains("--enable-features=IsolateSandboxedIframes") { merged.push(",IsolateSandboxedIframes") }
+            args.push(merged)
         } else if arg.starts_with("--disable-features=") && setup.args.contains(CLASSIC_SCROLLBARS) {
             args.push("$arg,OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars")
         } else if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
-        else { args.push(arg.clone()) }
+        else { args.push(arg) }
     }
     for arg in setup.args {
-        if arg == "--enable-features=WebMCP" || arg == CLASSIC_SCROLLBARS
+        if arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS
             || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         args.push(arg.clone())
         if arg.starts_with(PORT_FLAG) {
@@ -170,7 +238,7 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
     cmd.args = args
     attachment.persistent = setup.persistent
     // A file left by an earlier run would report a port which is not open yet.
-    if !attachment.port_file.is_empty() && std.sys.Fs.exists(attachment.port_file)? {
+    if attachment.port == "0" && !attachment.port_file.is_empty() && std.sys.Fs.exists(attachment.port_file)? {
         std.sys.Fs.remove(attachment.port_file)?
     }
     attachment
@@ -223,6 +291,7 @@ fn Page.observe_transport(mut p: Page, method: str, msg: std.json.Cursor) -> boo
         let reason = msg.field("params")?.str_or("reason", "")?
         fail BrowserError { message: "Target page, context or browser has been closed\nBrowser logs:\n\n$reason\n" }
     }
+    p.attachment.handshake = msg.field("params")?.str_or("reason", "")?
     p.attachment.open = true
     true
 }
@@ -243,6 +312,15 @@ fn Page.owner_context(p: Page, context: str) -> str {
     p.attachment.context.clone()
 }
 
+// Some Chrome builds reject the ID of their own default context. Leaving the ID out
+// selects that context in every build. Quotes inside values are escaped, so
+// this cannot match caller data.
+fn Page.default_scope(p: Page, method: str, params: str) -> str {
+    if p.attachment.context.is_empty() || !(method.starts_with("Browser.") || method.starts_with("Storage.") || method.starts_with("Target.")) { return params.clone() }
+    let field = "\"browserContextId\":${std.json.encode(p.attachment.context)}"
+    params.replace("$field,", "").replace(",$field", "").replace(field, "")
+}
+
 fn Page.create_target(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.attachment.creating = true
@@ -254,30 +332,40 @@ fn Page.create_target(mut p: Page, params: str) -> str needs { std.sys.Clock, st
     p.attachment.created = target.clone()
     // Another client's page can appear while this one waits for its own.
     let offered = std.mem.take(mut p.attachment.offered)
-    for page in offered { if page.target != target { p.adopt_page(page)? } }
+    p.attachment.created_session = ""
+    for page in offered {
+        if page.target != target { p.adopt_page(page)? }
+        else if p.attachment.extension { p.attachment.created_session = page.session.clone() }
+    }
     target
 }
 
 priv fn Page.adopt_page(mut p: Page, page: AttachedPage) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let context = p.attachment.context.clone()
+    let context = page.context.clone()
     p.tabs.insert(page.session.clone(), Tab { context: context.clone(), target: page.target.clone() })
     p.start_video(page.session)?
     p.prepare_attached_page(page.session)?
     p.apply_popup_storage_overrides(context, page.session)?
     p.tracing.on_page_open(context, page.session)
-    std.sys.Stdio.write_out("{\"event\":\"page\",\"page\":${std.json.encode(page.session)},\"url\":${std.json.encode(page.url)}}\n")?
+    // Only the driver protocol consumes page events. MCP returns its updated
+    // tab list in the response to the next tool request.
+    if !p.interactive && p.attachment.extension { return }
+    std.sys.Stdio.write_out("{\"event\":\"page\",\"page\":${std.json.encode(page.session)},\"context\":${std.json.encode(context)},\"url\":${std.json.encode(page.url)}}\n")?
 }
 
 // A page without a known opener: opened by another client, or present before
 // this one attached. The caller resumes the target.
 fn Page.offer_page(mut p: Page, session: str, info: std.json.Cursor, waiting: bool)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
-    if p.attachment.context.is_empty() || p.tabs.contains(session) { return }
+    if (p.attachment.context.is_empty() && !p.attachment.multi) || p.tabs.contains(session) { return }
+    let context = if p.attachment.multi { info.str_or("browserContextId", "")? } else { p.attachment.context.clone() }
+    if !p.contexts.contains(context) { return }
     let page = AttachedPage {
+        context,
         session: session.clone(), target: info.field("targetId")?.as_str()?,
         url: info.str_or("url", "")?, opener: info.str_or("openerId", "")?, waiting,
     }
-    if page.target == p.attachment.created { return }
+    if page.target == p.attachment.created && !p.attachment.extension { return }
     if p.attachment.enumerating || p.attachment.creating { p.attachment.offered.push(page); return }
     p.adopt_page(page)?
 }
@@ -352,40 +440,37 @@ fn Page.observe_late_page(mut p: Page, method: str, msg: std.json.Cursor) -> boo
     false
 }
 
-// Firefox and WebKit have no ID for the default context. Commands leave it out.
-priv const DEFAULT_CONTEXT: str = "default-context"
-
-fn Page.without_default_context(p: Page, params: str) -> str {
-    // A quote inside a JSON string is escaped, so this never matches user data.
-    let field = "\"browserContextId\":${std.json.encode(p.attachment.context)}"
-    params.replace("$field,", "").replace(",$field", "").replace(field, "")
-}
-
-priv fn Page.attach_engine_default(mut p: Page, options: std.json.Cursor) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if !p.attachment.persistent { fail BrowserError { message: "This browser has no default context" } }
-    let _ = p.contexts.insert(DEFAULT_CONTEXT.clone())
-    p.attachment.context = DEFAULT_CONTEXT
-    // The profile's first window belongs to this command, like a new page.
-    p.creating = DEFAULT_CONTEXT
-    defer { p.creating = "" }
-    p.offered = ""
-    p.enable_engine()?
-    p.configure_driver_context(DEFAULT_CONTEXT, options)?
-    p.await_offered_page()?
-    let session = p.initialize_engine_page(DEFAULT_CONTEXT)?
-    p.tracing.on_page_open(DEFAULT_CONTEXT, session)
-    let version = std.json.encode(p.browser_version()?)
-    "{\"context\":\"$DEFAULT_CONTEXT\",\"version\":$version,\"pages\":[{\"id\":${std.json.encode(session)},\"url\":\"about:blank\",\"opener\":\"\"}]}"
-}
-
 priv fn Page.attach_default_context(mut p: Page, options: std.json.Cursor) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.attachment.context.is_empty() { fail BrowserError { message: "The default context is already attached" } }
-    if p.engine != "chromium" { return p.attach_engine_default(options)? }
+    if p.engine == "firefox" {
+        if !p.enabled {
+            let _ = p.send_engine("Browser.enable", r#"{"attachToDefaultContext":true,"userPrefs":[]}"#)?
+            if !p.reference_proxy.is_empty() {
+                let proxy = "{\"type\":\"http\",\"host\":\"127.0.0.1\",\"port\":${p.reference_proxy},\"bypass\":[\"localhost\",\"127.0.0.1\",\"::1\",\"[::1]\"]}"
+                let _ = p.send_engine("Browser.setBrowserProxy", proxy)?
+            } else { p.enable_firefox_proxy()? }
+            p.enabled = true
+        }
+        let context = "default"
+        let _ = p.contexts.insert(context.clone())
+        p.attachment.context = context.clone()
+        p.configure_driver_context(context, options)?
+        let session = p.new_page(context)?
+        let page_entry = "{\"id\":${std.json.encode(session)},\"url\":\"about:blank\",\"opener\":\"\"}"
+        return "{\"context\":${std.json.encode(context)},\"version\":\"\",\"pages\":[$page_entry]}"
+    }
     let version = std.json.Cursor.new(p.call("Browser.getVersion", "{}")?)
     let product = version.field("product")?.as_str()?
-    let context = std.json.Cursor.new(p.call("Target.getBrowserContexts", "{}")?).str_or("defaultBrowserContextId", "")?
+    // The extension exposes one set of approved tabs, with no browser context API.
+    p.attachment.extension = product == "Chrome/Extension-Bridge"
+    // Android Chrome and WebView expose a single default context. Some
+    // versions do not support Target.getBrowserContexts. default_scope
+    // removes the internal context key from commands sent to the browser.
+    let android = options.bool_or("android", false)?
+    let context = if p.attachment.extension { "extension" } else if android { "android" } else {
+        std.json.Cursor.new(p.call("Target.getBrowserContexts", "{}")?).str_or("defaultBrowserContextId", "")?
+    }
     if context.is_empty() { fail BrowserError { message: "This browser does not report its default context: $product" } }
     let _ = p.contexts.insert(context.clone())
     p.attachment.context = context.clone()
@@ -406,26 +491,80 @@ priv fn Page.attach_default_context(mut p: Page, options: std.json.Cursor) -> st
     }
     let pages = p.live_pages(offered, options.u64_or("maxPageAttachTime", 5000)?)?
     for page in pages {
-        p.tabs.insert(page.session.clone(), Tab { context: context.clone(), target: page.target.clone() })
+        p.tabs.insert(page.session.clone(), Tab { context: page.context.clone(), target: page.target.clone() })
     }
+    let entries = p.initialize_attached_pages(pages)?
+    let number = if product.contains("/") { product.split("/")[1].clone() } else { product.clone() }
+    "{\"context\":${std.json.encode(context)},\"version\":${std.json.encode(number)},\"pages\":[${std.text.join(entries, ",")}],\"serviceWorkers\":${p.sw_context_entries(context)}}"
+}
+
+priv fn Page.initialize_attached_pages(mut p: Page, pages: Vec<AttachedPage>) -> Vec<str> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let entries: Vec<str> = []
     for page in pages {
         p.session = page.session.clone()
         p.loaded.clear()
         let _ = p.call("Page.enable", "{}")?
-        p.initialize_page(context, page.session)?
+        p.initialize_page(page.context, page.session)?
         let opener = ""
         for other in pages { if !page.opener.is_empty() && other.target == page.opener { opener = other.session.clone() } }
-        entries.push("{\"id\":${std.json.encode(page.session)},\"url\":${std.json.encode(page.url)},\"opener\":${std.json.encode(opener)}}")
+        entries.push("{\"id\":${std.json.encode(page.session)},\"context\":${std.json.encode(page.context)},\"url\":${std.json.encode(page.url)},\"opener\":${std.json.encode(opener)}}")
     }
-    let number = if product.contains("/") { product.split("/")[1].clone() } else { product.clone() }
-    "{\"context\":${std.json.encode(context)},\"version\":${std.json.encode(number)},\"pages\":[${std.text.join(entries, ",")}]}"
+    entries
+}
+
+// A context which another client of a shared server created. Its settings
+// apply to each session separately, so every client has to repeat them.
+priv fn Page.adopt_context(mut p: Page, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let context = options.field("id")?.as_str()?
+    if !p.attachment.connected || context.is_empty() { fail BrowserError { message: "Expected a context of a shared browser" } }
+    p.attachment.multi = true
+    let _ = p.contexts.insert(context.clone())
+    p.configure_driver_context(context, options)?
+}
+
+// Attach to the pages of all announced contexts, and to later ones.
+priv fn Page.attach_shared_pages(mut p: Page, viewports: std.json.Cursor) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if !p.attachment.connected { fail BrowserError { message: "Expected a shared browser" } }
+    p.attachment.multi = true
+    p.attachment.enumerating = true
+    let attached = try { p.call("Target.setAutoAttach", PAGE_AUTO_ATTACH)? } catch {
+        e => { p.attachment.enumerating = false; fail e }
+    }
+    let _ = attached
+    p.attachment.enumerating = false
+    let offered = std.mem.take(mut p.attachment.offered)
+    for page in offered {
+        if page.waiting { p.send_quietly(page.session, "Runtime.runIfWaitingForDebugger", "{}")? }
+    }
+    let pages = p.live_pages(offered, 5000)?
+    for page in pages {
+        // A joining session must not reset a resized page to the context default.
+        if context_size(viewports, page.target)? is .Some(size) {
+            p.page_sizes.insert(page.session.clone(), PageSize { viewport: size, screen: size })
+        }
+        p.tabs.insert(page.session.clone(), Tab { context: page.context.clone(), target: page.target.clone() })
+    }
+    "[${std.text.join(p.initialize_attached_pages(pages)?, ",")}]"
+}
+
+// Another client's overrides end with its session and take ours along.
+priv fn Page.restore_emulation(mut p: Page) fails { std.sys.IoError } {
+    let sessions: Vec<str> = []
+    for key in p.tabs.keys_view() { sessions.push(key.clone()) }
+    for session in sessions {
+        for setting in p.page_metrics(session) { p.send_quietly(session, setting.method, setting.params)? }
+        for setting in p.page_emulation(session) { p.send_quietly(session, setting.method, setting.params)? }
+    }
 }
 
 // Script, permission and location settings arrive after the first pages exist.
 priv fn Page.apply_default_overrides(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let context = p.attachment.context.clone()
+    if context.is_empty() { return }
     let sessions: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { sessions.push(key.clone()) }
@@ -433,14 +572,46 @@ priv fn Page.apply_default_overrides(mut p: Page) needs { std.sys.Clock, std.sys
     for session in sessions { p.apply_storage_overrides(context, session)? }
 }
 
+// One message from a client of a bound browser. It goes to a browser session
+// opened for that client. Replies and events return as CDP session events.
+priv fn Page.relay_client(mut p: Page, value: str) fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    let request = std.json.Cursor.new(value)
+    let session = request.field("session")?.as_str()?
+    if request.bool_or("forget", false)? {
+        // Keep swallowing what the target still sends.
+        if p.inspector.sessions.remove(session) is .Some(_) { let _ = p.inspector.ignored.insert(session.clone()) }
+        return
+    }
+    if !p.inspector.sessions.contains(session) {
+        // Only a target announced to a client session, never one of the driver's own.
+        if !p.inspector.ignored.remove(session) { fail BrowserError { message: "Target page, context or browser has been closed" } }
+        p.inspector.sessions.insert(session.clone(), "")
+    }
+    // Other clients now create and close targets.
+    p.attachment.shared = true
+    let method = std.json.encode(request.field("method")?.as_str()?)
+    let params = request.field("params")?.as_str()?
+    p.id += 1
+    p.inspector.calls.insert(p.id, InspectorCall { session: session.clone(), token: request.field("token")?.as_str()? })
+    p.process.write_all("{\"id\":${p.id},\"method\":$method,\"params\":$params,\"sessionId\":${std.json.encode(session)}}\0")?
+}
+
 fn Page.browser_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method == "browser.port" { return p.await_debugging_port()? }
-    if method == "browser.connect" { p.await_transport()?; return "" }
+    if method == "browser.connect" { p.await_transport()?; return p.attachment.handshake.clone() }
     if method == "browser.attach" { return p.attach_default_context(std.json.Cursor.new(value))? }
     if method == "browser.settings" { p.apply_default_overrides()?; return "" }
-    if method == "browser.versionInfo" { return "{\"userAgent\":${std.json.encode(p.default_user_agent()?)}}" }
+    if method == "browser.adoptContext" { p.adopt_context(std.json.Cursor.new(value))?; return "" }
+    if method == "browser.attachPages" { return p.attach_shared_pages(std.json.Cursor.new(value))? }
+    if method == "browser.restoreEmulation" { p.restore_emulation()?; return "" }
+    if method == "browser.forgetContext" {
+        if p.contexts.contains(value) { p.forget_context(value)?; p.downloads.close_context(value)? }
+        return ""
+    }
+    if method == "browser.versionInfo" { return p.call("Browser.getVersion", "{}")? }
     if method == "browser.poll" { p.drain_browser(500000)?; return "" }
+    if method == "browser.relay" { p.relay_client(value)?; return "" }
     fail BrowserError { message: "Unknown browser command $method" }
 }
 
@@ -452,14 +623,32 @@ test "browser arguments only accept explicit loopback mappings for reserved test
     }
 }
 
+test "Chromium accepts a single printable user agent argument" {
+    assert check_browser_argument("--user-agent=I am Foo")
+    assert !check_browser_argument("--user-agent=")
+    assert !check_browser_argument("--user-agent=foo\r\nbar")
+}
+
 test "browser arguments accept known Chromium options" {
-    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--enable-features=WebMCP", CLASSIC_SCROLLBARS] {
+    for arg in ["--remote-debugging-port=0", "--remote-debugging-port=9339", "--remote-debugging-port=65535", "--site-per-process", "--disable-http2", "--enable-features=WebMCP", CLASSIC_SCROLLBARS, "--disable-web-security"] {
         assert check_browser_argument(arg)
     }
-    for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox", "--disable-web-security",
+    for arg in ["", "about:blank", "http://127.0.0.1/", "--no-sandbox", "--disable-setuid-sandbox",
         "--remote-debugging-port", "--remote-debugging-port=", "--remote-debugging-port=65536", "--remote-debugging-port=1e3",
         "--remote-debugging-port=9339 --no-sandbox", "--remote-debugging-address=0.0.0.0", "--user-data-dir=/tmp/other",
         "--remote-allow-origins=*", "--site-per-process=1", "--enable-features=WebMCP,Other", "--disable-features=Other"] {
         assert !check_browser_argument(arg)
     }
+}
+
+test "extension arguments require one matching pair on a persistent profile" {
+    let load = "--load-extension=/tmp/a,/tmp/b"
+    let only = "--disable-extensions-except=/tmp/a,/tmp/b"
+    assert check_extension_args([only.clone(), load.clone(), "--remote-debugging-port=0"], true)
+    assert !check_extension_args([load.clone(), only.clone()], false)
+    assert !check_extension_args([load.clone(), only.clone(), "--no-sandbox"], true)
+    assert !check_extension_args([load.clone(), only, load.clone()], true)
+    assert !check_extension_args([load.clone()], true)
+    assert !check_extension_args([load, "--disable-extensions-except=/tmp/a"], true)
+    assert !check_extension_args(["--load-extension=/tmp/a,rel", "--disable-extensions-except=/tmp/a,rel"], true)
 }

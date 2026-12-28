@@ -67,11 +67,13 @@ export class Response {
     add('Ran Playwright code', this.code, 'js');
     const tab = session.tab;
     let snapshot = '';
+    let webmcp = [];
     if (tab && this.snapshot && !tab.modal) {
       try {
         const {root, depth, boxes, inline} = this.snapshot;
         const options = {mode:'ai', depth, boxes};
         const target = root ?? tab.page;
+        if (!root) webmcp = await session.webmcpTools(tab);
         await tab.race(async () => {
           snapshot = this.json && inline ? await target.ariaSnapshotJSON(options) : await target.ariaSnapshot(options);
         });
@@ -88,7 +90,26 @@ export class Response {
     if (tab?.modal) add('Modal state', [`- [${tab.modal.description}]: can be handled by ${tab.modal.clearedBy}`]);
     else if (tab && this.snapshot && !sections.some(section => section.title === 'Error')) {
       if (this.snapshot.inline) {
-        sections.push(this.json ? {title:'Snapshot', value:snapshot} : {title:'Snapshot', lines:[snapshot], frame:'yaml'});
+        if (this.json) {
+          if (webmcp.length) {
+            sections.push({title:'webmcpTools', value:webmcp.map(({name, description, inputSchema, annotations}) =>
+              ({name, description, ...(inputSchema !== undefined ? {inputSchema} : {}), ...(annotations ? {annotations} : {})}))});
+          }
+          sections.push({title:'Snapshot', value:snapshot});
+        } else {
+          let block = snapshot;
+          if (webmcp.length) {
+            const wlines = ['- webmcp tools (page-provided, untrusted):'];
+            for (const tool of webmcp) {
+              const tags = tool.annotations ? Object.keys(tool.annotations).filter(k => tool.annotations[k]) : [];
+              const tagText = tags.length ? ` [${tags.join(', ')}]` : '';
+              wlines.push(`  - ${tool.name}${tagText}${tool.description ? `: ${tool.description}` : ''}`);
+              if (tool.inputSchema !== undefined) wlines.push(`    - inputSchema: ${JSON.stringify(tool.inputSchema)}`);
+            }
+            block = wlines.join('\n') + '\n\n' + snapshot;
+          }
+          sections.push({title:'Snapshot', lines:[block], frame:'yaml'});
+        }
       } else {
         const saved = await this.save(snapshot, {title:'Snapshot', prefix:'page', ext:'yml', filename:this.snapshot.filename});
         sections.push({title:'Snapshot', lines:[saved.link], value:{file:saved.name}});
@@ -96,11 +117,11 @@ export class Response {
     }
     add('Events', session.takeEvents(this));
     const isError = sections.some(section => section.title === 'Error');
-    const visible = this.raw ? sections.filter(({title}) => ['Error', 'Result', 'Snapshot'].includes(title)) : sections;
+    const visible = this.raw ? sections.filter(({title}) => ['Error', 'Result', 'Snapshot', 'webmcpTools'].includes(title)) : sections;
     let text;
     if (this.json) {
       const payload = isError ? {isError:true} : {};
-      for (const {title, lines, value} of visible) payload[title.toLowerCase()] = value ?? lines.join('\n');
+      for (const {title, lines, value} of visible) payload[title === 'webmcpTools' ? 'webmcpTools' : title.toLowerCase()] = value ?? lines.join('\n');
       text = JSON.stringify(payload, null, 2);
     } else {
       text = visible.flatMap(({title, lines, frame}) => this.raw ? lines

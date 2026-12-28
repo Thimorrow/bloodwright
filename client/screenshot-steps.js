@@ -12,12 +12,26 @@ export function takeScreenshot(page, options) {
   return result;
 }
 
-async function runSteps({request, first, selector = '', value, timeout, beforeCapture}, started) {
+async function runSteps({request, first, selector = '', value, timeout, beforeCapture, afterCapture}, started) {
   // A legacy path command has its own arguments. Later steps share one format.
   let step = beforeCapture ? ['capture.screenshot.prepare', selector, value] : first ?? ['capture.screenshot', selector, value];
   const cancel = () => request('capture.screenshot.cancel', '', '').catch(() => {});
+  let reason = '';
+  const remaining = () => timeout ? timeout - (performance.now() - started) : Infinity;
+  const expired = () => new TimeoutError('capture.screenshot: Timeout ' + timeout + 'ms exceeded' + (reason && ' ' + reason));
+  // A blocked page can keep a driver command from ever answering, so the deadline
+  // also covers the command in flight. The cancel is queued behind it, not awaited.
+  const bounded = async work => {
+    if (!timeout) return work;
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => { cancel(); reject(expired()); }, Math.max(0, remaining()));
+    });
+    try { return await Promise.race([work, deadline]); }
+    finally { clearTimeout(timer); }
+  };
   for (let delay = 5;;) {
-    const reply = await request(...step);
+    const reply = await bounded(request(...step));
     if (beforeCapture && !reply) {
       try { await beforeCapture(); }
       catch (error) { await cancel(); throw error; }
@@ -25,11 +39,16 @@ async function runSteps({request, first, selector = '', value, timeout, beforeCa
       step = ['capture.screenshot.wait', selector, value];
       continue;
     }
-    if (!reply.startsWith('~')) return reply;
-    const left = timeout ? timeout - (performance.now() - started) : Infinity;
+    if (!reply.startsWith('~')) {
+      // The driver has already restored the page when it returns the image.
+      if (afterCapture) await bounded(Promise.resolve().then(afterCapture));
+      return reply;
+    }
+    reason = reply.slice(1);
+    const left = remaining();
     if (left <= 0) {
       await cancel();
-      throw new TimeoutError('capture.screenshot: Timeout ' + timeout + 'ms exceeded ' + reply.slice(1));
+      throw expired();
     }
     if (!beforeCapture) step = ['capture.screenshot.wait', selector, value];
     await new Promise(resolve => setTimeout(resolve, Math.min(delay, left)));

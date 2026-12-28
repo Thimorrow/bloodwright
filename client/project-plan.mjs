@@ -2,7 +2,6 @@ import { availableParallelism } from 'node:os';
 import { validateCaptures } from './project-artifacts.mjs';
 import { resolve } from 'node:path';
 
-// Like Playwright, use half of the logical CPUs unless told otherwise.
 export function workers(value = '50%') {
   if (typeof value === 'string' && /^\d+%$/.test(value))
     return Math.max(1, Math.min(16, Math.floor(availableParallelism() * parseInt(value) / 100)));
@@ -87,8 +86,6 @@ export function projectPlan(config, dir, values) {
     active.add(entry);
     const {use} = entry.project;
     validateCaptures(use);
-    if (use.headless === false || use.launchOptions?.headless === false)
-      throw Error('Headed browser projects are unsupported');
     if (use.channel || use.connectOptions)
       throw Error('Browser channels and remote connections are unsupported in configured projects');
     if (values['no-deps']) { entry.deps = []; entry.owners = []; entry.teardown = undefined; return; }

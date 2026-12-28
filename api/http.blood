@@ -871,6 +871,27 @@ priv fn escape_curl_config_value(s: str) -> str {
     std.text.replace(out, "\n", "\\n")
 }
 
+priv fn write_temp_file(prefix: str, data: [u8], label: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ApiError } {
+    let tf = try { std.fs_ops.TempFile.create(prefix)? } catch {
+        std.sys.IoError { kind, path } => fail api_code_err("io_error", "Failed creating temp $label file ($path): ${kind.message()}")
+    }
+    let path = tf.path()
+    let w = try tf.write_all(data)
+    if w is .Err(std.sys.IoError { kind, path: wp }) {
+        let _ = try tf.close()
+        let _ = try std.sys.Fs.remove(path)
+        fail api_code_err("io_error", "Failed writing temp $label file ($wp): ${kind.message()}")
+    }
+    let _ = try tf.close()
+    path
+}
+
+priv fn decode_cert_base64(b64: str, label: str) -> Vec<u8> fails { ApiError } {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)? } catch {
+        std.Malformed { .. } => fail api_code_err("invalid_cert", "Invalid base64 client $label")
+    }
+}
+
 // For https:// URLs and proxied hops, delegate the connection to curl via safe argv + stdin config
 // (no shell invocation; Blood still owns redirects, cookies, headers, params,
 // status parsing, decompression, and error mapping).
@@ -883,9 +904,27 @@ priv fn send_via_curl(
     deadline_ns: Option<u64>,
     lookup: bool,
     route: ProxyRoute,
+    client_cert: Option<ClientCertificate>,
 ) -> HttpResponse needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let rem_ns = remaining_timeout_ns(deadline_ns)?
+    let has_client_cert = client_cert.is_some()
+    if client_cert is .Some(cc) && !cc.tlsError.is_empty() {
+        fail api_code_err("https_error", cc.tlsError)
+    }
     let temp_path = ""
+    let cert_path = ""
+    let key_path = ""
+    defer {
+        if !temp_path.is_empty() {
+            let _ = try std.sys.Fs.remove(temp_path)
+        }
+        if !cert_path.is_empty() {
+            let _ = try std.sys.Fs.remove(cert_path)
+        }
+        if !key_path.is_empty() {
+            let _ = try std.sys.Fs.remove(key_path)
+        }
+    }
 
     // A packaged OpenSSL build can supply PEM, proxy ALPN and peer
     // certificate reporting on Windows. Never search PATH for an override.
@@ -915,6 +954,9 @@ priv fn send_via_curl(
     }
     if ignore_https_errors {
         std.sys.arg(mut cmd, "--insecure")
+        if route.proxied {
+            std.sys.arg(mut cmd, "--proxy-insecure")
+        }
     }
     if rem_ns is .Some(ns) {
         let secs = (ns + 999999999) / 1000000000
@@ -928,6 +970,11 @@ priv fn send_via_curl(
     let cfg = "url = \"${escape_curl_config_value(url.href())}\"\n"
     cfg.push("request = \"${escape_curl_config_value(method)}\"\n")
     cfg.push(route.config)
+    // curl omits ALPN for HTTPS proxies unless HTTP/2 negotiation is enabled.
+    // proxy-http2 offers h2,http/1.1 and still uses HTTP/1.1 if the proxy only speaks HTTP/1.1.
+    if route.proxied && route.config.starts_with("proxy = \"https://") {
+        cfg.push("proxy-http2\n")
+    }
     for h in headers {
         if std.text.eq_ignore_ascii_case(h.name, "host") ||
             std.text.eq_ignore_ascii_case(h.name, "content-length") ||
@@ -939,24 +986,30 @@ priv fn send_via_curl(
     if std.text.eq_ignore_ascii_case(method, "HEAD") {
         cfg.push("head\n")
     }
-    if !body.is_empty() {
-        let tf = try { std.fs_ops.TempFile.create("pw-blood-api-")? } catch {
-            std.sys.IoError { kind, path } => fail api_code_err("io_error", "Failed creating temp body file ($path): ${kind.message()}")
+    if client_cert is .Some(cc) {
+        if !cc.pfxBase64.is_empty() {
+            let pfx_bytes = decode_cert_base64(cc.pfxBase64, "pfx")?
+            cert_path = write_temp_file("pw-blood-pfx-", pfx_bytes.view_of(), "client pfx")?
+            cfg.push("cert-type = \"P12\"\n")
+            cfg.push("cert = \"${escape_curl_config_value(cert_path)}\"\n")
+            if !cc.passphrase.is_empty() {
+                cfg.push("pass = \"${escape_curl_config_value(cc.passphrase)}\"\n")
+            }
+        } else if !cc.certBase64.is_empty() && !cc.keyBase64.is_empty() {
+            let cert_bytes = decode_cert_base64(cc.certBase64, "certificate")?
+            let key_bytes = decode_cert_base64(cc.keyBase64, "key")?
+            cert_path = write_temp_file("pw-blood-cert-", cert_bytes.view_of(), "client cert")?
+            key_path = write_temp_file("pw-blood-key-", key_bytes.view_of(), "client key")?
+            cfg.push("cert = \"${escape_curl_config_value(cert_path)}\"\n")
+            cfg.push("key = \"${escape_curl_config_value(key_path)}\"\n")
+            if !cc.passphrase.is_empty() {
+                cfg.push("pass = \"${escape_curl_config_value(cc.passphrase)}\"\n")
+            }
         }
-        temp_path = tf.path()
-        let w = try tf.write_all(body)
-        if w is .Err(std.sys.IoError { kind, path }) {
-            let _ = try tf.close()
-            let _ = try std.sys.Fs.remove(temp_path)
-            fail api_code_err("io_error", "Failed writing temp body file ($path): ${kind.message()}")
-        }
-        let _ = try tf.close()
-        cfg.push("data-binary = \"@${escape_curl_config_value(temp_path)}\"\n")
     }
-    defer {
-        if !temp_path.is_empty() {
-            let _ = try std.sys.Fs.remove(temp_path)
-        }
+    if !body.is_empty() {
+        temp_path = write_temp_file("pw-blood-api-", body, "body")?
+        cfg.push("data-binary = \"@${escape_curl_config_value(temp_path)}\"\n")
     }
 
     let started_at = now_unix_secs() * 1000.0
@@ -1046,7 +1099,7 @@ priv fn send_via_curl(
     match exit {
         .Code { code: 0 } => {},
         .Code { code } => {
-            let msg = curl_error(header_text(stderr.view_of()), code.to_i64())
+            let msg = map_curl_cert_error(curl_error(header_text(stderr.view_of()), code.to_i64()), has_client_cert)
             if code == 28 { fail api_code_err("timeout", msg) }
             if code == 7 { fail api_code_err("ECONNREFUSED", msg) }
             if code == 52 { fail api_code_err("connection_reset", "socket hang up (ECONNRESET): $msg") }
@@ -1205,11 +1258,12 @@ priv fn execute_fetch(
         }
 
         let attempt: u64 = 0
-        // Each redirect target is matched against the bypass list again.
+        // Each redirect target is matched against the bypass list and client certificates again.
         let route = proxy_route(ctx.proxy, url)?
+        let client_cert: Option<ClientCertificate> = if is_https { client_cert_for(ctx, url) } else { .None }
         let resp = loop {
             let res = if is_https || route.proxied {
-                try send_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns, req.lookup, route)
+                try send_via_curl(method, url, headers.view_of(), body.view_of(), ignore_https, deadline_ns, req.lookup, route, client_cert)
             } else {
                 try send_http1_native(method, url, headers.view_of(), body.view_of(), deadline_ns, req.lookup)
             }

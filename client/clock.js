@@ -32,16 +32,18 @@ export class Clock {
   async setFixedTime(time) { await this.#change('setFixedTime', timestamp(time)); }
   async setSystemTime(time) { await this.#change('setSystemTime', timestamp(time)); }
   async pauseAt(time) { await this.#change('pauseAt', timestamp(time)); }
-  async runFor(ticks) { await this.#change('runFor', Math.ceil(duration(ticks))); }
-  async fastForward(ticks) { await this.#change('fastForward', Math.trunc(duration(ticks))); }
+  async runFor(ticks) { await this.#change('runFor', Math.ceil(duration(ticks)), ticks); }
+  async fastForward(ticks) { await this.#change('fastForward', Math.trunc(duration(ticks)), ticks); }
   async resume() { await this.#change('resume'); }
 
-  #change(method, value) {
+  #change(method, value, original = value) {
     const context = this.#context;
     return context._driver.run(async () => {
       if (context.isClosed()) throw Error('Context is closed');
       const stamp = Date.now();
-      const before = this.#state ?? {revision:0, engine:context._driver.engine, stamp, time:stamp, fixed:false, paused:false, timers:false};
+      // An implicit clock starts at the Unix epoch. Only install() without
+      // an argument explicitly chooses the current wall time.
+      const before = this.#state ?? {revision:0, engine:context._driver.engine, stamp, time:0, fixed:false, paused:false, timers:false};
       const from = before.time + (before.fixed || before.paused ? 0 : Math.max(0, stamp - before.stamp));
       const next = {...before, revision:before.revision + 1, stamp, time:from};
       let step;
@@ -85,6 +87,17 @@ export class Clock {
       const error = await context._driver.send('clock.update', {context:context._id, value:JSON.stringify({source, expression})});
       this.#state = next;
       if (error) throw Error(error);
+      if (context.tracing?._recording) {
+        const name = 'clock' + method[0].toUpperCase() + method.slice(1);
+        const detail = original === undefined ? '' : step && method !== 'pauseAt' ? String(original) : new Date(value).toISOString();
+        await context._driver.send('trace.instant', {context:context._id, selector:name, value:detail});
+      }
+      return next;
+    }).then(state => {
+      // Nobody else could resume a paused clock once this client has gone.
+      const resume = state.paused ? `(clock => clock?.apply({...${JSON.stringify(state)}, paused:false, revision:${state.revision + 1},` +
+        ' stamp:clock.builtins.Date.now()}))(globalThis.__pwClock)' : undefined;
+      return context._browser?._shared?.onLeave(context, 'clock', resume);
     });
   }
 }

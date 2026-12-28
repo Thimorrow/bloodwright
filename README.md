@@ -69,6 +69,25 @@ test('save a guest', async ({ page }) => {
 
 Discovery imports test modules and runs their top-level code. An API inventory entry alone says nothing about whether a particular test passes. Check the [recorded results and gaps](PORT.md) for your use case.
 
+## Optional Blood Browser backend
+
+Install `blood-browser` separately on PATH or set `BLOOD_BROWSER` to its executable path. The source build starts it headlessly over a private CDP pipe. Tested with Blood Browser 0.1.1.
+
+```sh
+./pw test --browser blood examples/guest.spec.ts
+./pw agent blood
+./pw mcp blood
+./pw cli open --browser=blood
+```
+
+In JavaScript, import `blood` from `./client/index.js` and call `await blood.launch()`. You can also select `--project blood` or set `use.browserName` to `'blood'`. Chromium remains the default. `--browser all` runs Chromium, Firefox and WebKit. Blood Browser support is experimental. Persistent profiles and custom launch arguments are unsupported. `browser.version()` returns the CDP compatibility version. Run `blood-browser version` for the installed release.
+
+## Android emulator tests
+
+The experimental `_android` export returns an empty device list without opening a socket unless `BLOOD_TEST_ANDROID_EMULATOR` names a dedicated test emulator (for example `emulator-5554`). Use only a trusted, isolated loopback ADB server with transport IDs. The default is `127.0.0.1:5037`. The client never starts ADB or installs a driver. It selects only the named online emulator. Always call `await device.close()` in a `finally` block to stop polling and release connections.
+
+The client supports model and serial lookup, shell commands, PNG screenshots and discovery of `webview_devtools_remote_<pid>` sockets. Pass only trusted commands to `shell()`. WebView page attachment uses the Blood Chromium CDP driver and still needs emulator validation. Android browser launch, server connections, APK installation and UI automation are unavailable. Run `node --test client/test/android.test.js` for loopback protocol checks without a device.
+
 ## Check the implementation
 
 | Command | What it does |
@@ -84,10 +103,14 @@ Discovery imports test modules and runs their top-level code. An API inventory e
 | `./pw conformance` | Run three unmodified upstream locator spec files using local fixtures |
 | `./pw codegen --help` | Record a headless session and generate test code |
 | `./pw install --reference` | Install the pinned browsers and additional development fixtures for discovery |
+| `./pw install --headed` | Install the pinned browsers and the full Chromium build for `headless: false` |
 | `./pw discovery --jobs 2` | List cases across the pinned repository without executing test bodies |
+| `./pw conformance --headed --browser chromium library/har.spec.ts` | Run the HAR suite in a visible browser after `./pw install --headed` |
 | `./pw conformance --extended` | Run all 136 page files and 54 library files on each of the three browser engines |
 | `./pw conformance --all-suites --workers 4 --report matrix` | Run discovery and all five maintained test groups. Check the combined report in `.reference/matrix.json` |
 | `./pw gaps [--json]` | Group unverified specs by shared imports and fixtures without running them |
+| `./pw probe [--run]` | Plan candidate files or build once and group observed failures. See [targeted checks](tools/parity.md#offene-dateien-prüfen) |
+| `./pw xray` | [Compare declarations, trace possible gaps and optionally run paired browser tests](tools/xray.md) |
 | `./pw inventory` | Compare the maintained API inventory with the pinned upstream tree |
 | `./run.sh series` | Compare ten submissions in Blood, direct TypeScript and Playwright |
 
@@ -101,7 +124,7 @@ On macOS, WebP output in WebKit requires `cwebp` (`brew install webp`). Chromium
 
 ## Performance
 
-The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has five runs on the same Chromium executable. Both runners used fresh contexts. `./pw test` reuses browsers by default. `--isolate-tests` starts a new process per test.
+The [six-test packing list suite](bench/workflows.spec.ts) produced these local medians in milliseconds on Apple Silicon, including startup, discovery, test execution and teardown. Each cell has five runs on the same Chromium executable. Both runners used fresh contexts. The default Blood mode starts a new process per test. Browser reuse is optional.
 
 | Workers | Blood, separate processes | Blood, browser reuse | Playwright 1.66.1 |
 | --- | ---: | ---: | ---: |

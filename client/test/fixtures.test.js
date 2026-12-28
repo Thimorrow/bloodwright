@@ -721,7 +721,7 @@ test('page override, describe.use isolation, beforeAll skip/guard, and TypeScrip
 
   const badAll = runHost(spec, 'run', { title: 'beforeAll bad dep › should fail setup' });
   assert.equal(badAll.status, 1);
-  assert.match(badAll.stderr, /"beforeAll" hook cannot depend on test-scoped fixture "page"/);
+  assert.match(badAll.stderr, /"context" and "page" fixtures are not supported in "beforeAll"/);
 
   const guestPath = fileURLToPath(new URL('../../examples/guest.spec.ts', import.meta.url));
   const guestList = runHost(guestPath, 'list');

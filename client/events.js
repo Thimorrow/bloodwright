@@ -87,13 +87,18 @@ export function installEvents(target, change = () => {}, watchFailure) {
       target.on(name, receive);
     });
   }
-  target.waitForEvent = (name, opts = {}) => wait(name, opts, 'event "' + name + '"', target.waitForEvent);
+  target.waitForEvent = (name, opts = {}) => {
+    const invoke = () => wait(name, opts, 'event "' + name + '"', target.waitForEvent);
+    const tracing = target._context?.tracing;
+    return tracing?._recording && target._id ? tracing._wait(target, 'waitForEvent', String(name), invoke) : invoke();
+  };
   if (target._context) {
     for (const [method,name] of [['waitForRequest','request'],['waitForResponse','response']]) {
       target[method] = (pattern,opts = {}) => {
         const predicate = typeof pattern === 'function' ? pattern : item => matchesURL(pattern, item.url(), target._context._baseURL);
         const text = typeof pattern === 'string' ? JSON.stringify(pattern.length > 50 ? pattern.slice(0,49) + '…' : pattern) : String(pattern);
-        return wait(name,{...opts,predicate},name + (typeof pattern === 'function' ? '' : ' ' + text),target[method]);
+        const pending = wait(name,{...opts,predicate},name + (typeof pattern === 'function' ? '' : ' ' + text),target[method]);
+        return target._context.tracing?._wait(target, 'waitForEvent', name, pending) ?? pending;
       };
     }
   }
@@ -101,11 +106,21 @@ export function installEvents(target, change = () => {}, watchFailure) {
 
 class Dialog {
   #finished = false;
+  _deferred = false;
   constructor(page, event, reply) { this._page = page; this._event = event; this._reply = reply; }
   page() { return this._page; }
   message() { return this._event.message; }
   type() { return this._event.type; }
   defaultValue() { return this._event.initial; }
+  _isFinished() { return this.#finished; }
+  _markClosed() { this.#finished = true; clearTimeout(this._timer); }
+  _handleCDP(session, request) {
+    if (this._deferred || this.#finished) return false;
+    this.#finished = true;
+    clearTimeout(this._timer);
+    this._reply({id:this._event.id, session, request});
+    return true;
+  }
   async _handle(accept, promptText) {
     if (this.#finished) throw Error('Cannot handle dialog which is already handled!');
     this.#finished = true;
@@ -117,12 +132,32 @@ class Dialog {
     const closed = dismissClose && !page._closing
       ? page.waitForEvent('dialogclosed', dialog => dialog === this) : undefined;
     if (dismissClose) page._unloading = false;
-    this._reply({id:this._event.id,accept,promptText});
+    if (this._deferred) {
+      const target = this._targetPage ?? page;
+      if (target && !target.isClosed()) {
+        const value = JSON.stringify({accept, promptText, type:this._event.type, dialogId:this._event.dialogId});
+        await target._driver.run(() => target.isClosed() ? undefined :
+          target._driver.send('dialog.handle', {context:target._context._id, page:target._id, value}));
+      }
+    } else {
+      this._reply({id:this._event.id,accept,promptText});
+    }
     if (closed) await closed;
   }
-  accept(promptText) { return this._handle(true, promptText); }
-  dismiss() { return this._handle(false); }
-  _close() { if (!this.#finished) return this.dismiss(); }
+  accept(promptText) {
+    this._page?._context.tracing?._event(this._page, 'dialog.accept');
+    return this._handle(true, promptText);
+  }
+  dismiss() {
+    this._page?._context.tracing?._event(this._page, 'dialog.dismiss');
+    return this._handle(false);
+  }
+  _close() {
+    if (this.#finished) return;
+    // Cancelling a pending unload while disposing its context can crash Chromium.
+    if (this._page?._closing && this.type() === 'beforeunload') return this.accept();
+    return this.dismiss();
+  }
 }
 
 // Match Playwright's text for each engine's remote objects.
@@ -209,14 +244,14 @@ export function installPageEvents(page, request) {
   let chooser = false, pumping = false;
   const sockets = installWebSockets(page, installEvents);
   const workers = installWorkers(page, request, installEvents);
-  const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._unloading || page._pendingPage || page._context._watchTargets || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
+  const watched = () => !page.isClosed() && !page._closing && !page._crashed && (page._unloading || page._pendingPage || page._context._watchTargets || page._context._serviceWorkers?.active() || page._hasBindings() || sockets.active() || workers.active() || page._networkWaits || page._driver.routes.get(page._id)?.length ||
     [...page._eventNames(), ...page._context._eventNames()].some(k => !localEvents.has(k)));
   async function pump() {
     if (pumping || page._driver.pushEvents || !watched()) return;
     pumping = true;
     try {
       while (watched()) {
-        const pending = await page._driver.backgroundEvents(() => request('events','','idle'));
+        const pending = await page._driver.backgroundEvents(() => request('events','',''));
         if (pending !== 'more' && watched()) await new Promise(resolve => setTimeout(resolve, 12));
       }
     } catch (err) {
@@ -311,6 +346,7 @@ export function installPageEvents(page, request) {
     if (page._video) page._driver.videos.finishPage(page._id);
   }
   page._closed = () => {
+    page._sessionChannel = undefined;
     page._beginClose();
     if (!page._crashed) releaseDocument();
     page._context._forgetBindings(page);
@@ -324,6 +360,7 @@ export function installPageEvents(page, request) {
       const owner = page._opener && !page._generation ? null : page;
       for (const frame of page.frames()) frame._interruptReads('Open JavaScript dialog prevents evaluation');
       const dialog = page._dialog = new Dialog(owner, signal, reply);
+      dialog._targetPage = page;
       page._context._onDialogOpened?.(page);
       const shouldWait = page.listenerCount('dialog') || page._context.listenerCount('dialog');
       dialog._timer = setTimeout(() => dialog._close(), 30000);
@@ -331,8 +368,16 @@ export function installPageEvents(page, request) {
       try { broadcast('dialog',dialog); }
       catch (err) { dialog._close(); throw err; }
       if (!shouldWait) {
-        if (dialog.type() === 'beforeunload') dialog.accept();
-        else dialog.dismiss();
+        dialog._handle(dialog.type() === 'beforeunload');
+      } else if (!dialog._isFinished()) {
+        // waitForEvent resumes in a microtask. Give it the same direct
+        // reply path as a synchronous listener before queuing a command
+        // behind the evaluation that opened the modal.
+        setImmediate(() => {
+          if (dialog._isFinished()) return;
+          dialog._deferred = true;
+          reply({id:signal.id, defer:true});
+        });
       }
       return;
     }
@@ -420,7 +465,10 @@ export function installPageEvents(page, request) {
     if (name === 'dialogclosed') {
       const dialog = page._dialog;
       page._dialog = undefined;
-      if (dialog) broadcast(name,dialog);
+      if (dialog) {
+        dialog._markClosed();
+        broadcast(name,dialog);
+      }
     } else if (name === 'binding') {
       if (page._pendingPage) (page._earlyBindings ??= []).push(data);
       else page._bindingDispatch = page._takeBindingCalls(data);
@@ -494,6 +542,7 @@ export function installPageEvents(page, request) {
       }
     } else if (name === 'load' || name.toLowerCase() === 'domcontentloaded') {
       page._loadStates.add(name.toLowerCase());
+      page.mainFrame()._emit?.('addlifecycle', name.toLowerCase());
       if (name === 'load') {
         page._updateExecutionContexts(signal.contexts);
         page._restoreHighlights(page.mainFrame());

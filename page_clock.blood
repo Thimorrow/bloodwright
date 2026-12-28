@@ -8,9 +8,20 @@ fn Page.clock_source(p: Page, session: str) -> str {
 // A new WebKit renderer gets desktop orientation semantics before page scripts.
 const WEBKIT_DESKTOP_INIT: str = "delete window.orientation;"
 
+// Match the feature-detection surface of the pinned WebKit adapter.
+// Preserve native implementations. This does not register for push delivery.
+const WEBKIT_COMPAT_INIT: str = r#"(() => {
+    if (!window.safari) {
+        const pushNotification = { [Symbol.toStringTag]: 'SafariRemoteNotification' };
+        window.safari = { pushNotification };
+    }
+    if (!window.GestureEvent) window.GestureEvent = class GestureEvent extends UIEvent {};
+})();"#
+
 fn Page.webkit_bootstrap(p: Page, session: str, scripts: Vec<str>) -> str {
     let clock = p.clock_source(session)
     let other = std.text.join(scripts, "\n;\n")
+    other = "$WEBKIT_COMPAT_INIT\n$other"
     if !p.page_is_mobile(session) { other = "$WEBKIT_DESKTOP_INIT\n$other" }
     if clock.is_empty() { return other }
     "$clock\n;\n$other"

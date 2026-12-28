@@ -68,6 +68,12 @@ export default defineConfig({
 
 `use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
 
+`use.headless: false` zeigt die Browserfenster, siehe [Client-Dokumentation](../client/README.md). `use.reuseContext: true` verwendet in Chromium denselben Kontext für aufeinanderfolgende Tests. Vor jedem Test schließt der Treiber alle Seiten und löscht Cookies, Berechtigungen und den Speicher aller besuchten Ursprünge. Ändert ein Test eine Option wie `timezoneId`, die sich nachträglich nicht setzen lässt, entsteht ein neuer Kontext. Mit `video` ist die Wiederverwendung ausgeschaltet.
+
+Browser und Kontexte, die ein Test selbst öffnet, übernehmen die Optionen des Tests. Das gilt auch für `request.newContext()`. Nach einem Timeout nennt der Bericht jeden Aufruf, auf den der Test noch gewartet hat. Zeit in `page.pause()` zählt nicht zum Limit.
+
+`use.video.show` blendet mit `test: { level: 'step' }` Datei, Testtitel und aktuelle Schritte in die Aufnahme ein, mit `actions` auch die Aktionen.
+
 `use.video` kennt dieselben Modi wie `use.trace` und den älteren Namen `retry-with-video`. In der Objektform legen `size` und `fps` Größe und Bildrate fest, zum Beispiel `{ mode: 'retain-on-failure', size: { width: 1280, height: 720 } }`. Jede Seite der Fixture `context` erhält eine Datei, also `video.webm`, `video-1.webm` und so weiter. Die Aufnahme benötigt das ffmpeg aus `./pw install`. Schlägt ffmpeg fehl, erscheint eine Warnung und der Anhang fehlt. `show` wird abgelehnt.
 
 `use.proxy` gilt für die Kontexte und die Fixture `request`. `use.launchOptions.proxy` gilt für den Browser. Die Regeln stehen in der [Client-Dokumentation](../client/README.md#proxy).
@@ -121,8 +127,10 @@ Sämtliche Versuche dieser Tests bleiben erhalten. Die Umgebungsvariablen
 `PLAYWRIGHT_HTML_ONLY_FAILURES` haben Vorrang. Mit `false` lässt sich ein
 Filter ausschalten. Beim Auflisten mit `--list` gilt kein Filter.
 Blob-Archive und Perfetto-Zeitspannen für Testversuche bleiben vollständig.
-Die Perfetto-Ausgabe enthält derzeit Testzeiten und Worker, keine vollständige
-Aufzeichnung aller Hooks und Browseraktionen.
+Die Perfetto-Ausgabe enthält Versuche, Worker-Spuren, aufgezeichnete Schritte und
+globale Fehler. Bei Schritten mit Untertitel erscheint dieser hinter dem Titel.
+Die Ausgabe wird bei `.gz` komprimiert und beachtet
+`PLAYWRIGHT_PERFETTO_OUTPUT_FILE`. Browseraktionen mit Parametern fehlen noch.
 
 ### Lokale Berichte zusammenführen
 

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Playwright in Blood · Dashboard</title>
+<style>
+  body { margin:0; color:#192638; background:#edf1f6; font:15px system-ui }
+  header, nav, section, .row { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+  header, aside { background:white; padding:16px; border-bottom:1px solid #ccd6e2 }
+  nav { flex:1 }
+  button, textarea { font:inherit; border:1px solid #bccada; border-radius:6px; background:white; padding:8px 12px }
+  button { cursor:pointer }
+  button:hover { background:#e5efff }
+  button[aria-selected=true], #submit, #take { background:#1555b0; color:white }
+  button:disabled { opacity:.55; cursor:default }
+  article { display:flex; align-items:start; gap:20px; padding:20px }
+  #display { width:0; flex:1; box-shadow:0 2px 12px #24364e24 }
+  aside { width:260px; border-radius:10px; overflow-wrap:anywhere }
+  textarea { box-sizing:border-box; width:100%; margin:10px 0 }
+  .annotate-sidebar-thumb { width:155px; max-height:105px; object-fit:contain }
+  .annotate-overlay { position:fixed; inset:0; background:#142036ed; color:white; display:grid; justify-items:center; align-content:center; gap:12px }
+  canvas { max-width:94vw; max-height:70vh; cursor:crosshair; touch-action:none }
+  .annotations-textarea { width:min(440px,90vw); margin:0 }
+  [role=alert] { color:#a62925; padding:0 20px }
+  [hidden] { display:none }
+</style>
+<main aria-label="Dashboard">
+<header><a href="/">Browser sessions</a><strong>Sessions</strong><nav aria-label="Sessions"></nav><button id="take" disabled>Take screenshot</button></header>
+<p role="alert"></p>
+<article>
+<img id="display" alt="Selected session" hidden>
+<aside class="annotate-sidebar" hidden>
+<strong id="destination"></strong>
+<div id="thumbs"></div>
+<textarea class="annotate-sidebar-feedback" placeholder="Overall feedback" aria-label="Feedback"></textarea>
+<div class="row"><button id="submit">Submit</button><button id="cancel">Cancel</button><button id="download">Download ZIP</button></div>
+</aside>
+</article>
+</main>
+<script type="module" src="/annotation-ui.js"></script>
+</html>

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +25,40 @@ def rpc(method, params=None, key=None):
 
 def step(key, actions):
     return rpc('tools/call', {'name':'browser_step','arguments':{'actions':actions}}, key)
+
+
+def reference_storage(origin):
+    def call(request_id, tool, **args):
+        return rpc('tools/call', {'name': 'browser_' + tool, 'arguments': args}, request_id)
+
+    url = origin + '/fixture.html'
+    messages = [
+        rpc('initialize', {'protocolVersion': '2025-11-25'}, 0), rpc('notifications/initialized'),
+        rpc('tools/list', key='tools'),
+        call(1, 'navigate', url=url),
+        call(2, 'localstorage_set', key='user', value='default'),
+        call(3, 'tabs', action='new', isolatedContext='Alice', url=url),
+        call(4, 'localstorage_get', key='user'),
+        call(5, 'localstorage_set', key='user', value='Alice'),
+        call(6, 'tabs', action='new', isolatedContext='Alice', url=url),
+        call(7, 'localstorage_get', key='user'),
+        call(8, 'tabs', action='select', index=0),
+        call(9, 'tabs', action='select', index=42),
+        call(10, 'tabs', action='new', url='file:///not-allowed'),
+        call(11, 'localstorage_get', key='user'),
+    ]
+    with tempfile.TemporaryDirectory() as work:
+        env = dict(os.environ, BLOOD_AGENT='mcp', BLOOD_ENGINE='chromium',
+                   BLOOD_MCP_REFERENCE=json.dumps({'origin':origin, 'storage':True}))
+        env.pop('BLOOD_MCP_ORIGIN', None)
+        output = subprocess.run([ROOT / 'form-test'], cwd=work, env=env, timeout=40, check=True,
+                                input='\n'.join(messages) + '\n', text=True, stdout=subprocess.PIPE)
+    replies = {r['id']:r['result'] for r in map(json.loads, output.stdout.splitlines())}
+    assert 'browser_tabs' in {tool['name'] for tool in replies['tools']['tools']}
+    for key in range(1, 12):
+        assert bool(replies[key].get('isError')) == (key in (9, 10)), replies[key]
+    for key, expected in [(4, 'not found'), (7, 'user=Alice'), (11, 'user=default')]:
+        assert expected in replies[key]['content'][0]['text'], replies[key]
 
 
 def local_tools(engine, origin):
@@ -107,6 +142,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Fixture, directory=
         output = subprocess.run(['./pw','mcp'], cwd=ROOT, input='\n'.join(messages)+'\n',
                                 env={**os.environ, 'BLOOD_MCP_REFERENCE':'{}', 'BLOOD_MCP_ORIGIN':'http://localhost:1'},
                                 text=True, stdout=subprocess.PIPE, timeout=60, check=True)
+        reference_storage(f'http://127.0.0.1:{server.server_port}')
         for engine in ['chromium', 'firefox', 'webkit']:
             if engine == 'chromium' or os.environ.get(engine.upper()):
                 local_tools(engine, f'http://127.0.0.1:{server.server_port}')

@@ -96,7 +96,9 @@ try {
     'import json,sys,zipfile',
     'with zipfile.ZipFile(sys.argv[1]) as archive:',
     ' events=[json.loads(line) for line in archive.read("trace.trace").splitlines()]',
-    ' assert sum(event.get("method") == "handle.evaluate" for event in events) == 1',
+    ' evaluations=[event for event in events if event.get("method") in ("handle.evaluate", "evaluateExpression")]',
+    ' assert len(evaluations) == 1',
+    ' assert evaluations[0]["method"] == "evaluateExpression" and evaluations[0]["type"] == "before"',
   ].join('\n'),archive.path]);
   writeFileSync(join(dir,'checkout.spec.ts'), `
     import {test, expect} from '@playwright/test';
@@ -143,10 +145,21 @@ try {
   `);
   const manual = run([]);
   const archives = manual.specs[0].attempts[0].attachments.filter(a => a.name === 'trace');
-  assert.equal(archives.length,2);
-  assert.notEqual(archives[0].path, archives[1].path);
-  for (const archive of archives) execFileSync('python3',['-c',
-    'import sys,zipfile; assert zipfile.ZipFile(sys.argv[1]).testzip() is None',archive.path]);
+  // The fixture, browser.newContext() and browser.newPage() each own a context.
+  assert.equal(archives.length,3);
+  assert.equal(new Set(archives.map(a => a.path)).size,3);
+  execFileSync('python3',['-c', [
+    'import json,sys,zipfile',
+    'pages=set()',
+    'for path in sys.argv[1:]:',
+    ' with zipfile.ZipFile(path) as archive:',
+    '  assert archive.testzip() is None',
+    '  events=[json.loads(line) for line in archive.read("trace.trace").splitlines()]',
+    '  actions=[e for e in events if e.get("method") == "evaluateExpression"]',
+    '  assert len(actions) == 1',
+    '  pages.add(actions[0]["pageId"])',
+    'assert len(pages) == 3',
+  ].join('\n'), ...archives.map(a => a.path)]);
   // Videos and proxies reach the context fixture in every installed browser.
   const engines = ['chromium','firefox','webkit'].filter(name => process.env[name.toUpperCase()]);
   writeFileSync(join(dir,'playwright.config.ts'), `

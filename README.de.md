@@ -44,6 +44,19 @@ Das Startskript baut Treiber, Runner und HTTP-Client im Projektordner. Es akzept
 
 Mit `./pw mcp chromium --origin http://127.0.0.1:3000` stehen für eine vertrauenswürdige lokale App 17 einzelne Werkzeuge zur Verfügung. Darunter sind `browser_navigate`, `browser_type` und `browser_snapshot`. Ergebnisse kommen direkt über die Standardausgabe zurück. Die Option beschränkt direkte Navigationsbefehle. Skripte und Weiterleitungen der Seite können andere Adressen aufrufen.
 
+## Blood Browser als optionales Backend
+
+Installiere `blood-browser` separat im PATH oder setze `BLOOD_BROWSER` auf den Programmpfad. Der lokale Build startet den Browser ohne Fenster über eine private CDP-Pipe. Getestet mit Blood Browser 0.1.1.
+
+```sh
+./pw test --browser blood examples/guest.spec.ts
+./pw agent blood
+./pw mcp blood
+./pw cli open --browser=blood
+```
+
+In JavaScript kannst du `blood` aus `./client/index.js` importieren und mit `await blood.launch()` starten. Im Runner funktionieren auch `--project blood` und `use.browserName` mit dem Wert `'blood'`. Chromium bleibt Standard. `--browser all` führt weiterhin Chromium, Firefox und WebKit aus. Das Backend ist experimentell und unterstützt weder dauerhafte Profile noch eigene Startargumente. `browser.version()` liefert die CDP-Kompatibilitätsversion. Die installierte Version zeigt `blood-browser version`.
+
 ## Neu einrichten
 
 Geprüft mit Blood 0.0.24, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon. Der Code nutzt POSIX-Pipes. Die [Linux-CI](.github/workflows/ci.yml) prüft Chromium auf x86-64. `./pw install` installiert die Vergleichspakete im Ordner `bench` und die passenden Browser im lokalen Verzeichnis `.reference/browsers`. Alternativ können die ausführbaren Browserpfade über `CHROMIUM`, `FIREFOX` und `WEBKIT` gesetzt werden. Für Firefox und WebKit sind die Builds von Playwright erforderlich.
@@ -64,6 +77,7 @@ Geprüft mit Blood 0.0.24, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 - WebKit braucht auf macOS für WebP den Encoder `cwebp` aus `brew install webp`. Für die anderen Browser und Bildformate genügt die Standardinstallation.
 - Der [Prüfverlauf](evidence/follow-up.json) zeigt sechs unerwartete Ergebnisse in vier Dateien des großen Laufs. Alle vier bestanden bei der Nachprüfung und bleiben bis zum erfolgreichen Gesamtlauf im Inventar offen.
 - `./pw gaps` gruppiert offene Testdateien nach Imports und Fixtures. `--json` liefert die vollständige Liste. Diese statische Analyse führt keine Tests aus.
+- `./pw probe` plant offene Library-, MCP- und Runner-Dateien. `--run` startet die [gezielte Prüfung](tools/parity.md#offene-dateien-prüfen).
 - `./pw inventory > inventory.json` erstellt eine lesbare Liste der vorgemerkten Funktionen, Protokollnachrichten und Specs. [Statusdatei](tools/status.json) und [Zählweise](tools/upstream_inventory.md) erklären die Grenzen.
 - `./run.sh` startet die reine Blood-Demo mit Chromium. `./run.sh fast` nutzt eine schnellere Bildausgabe. `SCREENSHOT=example.png ./run.sh` speichert den Zustand nach der Prüfung.
 

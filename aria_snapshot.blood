@@ -45,6 +45,10 @@ const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
         return state.docs.get(doc)
     }
     frame(document)
+    state.next = Math.max(state.next, arg.firstFree ?? 0)
+    // Frame creation order includes hidden siblings that never appear in the tree.
+    for (const owner of document.querySelectorAll('iframe, frame'))
+        if (owner.contentWindow) frame(owner.contentDocument || owner)
     const info = new Map()
     const opaque = new Map()
     const capture = (root, depth) => {
@@ -63,12 +67,12 @@ const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
             info.set(record.ref, entry)
             if (!Object.hasOwn(iframeDepths, id)) continue
             const doc = element.contentDocument
-            if (!doc && element.contentWindow && !arg.child) {
+            if (!doc && element.contentWindow) {
                 const path = []
                 for (let view = element.contentWindow; view !== window; view = view.parent)
                     path.unshift(Array.prototype.indexOf.call(view.parent.frames, view))
                 if (path.every(index => index >= 0)) {
-                    opaque.set(id, {path:path.join('.'), nextFrame:Number(frame(element).prefix.slice(1)),
+                    opaque.set(id, {owner:element, path:path.join('.'), nextFrame:Number(frame(element).prefix.slice(1)),
                         depth:depth ? depth - iframeDepths[id] - 1 : undefined})
                 }
             }
@@ -100,18 +104,26 @@ const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
     }
     const json = capture(el, depth)
     dom._lastAriaSnapshotForQuery = {info}
-    if (arg.child) return JSON.stringify({json, baseURI:document.baseURI})
     const frames = [...opaque.values()].filter(item => item.node)
+    const routes = this.ariaRoutes = new Map()
     const render = children => {
         for (const [i, child] of children.entries()) {
             if (!child) continue
-            const node = frames[i].node
+            const {node, owner} = frames[i]
+            state.next = Math.max(state.next, child.nextFrame)
+            const owners = []
+            for (let el = owner; el; el = el.ownerDocument.defaultView.frameElement)
+                owners.unshift(dom.generateSelectorSimple(el))
+            const prefix = owners.join(' >> internal:control=enter-frame >> ') + ' >> internal:control=enter-frame >> '
+            for (const [ref, route] of child.routes) routes.set(ref, prefix + route)
             node.baseURI = child.baseURI
             if (child.json.length) {
                 delete node.text
                 node.children = child.json
             }
         }
+        if (arg.child) return JSON.stringify({json, baseURI:document.baseURI, nextFrame:state.next,
+            routes:[...[...info.keys()].map(ref => [ref, 'aria-ref=' + ref]), ...routes]})
         const snapshot = action === 'ariaSnapshotJSON' ? json :
             dom.ariaSnapshot.call({ariaSnapshotJSON:() => ({json})}, el, options)
         return JSON.stringify({snapshot, nextFrame:state.next})
@@ -119,8 +131,30 @@ const ARIA_SNAPSHOT: str = r#"(function(el, action, arg, selector) {
     if (!frames.length) return render([])
     this.finishAria = render
     return '@aria-children:' + JSON.stringify(frames.map(({path,depth,nextFrame}) =>
-        JSON.stringify({path,depth,nextFrame,mode,boxes,doNotRenderActive,child:true})))
+        JSON.stringify({path,depth,nextFrame,firstFree:state.next,mode,boxes,doNotRenderActive,child:true})))
 })"#
+
+priv const FRAME_NAME: str = r#"(function(inner) {
+    if (!this.owner?.isConnected) throw Error('Frame was detached')
+    const path = []
+    for (let node = this.owner; node; node = node.ownerDocument.defaultView.frameElement)
+        path.unshift(this.dom.generateSelectorSimple(node))
+    const selector = [...path, inner.selector].join(' >> internal:control=enter-frame >> ')
+    return JSON.stringify({selector, display:this.dom.utils.asLocator('javascript', selector)})
+})"#
+
+// Each document can only name its own elements. Leave the entered frames one
+// by one and let every parent put the name of the frame owner in front.
+fn Page.name_through_frames(mut p: Page, named: str, depth: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let result = named.clone()
+    while p.hops.len() > depth {
+        p.leave_frames(p.hops.len() - 1)
+        let id = p.probe()?
+        result = p.invoke(id, "function(){return $FRAME_NAME.call(this,JSON.parse(${std.json.encode(result)}))}")?
+    }
+    result
+}
 
 fn Page.aria_in_frame(mut p: Page, raw: str, action: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
@@ -150,10 +184,11 @@ fn Page.aria_in_frame(mut p: Page, raw: str, action: str, value: str) -> str nee
 fn Page.aria_children(mut p: Page, raw: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let children: Vec<str> = []
+    let next = 0u64
     for frame in std.json.decode<Vec<str>>(raw)? {
         let path = std.json.Cursor.new(frame).field("path")?.as_str()?
-        let capture = "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',JSON.parse(${std.json.encode(frame)}),'body')}"
-        let child = try { p.frame_step(path, capture)? } catch {
+        let capture = "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',((arg)=>({...arg,firstFree:Math.max(arg.firstFree,$next)}))(JSON.parse(${std.json.encode(frame)})),'body')}"
+        let child = try { p.aria_child(path, capture)? } catch {
             BrowserError { message } => {
                 // Keep the owner in the tree if the child has no live document.
                 if !context_gone(message) && !message.contains("Frame was detached") && !message.contains("Frame has no execution context") && !message.contains("Inspected target navigated or closed") {
@@ -163,9 +198,23 @@ fn Page.aria_children(mut p: Page, raw: str) -> str needs { std.sys.Clock, std.s
             },
             _ => ?
         }
+        if child != "null" { next = std.json.Cursor.new(child).field("nextFrame")?.as_u64()? }
         children.push(child)
     }
     let id = p.probe()?
     let data = std.json.encode(children)
     p.invoke(id, "function(){const render=this.finishAria;delete this.finishAria;return render($data.map(s=>JSON.parse(s)))}")?
+}
+
+priv fn Page.aria_child(mut p: Page, path: str, capture: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let home = p.session.clone()
+    let world = p.world.clone()
+    let scope = p.scope.clone()
+    defer { p.session = home; p.world = world; p.scope = scope }
+    p.enter_frame(path)?
+    let probe = p.probe()?
+    let result = p.invoke(probe, capture)?
+    if result.starts_with("@aria-children:") { return p.aria_children(result[15..result.len()].clone())? }
+    result
 }

@@ -10,6 +10,8 @@ pub struct Page {
     priv utility_worlds: Map<str, str>
     priv workers: Map<str, WorkerTarget>
     priv service_workers: Map<str, str>
+    priv sw: ServiceWorkerStore
+    priv mcp_routes: McpRoutes
     priv worker_runs: Map<u64, WorkerRun>
     priv worker_replies: Map<u64, WorkerReply>
     priv wait_for_worker_script: bool = true
@@ -28,8 +30,24 @@ pub struct Page {
     priv engine: str
     priv reference_proxy: str = ""
     priv enabled: bool = false
+    priv guard: PressGuard = PressGuard {}
     priv interactive: bool = false
+    priv web_tools: Vec<(str, str)> = []
+    priv web_sessions: Set<str>
+    priv web_reply: str = ""
+    priv mcp_console: bool = false
+    priv call_timeout_ms: u64 = 0
+    priv mcp_dialogs: bool = false
+    priv mcp_modal_kind: str = ""
+    priv mcp_chooser: str = ""
+    priv mcp_modal_message: str = ""
+    priv mcp_modal_source: str = ""
+    priv mcp_modal_dialog_id: str = ""
+    priv console_store: ConsoleStore = ConsoleStore {}
+    priv network_log: NetworkLogStore = NetworkLogStore {}
     priv under_test: bool = false
+    priv trace_inputs: bool = false
+    priv trace_evaluations: bool = false
     priv abort_on_close: bool = false
     priv docs: Map<str, Document>
     priv offered: str = ""
@@ -55,6 +73,8 @@ pub struct Page {
     priv contexts: Set<str>
     priv storage_session: str = ""
     priv storage_overrides: Map<str, Vec<StorageOverride>>
+    // Origins which documents of a context had, as "context origin".
+    priv visited: Map<str, bool>
     priv context_emulation: Map<str, ContextEmulation>
     priv ignore_https_errors: Set<str>
     priv script_disabled: Set<str>
@@ -88,7 +108,6 @@ pub struct Page {
     priv scope: str = ""
     // Outer documents of the frame selected by the current command.
     priv hops: Vec<FramePlace> = []
-    priv guard: PressGuard = PressGuard {}
     priv framed_runs: Map<str, FramePlace>
     priv frame_commits: u64 = 0
     priv frozen: bool = false
@@ -100,7 +119,9 @@ pub struct Page {
 
 pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { std.sys.IoError } {
-    let engine = std.sys.Env.var("BLOOD_ENGINE") ?? "chromium"
+    let backend = std.sys.Env.var("BLOOD_ENGINE") ?? "chromium"
+    // Blood Browser speaks CDP on the same pair of descriptors as Chromium.
+    let engine = if backend == "blood" { "chromium" } else { backend.clone() }
     if engine != "chromium" && engine != "firefox" && engine != "webkit" {
         fail std.sys.io(.Invalid, "Unknown browser engine $engine")
     }
@@ -115,11 +136,19 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     if !reference_proxy.is_empty() && setup.args.contains("--no-proxy-server") {
         fail std.sys.io(.Invalid, "Cannot disable the reference proxy")
     }
+    if backend == "blood" && (setup.headed || setup.persistent || setup.connects() || !setup.args.is_empty() ||
+        setup.ignore_all_default_args || !setup.ignore_default_args.is_empty() || setup.show_scrollbars) {
+        fail std.sys.io(.Invalid, "Blood Browser requires a headless pipe launch with default arguments")
+    }
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
     // The setup value can hold a proxy password. The browser does not need it.
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "chromium",
+    // A reference launcher may print its failure diagnostic on stdout.
+    let wrapper = if std.sys.Env.var("BLOOD_MCP_REFERENCE").is_some() {
+        r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >&2"#
+    } else { r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"# }
+    cmd.args = ["-c", wrapper.clone(), "chromium",
         executable.clone(), "--remote-debugging-pipe", "--headless", "--hide-scrollbars", "--no-first-run",
         "--no-default-browser-check", "--disable-background-networking",
         "--user-data-dir=${dir.path()}", "--no-startup-window",
@@ -127,15 +156,19 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--use-mock-keychain", "--password-store=basic", "--force-color-profile=srgb",
         "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding", "--disable-back-forward-cache", "--disable-field-trial-config",
-        "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-breakpad",
+        "--disable-component-extensions-with-background-pages", "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-breakpad",
         "--disable-dev-shm-usage", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
         "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input",
         "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
         "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying"]
-    if engine == "firefox" {
-        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
-            "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", dir.path().clone(), "-juggler-pipe", "-silent"]
+    let ff_profile = if engine == "firefox" && setup.persistent && !setup.profile.is_empty() { setup.profile.clone() } else { dir.path().clone() }
+    if backend == "blood" {
+        cmd.args = ["-c", wrapper, "blood", std.sys.Env.var("BLOOD_BROWSER") ?? "blood-browser",
+            "serve", "--cdp", "--remote-debugging-pipe", "--no-startup-window"]
+    } else if engine == "firefox" {
+        cmd.args = ["-c", r#"export MOZ_DISABLE_SAFE_MODE_KEY=1 MOZ_REMOTE_SETTINGS_DISABLED=1 MOZ_REMOTE_SETTINGS_DEVTOOLS=1; unset BLOOD_BROWSER_SETUP BLOOD_FIREFOX_PREFS; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+            "firefox", std.sys.Env.var("FIREFOX") ?? executable.clone(), "-no-remote", "-headless", "-profile", ff_profile.clone(), "-juggler-pipe", "-silent"]
     } else if engine == "webkit" {
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
@@ -145,19 +178,9 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         cmd.program = std.sys.Env.var("BLOOD_WINDOWS_NODE") ?? "node.exe"
         cmd.args[0] = std.sys.Env.var("BLOOD_WINDOWS_PIPE") ?? "client/windows-pipe.mjs"
         cmd.args[1] = "--"
-        // A headless Windows guest may have no physical pointing device.
         if engine == "chromium" {
             cmd.args.push("--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4")
-        } else if engine == "firefox" {
-            let prefs = r#"user_pref("ui.primaryPointerCapabilities", 6);
-user_pref("ui.allPointerCapabilities", 6);"#
-            try { std.sys.Fs.write(dir.join("user.js")?, std.bytes.of_str(prefs))? } catch {
-                e => {
-                    dir.close_quiet()
-                    fail e
-                }
-            }
-        } else { cmd.args.push("--disable-accelerated-compositing") }
+        } else if engine == "webkit" { cmd.args.push("--disable-accelerated-compositing") }
     }
     if engine == "chromium" && !reference_proxy.is_empty() {
         cmd.args.push("--proxy-server=http://127.0.0.1:$reference_proxy")
@@ -166,7 +189,7 @@ user_pref("ui.allPointerCapabilities", 6);"#
     let proxies_loopback = (std.sys.Env.var("PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK") ?? "").is_empty()
     for arg in proxy_arguments(engine, setup.proxy, proxies_loopback) { cmd.args.push(arg.clone()) }
     // Opt in for functional tests only. Animation timing and CPU use can change.
-    if engine == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
+    if backend == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
         cmd.args.push("--disable-frame-rate-limit")
         cmd.args.push("--run-all-compositor-stages-before-draw")
     }
@@ -174,6 +197,14 @@ user_pref("ui.allPointerCapabilities", 6);"#
         e => {
             dir.close_quiet()
             fail e
+        }
+    }
+    if engine == "firefox" {
+        try { write_firefox_user_prefs(ff_profile, !setup.persistent && setup.proxy.server.is_empty())? } catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            }
         }
     }
     let opts = std.sys.SpawnOptions.piped()
@@ -191,8 +222,9 @@ user_pref("ui.allPointerCapabilities", 6);"#
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
         service_workers: Map.new<str, str>(),
+        sw: ServiceWorkerStore.new(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
-        tracing: TraceStore.new(), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
+        tracing: TraceStore.in_directory(setup.traces_dir), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
@@ -202,10 +234,12 @@ user_pref("ui.allPointerCapabilities", 6);"#
         inputs: Map.new<str, InputState>(),
         tabs: Map.new<str, Tab>(), contexts: Set.new<str>(),
         storage_overrides: Map.new<str, Vec<StorageOverride>>(),
+        visited: Map.new<str, bool>(),
         context_emulation: Map.new<str, ContextEmulation>(),
         page_sizes: Map.new<str, PageSize>(), popup_sizes: Map.new<str, ViewportSize>(),
         ignore_https_errors: Set.new<str>(), script_disabled: Set.new<str>(), touch_contexts: Set.new<str>(),
         offline_states: Map.new<str, bool>(),
+        web_sessions: Set.new<str>(), mcp_routes: McpRoutes.new(),
         route_types: Map.new<str, str>(),
         http_credentials: Map.new<str, str>(), auth_attempts: Set.new<str>(), auth_requests: Map.new<str, str>(),
         context_headers: Map.new<str, str>(),
@@ -238,7 +272,15 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
     }
     let method = if engine == "webkit" { "Playwright.close" } else { "Browser.close" }
     // Only disconnect from a browser which this driver did not start.
-    if !attachment.connected { process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")? }
+    if !attachment.connected {
+        let wrote = try {
+            process.write_all("{\"id\":99999999,\"method\":\"$method\",\"params\":{}}\0")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = wrote
+    }
     // Release the Windows adapter's pending stdin read before waiting for it.
     if std.os.windows() || engine == "firefox" || attachment.connected { process.close_stdin() }
     let status = process.wait_within(8000000000)?
@@ -316,8 +358,8 @@ fn Page.has_client_line(p: Page) -> bool {
     false
 }
 
-// Read a synchronous reply for a dialog, debugger pause, or route callback. If a
-// regular client command crossed with a pushed event on stdin, queue it for the main loop.
+// Read a synchronous reply for a dialog or route callback. If a regular client
+// command crossed with a pushed event on stdin, queue it for the main loop.
 fn Page.read_sub_reply(mut p: Page, eof_msg: str, size_msg: str) -> str
     needs { std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.stdin_ch is .Some(ch) {
@@ -353,7 +395,8 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
         let now = std.sys.Clock.now()
         if now >= deadline { fail BrowserError { message: "Browser response timeout" } }
         if p.process.read_stdout_within(mut p.pending, deadline - now)? == 0 {
-            fail BrowserError { message: "Browser closed the debugging pipe" }
+            // The transport of a connected browser ends with the connection.
+            fail BrowserError { message: if p.attachment.connected { "Target page, context or browser has been closed" } else { "Browser closed the debugging pipe" } }
         }
     }
 }
@@ -364,6 +407,44 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     let source = msg.str_or("sessionId", "")?
     let method = msg.str_or("method", "")?
 
+    if !p.web_tools.is_empty() && (method == "Page.frameNavigated" || method == "Page.frameDetached") {
+        let params = msg.field("params")?
+        let frame = params.opt_field("frame")?
+        let id = if frame is .Some(item) { item.field("id")?.as_str()? } else { params.field("frameId")?.as_str()? }
+        let main = frame is .Some(item) && item.opt_field("parentId")?.is_none()
+        let kept: Vec<(str, str)> = []
+        for (session, raw) in p.web_tools {
+            if session != source || !main && std.json.Cursor.new(raw).field("frameId")?.as_str()? != id {
+                kept.push((session.clone(), raw.clone()))
+            }
+        }
+        p.web_tools = kept
+    }
+    if method == "WebMCP.toolsAdded" {
+        let tools = msg.field("params")?.field("tools")?
+        while tools.next_elem()? is .Some(tool) {
+            p.web_tools.push((source.clone(), std.text.from_utf8_slice(tool.raw()?)?))
+        }
+        return
+    }
+    if method == "WebMCP.toolsRemoved" {
+        let tools = msg.field("params")?.field("tools")?
+        while tools.next_elem()? is .Some(tool) {
+            let id = tool.field("toolId")?.as_str()?
+            let kept: Vec<(str, str)> = []
+            for (session, raw) in p.web_tools {
+                if session != source || std.json.Cursor.new(raw).field("toolId")?.as_str()? != id {
+                    kept.push((session.clone(), raw.clone()))
+                }
+            }
+            p.web_tools = kept
+        }
+        return
+    }
+    if source == p.session && method == "WebMCP.toolResponded" {
+        p.web_reply = std.text.from_utf8_slice(msg.field("params")?.raw()?)?
+        return
+    }
     if p.spare.waiting != 0 && msg.u64_or("id", 0)? == p.spare.waiting { return p.advance_spare(msg)? }
     let id = msg.u64_or("id", 0)?
     if p.quiet.remove(id) {
@@ -373,6 +454,19 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         return p.popup_tree(source, msg)?
     }
     if p.worker_reply(msg)? { return }
+    if p.sw_reply(msg)? { return }
+    if p.mcp_console && p.observe_mcp_worker(source, method, msg)? { return }
+    // Mirror actual CDP attachments for the reference inspector, including
+    // sessions owned by another session and those outside the page registry.
+    if p.under_test && p.interactive && p.engine == "chromium" &&
+        (method == "Target.attachedToTarget" || method == "Target.detachedFromTarget") {
+        let params = msg.field("params")?
+        let session = std.json.encode(params.field("sessionId")?.as_str()?)
+        let kind = if method == "Target.attachedToTarget" {
+            std.json.encode(params.field("targetInfo")?.field("type")?.as_str()?)
+        } else { "null" }
+        std.sys.Stdio.write_out("{\"event\":\"cdpTarget\",\"session\":$session,\"parent\":${std.json.encode(source)},\"kind\":$kind}\n")?
+    }
     if p.observe_inspector(source, method, msg)? { return }
     if p.video_message(source, msg)? { return }
     if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
@@ -382,31 +476,33 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     if p.observe_transport(method, msg)? || p.observe_late_page(method, msg)? { return }
     if method == "Target.detachedFromTarget" {
         let detached = msg.field("params")?.str_or("sessionId", "")?
-        if p.service_workers.remove(detached) is .Some(_) { return }
+        if p.service_workers.contains(detached) { return p.sw_detach(detached)? }
         if p.is_worker(detached) { return p.remove_worker(detached)? }
         return p.detached(detached)?
     }
-    if p.interactive && method == "Target.attachedToTarget" {
+    if (p.interactive || p.attachment.extension) && method == "Target.attachedToTarget" {
         let params = msg.field("params")?
         if params.field("targetInfo")?.str_or("type", "")? == "service_worker" {
-            return p.attach_service_worker(params)?
+            return p.attach_service_worker(source, params)?
         }
         if params.field("targetInfo")?.str_or("type", "")? == "worker" {
             return p.chromium_worker_attached(source, params)?
         }
         return p.observe_target(source, params)?
     }
-    if p.service_workers.contains(source) { return }
+    if p.service_workers.contains(source) { return p.sw_observe(source, msg)? }
     if p.workers.get_cloned(source) is .Some(worker) {
         if method.starts_with("Network.") { return p.relay(worker.page, msg)? }
         return p.worker_event(source, msg)?
     }
     if method == "Page.windowOpen" { p.record_window_open(source, msg.field("params")?)? }
     p.record_world(source, msg)?
+    if method == "Page.frameNavigated" { p.record_origin(source, msg.field("params")?.field("frame")?)? }
     // A cross-site frame starts its navigation in the parent session but
     // can commit it and finish the response in a separate renderer.
     if !p.isolated.is_empty() && (method.starts_with("Network.") || method == "Log.entryAdded" || method == "Page.frameNavigated" ||
-        method == "Page.navigatedWithinDocument" || method == "Page.frameAttached" || method == "Page.frameDetached") &&
+        method == "Page.navigatedWithinDocument" || method == "Page.frameAttached" || method == "Page.frameDetached" ||
+        method == "Runtime.consoleAPICalled" || method == "Page.fileChooserOpened" || method == "Runtime.bindingCalled") &&
         p.frame_owner_session(source) is .Some(owner) {
         return p.relay(owner, msg, true)?
     }
@@ -443,43 +539,44 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
     }
 }
 
-// One command in flight. Match replies by id. Chromium answers no command on a
-// page whose navigation waits for the server. With the earlier navigation count
-// in `unless_after`, give up on such a page as if the document were gone.
+// One command in flight. Match replies by id.
 fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { return p.other_call(method, params)? }
+    if p.mcp_console && (method == "Runtime.enable" || method == "Page.setLifecycleEventsEnabled") {
+        p.mcp_capture_enable(method == "Page.setLifecycleEventsEnabled")?
+    }
     p.id += 1
     let expected = p.id
     let active = p.session.clone()
     let session = if p.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":${std.json.encode(p.session)}" }
-    let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$session}\0"
+    let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":${p.default_scope(method, params)}$session}\0"
     p.process.write_all(request)?
+    let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 10000000000 }
     let started = std.sys.Clock.now()
-    let deadline = started + 10000000000
+    let deadline = started + limit_ns
     loop {
         if unless_after is .Some(before) && before != p.navigations && std.sys.Clock.now() > started + 50000000 {
             let _ = p.quiet.insert(expected)
             fail BrowserError { message: "Execution context was destroyed" }
         }
-        if p.debugger_paused() {
-            // The time spent in a debugger does not count as a missing reply.
-            deadline = std.sys.Clock.now() + 10000000000
-            if p.serve_debugger()? {
-                let _ = p.quiet.insert(expected)
-                fail BrowserError { message: "Target page, context or browser has been closed" }
-            }
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { message } => {
+                if p.call_timeout_ms > 0 {
+                    let _ = p.quiet.insert(expected)
+                    fail BrowserError { message: "Timeout ${p.call_timeout_ms}ms exceeded" }
+                }
+                fail BrowserError { message }
+            },
+            e => { fail e }
         }
-        let frame = if p.debugger_paused() || unless_after.is_some() {
-            let .Some(raw) = p.receive_paused()? else {
-                if std.sys.Clock.now() < deadline { continue }
-                fail BrowserError { message: "Browser response timeout" }
-            }
-            raw
-        } else { p.receive(deadline)? }
         let msg = std.json.Cursor.new(frame)
         if msg.u64_or("id", 0)? != expected {
             p.observe(msg)?
+            if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() && !method.ends_with("handleJavaScriptDialog") && !method.ends_with("handleDialog") {
+                let _ = p.quiet.insert(expected)
+                return "{}"
+            }
             if !session.is_empty() && p.has_crashed(active) {
                 let _ = p.quiet.insert(expected)
                 fail BrowserError { message: "Page crashed" }
@@ -504,4 +601,80 @@ pub fn Page.open(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     if !p.session.is_empty() { return }
     let context = if p.engine == "chromium" { "" } else { p.new_context()? }
     let _ = p.new_page(context)?
+}
+
+priv fn is_firefox_pref_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 256 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn format_firefox_user_js(raw: str) -> str fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    try {
+        let check = std.json.Cursor.new(raw)
+        check.skip_value()?
+        if !check.at_end() { fail std.sys.io(.Invalid, "Trailing data in BLOOD_FIREFOX_PREFS") }
+        let cursor = std.json.Cursor.new(raw)
+        if cursor.kind()? != .Object { fail std.sys.io(.Invalid, "BLOOD_FIREFOX_PREFS must be a JSON object") }
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if !is_firefox_pref_name(key) {
+                fail std.sys.io(.Invalid, "Invalid Firefox user preference name: $key")
+            }
+            let val = field.value
+            let kind = val.kind()?
+            let encoded = if kind == .Str {
+                let s = val.as_str()?
+                if s.contains("\0") {
+                    fail std.sys.io(.Invalid, "Invalid NUL byte in Firefox user preference value for $key")
+                }
+                let json_s = std.json.encode(s)
+                if json_s.contains("\u{2028}") || json_s.contains("\u{2029}") {
+                    fail std.sys.io(.Invalid, "Invalid line separator in Firefox user preference value for $key")
+                }
+                json_s
+            } else if kind == .Bool {
+                if val.as_bool()? { "true" } else { "false" }
+            } else if kind == .Number {
+                let n = val.as_i64()?
+                if n < -2147483648 || n > 2147483647 {
+                    fail std.sys.io(.Invalid, "Firefox user preference $key must be a 32-bit signed integer")
+                }
+                "$n"
+            } else {
+                fail std.sys.io(.Invalid, "Unsupported value type for Firefox user preference $key")
+            }
+            lines.push("user_pref(${std.json.encode(key)}, $encoded);")
+        }
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "Invalid BLOOD_FIREFOX_PREFS JSON"),
+        _ => ?
+    }
+    if lines.is_empty() { return "" }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn write_firefox_user_prefs(profile: str, temporary_direct: bool) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var("BLOOD_DRIVER_MODE") != .Some("1") { return }
+    // Only the local verification suite opts out of system proxy discovery.
+    // A bypass list would also break context proxies for client certificates.
+    let defaults = if temporary_direct && std.sys.Env.var("BLOOD_VERIFY_DIRECT") == .Some("1") {
+        r#"{"network.proxy.type":0}"#
+    } else { "" }
+    let raw = std.sys.Env.var("BLOOD_FIREFOX_PREFS") ?? defaults
+    let trimmed = raw.trim()
+    let content = if trimmed.is_empty() { "" } else { format_firefox_user_js(trimmed)? }
+    if std.os.windows() && temporary_direct {
+        content.push(r#"user_pref("ui.primaryPointerCapabilities", 6);
+user_pref("ui.allPointerCapabilities", 6);"#)
+    }
+    if !content.is_empty() {
+        std.sys.Fs.write_atomic("$profile/user.js", std.bytes.of_str(content))?
+    }
 }

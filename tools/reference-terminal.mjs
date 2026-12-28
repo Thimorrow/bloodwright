@@ -10,28 +10,29 @@ function elapsed(ms) {
 
 // Display completed attempts on a pipe. On terminals, update the initial
 // row while it is still visible and allocate a new row after scrolling.
-function listRows(lines, options, env) {
+function listRows(lines, options, env, count) {
   const tty = env.FORCE_TTY && !['0','false'].includes(env.FORCE_TTY);
   const [columns, height = 24] = (env.FORCE_TTY ?? '').split('x').map(Number);
   const width = columns > 1 ? columns : 80;
   const printSteps = env.LIST_PRINT_STEPS !== undefined ? env.LIST_PRINT_STEPS !== '0' : options.printSteps;
   let row = 0;
-  function draw(previous, prefix, text) {
+  function draw(previous, prefix, text, pending = '') {
     const replace = previous !== undefined && row - previous <= height;
     const target = replace ? previous : row++;
     if (tty && text.length + prefix.length > width)
       text = '…' + text.slice(prefix.length + 1 - width);
     const status = prefix + text;
-    if (env.debug) lines.push('#' + target + ' : ' + status);
-    else if (!replace) lines.push(status);
+    if (env.debug) lines.push(pending + '#' + target + ' : ' + status);
+    else if (!replace) lines.push(pending + status);
     else {
-      const offset = row - target;
-      lines.push('\x1b[' + offset + 'A\x1b[2K\x1b[0G' + status + '\x1b[0G\x1b[' + offset + 'E');
+      // Keep navigation separate from text so disabling color cannot erase it.
+      lines.push({ pending, offset: row - target, status });
     }
     return target;
   }
   return (index, title, name, result, mark) => {
-    const prefix = '     ' + index + ' ';
+    const numberLabel = String(index).padStart(String(count).length);
+    const prefix = '     ' + numberLabel + ' ';
     let initial = tty ? draw(undefined, prefix, title) : undefined;
     let number = 0, pending = '';
     const position = {stdout:0, stderr:0};
@@ -52,6 +53,7 @@ function listRows(lines, options, env) {
     }
     function visit(steps, parent) {
       for (const step of steps ?? []) {
+        if (step.category && step.category !== 'test.step') { visit(step.steps, parent); continue; }
         if (step.begin) flush(step.begin);
         const label = parent + ' › ' + step.title.split('\n')[0];
         let at, childPrefix;
@@ -69,12 +71,11 @@ function listRows(lines, options, env) {
     }
     if (tty || printSteps) visit(result.steps, tty && printSteps ? name : title);
     flush();
-    if (pending) ++row;
-    draw(initial, '  ' + mark + '  ' + index + ' ', title + (mark === '-' ? '' : ' (' + elapsed(result.duration) + ')'));
-    if (pending) lines[lines.length - 1] = pending + lines.at(-1);
+    if (pending) row += Math.floor(strip(pending).length / width);
+    draw(initial, '  ' + mark + '  ' + numberLabel + ' ', title + (mark === '-' ? '' : ' (' + elapsed(result.duration) + ')'), pending);
     if (tty && (pending || result.stderr.at(-1)?.text === '')) {
       lines.push('');
-      if (!pending) ++row;
+      ++row;
     }
   };
 }
@@ -86,21 +87,21 @@ export function terminalOutput(report, format, options, env) {
   const count = tests.length;
   const lines = [];
   if (count) lines.push('Running ' + count + (count === 1 ? ' test' : ' tests') + ' using ' +
-    env.width + (env.width === 1 ? ' worker' : ' workers') +
-    (env.seed === undefined ? '' : ' (shuffle seed ' + env.seed + ')'), '');
+    env.width + (env.width === 1 ? ' worker' : ' workers'), '');
   let index = 0, dots = '', failure = 0;
   if (env.ordered?.length && !env.quiet)
-    lines.push(env.ordered.map(chunk => chunk.text).join('').replace(/\n$/, ''));
+    lines.push({stream:env.ordered.map(chunk => chunk.text).join('').replace(/\n$/, '')});
   const show = (value, color) => env.color ? '\x1b[' + color + 'm' + value + '\x1b[39m' : value;
+  const globalTags = new Set([env.globalTags ?? []].flat());
   const tagless = env.LIST_OMIT_TAGS !== undefined ? env.LIST_OMIT_TAGS !== '0' : options.omitTags;
-  const list = listRows(lines, options, env);
+  const list = listRows(lines, options, env, count);
   const inline = options.printFailuresInline ?? env.LIST_PRINT_FAILURES_INLINE === '1';
   const diagnostics = inline ? lines : [];
   const timings = new Map();
   for (const {parents, spec, test} of tests) {
     const title = (test.projectName ? '[' + test.projectName + '] › ' : '') +
       spec.file + ':' + spec.line + ':' + spec.column + ' › ' + [...parents, spec.title].join(' › ') +
-      (tagless ? '' : spec.tags.filter(tag => !spec.title.split(/\s+/).includes('@' + tag)).map(tag => ' @' + tag).join(''));
+      (tagless ? '' : spec.tags.filter(tag => !globalTags.has('@' + tag) && !spec.title.split(/\s+/).includes('@' + tag)).map(tag => ' @' + tag).join(''));
     for (const [i, result] of test.results.entries()) {
       ++index;
       if (!spec.parallel) {
@@ -112,7 +113,9 @@ export function terminalOutput(report, format, options, env) {
       const skipped = result.status === 'skipped';
       const last = i === test.results.length - 1;
       if (format === 'dot') {
-        dots += skipped ? '°' : !last ? '×' : test.status === 'flaky' ? '±' : ok ? '·' : result.status === 'timedOut' ? 'T' : 'F';
+        dots += skipped ? show('°', 33) : !last ? show('×', 33) :
+          test.status === 'flaky' ? show('±', 33) : ok ? show('·', 32) : show(result.status === 'timedOut' ? 'T' : 'F', 31);
+        if (index % 80 === 0) dots += '\n';
       } else if (format === 'line') {
         const heading = '[' + index + '/' + count + '] ' + (retry ? '(retries) ' : '') + title + retry;
         lines.push(heading);
@@ -130,7 +133,7 @@ export function terminalOutput(report, format, options, env) {
         const mark = skipped ? '-' : ok ? '✓' : '✘';
         list(index, title + retry, spec.title, result, mark);
       }
-      if (!env.ordered && !env.quiet && format !== 'list') {
+      if (!env.quiet && format !== 'list') {
         for (const chunks of [result.stdout, result.stderr]) {
           if (!chunks.length) continue;
           if (format === 'line') lines.push(chunks.map(c => streamText([c])).join('\n\n').trimEnd());
@@ -162,7 +165,10 @@ export function terminalOutput(report, format, options, env) {
       for (const error of result.errors) {
         // With a separate diagnostic stream keep the compact stack, otherwise
         // source lines can look like another copy of a write to stderr.
-        diagnostics.push(diagnosticText(error, !!result.stderr.length));
+        const text = diagnosticText(error, !!result.stderr.length);
+        diagnostics.push(text.split('\n').map(line =>
+          !line || line.startsWith('    ') ? line : '    ' + line
+        ).join('\n'));
       }
       if (result.status === 'passed') diagnostics.push('Expected to fail, but passed.');
       const attachments = result.attachments.filter(a => a.name !== 'error-context');
@@ -171,10 +177,7 @@ export function terminalOutput(report, format, options, env) {
         if (a.name === 'error-context' && a.path) diagnostics.push('Error Context: ' + relative(env.dir, a.path));
     }
   }
-  // The scheduler also counts tests blocked by a failed suite hook.
-  if (format === 'dot' && env.progress) dots = env.progress;
-  if (dots) lines.push(dots.replace(/./gu, (mark, i) => (i && i % 80 === 0 ? '\n' : '') +
-    show(mark, mark === '·' ? 32 : '×°±'.includes(mark) ? 33 : 31)));
+  if (dots) lines.push(dots.trimEnd());
   if (!inline) lines.push(...diagnostics);
   if (env.limit && env.didNotRun && report.stats.unexpected >= env.limit)
     lines.push('Testing stopped early after ' + env.limit + ' maximum allowed failures.');
@@ -184,12 +187,17 @@ export function terminalOutput(report, format, options, env) {
       lines.push('Slow test file: ' + file + ' (' + elapsed(ms) + ')');
     if (slow.length) lines.push('Consider running tests from slow files in parallel.');
   }
-  for (const error of report.errors) lines.push(error.message);
+  for (const error of report.errors) lines.push(error.snippet ? diagnosticText(error) : error.message);
   if (count && report.errors.length) lines.push((report.errors.length === 1 ? '1 error was' : report.errors.length + ' errors were') +
     ' not a part of any test, see above for details');
   const {expected, unexpected, skipped, flaky} = report.stats;
   for (const [n, status] of [[unexpected,'failed'],[flaky,'flaky'],[skipped,'skipped'],[env.didNotRun,'did not run'],[expected,'passed']])
     if (n) lines.push(n + ' ' + status + (status === 'passed' ? ' (' + elapsed(report.stats.duration) + ')' : ''));
-  const output = lines.join('\n') + '\n';
-  return env.color ? output : strip(output);
+  const display = text => env.color ? text : strip(text);
+  return lines.map(line => {
+    if (typeof line === 'string') return display(line);
+    if (line.stream !== undefined) return display(line.stream);
+    const { pending, offset, status } = line;
+    return display(pending) + '\x1b[' + offset + 'A\x1b[2K\x1b[0G' + display(status) + '\x1b[0G\x1b[' + offset + 'E';
+  }).join('\n') + '\n';
 }

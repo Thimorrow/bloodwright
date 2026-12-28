@@ -1,8 +1,110 @@
 namespace playwright
 
+priv fn Page.emulation_trace_options(p: Page, context: str) -> str {
+    let .Some(emu) = p.context_emulation.get_view(context) else { return "" }
+    let fields: Vec<str> = []
+    if emu.viewport is .Some(vp) {
+        fields.push("\"viewport\":{\"width\":${vp.width},\"height\":${vp.height}}")
+    }
+    if emu.scale != 1.0 {
+        let s = ""
+        std.text.push_f64_trimmed(mut s, emu.scale, 3)
+        fields.push("\"deviceScaleFactor\":$s")
+    }
+    if emu.mobile || !fields.is_empty() || !emu.user_agent.is_empty() {
+        fields.push("\"isMobile\":${emu.mobile}")
+    }
+    if !emu.user_agent.is_empty() {
+        fields.push("\"userAgent\":${std.json.encode(emu.user_agent)}")
+    }
+    if fields.is_empty() { return "" }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if p.engine != "chromium" || session.is_empty() || request_id.is_empty() { return [] }
+    try {
+        p.id += 1
+        let expected = p.id
+        let active = p.session.clone()
+        p.process.write_all("{\"id\":$expected,\"method\":\"Network.getResponseBody\",\"params\":{\"requestId\":${std.json.encode(request_id)}},\"sessionId\":${std.json.encode(session)}}\0")?
+        let deadline = std.sys.Clock.now() + 500000000
+        loop {
+            let frame = try { p.receive(deadline)? } catch {
+                BrowserError { .. } => { let _ = p.quiet.insert(expected); return [] },
+                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return [] },
+                e => { fail e }
+            }
+            let msg = std.json.Cursor.new(frame)
+            if msg.u64_or("id", 0)? == expected {
+                if msg.opt_field("error")?.is_some() { return [] }
+                let result = msg.field("result")?
+                let body = result.str_or("body", "")?
+                if body.is_empty() { return [] }
+                if result.bool_or("base64Encoded", false)? {
+                    return std.enc.base64_decode_vec(body, .Standard)?
+                }
+                return std.bytes.of_str(body)
+            }
+            p.observe(msg)?
+            if active != p.session {
+                let _ = p.quiet.insert(expected)
+                return []
+            }
+        }
+    } catch {
+        BrowserError { .. } => [],
+        std.sys.IoError { .. } => [],
+        std.Malformed { .. } => [],
+        std.json.Bad { .. } => []
+    }
+}
+
+fn Page.flush_trace_network(mut p: Page, context: str, force: bool)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if !p.tracing.wants_snapshots(context) || p.trace_requests.is_empty() { return }
+    let ready: Vec<str> = []
+    for key in p.trace_requests.keys_view() {
+        if p.trace_requests.get_view(key) is .Some(req) {
+            if req.context == context && (force || (req.received && req.finished)) {
+                ready.push(key.clone())
+            }
+        }
+    }
+    for key in ready {
+        let .Some(req) = p.trace_requests.remove(key) else { continue }
+        if !is_http_trace_url(req.url) { continue }
+        let is_js = is_js_trace_resource(req.mime, req.resource_type)
+        let body: Vec<u8> = if is_js || !req.received {
+            []
+        } else {
+            p.try_get_response_body(req.source, req.request_id)
+        }
+        if !req.finished && req.start_ms > 0.0 { req.elapsed_ms = now_mono_ms() - req.start_ms }
+        p.tracing.record_trace_request(req, body.view_of())
+    }
+}
+
 fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.json.Bad } {
+    if method == "trace.load" {
+        let page = std.json.Cursor.new(value).field("page")?.as_str()?
+        if p.tabs.get_view(page) is .Some(tab) && tab.context == context {
+            p.flush_trace_network(context, false)
+        }
+        return ""
+    }
+    if method == "trace.stop" || method == "trace.stopChunk" {
+        p.flush_trace_network(context, true)
+    }
+    if method == "trace.start" {
+        let emu_json = p.emulation_trace_options(context)
+        if !emu_json.is_empty() {
+            p.tracing.set_pending_options(context, emu_json)
+        }
+    }
     let pages: Vec<str> = []
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
@@ -12,6 +114,12 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     let engine = p.engine.clone()
     let has_ctx = p.contexts.contains(context)
     let reply = p.tracing.handle_command(engine, has_ctx, pages, context, method, value)?
+    if p.attachment.connected && (method == "trace.stop" || method == "trace.stopChunk") && !value.is_empty() {
+        let path = std.json.Cursor.new(value).str_or("path", "")?
+        if !path.is_empty() {
+            std.sys.Stdio.write_out("{\"event\":\"artifact\",\"context\":${std.json.encode(context)},\"params\":{\"type\":\"Artifact\",\"initializer\":{\"path\":${std.json.encode(path)}}}}\n")?
+        }
+    }
     if (method == "trace.start" || method == "trace.startChunk")
         && p.tracing.wants_screenshots(context)
         && !p.session.is_empty() {
@@ -35,7 +143,346 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     reply
 }
 
+// What a user types belongs in a trace, except into a password field. A control
+// which cannot be inspected yet counts as one.
+fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    try {
+        let id = p.probe()?
+        if focused {
+            // Keyboard insertion has no selector. Inspect the active control in
+            // the isolated world and keep inaccessible targets redacted.
+            return p.invoke(id, r#"function(){
+                let el = document.activeElement;
+                while (el && el.shadowRoot && el.shadowRoot.activeElement)
+                    el = el.shadowRoot.activeElement;
+                if (!el || el.localName === 'iframe' || el.localName === 'frame' || el.localName.includes('-')) return 'yes';
+                return el.localName === 'input' && el.type === 'password' ? 'yes' : 'no';
+            }"#)? != "no"
+        }
+        p.invoke(id, "function(){const el=this.select(${std.json.encode(selector)})[0];if(!el)return 'yes';const c=this.dom.retarget(el,'follow-label');return c&&c.localName==='input'&&c.type==='password'?'yes':'no'}")? != "no"
+    } catch {
+        BrowserError { .. } => true,
+        std.sys.IoError { .. } => true,
+        std.Malformed { .. } => true,
+        std.json.Bad { .. } => true
+    }
+}
+
+priv fn trace_targets_element(method: str) -> bool {
+    method == "click" || method == "hover" || method == "check" || method == "uncheck" ||
+    method == "focus" || method == "blur" || method == "press" || method.starts_with("fill") ||
+    method == "getAttribute" || method == "textContent" || method == "innerText" || method == "innerHTML" ||
+    method == "inputValue" || method == "count" || method == "expect" || method == "expectText" ||
+    method.starts_with("assert.") || method.starts_with("handle.locatorEvaluate") ||
+    method == "isVisible" || method == "isChecked" || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
+}
+
+priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, targets = new Set(), collectOwners = true) => {
+  const MAX_NODES = 4000;
+  const MAX_DEPTH = 64;
+  // Application protocols can load stylesheets which CSSOM cannot read
+  // and a sandboxed snapshot cannot request again. Preserve computed
+  // layout and typography without copying any external resource URLs.
+  const localStyles = !['http:', 'https:', 'about:', 'data:', 'blob:'].includes(location.protocol);
+  const properties = ['display', 'box-sizing', 'width', 'height', 'margin', 'padding',
+    'border', 'border-radius', 'background-color', 'color', 'opacity', 'visibility',
+    'font-family', 'font-size', 'font-weight', 'font-style', 'line-height',
+    'letter-spacing', 'text-align', 'text-decoration', 'white-space', 'direction'];
+  let styleBudget = 1024 * 1024;
+  let imageBudget = 2 * 1024 * 1024;
+  let seen = 0;
+  const children = [], owners = [];
+  let frameCount = 0;
+  function capture(document, frameId, level) {
+    const window = document.defaultView;
+    const defined = new Set();
+    const sheets = (out, root) => {
+      for (const sheet of root.adoptedStyleSheets || []) {
+        try {
+          const text = Array.from(sheet.cssRules, r => r.cssText).join('\n');
+          if (text) out.push(['template', {__playwright_style_sheet_:text}]);
+        } catch { /* An inaccessible stylesheet cannot be serialized. */ }
+      }
+    };
+    const serialize = (node, depth, inHead) => {
+      if (!node || depth > MAX_DEPTH || ++seen > MAX_NODES) return null;
+      const t = node.nodeType;
+      if (t === 3) return node.nodeValue || '';
+      if (t !== 1) return null;
+      let tag = node.tagName ? node.tagName.toUpperCase() : '';
+      if (tag === 'META' && ['refresh', 'set-cookie', 'content-security-policy'].includes(node.httpEquiv?.trim().toLowerCase())) return null;
+      if (tag === 'NOSCRIPT' && scriptsDisabled) tag = 'SPAN';
+      if (!tag || tag === 'SCRIPT' || tag === 'NOSCRIPT') return null;
+      if (inHead && (tag === 'IFRAME' || tag === 'FRAME')) return null;
+      // A replay iframe cannot fetch stylesheets from the original page.
+      if ((tag === 'LINK' || tag === 'STYLE') && node.sheet?.disabled) return null;
+      if (tag === 'LINK' && node.sheet) {
+        try { return ['STYLE', {}, Array.from(node.sheet.cssRules, r => r.cssText).join('\n')]; }
+        catch { /* Cross-origin stylesheets are not readable. */ }
+      }
+      const nextInHead = inHead || tag === 'HEAD';
+      const attrs = Object.create(null);
+      if (node.attributes) {
+        for (let i = 0; i < node.attributes.length; i++) {
+          const a = node.attributes[i];
+          if (/^on/i.test(a.name) || /^__playwright_/i.test(a.name)) continue;
+          if ((tag === 'IFRAME' || tag === 'FRAME') && ['src','srcdoc','sandbox'].includes(a.name)) continue;
+          if (tag === 'DIALOG' && a.name === 'open') continue;
+          if (tag === 'LINK' && a.name === 'integrity') continue;
+          if (tag === 'META' && a.name === 'charset') attrs.charset = 'utf-8';
+          else if (tag === 'META' && a.name === 'content' && node.httpEquiv?.toLowerCase() === 'content-type')
+            attrs.content = a.value.replace(/charset\s*=\s*[^;]+/i, 'charset=utf-8');
+          else attrs[a.name] = a.value;
+        }
+      }
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        const doc = node.contentDocument;
+        if (doc?.documentElement && level < 16 && frameCount < 128) {
+          const childId = pageId + '-child-' + (++frameCount);
+          children.push(capture(doc, childId, level + 1));
+          attrs.src = '/snapshot/' + childId;
+        } else if (collectOwners && !doc && node.contentWindow && owners.length < 16) {
+          attrs.src = '/snapshot/' + pageId + '-isolated-' + owners.length;
+          owners.push(node);
+        }
+      }
+      if (targets.has(node)) attrs.__playwright_target__ = '';
+      if (node.localName.includes('-') && window.customElements.get(node.localName)) defined.add(node.localName);
+      if (tag === 'INPUT' && (node.type === 'password' || node.type === 'file')) delete attrs.value;
+      else if (tag === 'INPUT' || tag === 'TEXTAREA') attrs.__playwright_value_ =
+        traceInputs || node.value === node.defaultValue ? node.value : '[redacted]';
+      if (tag === 'INPUT' && ['checkbox','radio'].includes(node.type)) attrs.__playwright_checked_ = String(node.checked);
+      if (tag === 'OPTION') attrs.__playwright_selected_ = String(node.selected);
+      if (tag === 'CANVAS' || tag === 'IFRAME' || tag === 'FRAME') {
+        const {left, top, right, bottom} = node.getBoundingClientRect();
+        attrs.__playwright_bounding_rect__ = JSON.stringify({left, top, right, bottom});
+      }
+      if (node.popover && node.matches(':popover-open')) attrs.__playwright_popover_open_ = 'true';
+      if (tag === 'DIALOG' && node.open) attrs.__playwright_dialog_open_ = node.matches(':modal') ? 'modal' : 'true';
+      if (node.scrollTop) attrs.__playwright_scroll_top_ = String(node.scrollTop);
+      if (node.scrollLeft) attrs.__playwright_scroll_left_ = String(node.scrollLeft);
+      if (tag === 'IMG' && node.currentSrc) {
+        let src = node.currentSrc;
+        // Object URLs die with the page. Store only already decoded, readable pixels.
+        if (src.startsWith('blob:') && node.complete && node.naturalWidth &&
+            node.naturalWidth * node.naturalHeight <= imageBudget / 4) {
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = node.naturalWidth;
+            canvas.height = node.naturalHeight;
+            imageBudget -= canvas.width * canvas.height * 4;
+            canvas.getContext('2d').drawImage(node, 0, 0);
+            src = canvas.toDataURL();
+          } catch { /* Leave unreadable images alone. */ }
+        }
+        attrs.__playwright_current_src__ = src;
+      }
+      if (tag === 'PICTURE') attrs.__playwright_current_src__ = '';
+      if (localStyles && !nextInHead && styleBudget > 0) {
+        const computed = window.getComputedStyle(node);
+        const style = document.createElement('span').style;
+        for (const name of properties) style.setProperty(name, computed.getPropertyValue(name));
+        styleBudget -= style.cssText.length;
+        if (styleBudget >= 0) attrs.style = (attrs.style || '') + ';' + style.cssText;
+      }
+      const out = [tag, attrs];
+      // srcdoc and about:blank can inherit a base different from their URL.
+      if (tag === 'HEAD' && /^(https?:|about:blank$)/i.test(document.baseURI))
+        out.push(['BASE', {href:document.baseURI}]);
+      if (tag === 'STYLE' && node.sheet) {
+        // Text nodes do not reflect edits through the stylesheet API.
+        try {
+          const css = sheet => Array.from(sheet.cssRules, r => r.cssText).join('\n');
+          const current = css(node.sheet);
+          const original = new window.CSSStyleSheet();
+          original.replaceSync(node.textContent);
+          return [tag, attrs, css(original) === current ? node.textContent : current];
+        } catch { /* Keep inaccessible inline sheet text. */ }
+      }
+      if (node.shadowRoot && (!node.shadowRoot.firstChild || node.shadowRoot.firstChild.getRootNode() === node.shadowRoot)) {
+        const shadow = ['template', {__playwright_shadow_root_:'open'}];
+        for (let c = node.shadowRoot.firstChild; c; c = c.nextSibling) {
+          const s = serialize(c, depth + 1, nextInHead);
+          if (s !== null) shadow.push(s);
+        }
+        sheets(shadow, node.shadowRoot);
+        out.push(shadow);
+      }
+      for (const c of node.childNodes) {
+        const s = serialize(c, depth + 1, nextInHead);
+        if (s !== null) out.push(s);
+      }
+      if (tag === 'BODY' && defined.size) attrs.__playwright_custom_elements__ = [...defined].join(',');
+      if (node === document.documentElement) sheets(out, document);
+      return out;
+    };
+    const root = document.documentElement;
+    const html = root ? (serialize(root, 0, false) || ['HTML', {}]) : ['HTML', {}];
+    const doctype = document.doctype ? document.doctype.name : '';
+    const styles = [];
+    for (const sheet of document.styleSheets) {
+      if (!sheet.href) continue;
+      try {
+        styles.push({url:sheet.href, css:Array.from(sheet.cssRules, rule => rule.cssText).join('\n')});
+      } catch { /* Cross-origin stylesheets need their network resource. */ }
+    }
+    return {
+      frameId,
+      frameUrl: document.URL,
+      doctype,
+      styles,
+      html,
+      viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+    };
+  }
+  const main = capture(document, pageId, 0);
+  const json = JSON.stringify({...main, children, ownerCount:owners.length});
+  return owners.length ? {json, owners} : json;
+})"#
+
+// Resolve each owner through the inspector instead of relying on DOM order.
+// Only read an existing execution context of this page. Never navigate,
+// attach another target or run a user gesture to fill a missing snapshot.
+priv fn trace_child_document(mut p: Page, bundle: str, index: u64, shot: TraceScreenshot) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let reply = p.invoke_reference(bundle, "function(){const node=this.owners[$index];return node?.isConnected ? node : null}", false)?
+    let .Some(owner) = remote_result(reply)?.opt_str("objectId")? else { return "" }
+    defer { let _ = (try p.send_quietly(shot.page_id, "Runtime.releaseObject", "{\"objectId\":${std.json.encode(owner)}}")).ok() }
+    let main = p.main_frame_id()?
+    let id = p.node_frame(owner, main, true)?
+    if id.is_empty() || id == main || p.session != shot.page_id { return "" }
+    let key = "${shot.page_id} $id"
+    let session = if p.worlds.contains(key) { shot.page_id.clone() } else { p.isolated.get_cloned(key) ?? "" }
+    if session.is_empty() { return "" }
+    let .Some(world) = p.worlds.get_cloned("$session $id") else { return "" }
+    let home = p.place()
+    defer p.go_to(home)
+    p.session = session.clone()
+    p.world = world.clone()
+    p.scope = "$session $id"
+    let child_id = "${shot.page_id}-isolated-$index"
+    let expr = "$DOM_SNAPSHOT_JS(${p.script_disabled.contains(shot.context)},${std.json.encode(child_id)},${p.trace_inputs},undefined,false)"
+    let raw = p.call("Runtime.evaluate", "{\"contextId\":$world,\"expression\":${std.json.encode(expr)},\"returnByValue\":true}")?
+    let payload = remote_result(raw)?.str_or("value", "")?
+    if payload.len() > 1048576 || p.session != session { return "" }
+    if session != shot.page_id && p.isolated.get_cloned(key) != .Some(session.clone()) { return "" }
+    if p.worlds.get_cloned("$session $id") != .Some(world.clone()) { return "" }
+    if std.json.Cursor.new(payload).str_or("frameId", "")? != child_id { return "" }
+    payload
+}
+
+priv fn trace_frame_bundle(mut p: Page, bundle: str, shot: TraceScreenshot, deadline: u64, mut extra: Vec<str>) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let old_timeout = p.call_timeout_ms
+    p.call_timeout_ms = if old_timeout > 0 && old_timeout < 50 { old_timeout } else { 50 }
+    defer { p.call_timeout_ms = old_timeout }
+    defer { let _ = (try p.send_quietly(shot.page_id, "Runtime.releaseObject", "{\"objectId\":${std.json.encode(bundle)}}")).ok() }
+    let json = p.invoke_with_gesture(bundle, "function(){return this.json}", false)?
+    let count = std.json.Cursor.new(json).u64_or("ownerCount", 0)?
+    let size: u64 = 0
+    for i in 0..count {
+        if i >= 16 || std.sys.Clock.now() >= deadline || p.session != shot.page_id { break }
+        let .Some(doc) = (try trace_child_document(mut p, bundle, i, shot)).ok() else { continue }
+        if doc.is_empty() { continue }
+        size += doc.len()
+        if size > 2097152 { break }
+        extra.push(doc.clone())
+    }
+    json
+}
+
+priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    if p.engine != "chromium" || shot.call_id.is_empty() || shot.page_id.is_empty() { return }
+    if shot.phase != "before" && shot.phase != "after" && shot.phase != "action" { return }
+    if !p.tracing.wants_snapshots(shot.context) || p.session != shot.page_id { return }
+    let frame_id = if p.tabs.get_view(shot.page_id) is .Some(tab) { tab.target.clone() } else { shot.page_id.clone() }
+    let extra: Vec<str> = []
+    let payload: Option<str> = try {
+        let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
+        let request = if shot.selector.is_empty() {
+            let expression = "$DOM_SNAPSHOT_JS($args)"
+            "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(expression)},\"returnByValue\":false}"
+        } else {
+            let probe = p.probe()?
+            let function = "function(){let targets;try{targets=new Set(this.select(${std.json.encode(shot.selector)}))}catch{}return $DOM_SNAPSHOT_JS($args,targets)}"
+            "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(probe)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+        }
+        p.id += 1
+        let expected = p.id
+        let active = p.session.clone()
+        p.process.write_all("{\"id\":$expected,$request,\"sessionId\":${std.json.encode(active)}}\0")?
+        let deadline = std.sys.Clock.now() + 300000000
+        loop {
+            let frame = try { p.receive(deadline)? } catch {
+                BrowserError { .. } => { let _ = p.quiet.insert(expected); return },
+                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return },
+                e => { fail e }
+            }
+            let msg = std.json.Cursor.new(frame)
+            if msg.u64_or("id", 0)? == expected {
+                if msg.opt_field("error")?.is_some() { return }
+                let result = msg.field("result")?
+                if result.opt_field("exceptionDetails")?.is_some() { return }
+                let remote = result.field("result")?
+                if remote.opt_str("objectId")? is .Some(bundle) {
+                    break .Some(trace_frame_bundle(mut p, bundle, shot, deadline, mut extra)?)
+                }
+                break remote.opt_str("value")?
+            }
+            p.observe(msg)?
+            if active != p.session {
+                let _ = p.quiet.insert(expected)
+                return
+            }
+        }
+    } catch {
+        BrowserError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None
+    }
+    if payload is .Some(json) && !json.is_empty() {
+        if shot.phase == "after" && p.tracing.live_snapshots(shot.context) && json.len() <= 1048576 {
+            try {
+                std.sys.Stdio.write_out("{\"event\":\"traceSnapshot\",\"context\":${std.json.encode(shot.context)},\"callId\":${std.json.encode(shot.call_id)},\"payload\":${std.json.encode(json)}}\n")?
+            } catch { std.sys.IoError { .. } => return }
+        }
+        p.tracing.record_frame_snapshot(TraceFrameSnapshot {
+            context: shot.context.clone(),
+            call_id: shot.call_id.clone(),
+            phase: shot.phase.clone(),
+            page_id: shot.page_id.clone(),
+            frame_id,
+            payload_json: json, extra,
+        })
+    }
+}
+
+priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+    if shot.call_id.is_empty() || !p.tracing.wants_aria(shot.context) || p.session != shot.page_id { return }
+    let payload: Option<str> = try {
+        let id = p.probe()?
+        .Some(p.invoke(id, "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',{boxes:true},'body')}")?)
+    } catch {
+        BrowserError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None
+    }
+    let .Some(snapshot) = payload else { return }
+    // Anything else asks for another frame, or has nothing to show yet.
+    if snapshot.starts_with("[") || snapshot.starts_with("{") { p.tracing.record_aria_snapshot(shot, snapshot) }
+}
+
 priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+    if shot.phase == "before" {
+        p.flush_trace_network(shot.context, false)
+    }
+    if p.tracing.wants_snapshots(shot.context) {
+        capture_trace_dom_snapshot(mut p, shot)
+    }
+    capture_trace_aria(mut p, shot)
     let want_action = p.tracing.wants_action_screenshots(shot.context)
     let want_screen = p.tracing.wants_screenshots(shot.context)
     if !want_action && !want_screen { return }

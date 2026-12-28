@@ -80,3 +80,22 @@ Jede Runde prüft Titel und Frames sowie bei Navigationen auch Adresse, Status u
 ### Gleichzeitige Netzwerkanfragen
 
 Mit `node bench/navigation.mjs --browser chromium --events --samples 5` misst derselbe Aufbau die Zeit von der Freigabe am lokalen Server bis zum letzten `requestfinished` bei 32 gleichzeitigen Fetch-Aufrufen. Der Tab startet die Anfragen selbst. Während der Messung fordert der Test keine weiteren Aktionen vom Browser an. Jede Anfrage muss genau einmal in der Reihenfolge `request`, `response`, `requestfinished` eintreffen und in allen drei Ereignissen dieselbe Objektidentität behalten. Auch hier lassen sich die Varianten mit `--root` und `--upstream` wechseln.
+
+### Chromium extension conformance on Linux x86_64
+
+After `./pw install`, `./pw inventory` and `./pw build`, install the full browser alongside the shell. Build the pinned extension as the test subject with the versions from the upstream lockfile. The library suite uses its own small unpacked extensions and does not require the Vite build.
+
+```sh
+. ./tools/engines.sh
+node bench/node_modules/playwright-core/cli.js install chromium
+export CHROMIUM="$PW_BROWSER_DIR/chromium-1260/chrome-linux64/chrome"
+node --test client/test/extensions.test.js
+python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 --report mv3 library/chromium/extensions
+
+npm install --prefix .reference --ignore-scripts --no-audit --no-fund \
+  vite@8.1.6 @vitejs/plugin-react@6.0.3 vite-plugin-static-copy@3.4.0 react@19.2.7 react-dom@19.2.7
+(cd .reference/playwright/packages/extension && ../../../node_modules/.bin/vite build --app)
+python3 tools/conformance.py --browser chromium --workers 1 --timeout 46000 --report extension-protocol extension/protocol
+```
+
+The extension harness uses disposable profiles and the local test server. The MCP fixture uses the test extension's own consent flow or the disposable credential supplied by the test. Its commands are limited to tabs announced on the fixture connection. A new call after disconnect goes through a fresh extension handshake. The CLI relay and external profiles remain unsupported. Do not start the upstream Chrome stub to launch a browser, as it disables the sandbox.

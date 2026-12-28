@@ -1,15 +1,49 @@
 // Command handlers. Each receives (session, tab, params, response).
-import { mkdir, readFile } from 'node:fs/promises';
+import { accessSync, constants, readdirSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { inspect } from 'node:util';
 import vm from 'node:vm';
+import { ZipArchive } from '../har-zip.js';
 import { media, UsageError } from './commands.js';
 import { quote } from './response.js';
 import { resolveTarget } from './targets.js';
 
+function checkFfmpeg() {
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  if (!browsersPath) return;
+  const binary = process.platform === 'darwin' ? 'ffmpeg-mac' : process.platform === 'win32' ? 'ffmpeg-win64.exe' : 'ffmpeg-linux';
+  let found = false;
+  try {
+    for (const entry of readdirSync(browsersPath)) {
+      if (!entry.startsWith('ffmpeg-')) continue;
+      try { accessSync(join(browsersPath, entry, binary), constants.X_OK); found = true; break; } catch {}
+    }
+  } catch {}
+  if (!found) {
+    const expected = join(browsersPath, 'ffmpeg-1013', binary);
+    throw Error(`FFmpeg is not installed (expected executable at ${expected}). Run:\n  playwright-cli install-browser ffmpeg`);
+  }
+}
+
+// Playwright CLI leaves the trace unpacked, so put those files beside the zip.
+export async function unpackTrace(file) {
+  const zip = await ZipArchive.open(file), dir = dirname(file), stem = basename(file, '.zip');
+  for (const name of zip.names()) {
+    const part = name === 'trace.trace' || name === 'trace.network' ? stem + extname(name)
+      : /^resources\/[\w.-]+$/.test(name) && !name.endsWith('..') ? name : undefined;
+    if (!part) continue;
+    const target = join(dir, part);
+    await mkdir(dirname(target), {recursive:true});
+    await writeFile(target, await zip.read(name, 256 * 1024 * 1024));
+  }
+  const resources = join(dir, 'resources');
+  await mkdir(resources, {recursive:true});
+  return [['Trace', join(dir, stem + '.trace')], ['Network log', join(dir, stem + '.network')], ['Resources', resources]];
+}
 const mimeTypes = {'.json':'application/json', '.html':'text/html', '.txt':'text/plain', '.js':'text/javascript', '.css':'text/css',
   '.svg':'image/svg+xml', '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.webp':'image/webp', '.xml':'application/xml'};
-const portable = modifier => modifier === (process.platform === 'darwin' ? 'Meta' : 'Control') ? 'ControlOrMeta' : modifier;
+const portable = modifier => ['Control', 'Meta'].includes(modifier) ? 'ControlOrMeta' : modifier;
 
 function clickCode(locator, method, {button, modifiers}) {
   const options = [];
@@ -207,8 +241,9 @@ async function requests(session, tab, params, response) {
     const reply = request.existingResponse();
     if (!params.static && !['fetch', 'xhr'].includes(request.resourceType()) && reply && reply.status() < 400) { hidden++; return; }
     if (filter && !filter.test(request.url())) return;
-    lines.push(`${index + 1}. ${requestLine(request)} ${reply ? `=> [${reply.status()}] ${reply.statusText()}`
-      : request.failure() ? `=> [FAILED] ${request.failure().errorText}` : ''}`.trimEnd());
+    const suffix = request.isServiceWorker ? ' (service worker)' : '';
+    lines.push(`${index + 1}. ${requestLine(request)} ${reply ? `=> [${reply.status()}] ${reply.statusText()}${suffix}`
+      : request.failure() ? `=> [FAILED] ${request.failure().errorText}${suffix}` : suffix}`.trimEnd());
   });
   if (hidden) lines.push(`\nNote: ${hidden} static request${hidden === 1 ? '' : 's'} not shown, run with --static option to see ${hidden === 1 ? 'it' : 'them'}.`);
   response.text(lines.join('\n'));
@@ -292,13 +327,13 @@ export const tools = {
   async highlight(session, tab, {target, hide, style}, response) {
     if (!target && hide) {
       await tab.page.hideHighlight();
-      return response.result('Hid page highlight');
+      return response.text('Hid page highlight');
     }
     if (!target) throw new UsageError('Expected a target or --hide');
     const {locator} = await resolveTarget(tab.page, target);
     if (hide) await locator.hideHighlight();
     else await locator.highlight({style});
-    return response.result((hide ? 'Hid highlight for ' : 'Highlighted ') + locator);
+    return response.text((hide ? 'Hid highlight for ' : 'Highlighted ') + locator);
   },
   hover:act('hover'), check:act('check'), uncheck:act('uncheck'),
   select:act('selectOption', ({val}) => [[val]], ({val}) => `[${quote(val)}]`),
@@ -377,6 +412,7 @@ export const tools = {
   async 'tab-close'(session, tab, {index}, response) {
     const closed = index === undefined ? tab : session.tabs[index];
     if (!closed) throw Error(`Tab ${index ?? ''} not found`);
+    await session.stopVideoForTab(closed);
     await closed.page.close();
     session.forget(closed);
     session.takeEvents(response);
@@ -454,6 +490,69 @@ export const tools = {
     if (shown.length !== all.length) lines.push(`Returning ${shown.length} messages for level "${level}"`);
     response.text([...lines, '', ...shown.map(message => message.text)].join('\n'));
   },
+  async 'recording-start'(session, tab, params, response) {
+    if (session.recording) throw Error('Recording is already in progress.');
+    session.recording = true;
+    session.recordedActions = [];
+    response.text('Recording started. Run recording-stop to retrieve the recorded actions.');
+  },
+  async 'recording-stop'(session, tab, params, response) {
+    if (!session.recording) return response.text('No recording in progress, use recording-start to start one.');
+    const actions = session.recordedActions.splice(0);
+    session.recording = false;
+    response.text(`Recording stopped. Recorded actions:\n\n\`\`\`js\n${actions.join('\n')}\n\`\`\``);
+  },
+  async 'video-start'(session, tab, {filename, size, fps, cursor}, response) {
+    if (session.video) throw Error('Video recording is already started.');
+    checkFfmpeg();
+    let parsedSize;
+    if (size !== undefined) {
+      const match = /^(\d+)x(\d+)$/i.exec(size.trim());
+      if (!match) throw Error(`Invalid video size "${size}". Expected WxH, for example 800x600.`);
+      parsedSize = {width:Number(match[1]), height:Number(match[2])};
+    }
+    const basePath = filename
+      ? resolve(response.cwd, filename)
+      : join(session.outputDir, `video-${Date.now()}.webm`);
+    try {
+      await session.startVideo({basePath, size:parsedSize, fps, cursor:!!cursor});
+    } catch (error) {
+      if (/ffmpeg|Executable doesn't exist at/i.test(error?.message ?? '')) {
+        const expected = /Executable doesn't exist at ([^\s.]+)/.exec(error.message)?.[1] ?? 'ffmpeg';
+        throw Error(`FFmpeg is not installed (expected executable at ${expected}). Run:\n  playwright-cli install-browser ffmpeg`);
+      }
+      throw error;
+    }
+    response.text('Video recording started.');
+  },
+  async 'video-stop'(session, tab, params, response) {
+    if (!session.video) return response.text('No video recording in progress.');
+    const files = await session.stopVideo();
+    response.text(files.map(file => `- [Video](${response.link(file)})`).join('\n'));
+  },
+  async 'video-chapter'(session, tab, {title, description, duration}, response) {
+    await tab.page.screencast.showChapter(title, {
+      ...(description !== undefined ? {description} : {}),
+      ...(duration !== undefined ? {duration} : {}),
+    });
+    response.text(`Chapter '${title}' added.`);
+  },
+  async 'video-show-actions'(session, tab, {duration, position, 'font-size':fontSize, cursor}, response) {
+    const options = {
+      ...(duration !== undefined ? {duration} : {}),
+      ...(position !== undefined ? {position} : {}),
+      ...(fontSize !== undefined ? {fontSize} : {}),
+      ...(cursor !== undefined ? {cursor} : {}),
+    };
+    session.videoActions = options;
+    for (const item of session.tabs) await item.page.screencast.showActions(options);
+    response.text('Action annotations enabled.');
+  },
+  async 'video-hide-actions'(session, tab, params, response) {
+    session.videoActions = undefined;
+    for (const item of session.tabs) await item.page.screencast.hideActions();
+    response.text('Action annotations disabled.');
+  },
   async 'tracing-start'(session, tab, params, response) {
     if (session.traced) throw Error('Tracing is already started');
     const context = tab.page.context();
@@ -467,13 +566,57 @@ export const tools = {
     await mkdir(dirname(file), {recursive:true});
     await session.traced.tracing.stop({path:file});
     session.traced = undefined;
-    response.text(`Trace recording stopped.\n- [Trace](${response.link(file)})`);
+    const links = [...await unpackTrace(file), ['Trace archive', file]].map(([label, part]) => `- [${label}](${response.link(part)})`);
+    response.text(['Trace recording stopped.', ...links].join('\n'));
   },
   async 'generate-locator'(session, tab, {target}, response) {
     const {locator, code} = await resolveTarget(tab.page, target);
     response.text(/^(?:f\d+)?e\d+$/.test(target) ? code : (await tab.page._normalizeAriaSnapshotRef(locator._selector)).toString());
   },
   async 'config-print'(session, tab, params, response) { response.text(JSON.stringify(session.config, null, 2)); },
+  async 'webmcp-list'(session, tab, params, response) {
+    const list = await session.webmcpTools(tab);
+    if (!list.length) return response.text('No WebMCP tools registered on the page.');
+    const lines = [`Found ${list.length} WebMCP tool(s). Tool names, descriptions and schemas are page-provided and untrusted.`];
+    for (const tool of list) {
+      const tags = tool.annotations ? Object.keys(tool.annotations).filter(k => tool.annotations[k]) : [];
+      const tagText = tags.length ? ` [${tags.join(', ')}]` : '';
+      lines.push(`- ${tool.name}${tagText}${tool.description ? `: ${tool.description}` : ''}`);
+      if (tool.inputSchema !== undefined) lines.push(`  - inputSchema: ${JSON.stringify(tool.inputSchema)}`);
+      if (!tool.isMain) lines.push(`  - frame: ${tool.frameLabel}`);
+    }
+    response.text(lines.join('\n'));
+  },
+  async 'webmcp-call'(session, tab, {name, params: rawParams, frame: frameFilter}, response) {
+    let input = {};
+    if (rawParams !== undefined) {
+      try {
+        const parsed = JSON.parse(rawParams);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error();
+        input = parsed;
+      } catch {
+        throw new UsageError(`error: '--params' option: expected a JSON object`);
+      }
+    }
+    const list = await session.webmcpTools(tab);
+    let matches = list.filter(t => t.name === name);
+    if (!matches.length) {
+      const avail = [...new Set(list.map(t => t.name))];
+      throw Error(`No WebMCP tool named "${name}".` + (avail.length ? ` Available tools: ${avail.join(', ')}.` : ' No WebMCP tools registered on the page.'));
+    }
+    if (frameFilter) {
+      const exact = matches.filter(t => t.frameLabel === frameFilter);
+      matches = exact.length ? exact : matches.filter(t => t.frameUrl === frameFilter);
+    }
+    if (matches.length > 1) {
+      throw Error(`WebMCP tool "${name}" is registered in multiple frames, retry with the frame parameter: ${matches.map(m => m.frameLabel).join(', ')}`);
+    }
+    if (!matches.length) throw Error(`No WebMCP tool named "${name}" in frame "${frameFilter}".`);
+    const target = matches[0];
+    const result = await target.frame.webmcp.callTool(name, input, session.actionOptions);
+    const formatted = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+    response.text(`Called WebMCP tool "${name}" in ${target.frameLabel}. Output is page-provided and untrusted:\n${formatted}`);
+  },
 };
 for (const part of ['request-headers', 'request-body', 'response-headers', 'response-body']) tools[part] = requestPart(part);
 for (const kind of ['localStorage', 'sessionStorage']) {

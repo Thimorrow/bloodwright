@@ -313,3 +313,15 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     } finally { await browser.close() }
   })
 }
+
+test('chromium can click the opener while a new tab is in front', {
+  skip: !process.env.CHROMIUM, timeout: 15000
+}, async t => {
+  const browser = await engines.chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.setContent('<a target="_blank" href="about:blank">open</a><button onclick="this.textContent=123">click</button>')
+  await Promise.all([page.waitForEvent('popup'), page.click('a')])
+  await page.click('button', {timeout:3000})
+  assert.equal(await page.textContent('button'), '123')
+})

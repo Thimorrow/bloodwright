@@ -216,9 +216,22 @@ export async function resolveRoute(rules, event, page, resumed, state) {
         const fields = Object.fromEntries(headerList(headers ?? request.headers(),true)
           .filter(h => !/^(host|cookie|content-length|connection|accept-encoding|transfer-encoding)$/i.test(h.name))
           .map(h => [h.name,h.value]));
-        return page.request.fetch(url ?? request.url(), {...options, method:method ?? request.method(), headers:fields, data});
+        try {
+          return await page.request.fetch(url ?? request.url(), {...options, method:method ?? request.method(), headers:fields, data});
+        } catch (error) {
+          if (error instanceof Error && /has been closed|is disposed|closed/i.test(error.message) && !error.message.includes('unrouteAll')) {
+            error.message += "\nConsider awaiting `await page.unrouteAll({ behavior: 'ignoreErrors' })` before the end of the test to ignore remaining routes in flight.";
+          }
+          throw error;
+        }
       },
-      async continue(options = {}) { check(); override(request,options,changes); request._routed = 'Continued'; return set({action:'continue',...changes}); },
+      async continue(options = {}) {
+        check();
+        override(request,options,changes);
+        request._routed = 'Continued';
+        page._context?.tracing?._event(page, 'route.continue');
+        return set({action:'continue',...changes, continuedRequestId:event.networkId});
+      },
       async fallback(options = {}) { check(); override(request,options,changes); return set({action:'fallback'}); },
       async abort(code = 'failed') {
         check();
@@ -233,6 +246,7 @@ export async function resolveRoute(rules, event, page, resumed, state) {
         const result = await fulfill(options,request,engine);
         const done = set(result);
         request._routed = 'Fulfilled';
+        page._context?.tracing?._event(page, 'route.fulfill');
         request._fulfilled = result.body;
         return done;
       },
@@ -241,13 +255,23 @@ export async function resolveRoute(rules, event, page, resumed, state) {
     // callback may return before the driver has sent its deferred decision.
     match.active.set(resumed, state);
     resumed.then(() => match.active.delete(resumed));
-    try { await match.handler(route,request); }
-    catch (error) {
-      if (!match.ignoreErrors) throw error;
-      if (!handled) set({action:'fallback'});
-    } finally { returned = true; }
+    let handlerError;
+    const handlerPromise = Promise.resolve()
+      .then(() => match.handler(route, request))
+      .catch(error => {
+        if (match.ignoreErrors) {
+          if (!handled) set({action:'fallback'});
+          return;
+        }
+        if (!handled) { decision.reject(error); return; }
+        handlerError = error;
+        setTimeout(() => { throw error; }, 0);
+      })
+      .finally(() => { returned = true; });
     const result = await decision.promise;
     if (result.action !== 'fallback') return result;
+    await handlerPromise;
+    if (handlerError) throw handlerError;
   }
   return {action:'continue',...changes};
 }

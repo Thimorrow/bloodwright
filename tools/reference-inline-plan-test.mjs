@@ -1,14 +1,14 @@
 // End-to-end tests, using only small local JS/TS fixture projects.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runInlineTest } from './reference-inline.mjs';
+import { runInlineTest, startInteractiveTest, parseTestRunnerOutput } from './reference-inline.mjs';
 
-async function run(files, params) {
+async function run(files, params, env, options) {
   const dir = mkdtempSync(join(tmpdir(), 'blood-plan-'));
-  try { return await runInlineTest({outputPath: () => dir}, files, params); }
+  try { return await runInlineTest({outputPath: () => dir}, files, params, env, options); }
   finally { rmSync(dir, {recursive:true, force:true}); }
 }
 
@@ -220,7 +220,11 @@ test('cooperative timeout runs hooks and fixture cleanup before a fresh worker',
   assert.equal(result.exitCode, 1, result.output);
   assert.deepEqual(result.results.map(r => [r.status, r.workerIndex]), [['timedOut', 0], ['passed', 1]]);
   assert.deepEqual(result.outputLines, ['hook-timedOut', 'fixture-timedOut', 'hook-passed']);
-  assert.deepEqual(result.results[0].attachments, [{name:'evidence', body:'YWJj', contentType:'text/plain'}]);
+  const [evidence, context] = result.results[0].attachments;
+  assert.deepEqual(evidence, {name:'evidence', body:'YWJj', contentType:'text/plain'});
+  // As in Playwright, every failed attempt leaves its error context.
+  assert.equal(context.name, 'error-context');
+  assert.equal(result.results[0].attachments.length, 2);
 });
 
 test('native watchdog stops a synchronous callback even after a timeout override', async () => {
@@ -573,7 +577,7 @@ test('JSON output is round-trippable and excludes runner and fixture environment
           await Promise.all(['a','b'].map(parent => test.step(parent, async outer => {
             await new Promise(resolve => setImmediate(resolve));
             await test.step('inner-' + parent, async child => {
-              expect(child.titlePath).toEqual(['nested',parent,'inner-' + parent]);
+              expect(child.titlePath).toEqual(['a.test.ts','nested',parent,'inner-' + parent]);
             });
           })));
           await info.attach('proof', {body:Buffer.from([1,2,3])});
@@ -634,4 +638,439 @@ test('a reporter exception fails the command while preserving passing results', 
   assert.equal(result.passed, 1);
   assert.equal(result.report.errors.length, 1);
   assert.match(result.report.errors[0].message, /report failure/);
+});
+
+test('forked output stays inside the attempt and off the worker protocol', async () => {
+  const result = await run({
+    'child.js': "process.stdout.write('from child'); process.stderr.write('warning');",
+    'a.spec.ts': preamble + `
+      import { fork } from 'node:child_process';
+      import { once } from 'node:events';
+      test('child', async () => { await once(fork('child.js'), 'close'); });
+    `,
+  });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.deepEqual(result.results[0].stdout, [{text:'from child'}]);
+  assert.deepEqual(result.results[0].stderr, [{text:'warning'}]);
+});
+
+test('worker exit watchdog preserves the pass and cleans its artifact directory', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-worker-'));
+  try {
+    const result = await runInlineTest({outputPath:() => dir}, {
+      'a.spec.ts': preamble + `
+        import { existsSync } from 'node:fs';
+        test('hang on exit', () => {
+          expect(existsSync('test-results/.playwright-artifacts-0')).toBe(true);
+          process.exit = (() => {}) as any;
+          setInterval(() => {}, 1000);
+        });
+      `,
+    }, {}, {PWTEST_CHILD_PROCESS_TIMEOUT:'300'});
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.passed, 1);
+    assert.match(result.report.errors[0].message, /within 300ms after stop, force-killed/);
+    assert.equal(existsSync(join(dir, 'test-results/.playwright-artifacts-0')), false);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('reporter preprocessing prevents skipped bodies and preserves test identity', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default {reporter:'./reporter.ts'}",
+    'reporter.ts': `
+      export default class {
+        preprocess({suite, testRun}) {
+          this.original = suite.allTests()[0];
+          testRun.skip(this.original, 'filtered');
+        }
+        onTestEnd(test, result) {
+          console.log('%%' + (this.original === test) + ':' + result.status);
+        }
+      }`,
+    'a.spec.ts': preamble + "test('omitted', () => { throw Error('unexpected'); }); test('included', () => {});",
+  }, {workers:1});
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(result.passed, 1);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.outputLines, ['true:skipped', 'false:passed']);
+});
+
+const stepReporter = `
+  import { Reporter } from '@playwright/test/reporter';
+  export default class implements Reporter {
+    onStepEnd(test, result, step) {
+      if (step.category !== 'test.step' && step.category !== 'expect') return;
+      console.log('%%' + step.title + ' ' + (step.location?.line ?? '-') + (step.error ? ' failed' : ''));
+    }
+  }`;
+
+test('reporters see step locations, soft failures and expect titles', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default {reporter:'./reporter.ts'}",
+    'reporter.ts': stepReporter,
+    'a.spec.ts': preamble + `test('steps', async () => {
+      await test.step('outer', async () => {
+        await test.step('inner', async () => {});
+        expect.soft(1).not.toBe(1);
+      });
+      await test.step.skip('omitted', async () => {});
+    });`,
+  }, {workers:1});
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.outputLines,
+    ['inner 4', 'Expect "soft not toBe" 5 failed', 'outer 3 failed', 'omitted 7']);
+});
+
+test('--last-failed reruns failures and tests which did not run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-plan-'));
+  const info = {outputPath: () => dir};
+  const files = {'a.spec.ts': preamble + "test('good', () => {}); test('bad', () => expect(1).toBe(2));"};
+  const again = () => runInlineTest(info, files, {workers:1}, {}, {additionalArgs:['--last-failed']});
+  try {
+    const first = await again();
+    assert.equal(first.passed + first.failed, 2, first.output);
+    const second = await again();
+    assert.equal(second.passed, 0, second.output);
+    assert.equal(second.failed, 1, second.output);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});
+
+test('configuration and option mistakes use Playwright messages', async () => {
+  const files = {
+    'playwright.config.ts': "export default {projects:[{name:'one'}]}",
+    'a.spec.ts': preamble + "test('x', () => {});",
+  };
+  assert.match((await run(files, {project:'two'})).output, /Project\(s\) "two" not found\. Available projects: "one"/);
+  assert.match((await run(files, {'--project':['z*']})).output, /No projects matched/);
+  assert.match((await run(files, {retries:'abc'})).output, /--retries must be a non-negative number/);
+  assert.match((await run(files, {tsconfig:'missing.json'})).output, /--tsconfig "missing.json" does not exist/);
+  const duplicate = await run({'a.spec.ts': preamble + "test('x', () => {});\ntest('x', () => {});"});
+  assert.match(duplicate.output, /duplicate test title "x", first declared in a\.spec\.ts:2/);
+});
+
+test('different project testDirs merge under rootDir and format paths relative to rootDir', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default { projects: [{ testDir: '.' }, { testDir: 'dir' }] };",
+    'a.test.ts': preamble + "test('once', () => {});",
+    'dir/b.test.ts': preamble + "test('twice', () => { expect(1).toBe(2); });",
+  });
+  assert.equal(result.passed, 1);
+  assert.equal(result.failed, 2);
+  assert.equal(result.report.suites[0].specs[0].tests.length, 1);
+  assert.equal(result.report.suites[1].specs[0].tests.length, 2);
+  assert.match(result.output, /1\) dir\/b\.test\.ts:2:/);
+});
+
+test('unknown project with ui flag reports available projects', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default { projects: [{ name: 'one' }] };",
+    'a.test.ts': preamble + "test('x', () => {});",
+  }, { project: 'missing', ui: true });
+  assert.equal(result.exitCode, 1);
+  assert.match(result.output, /Project\(s\) "missing" not found\. Available projects: "one"/);
+});
+
+test('unstable project name across worker load fails with project not found message', async () => {
+  const result = await run({
+    'playwright.config.ts': "export default { projects: [{ name: `calculated ${Date.now()}` }] };",
+    'a.test.ts': preamble + "test('x', () => {});",
+  });
+  assert.equal(result.exitCode, 1);
+  assert.match(result.output, /not found in the worker process\. Make sure project name does not change\./);
+});
+
+test('inconsistent suite titles report missing tests with Playwright message', async () => {
+  const normal = await run({
+    'a.spec.js': preamble + `
+      const names = process.env.TEST_WORKER_INDEX !== undefined ? ['foo'] : ['foo', 'bar', 'baz'];
+      for (const [i, name] of names.entries()) test('T' + i + '-' + name, () => {});
+    `,
+  }, { workers: 1 });
+  assert.equal(normal.exitCode, 1);
+  assert.equal(normal.passed, 1);
+  assert.equal(normal.failed, 2);
+  assert.equal(normal.output.split('Test not found in the worker process. Make sure test title does not change.').length - 1, 2);
+
+  const serial = await run({
+    'a.spec.js': preamble + `
+      test.describe.configure({ mode: 'serial' });
+      const inWorker = process.env.TEST_WORKER_INDEX !== undefined;
+      test('first', () => {});
+      test('second', () => { expect(false).toBeTruthy(); });
+      test('dyn-' + inWorker, () => {});
+    `,
+  }, { workers: 1 });
+  assert.equal(serial.exitCode, 1);
+  assert.equal(serial.passed, 0);
+  assert.equal(serial.failed, 1);
+  assert.match(serial.output, /Test not found in the worker process\. Make sure test title does not change\./);
+});
+
+test('sourcemapped file filter matches original source without loading unrelated files', async () => {
+  const map = Buffer.from(JSON.stringify({version:3, sources:['feature.gherkin'], names:[], mappings:'AAAAA;AAAAA;AAAAA;AAAAA'})).toString('base64');
+  const result = await run({
+    'gen.spec.js': `\nimport { test } from '@playwright/test';\ntest('runs', () => {});\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,${map}`,
+    'other.spec.js': `\nthrow Error('must not load');\n`,
+  }, {}, {}, { additionalArgs: ['feature.gherkin'] });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(result.passed, 1);
+  assert.doesNotMatch(result.output, /must not load/);
+  assert.match(result.output, /feature\.gherkin:/);
+});
+
+test('module-load crash skips remaining tests in the same file', async () => {
+  const result = await run({
+    'example.spec.js': preamble + `
+      if (process.env.TEST_WORKER_INDEX) process.exit(1);
+      test('one', () => {});
+      test('two', () => {});
+    `,
+  }, { timeout: 3000 });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.results[0].status, 'failed');
+  assert.match(result.results[0].error.message, /Error: worker process exited unexpectedly/);
+  assert.equal(result.results[1].status, 'skipped');
+});
+
+test('testInfo.config.projects is exposed inside test workers', async () => {
+  const result = await run({
+    'a.spec.ts': preamble + "test('has projects', ({}, info) => { expect(info.config.projects.length).toBeGreaterThan(0); expect(info.config.projects[0].outputDir).toBeTruthy(); });",
+  });
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(result.passed, 1);
+});
+
+test('interactive SIGINT stops workers, writes JSON report and handles teardown errors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-int-'));
+  const proc = startInteractiveTest({outputPath: () => dir}, {
+    'a.spec.js': preamble + `
+      test('int1', async () => { console.log('\\n%%READY%%1'); await new Promise(f => setTimeout(f, 5000)); });
+      test('skip1', async () => { console.log('\\n%%SKIP1'); });
+    `,
+    'b.spec.js': preamble + `
+      test('int2', async () => { console.log('\\n%%READY%%2'); await new Promise(f => setTimeout(f, 5000)); });
+      test('skip2', async () => { console.log('\\n%%SKIP2'); });
+    `,
+  }, { workers: 2, reporter: 'line,json' }, { PW_TEST_REPORTER: 'json', PLAYWRIGHT_JSON_OUTPUT_NAME: 'report.json' });
+  try {
+    await proc.waitForOutput('%%READY%%', 2);
+    process.kill(-proc.process.pid, 'SIGINT');
+    const { exitCode } = await proc.exited;
+    assert.equal(exitCode, 130, proc.output);
+    const parsed = parseTestRunnerOutput(proc.output);
+    assert.equal(parsed.passed, 0);
+    assert.equal(parsed.failed, 0);
+    assert.equal(parsed.interrupted, 2);
+    assert.equal(parsed.didNotRun, 2);
+    assert.match(parsed.output, /Test was interrupted\./);
+    assert.doesNotMatch(parsed.output, /Test timeout of/);
+    assert.doesNotMatch(parsed.output, /%%SKIP/);
+    const report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    assert.equal(report.suites[1].specs[1].tests[0].results.length, 0);
+  } finally {
+    await proc.dispose();
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
+
+test('interactive SIGINT stops worker and reports fixture teardown error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-int-err-'));
+  const proc = startInteractiveTest({outputPath: () => dir}, {
+    'a.spec.ts': `
+      import { test as base } from '@playwright/test';
+      const test = base.extend({
+        boom: async ({}, use) => {
+          let reject;
+          await use(new Promise((_, r) => { reject = r; }));
+          reject(new Error('INTERRUPT'));
+        },
+      });
+      test('int', async ({ boom }) => { console.log('\\n%%READY%%'); await boom; });
+    `,
+  });
+  try {
+    await proc.waitForOutput('%%READY%%');
+    process.kill(-proc.process.pid, 'SIGINT');
+    const { exitCode } = await proc.exited;
+    assert.equal(exitCode, 130, proc.output);
+    const parsed = parseTestRunnerOutput(proc.output);
+    assert.equal(parsed.interrupted, 1);
+    assert.match(parsed.output, /Error: INTERRUPT/);
+  } finally {
+    await proc.dispose();
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
+
+test('interactive SIGINT stops globalSetup and respects fast vs slow double SIGINT', async () => {
+  const dir1 = mkdtempSync(join(tmpdir(), 'blood-int-gs-'));
+  const p1 = startInteractiveTest({outputPath: () => dir1}, {
+    'playwright.config.ts': "export default { globalSetup: './gs', globalTeardown: './gt' };",
+    'gs.ts': "export default () => { console.log('GS_START'); console.log('%%READY%%'); return new Promise(f => setTimeout(f, 30000)); };",
+    'gt.ts': "export default () => { console.log('GT_DONE'); };",
+    'a.spec.js': preamble + "test('never', () => { console.log('NEVER_RAN'); });",
+  }, { workers: 1 });
+  try {
+    await p1.waitForOutput('%%READY%%');
+    process.kill(-p1.process.pid, 'SIGINT');
+    const { exitCode } = await p1.exited;
+    assert.equal(exitCode, 130, p1.output);
+    assert.match(p1.output, /GS_START/);
+    assert.match(p1.output, /GT_DONE/);
+    assert.doesNotMatch(p1.output, /NEVER_RAN/);
+  } finally {
+    await p1.dispose();
+    rmSync(dir1, {recursive:true, force:true});
+  }
+
+  const dir2 = mkdtempSync(join(tmpdir(), 'blood-int-fast-'));
+  const p2 = startInteractiveTest({outputPath: () => dir2}, {
+    'playwright.config.ts': "export default { globalTeardown: './gt' };",
+    'gt.ts': "export default async () => { console.log('TD1'); await new Promise(f => setTimeout(f, 1200)); console.log('TD2'); };",
+    'a.spec.js': preamble + "test('int', async () => { console.log('\\n%%READY%%'); await new Promise(() => {}); });",
+  });
+  try {
+    await p2.waitForOutput('%%READY%%');
+    process.kill(-p2.process.pid, 'SIGINT');
+    process.kill(-p2.process.pid, 'SIGINT');
+    const { exitCode } = await p2.exited;
+    assert.equal(exitCode, 130, p2.output);
+    assert.match(p2.output, /TD1/);
+    assert.match(p2.output, /TD2/);
+  } finally {
+    await p2.dispose();
+    rmSync(dir2, {recursive:true, force:true});
+  }
+
+  const dir2b = mkdtempSync(join(tmpdir(), 'blood-int-slow-'));
+  const p2b = startInteractiveTest({outputPath: () => dir2b}, {
+    'playwright.config.ts': "export default { globalTeardown: './gt' };",
+    'gt.ts': "export default async () => { console.log('SLOW_TD1'); await new Promise(f => setTimeout(f, 100000)); };",
+    'a.spec.js': preamble + "test('int', async () => { console.log('\\n%%READY%%'); await new Promise(() => {}); });",
+  });
+  try {
+    await p2b.waitForOutput('%%READY%%');
+    process.kill(-p2b.process.pid, 'SIGINT');
+    await p2b.waitForOutput('SLOW_TD1');
+    await new Promise(f => setTimeout(f, 1200));
+    process.kill(-p2b.process.pid, 'SIGINT');
+    const { exitCode } = await p2b.exited;
+    assert.equal(exitCode, 130, p2b.output);
+    const parsed = parseTestRunnerOutput(p2b.output);
+    assert.equal(parsed.interrupted, 1, p2b.output);
+    assert.match(p2b.output, /SLOW_TD1/);
+  } finally {
+    await p2b.dispose();
+    rmSync(dir2b, {recursive:true, force:true});
+  }
+
+  const dir3 = mkdtempSync(join(tmpdir(), 'blood-int-onexit-'));
+  const p3 = startInteractiveTest({outputPath: () => dir3}, {
+    'playwright.config.ts': "export default { reporter: './rep.ts' };",
+    'rep.ts': "export default class { onStdOut(c){process.stdout.write(c);} async onExit(){ console.log('ONEXIT_START'); await new Promise(f => setTimeout(f, 100000)); console.log('ONEXIT_END'); } }",
+    'a.spec.js': preamble + "test('int', async () => { console.log('\\n%%READY%%'); await new Promise(() => {}); });",
+  }, { reporter: '' });
+  try {
+    await p3.waitForOutput('%%READY%%');
+    process.kill(-p3.process.pid, 'SIGINT');
+    await p3.waitForOutput('ONEXIT_START');
+    await new Promise(f => setTimeout(f, 1200));
+    process.kill(-p3.process.pid, 'SIGINT');
+    const { exitCode, signal } = await p3.exited;
+    assert.equal(exitCode, null);
+    assert.equal(signal, 'SIGINT');
+    assert.match(p3.output, /ONEXIT_START/);
+    assert.doesNotMatch(p3.output, /ONEXIT_END/);
+  } finally {
+    await p3.dispose();
+    rmSync(dir3, {recursive:true, force:true});
+  }
+});
+
+test('the generated shuffle seed reproduces the order in a fresh project', async () => {
+  const files = Object.fromEntries(['a', 'b', 'c', 'd'].map(name =>
+    [name + '.spec.js', preamble + `test('run', () => console.log('%%${name}'));`]));
+  const first = await run(files, {workers:1, shuffle:true});
+  assert.equal(first.passed, 4, first.output);
+  const seed = first.output.match(/shuffle seed (\d+)/)?.[1];
+  assert.ok(seed, first.output);
+  const replay = await run(files, {workers:1, shuffle:seed});
+  assert.equal(replay.passed, 4, replay.output);
+  assert.deepEqual(replay.outputLines, first.outputLines);
+});
+
+test('line output retains module writes once in discovery and execution order', async () => {
+  const result = await run({
+    'a.spec.ts': preamble + "console.log('%%load'); test('write', () => console.log('%%body'));",
+  }, {workers:1, reporter:'line'});
+  assert.equal(result.exitCode, 0, result.output);
+  assert.deepEqual(result.outputLines, ['load', 'load', 'body']);
+  assert.deepEqual(result.results[0].stdout, [{text:'%%body\n'}]);
+});
+
+test('suite overrides apply to skipped tests as well as running ones', async () => {
+  const result = await run({
+    'a.spec.ts': preamble + `
+      test.describe.configure({timeout:5432, retries:2});
+      test.skip('off', () => {});
+      test('on', () => {});
+    `,
+  });
+  assert.equal(result.passed, 1, result.output);
+  const tests = result.report.suites[0].specs.map(spec => spec.tests[0]);
+  assert.deepEqual(tests.map(t => [t.timeout, t.retries]), [[5432, 2], [5432, 2]]);
+});
+
+test('blocked siblings appear in progress without creating callback attempts', async () => {
+  const result = await run({
+    'a.spec.ts': preamble + `
+      test.beforeAll(() => { throw Error('setup failed'); });
+      test('first', () => {});
+      test('second', () => {});
+    `,
+  }, {retries:1, reporter:'dot'});
+  assert.equal(result.didNotRun, 1, result.output);
+  assert.deepEqual(result.results.map(r => r.retry), [0, 1]);
+  assert.match(result.output, /×°F°/);
+});
+
+test('ESM config hooks handle custom files and a failed preflight is recoverable', async () => {
+  const result = await run({
+    'package.json': '{"type":"module"}',
+    'playwright.config.ts': `
+      import {register} from 'node:module';
+      register('./hook.mjs', import.meta.url);
+      export default {};
+    `,
+    'hook.mjs': `
+      export function resolve(name, context, next) {
+        if (name.endsWith('.esm.preflight')) throw Error('preflight rejected');
+        return next(name, context);
+      }
+      export function load(url, context, next) {
+        if (url.endsWith('.example')) return {format:'module', source:'export default 42', shortCircuit:true};
+        return next(url, context);
+      }
+    `,
+    'value.example': '',
+    'a.spec.ts': preamble + "import value from './value.example'; test('value', () => expect(value).toBe(42));",
+  }, {}, {PLAYWRIGHT_FORCE_ASYNC_LOADER:'1', DEBUG:'pw:test'});
+  assert.equal(result.passed, 1, result.output);
+  assert.match(result.output, /Failed to load preflight.*preflight rejected/);
+});
+
+test('async loader preloads stay inside the project and arbitrary Node flags stay disabled', async () => {
+  const env = {PLAYWRIGHT_FORCE_ASYNC_LOADER:'1'};
+  await assert.rejects(run({}, {}, {...env, NODE_OPTIONS:'--import file:///outside.mjs'}), /outside project/);
+  await assert.rejects(run({}, {}, {...env, NODE_OPTIONS:'--import file:///a.mjs --trace-warnings'}), /Unsupported inline option/);
+});
+
+test('inline raw output keeps worker colors unless disabled', async () => {
+  const files = {'a.spec.ts': preamble + "test('write', () => console.log('\\x1b[32mgreen\\x1b[39m'));"};
+  const normal = await run(files);
+  assert.match(normal.rawOutput, /\x1b\[32mgreen\x1b\[39m/);
+  assert.doesNotMatch(normal.output, /\x1b/);
+  const plain = await run(files, {}, {NO_COLOR:'1'});
+  assert.match(plain.rawOutput, /green/);
+  assert.doesNotMatch(plain.rawOutput, /\x1b/);
 });

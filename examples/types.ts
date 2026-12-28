@@ -1,5 +1,7 @@
 // Compile-time checks only. This file is not a test and never runs.
-import { defineConfig, type FullConfig, test, expect, mergeExpects, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
+import { defineConfig, type FullConfig, test, expect, request, mergeExpects, type Page, type Download, type WebSocket, type ConsoleMessage } from '@playwright/test';
+
+import { _android, type AndroidDevice, type AndroidWebView } from '@playwright/test';
 
 export async function checks(page: Page) {
   await page.context().clock.install({time: new Date(0)});
@@ -132,4 +134,22 @@ export const configured = defineConfig({
 export function setup(config: FullConfig) {
   const url: string | undefined = config.projects[0].use.baseURL;
   return url;
+}
+
+test.use({clientCertificates:[{origin:'https://localhost:8443', certPath:'alice.pem', keyPath:'alice.key'}]});
+void request.newContext({clientCertificates:[{origin:'https://localhost:8443', pfx:Buffer.from(''), passphrase:'secret'}]});
+
+export async function androidTypes() {
+  const devices: AndroidDevice[] = await _android.devices({host:'localhost', port:5037});
+  for (const device of devices) {
+    device.on('close', closed => closed.serial());
+    device.once('webview', view => view.pkg());
+    const view: AndroidWebView = await device.waitForEvent('webview', item => item.pid() > 0);
+    view.on('close', () => {});
+    const page: Page = await view.page();
+    // @ts-expect-error A WebView close listener receives no device.
+    view.on('close', (closed: AndroidDevice) => closed.model());
+    await page.close();
+    await device.close();
+  }
 }

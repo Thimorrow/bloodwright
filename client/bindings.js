@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { formatErrorStack } from './errors.js';
 
 // Executed in the page. Only the call queue is shared with same-origin frames.
 // Anonymous functions stay inside their argument graph, never on window.
@@ -8,6 +7,7 @@ function install(name) {
   try { if (globalThis.top.document) top = globalThis.top; } catch {}
   if (!top.__blood_bindings__) {
     const calls = new Map();
+    const removed = new Set();
     const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     let next = 0;
     Object.defineProperty(top, '__blood_bindings__', {configurable:true, value:{
@@ -16,10 +16,11 @@ function install(name) {
         calls.set(id, call);
         return id;
       },
-      take() {
+      // Several clients can share a page. Each one takes only its own calls.
+      take(names) {
         const fresh = [];
         for (const [id,call] of calls) {
-          if (call.taken) continue;
+          if (call.taken || (names && !names.includes(call.name))) continue;
           call.taken = true;
           fresh[fresh.length] = {id, name:call.name, args:call.args, path:call.path};
         }
@@ -31,11 +32,29 @@ function install(name) {
         failed ? call?.reject(value) : call?.resolve(value);
       },
       callback(key) { return callback(key); },
+      restore(name) { removed.delete(name); },
+      check(name) {
+        if (removed.has(name)) throw Error('Function binding "' + name + '" has been removed');
+      },
+      // The client which answered these calls has gone.
+      remove(names) {
+        for (const name of names) removed.add(name);
+        for (const [id, call] of calls) {
+          if (!removed.has(call.name)) continue;
+          calls.delete(id);
+          call.reject(Error('Function binding "' + call.name + '" has been removed'));
+        }
+        (function visit(view) {
+          try { for (const name of names) delete view[name]; } catch { return; }
+          for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
+        })(top);
+      },
     }});
   }
   function callback(key) {
     return (...args) => new Promise((resolve,reject) => {
-      if (top !== globalThis.top) throw Error('Exposed functions are not supported in cross-origin frames');
+      top.__blood_bindings__.check?.(key);
+      const crossOrigin = top !== globalThis.top;
       if (typeof args.toJSON === 'function' && !Array.isArray(args.toJSON()))
         throw Error('serializedArgs is not an array. This can happen when Array.prototype.toJSON is defined incorrectly');
       let copy;
@@ -64,12 +83,16 @@ function install(name) {
       }
       const direct = copy !== args && plain(copy, 0);
       const id = top.__blood_bindings__.add({name:key,args:copy,path,resolve,reject,taken:direct});
-      top.__blood_notify__(direct ? JSON.stringify({id, name:key, args:copy, path}) : '');
+      const meta = crossOrigin ? {id, name:key, args:copy, path, crossOrigin:true, url:location.href} : {id, name:key, args:copy, path};
+      top.__blood_notify__(direct ? JSON.stringify(meta) : '');
     });
   }
   if (top !== globalThis && !globalThis.__blood_bindings__)
     Object.defineProperty(globalThis, '__blood_bindings__', {configurable:true, value:{callback}});
-  if (name !== undefined) globalThis[name] = callback(name);
+  if (name !== undefined) {
+    top.__blood_bindings__.restore?.(name);
+    globalThis[name] = callback(name);
+  }
   else return callback;
 }
 
@@ -83,10 +106,14 @@ function disposable(remove) {
 
 export function installBindings(page) {
   const bindings = new Map();
+  if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') page._debugBindings = bindings;
   const notifications = new Map();
   const documentCallbacks = new Map();
   let ready;
   const enable = () => ready ??= page._enableBindings();
+  const shared = () => page._context._browser?._shared;
+  const forgetOnLeave = () => shared()?.onLeave(page, 'bindings ' + page._id, bindings.size ?
+    'globalThis.__blood_bindings__?.remove?.(' + JSON.stringify([...bindings.keys()]) + ')' : undefined);
   page._hasBinding = name => bindings.has(name);
   page._hasBindings = () => bindings.size + documentCallbacks.size + notifications.size > 0;
   page._addBindingNotification = async (name, callback) => {
@@ -142,12 +169,18 @@ export function installBindings(page) {
       await enable();
       const source = '(' + install + ')(' + JSON.stringify(name) + ')';
       script = await page.addInitScript(source, undefined, undefined, false, fromContext || '');
-      const visitFrames = () => page._bindingEvaluate(source => {
-        (function visit(view) {
-          try { view.eval(source); } catch { return; }
-          for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
-        })(window);
-      },source);
+      const visitFrames = async () => {
+        await page._bindingEvaluate(source => {
+          (function visit(view) {
+            try { view.eval(source); } catch { return; }
+            for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
+          })(window);
+        }, source);
+        for (const frame of page.frames()) {
+          if (frame === page.mainFrame() || frame.isDetached()) continue;
+          await frame.evaluate(s => { if (globalThis.top !== globalThis) (0, eval)(s); }, source).catch(() => {});
+        }
+      };
       // A popup can replace its first document meanwhile. Installing twice is harmless.
       for (let attempt = 0;; attempt++) {
         try { await visitFrames(); break; }
@@ -160,9 +193,11 @@ export function installBindings(page) {
       throw err;
     }
     page._listen();
+    await forgetOnLeave();
     return disposable(async () => {
       await script.dispose();
       bindings.delete(name);
+      await forgetOnLeave();
       if (!page.isClosed()) await page._bindingEvaluate(name => {
         (function visit(view) {
           try { delete view[name]; } catch { return; }
@@ -175,21 +210,34 @@ export function installBindings(page) {
     if (typeof callback !== 'function') return Promise.reject(TypeError('Expected a callback for "' + name + '"'));
     return page.exposeBinding(name, (source,...args) => callback(...args));
   };
-  async function answer({id,name,args,path}, generation) {
-    let reply;
+  async function answer({id,name,args,path,crossOrigin,url}, generation) {
+    let reply, targetFrame;
     try {
-      const findFrame = () => path.reduce((frame,i) => frame?.childFrames()[i], page.mainFrame());
+      const findFrame = () => {
+        if (crossOrigin) {
+          const children = page.frames().filter(f => f !== page.mainFrame() && !f.isDetached());
+          const byUrl = url ? children.find(f => f.url() === url) : undefined;
+          return byUrl ?? children[0];
+        }
+        return path.reduce((frame,i) => frame?.childFrames()[i], page.mainFrame());
+      };
       if (!findFrame()) await page._refreshDocument();
       const frame = findFrame();
       if (!frame) throw Error('Frame was detached');
+      targetFrame = frame;
       const callback = documentCallbacks.get(name) ?? bindings.get(name);
       if (!callback) throw Error('Binding has been disposed');
       const value = await callback({page,context:page.context(),frame},...args);
       reply = {id,value};
-    } catch (value) { reply = {id,failed:true,value:formatErrorStack(value)}; }
+    } catch (value) { reply = {id,failed:true,value}; }
     if (generation !== page._generation || page.isClosed()) return;
+    if (crossOrigin && targetFrame && !targetFrame.isDetached()) {
+      await targetFrame.evaluate(reply => globalThis.__blood_bindings__?.settle(reply), reply).catch(() => {});
+      return;
+    }
     await page._bindingEvaluate(reply => globalThis.__blood_bindings__?.settle(reply),reply);
   }
+  const known = name => documentCallbacks.has(name) || bindings.has(name);
   page._takeBindingCalls = async data => {
     if (data.name !== '__blood_notify__') return;
     const payload = data.payload ?? data.argument; // WebKit names this field argument.
@@ -200,11 +248,14 @@ export function installBindings(page) {
           !Array.isArray(call.args) || !Array.isArray(call.path) || !call.path.every(Number.isSafeInteger)) return;
       const notify = notifications.get(call.name);
       if (notify) return notify(call);
+      // The browser reports every call to all clients of the page.
+      if (shared() && !known(call.name)) return;
       answer(call, page._generation).catch(() => {});
       return;
     }
     // The document can disappear at any step. Its callers are gone as well.
-    const calls = await page._bindingEvaluate(() => globalThis.__blood_bindings__?.take() || []).catch(() => []);
+    const names = shared() ? [...documentCallbacks.keys(), ...bindings.keys()] : null;
+    const calls = await page._bindingEvaluate(names => globalThis.__blood_bindings__?.take(names) || [], names).catch(() => []);
     if (Array.isArray(calls))
       for (const call of calls) answer(call,page._generation).catch(() => {});
   };

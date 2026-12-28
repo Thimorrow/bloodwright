@@ -91,7 +91,6 @@ EXTENDED = {
     'page-wait-for-selector-1': 17, 'page-evaluate-no-stall': 3, 'page-transition': 1,
     'firefox-network-response': 5, 'page-goto': 73,
     'library/emulation-focus': 13,
-    'library/browsercontext-base-url': 8, 'library/browsercontext-csp': 5, 'library/downloads-path': 6,
 }
 
 # Event and inline runner tests run once. Some inner projects use Chromium.
@@ -147,6 +146,8 @@ RUNNER_SPECS = {
     'playwright-test/gitignore': 8, 'playwright-test/test-ignore': 18, 'playwright-test/shard': 19,
     'playwright-test/test-use': 6,
     'playwright-test/test-extend': 7, 'playwright-test/test-modifiers': 26,
+    # These also start Firefox, WebKit and headed Chromium.
+    'playwright-test/playwright': 41, 'playwright-test/playwright.reuse': 13, 'playwright-test/playwright.trace': 58,
 }
 
 # Genuine stdio sessions with the extended MCP toolset.
@@ -184,6 +185,9 @@ CLI_SPECS = {
 }
 
 CHROMIUM_SPECS = {
+    # NA-091 requires launchPersistentContext.
+    'library/browsercontext-base-url': 8,
+    'library/client-certificates': 42,
     'library/chromium/css-coverage': 10,
     'library/chromium/js-coverage': 7,
     'library/chromium/session': 16,
@@ -244,6 +248,8 @@ def main():
         scope = 'one project, Chromium fixtures' if suite == 'runner-suite' else 'default browser ' + browser
         groups.add_argument('--' + suite, dest='suite', action='store_const', const=suite,
                             help=f'Run {len(files)} complete files ({scope})')
+    parser.add_argument('--channel', choices=['msedge'], help='Run explicit Chromium specs against installed Microsoft Edge')
+    parser.add_argument('--headed', action='store_true', help='Run reference browser fixtures in a visible window')
     parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'all'])
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int)
@@ -255,10 +261,14 @@ def main():
         parser.error('Invalid report name')
     if args.workers < 1:
         parser.error('Expected at least one worker')
+    if args.channel and (not args.specs or args.browser != 'chromium' or args.suite or args.all_suites):
+        parser.error('--channel requires --browser chromium and explicit specs')
     if args.all_suites:
-        if args.specs or args.filter is not None or args.browser or args.timeout is not None or args.isolated:
+        if args.specs or args.filter is not None or args.browser or args.timeout is not None or args.isolated or args.headed:
             parser.error('--all-suites accepts only --workers and --report')
         return all_suites(args.report, args.workers)
+    if args.headed and args.suite == 'runner-suite':
+        parser.error('--headed requires a browser suite')
     if args.suite and args.specs:
         parser.error('Choose a named suite or individual specs')
     if args.suite == 'runner-suite' and args.browser is not None:
@@ -271,7 +281,7 @@ def main():
         args.timeout = default_timeout
     specs = []
     for name in (args.specs or group or BASELINE):
-        rel = Path(name if name.endswith('.spec.ts') else name + '.spec.ts')
+        rel = Path(name if name.endswith(('.spec.ts', '.spec.js')) else name + '.spec.ts')
         path = ROOT / (rel if '/' in name else Path('page') / rel)
         if not path.resolve().is_relative_to(ROOT.resolve()) or not path.is_file():
             parser.error('Unknown upstream file: ' + name)
@@ -292,14 +302,35 @@ def main():
     if args.filter:
         command += ['--filter', args.filter]
     command.extend(specs)
-    env = dict(os.environ, BLOOD_UPSTREAM_URL='http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE='1')
+    env = dict(os.environ, BLOOD_UPSTREAM_URL='http://127.0.0.1', BLOOD_UPSTREAM_REFERENCE='1',
+               BLOOD_UPSTREAM_HEADED='1' if args.headed else '0')
+    env.pop('BLOOD_UPSTREAM_CHANNEL', None)
+    if args.channel:
+        script = "import {channelExecutable} from './client/channels.js'; console.log(channelExecutable('chromium', process.argv[1]))"
+        executable = subprocess.check_output(['node', '--input-type=module', '-e', script, args.channel], text=True).strip()
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            parser.error('No executable for ' + args.channel)
+        env.update(CHROMIUM=executable, CHROMIUM_HEADED=executable, BLOOD_CHROMIUM_FULL=executable,
+                   BLOOD_UPSTREAM_CHANNEL=args.channel)
+    elif args.headed and args.browser in ('chromium', 'all'):
+        full = env.get('CHROMIUM_HEADED') or env.get('BLOOD_CHROMIUM_FULL')
+        if full:
+            env['CHROMIUM'] = full
+        elif 'headless' in env.get('CHROMIUM', ''):
+            parser.error('Headed Chromium needs the full build from ./pw install --headed')
     versions = json.loads(Path('bench/node_modules/playwright-core/browsers.json').read_text())
-    env['BLOOD_UPSTREAM_VERSIONS'] = json.dumps({b['name']: b['browserVersion'] for b in versions['browsers'] if 'browserVersion' in b})
+    pinned = {b['name']: b['browserVersion'] for b in versions['browsers'] if 'browserVersion' in b}
+    if args.channel:
+        pinned.pop('chromium', None)  # The installed channel has its own version.
+    env['BLOOD_UPSTREAM_VERSIONS'] = json.dumps(pinned)
     with output.open('w') as stream, log.open('w') as err:
         run = subprocess.run(command, env=env, stdout=stream, stderr=err)
     if not output.stat().st_size:
         raise SystemExit(log.read_text()[-2000:] or 'No JSON from runner')
     report = json.loads(output.read_text())
+    if args.channel:
+        report['channel'] = args.channel
+        output.write_text(json.dumps(report))
     if not report['specs']:
         raise SystemExit('No matching upstream cases ran. Check the names and --filter value.')
     counts = Counter()

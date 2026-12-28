@@ -1,6 +1,9 @@
 import { waitForSelector } from './selector-wait.js';
 import { installFrameSelectors } from './frame-selectors.js';
+import { restrictToVisible } from './visible-selectors.js';
 import { TimeoutError } from './errors.js';
+import { isNoMatch } from './handles.js';
+import { abortable, pause } from './abort.js';
 import { inspect } from 'node:util';
 
 // Selector expressions are data. Only explicitly registered engines provide code.
@@ -19,11 +22,11 @@ export const selectors = {
       throw new TypeError('Expected test id attribute names');
     config().testId = name;
   },
-  async register(name, script) {
+  async register(name, script, {contentScript = false} = {}) {
     if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw Error('Selector engine name may only contain [a-zA-Z0-9_] characters');
     if (reserved.has(name)) throw Error('"' + name + '" is a predefined selector engine');
     const {engines} = config();
-    if (engines.has(name)) throw Error('Selector engine "' + name + '" has been already registered');
+    if (engines.has(name)) throw Error('"' + name + '" selector engine has been already registered');
     let source;
     if (typeof script === 'function') source = '(' + script + ')()';
     else if (typeof script === 'string') source = script;
@@ -31,7 +34,7 @@ export const selectors = {
     else source = script?.content;
     if (typeof source !== 'string') throw new TypeError('Expected selector engine source');
     // A bare object literal would otherwise be evaluated as a statement block.
-    engines.set(name, {name, source:'(' + source + '\n)'});
+    engines.set(name, {name, contentScript, source:'(' + source + '\n)'});
   },
 };
 export const customEngines = () => [...config().engines.values()];
@@ -40,7 +43,7 @@ const quoted = v => typeof v === 'string' ? "'" + v.replaceAll('\\', '\\\\').rep
 const preview = (method, v, opts) => method + '(' + quoted(v) +
   (opts && Object.keys(opts).length ? ', { ' + Object.entries(opts).map(([k, v]) => k + ': ' + quoted(v)).join(', ') + ' }' : '') + ')';
 
-function textValue(value, exact, attribute = false) {
+export function textValue(value, exact, attribute = false) {
   if (value instanceof RegExp) {
     if (value.unicode || value.unicodeSets) return String(value);
     return String(value).replace(/(^|[^\\])(\\\\)*(["'\x60])/g, '$1$2\\$3').replaceAll('>>', '\\>\\>');
@@ -121,8 +124,6 @@ export class Locator extends Queries {
     this._selector = selector;
     this._display = display;
     this._description = null;
-    if (/^aria-ref=(?:f\d+)?e\d+$/.test(selector))
-      this.normalize = () => this._page._normalizeAriaSnapshotRef(selector);
     if (!options) return;
     for (const [key, op] of [['hasText','has-text'],['hasNotText','has-not-text'],['has','has'],['hasNot','has-not']]) {
       const value = options[key];
@@ -131,12 +132,27 @@ export class Locator extends Queries {
       if (!isText) this._check(value, key);
       this._selector += ' >> internal:' + op + '=' + (isText ? textValue(value, false) : JSON.stringify(value._selector));
     }
-    if (options.visible !== undefined) this._selector += ' >> visible=' + Boolean(options.visible);
+    if (options.visible !== undefined) {
+      this._selector += ' >> visible=' + Boolean(options.visible);
+      if (options.visible) this._display = join(this._display, 'visible()');
+    }
   }
   _query(selector, display, opts) {
     return new Locator(this._frame, child(this._selector, selector), join(this._display, display), opts);
   }
+  // Composition uses _selector. Everything that queries the page uses _target.
+  get _target() {
+    const selector = this._description ? this._selector + ' >> internal:describe=' + JSON.stringify(this._description) : this._selector;
+    if (this._unfiltered || !this._page.context?.()._locateOnlyVisible) return selector;
+    let depth = 0;
+    for (let frame = this._frame._parent; frame; frame = frame._parent) depth++;
+    return restrictToVisible(selector, depth);
+  }
   page() { return this._page; }
+  async normalize() {
+    const {normalizeLocator} = await import('./normalize-locator.js');
+    return normalizeLocator(this);
+  }
   toString() { return this._description || this._display; }
   [inspect.custom]() { return this.toString(); }
   describe(name) {
@@ -159,20 +175,20 @@ export class Locator extends Queries {
     if (!Number.isSafeInteger(index)) throw new TypeError('Expected integer index');
     return this._query('nth=' + index, 'nth(' + index + ')');
   }
-  getAttribute(name, options) { return this._page.getAttribute(this._selector, name, {...options, strict:true}); }
-  textContent(options) { return this._page.textContent(this._selector, {...options, strict:true}); }
-  inputValue(options) { return this._page.inputValue(this._selector, {...options, strict:true}); }
+  getAttribute(name, options) { return this._page.getAttribute(this._target, name, {...options, strict:true}); }
+  textContent(options) { return this._page.textContent(this._target, {...options, strict:true}); }
+  inputValue(options) { return this._page.inputValue(this._target, {...options, strict:true}); }
   first() { return this._query('nth=0', 'first()'); }
   last() { return this._query('nth=-1', 'last()'); }
   async all() { return Array.from({length:await this.count()}, (_,i) => this.nth(i)); }
   pressSequentially(text,options) { return this.type(text,options); }
-  drop(payload, options) { return this._page._drop(this._selector, payload, options); }
+  drop(payload, options) { return this._page._drop(this._target, payload, options); }
   async highlight({style} = {}) {
     if (style && typeof style === 'object')
       style = Object.entries(style).map(([name,value]) =>
         name.replace(/[A-Z]/g, c => '-' + c.toLowerCase()) + ':' + value).join(';');
     if (style !== undefined && typeof style !== 'string') throw TypeError('Expected CSS style');
-    await this._page._highlight(this._frame, this._selector.slice(this._frame._prefix.length), true, style);
+    await this._page._highlight(this._frame, this._target.slice(this._frame._prefix.length), true, style);
     let disposed = false;
     const dispose = async () => {
       if (disposed) return;
@@ -181,51 +197,94 @@ export class Locator extends Queries {
     };
     return {dispose, [Symbol.asyncDispose]:dispose};
   }
-  hideHighlight() { return this._page._highlight(this._frame, this._selector.slice(this._frame._prefix.length), false); }
+  hideHighlight() { return this._page._highlight(this._frame, this._target.slice(this._frame._prefix.length), false); }
   async dragTo(target, options) {
     if (!(target instanceof Locator)) throw new TypeError('Expected a target Locator');
     this._check(target);
-    await this._page.dragAndDrop(this._selector, target._selector, {...options, strict:true});
+    await this._page.dragAndDrop(this._target, target._target, {...options, strict:true});
   }
   click(options) {
-    let selector = this._selector;
+    let selector = this._target;
     if (this._frame._protocolOnly) {
       // Closed shadow roots hide the owner from a DOM selector. A locator
       // created on a known Frame can follow its inspector identities.
       selector = this._frame._targetSelector(selector.slice(this._frame._prefix.length));
     }
-    return this._page.click(selector, {...options, strict:true});
+    const invoke = async () => {
+      if (options?.signal?.aborted)
+        throw Object.assign(Error('locator.click: The operation was aborted', {cause:options.signal.reason}), {name:'AbortError'});
+      try {
+        await this._page.click(selector, {...options, strict:true});
+      } catch (error) {
+        // Preserve the selector diagnostics while hiding the native command prefix.
+        const prefix = /^click: (?:Error: )?Ambiguous selector: (?=strict mode violation:)/;
+        if (prefix.test(error.message))
+          error.message = error.message.replace(prefix, 'locator.click: Error: ').split('\n    at ')[0];
+        throw error;
+      }
+    };
+    if (!this._page._apiStep) return invoke();
+    const params = { locator: String(this) };
+    if (options) {
+      for (const key of ['button', 'clickCount', 'modifiers', 'position']) {
+        if (options[key] !== undefined) params[key] = options[key];
+      }
+    }
+    return this._page._apiStep('Click ' + this, params, invoke, 'locator.click');
   }
-  dblclick(options) { return this._page.dblclick(this._selector, {...options, strict:true}); }
-  tap(options) { return this._page.tap(this._selector, { ...options, strict: true }); }
-  clear(options) { return this.fill('', options); }
+  dblclick(options) {
+    const invoke = () => this._page.dblclick(this._target, {...options, strict:true});
+    return this._page._apiStep ? this._page._apiStep('Double click ' + this, {locator:String(this)}, invoke, 'locator.dblclick') : invoke();
+  }
+  tap(options) { return this._page.tap(this._target, { ...options, strict: true }); }
+  clear(options) {
+    const invoke = () => this._page.fill(this._target, '', options);
+    return this._page._apiStep ? this._page._apiStep('Clear ' + this, {locator:String(this)}, invoke, 'locator.clear') : invoke();
+  }
   async isHidden() { return !await this.isVisible(); }
   async boundingBox(options) {
-    const handle = await this._page.waitForSelector(this._selector, {...options, strict:true, state:'attached'});
+    const handle = await this._page.waitForSelector(this._target, {...options, strict:true, state:'attached'});
     try { return await handle.boundingBox(); }
     finally { await handle.dispose(); }
   }
   setChecked(value, options) { return value ? this.check(options) : this.uncheck(options); }
   async _evaluate(method, fn, arg, options) {
     const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 3000;
+    if (options?.signal) {
+      // The native wait would still run the callback after a cancellation.
+      const end = timeout ? performance.now() + timeout : Infinity;
+      for (;;) {
+        try { return await this._page[method](this._target, fn, arg, {...options, timeout:0}); }
+        catch (error) { if (!isNoMatch(error)) throw error; }
+        const left = end - performance.now();
+        if (left <= 0) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
+        await pause(Math.min(left, 20));
+      }
+    }
     try {
-      return await this._page[method](this._selector, fn, arg, {...options,timeout});
+      return await this._page[method](this._target, fn, arg, {...options,timeout});
     } catch (error) {
-      if (error.message !== 'Locator ' + this._selector + ' matched no elements after ' + timeout + ' ms') throw error;
+      if (error.message !== 'Locator ' + this._target + ' matched no elements after ' + timeout + ' ms') throw error;
       throw new TimeoutError('Timeout ' + timeout + 'ms exceeded.\nCall log:\n  - waiting for ' + this);
     }
   }
-  evaluate(fn, arg, options) { return this._evaluate('_locatorEvaluate', fn, arg, options); }
-  evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._selector, fn, arg); }
+  evaluate(fn, arg, options) {
+    const invoke = () => this._evaluate('_locatorEvaluate', fn, arg, options);
+    return this._page._apiStep ? this._page._apiStep('Evaluate ' + this, {locator:String(this)}, invoke, 'locator.evaluate') : invoke();
+  }
+  evaluateAll(fn, arg) { return this._page._locatorEvaluateAll(this._target, fn, arg); }
   evaluateHandle(fn, arg, options) { return this._evaluate('_locatorEvaluateHandle', fn, arg, options); }
-  elementHandle(options) { return this._page._locatorElementHandle(this._selector, options); }
-  elementHandles() { return this._page._locatorElementHandles(this._selector); }
-  screenshot(options) { return this._page._locatorScreenshot(this._selector, options); }
+  elementHandle(options) {
+    if (options?.signal) return waitForSelector(this._page, this._page, this._target, {...options, strict:true, state:'attached'});
+    return this._page._locatorElementHandle(this._target, options);
+  }
+  elementHandles() { return this._page._locatorElementHandles(this._target); }
+  screenshot(options) { return this._page._locatorScreenshot(this._target, options); }
   contentFrame() { return new FrameLocator(this); }
-  _expect(state, value = '') { return this._page._expect(this._selector, state, value); }
+  _expect(state, value = '') { return this._page._expect(this._target, state, value); }
   async _assert(options) {
     try {
-      return await this._page._assert(options, this._selector);
+      return await this._page._assert(options, this._target);
     } catch (error) {
       if (!error.message.includes('__blood_expect_') && /strict mode violation|matched elements in multiple frames/.test(error.message))
         error.message += '\nLocator: ' + this;
@@ -234,18 +293,43 @@ export class Locator extends Queries {
   }
   async innerText(options) {
     try {
-      return await this._page.innerText(this._selector, options);
+      return await this._page.innerText(this._target, options);
     } catch (error) {
-      if (!this._selector.includes('internal:control=') || !/^innerText: (Error: )?waiting for /.test(error.message)) throw error;
-      await this.waitFor({state:'attached', timeout:options?.timeout ?? this._page._timeout ?? 3000});
-      return this._page.innerText(this._selector, options);
+      if (!/^innerText: (Error: )?waiting for /.test(error.message)) throw error;
+      await this.waitFor({state:'attached', timeout:options?.timeout ?? this._page._timeout ?? this._page._context?._timeout ?? 3000});
+      return this._page.innerText(this._target, options);
     }
   }
-  waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._selector, fn, arg, options); }
+  waitForFunction(fn, arg, options) { return this._page._waitForFunction(this._target, fn, arg, options); }
   async waitFor(options) {
-    await waitForSelector(this._page, this._page, this._selector, {...options, strict:true}, this);
+    const invoke = () => abortable(options?.signal,
+      () => waitForSelector(this._page, this._page, this._target, {...options, strict:true}, this), this, 'locator.waitFor');
+    if (!this._page._apiStep) return invoke();
+    const params = { locator: String(this), ...(options?.state !== undefined && { state: options.state }) };
+    return this._page._apiStep('Wait for selector ' + this, params, invoke, 'locator.waitFor');
   }
 }
+
+function formatSelectOptions(values) {
+  const list = Array.isArray(values) ? values : [values];
+  return list.map(item => typeof item === 'string' ? { valueOrLabel: item } : item);
+}
+
+const locatorStepMeta = {
+  fill: (self, [value]) => ({ title: 'Fill ' + JSON.stringify(String(value)) + ' ' + self, params: { locator: String(self), value: String(value) } }),
+  press: (self, [key]) => ({ title: 'Press ' + JSON.stringify(String(key)) + ' ' + self, params: { locator: String(self), key: String(key) } }),
+  type: (self, [text]) => ({ title: 'Type ' + JSON.stringify(String(text)) + ' ' + self, params: { locator: String(self), text: String(text) } }),
+  selectOption: (self, [values]) => ({ title: 'Select option ' + self, params: { locator: String(self), options: formatSelectOptions(values) } }),
+  dispatchEvent: (self, [type]) => ({ title: 'Dispatch ' + JSON.stringify(String(type)) + ' ' + self, params: { locator: String(self), type: String(type) } }),
+  count: self => ({ title: 'Query count ' + self, params: { locator: String(self) } }),
+  hover: self => ({ title: 'Hover ' + self, params: { locator: String(self) } }),
+  check: self => ({ title: 'Check ' + self, params: { locator: String(self) } }),
+  uncheck: self => ({ title: 'Uncheck ' + self, params: { locator: String(self) } }),
+  ...Object.fromEntries(Object.entries({
+    innerHTML:'Get HTML', isChecked:'Is checked', isEnabled:'Is enabled', isDisabled:'Is disabled', isEditable:'Is editable',
+    isVisible:'Is visible', setInputFiles:'Set input files', scrollIntoViewIfNeeded:'Scroll into view', selectText:'Select text',
+  }).map(([method, title]) => [method, self => ({ title: title + ' ' + self, params: { locator: String(self) } })])),
+};
 
 for (const method of [
   'innerHTML','isChecked','isEnabled','isDisabled','isEditable','allTextContents','allInnerTexts',
@@ -253,18 +337,53 @@ for (const method of [
   'count','isVisible','expectText','selectOption','selectText','dispatchEvent',
   'scrollIntoViewIfNeeded','ariaSnapshot','ariaSnapshotJSON','setInputFiles',
 ]) {
-  Locator.prototype[method] = function(...args) { return this._page[method](this._selector, ...args); };
+  const meta = locatorStepMeta[method];
+  Locator.prototype[method] = function(...args) {
+    const invoke = () => this._page[method](this._target, ...args);
+    if (!meta || !this._page._apiStep) return invoke();
+    const { title, params } = meta(this, args);
+    return this._page._apiStep(title, params, invoke, 'locator.' + method);
+  };
+}
+
+// Methods with a body of their own. The test runner reports each as one step.
+for (const [method, title] of Object.entries({
+  boundingBox:'Bounding box', textContent:'Get text content', innerText:'Get inner text', inputValue:'Get input value',
+  getAttribute:'Get attribute', tap:'Tap', focus:'Focus', blur:'Blur', screenshot:'Screenshot',
+})) {
+  const run = Locator.prototype[method];
+  Locator.prototype[method] = function(...args) {
+    if (!this._page._apiStep) return run.apply(this, args);
+    const label = method === 'getAttribute' ? title + ' ' + JSON.stringify(String(args[0])) : title;
+    return this._page._apiStep(label + ' ' + this, {locator:String(this)}, () => run.apply(this, args), 'locator.' + method);
+  };
 }
 
 for (const method of ['focus','blur']) {
   Locator.prototype[method] = async function(...args) {
-    await this._page[method](this._selector, ...args);
+    await this._page[method](this._target, ...args);
     // Let synchronous listeners call exposed bindings before returning.
     await this._page._bindingDispatch;
   };
 }
 
 installFrameSelectors(Locator);
+
+// These combine several commands or retry in the client, also across frames.
+for (const [method, index] of Object.entries({
+  _evaluate:3, boundingBox:0, elementHandle:0, getAttribute:1, innerText:0, inputValue:0, textContent:0,
+  fill:1, clear:0, selectOption:1, selectText:0, dispatchEvent:2, press:1, type:1, pressSequentially:1,
+  innerHTML:0, isChecked:0, isEnabled:0, isDisabled:0, isEditable:0, focus:0, blur:0, setInputFiles:1,
+  hover:0, check:0, uncheck:0, tap:0, dblclick:0, setChecked:1, scrollIntoViewIfNeeded:0,
+  ariaSnapshot:0, ariaSnapshotJSON:0, dragTo:1, drop:1,
+})) {
+  const run = Locator.prototype[method];
+  Locator.prototype[method] = function(...args) {
+    const signal = args[index]?.signal;
+    return signal ? abortable(signal, () => run.apply(this, args), this,
+      method === '_evaluate' ? undefined : 'locator.' + method) : run.apply(this, args);
+  };
+}
 
 export class FrameLocator extends Queries {
   constructor(locator, any = false) {

@@ -1,12 +1,14 @@
+import { sep } from 'node:path';
 import assert from 'node:assert/strict';
+import { formatErrorStack } from './errors.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
-import { formatErrorStack } from './errors.js';
 import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { matchSnapshot } from './snapshot-files.js';
-import { getActiveTestContext } from './test.js';
+import { ariaBaseline } from './snapshot-aria.js';
+import { getActiveTestContext, runWithTestContext } from './test.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 
 const softErrors = new AsyncLocalStorage();
@@ -195,6 +197,7 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
     if (label && label !== '[object Object]') spec.locator = label;
   }
   let [expected, options] = args;
+  let baseline;
   if (key in states) {
     options = expected;
     const [normal, opposite] = states[key];
@@ -221,9 +224,11 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
     if (name === 'role' && typeof expected !== 'string')
       throw new Error('"role" argument in toHaveRole must be a string');
     if (name === 'aria') {
-      if (typeof expected !== 'string') throw TypeError('Expected an ARIA template string');
+      if (typeof expected !== 'string') options = {...options, ...expected};
+      baseline = ariaBaseline(getActiveTestContext()?.info, expected, isNot, callsite);
+      if (!baseline) return;
       spec.expression = 'to.match.aria';
-      spec.template = expected = unindent(expected);
+      spec.template = expected = baseline.withChildren(unindent(baseline.template));
     } else if (name === 'count') {
       if (!Number.isSafeInteger(expected)) throw TypeError('Expected an integer count');
       spec.expectedNumber = expected;
@@ -253,21 +258,43 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
   spec.totalTimeout = timeout;
 
   const signal = options?.signal;
-  const failure = (obs, reason, timedOut) => browserFailure(spec, expected, obs, reason, timedOut, callsite);
+  let received;
+  const failure = (obs, reason, timedOut) => {
+    // Only a completed comparison can supply a new baseline.
+    received = obs?.found && !obs.error && !reason && !signal?.aborted ? obs.received : undefined;
+    return browserFailure(spec, expected, obs, reason, timedOut, callsite);
+  };
   if (signal?.aborted) throw failure(null, 'The assertion was aborted: ' + abortMessage(signal));
   if (spec.predicate) return matchURL(actual, expected, spec, signal, failure);
-  if (spec.page && key === 'toMatchAriaSnapshot') actual = actual.locator('body');
+  if (spec.page && key === 'toMatchAriaSnapshot') {
+    actual = actual.locator('body');
+    actual._unfiltered = true; // A page assertion ignores locateOnlyVisible.
+  }
+  // A test which times out reports what its pending assertions last saw.
+  const info = getActiveTestContext()?.info;
+  const state = {};
+  const interrupted = () => failure(state.last, undefined, false);
+  info?._pendingAssertions?.add(interrupted);
   try {
-    await pollAssertion(actual, spec, signal, failure);
+    await pollAssertion(actual, spec, signal, failure, state);
   } catch (error) {
-    if (error.matcherResult) throw error;
+    if (error.matcherResult) {
+      if (typeof received?.regex === 'string' && baseline?.settle(received.regex)) return;
+      throw error;
+    }
     if (key === 'toMatchAriaSnapshot' && error.message.startsWith('expect: '))
       throw failure(null, error.message.slice(8).trimEnd());
     throw error;
-  }
+  } finally { info?._pendingAssertions?.delete(interrupted); }
 }
 
-export async function pollAssertion(actual, spec, signal, failure) {
+let nextAssertion = 0;
+export async function pollAssertion(actual, spec, signal, failure, state = {}) {
+  // Native observation slices belong to one public assertion, even outside
+  // a test runner step. Keep concurrent assertions on one locator distinct.
+  const ownerPage = actual._page ?? actual;
+  if (ownerPage._context?.tracing?._recording)
+    spec = {...spec, traceAssertion:++nextAssertion};
   const {timeout} = spec;
   const deadline = timeout === 0 ? Infinity : performance.now() + timeout;
   // Use Playwright's assertion retry schedule. No single delay should
@@ -279,6 +306,7 @@ export async function pollAssertion(actual, spec, signal, failure) {
   const observe = raw => {
     const obs = JSON.parse(raw);
     if (obs.preview && obs.preview === last?.preview) obs.repetitions = (last.repetitions ?? 1) + 1;
+    state.last = obs;
     return obs;
   };
   for (;;) {
@@ -445,11 +473,15 @@ function comparePair(actual, expected, strict, partial, seenA, seenB) {
     return strict || partial ? keys : keys.filter(k => obj[k] !== undefined);
   };
   const eKeys = filterKeys(expected);
+  const own = (obj, k) => Object.hasOwn(obj, k) ? obj[k] : undefined;
+  // A missing property equals an undefined one, also for asymmetric matchers.
+  if (!partial && !strict) return [...new Set([...eKeys, ...filterKeys(actual)])]
+    .every(k => deepEqual(own(actual, k), own(expected, k), strict, partial, seenA, seenB));
   if (!partial && eKeys.length !== filterKeys(actual).length) return false;
   return eKeys.every(k => Object.hasOwn(actual, k) && deepEqual(actual[k], expected[k], strict, partial, seenA, seenB));
 }
 
-const matches = (actual, expected, partial = false) => deepEqual(actual, expected, false, partial);
+export const matches = (actual, expected, partial = false) => deepEqual(actual, expected, false, partial);
 const regexpMatches = (a, re) => new RegExp(re.source, re.flags).test(a);
 
 function errorMatches(error, expected) {
@@ -533,8 +565,8 @@ const predicates = {
     if (typeof b !== 'string' && !(b instanceof RegExp)) throw TypeError('Expected value must be a string or regular expression');
     return typeof b === 'string' ? a.includes(b) : regexpMatches(a, b);
   },
-  toContain: (a, b) => typeof a === 'string' ? a.includes(b) : Array.from(a).includes(b),
-  toContainEqual: (a, b) => Array.from(a).some(v => matches(v, b)),
+  toContain: (a, b) => typeof a === 'string' ? a.includes(b) : (a != null && typeof a[Symbol.iterator] === 'function' ? Array.from(a).includes(b) : false),
+  toContainEqual: (a, b) => a != null && typeof a[Symbol.iterator] === 'function' ? Array.from(a).some(v => matches(v, b)) : false,
   toHaveProperty(a, path, ...v) {
     if (a == null) return false;
     for (const k of Array.isArray(path) ? path : path.replace(/\[(\d+)\]/g, '.$1').split('.')) {
@@ -545,9 +577,56 @@ const predicates = {
   },
 };
 
+const INCOMPATIBLE = 'It looks like you are using custom expect matchers that are not compatible with Playwright. ' +
+  'See https://aka.ms/playwright/expect-compatibility';
+
+// The `this` of a custom matcher.
+function matcherContext(isNot, promise, timeout) {
+  const printExpected = value => display(value);
+  const printReceived = value => display(value);
+  const matcherHint = (name, received = 'received', expected = 'expected', options = {}) =>
+    'expect(' + received + ')' + (options.promise ? '.' + options.promise : '') + (options.isNot ? '.not' : '') +
+    '.' + name + '(' + expected + ')';
+  return {isNot, promise: promise ?? '', timeout,
+    utils: {matcherHint, printExpected, printReceived, stringify: value => display(value)},
+    equals() { throw Error(INCOMPATIBLE); }};
+}
+
+// Jest's layout of a value, for line diffs of failed equality checks.
+function pretty(value, indent = '', parents = new Set()) {
+  if (value?.[asymmetric]) return String(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (!value || typeof value !== 'object' || util.types.isProxy(value)) return display(value);
+  const array = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (!array && proto !== Object.prototype && proto !== null) return display(value);
+  if (parents.has(value) || parents.size > 8) return '[Circular]';
+  parents.add(value);
+  const inner = indent + '  ';
+  const lines = Object.keys(value).slice(0, 200).map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    const item = descriptor.get || descriptor.set ? '[Accessor]' : pretty(descriptor.value, inner, parents);
+    return inner + (array ? '' : JSON.stringify(key) + ': ') + item + ',';
+  });
+  parents.delete(value);
+  const [open, close] = array ? ['Array [', ']'] : ['Object {', '}'];
+  return lines.length ? [open, ...lines, indent + close].join('\n') : open + close;
+}
+
+// Shown in place of `Expected:`/`Received:` when two structures differ.
+function structureDiff(expected, actual) {
+  const structure = value => value !== null && typeof value === 'object' && !value[asymmetric] &&
+    (Array.isArray(value) || isPlainObject(value));
+  if (!structure(expected) || !structure(actual)) return;
+  const diff = lineDiff(pretty(expected), pretty(actual));
+  return ['- Expected  - ' + diff.del, '+ Received  + ' + diff.add, '',
+    ...diff.lines.map(({k, t}) => (k === '=' ? '  ' : k + ' ') + t)].join('\n');
+}
+
 // Format only plain structures ourselves. Do not invoke user getters,
 // toJSON, or custom inspection hooks while describing a failed assertion.
 function display(value, parents = new Set(), budget = {remaining:300}) {
+  if (value?.[asymmetric] && !util.types.isProxy(value)) return String(value);
   const fallback = () => util.inspect(value, {depth:4, customInspect:false, maxArrayLength:50});
   if (--budget.remaining < 0) return '…';
   if (util.types.isProxy(value)) return fallback();
@@ -574,11 +653,28 @@ function display(value, parents = new Set(), budget = {remaining:300}) {
   return array ? '[' + parts.join(', ') + ']' : '{' + parts.join(', ') + '}';
 }
 
+// A promise which settled the wrong way fails before the matcher runs.
+function promiseFailure(promise, isNot, key, problem, value) {
+  const header = 'expect(received).' + promise + (isNot ? '.not' : '') + '.' + key + '()';
+  const [reason, label] = problem === 'none' ?
+    ['Matcher error: received value must be a promise or a function returning a promise', ''] :
+    promise === 'rejects' ? ['Received promise resolved instead of rejected', 'Resolved to value: '] :
+      ['Received promise rejected instead of resolved', 'Rejected to value: '];
+  const shown = value instanceof Error ? '[' + value.name + ': ' + value.message + ']' : display(value);
+  const error = new Error(header + '\n\n' + reason + (label && '\n' + label + shown));
+  error.matcherResult = {name: key, pass: isNot, message: () => error.message};
+  return error;
+}
+
 function verify(pass, key, actual, expected, isNot, message) {
   if (Boolean(pass) !== isNot) return;
   const operator = (isNot ? 'not.' : '') + key;
-  const title = 'expect(received).' + operator + '(expected)' + (key === 'toBe' ? ' // Object.is equality' : '');
-  const detail = title + '\n\nExpected: ' + (isNot ? 'not ' : '') + display(expected) + '\nReceived: ' + display(actual);
+  const bare = ['toBeTruthy','toBeFalsy','toBeDefined','toBeUndefined','toBeNull','toBeNaN'].includes(key);
+  const title = 'expect(received).' + operator + (bare ? '()' : '(expected)') +
+    (key === 'toBe' ? ' // Object.is equality' : key === 'toEqual' ? ' // deep equality' : '');
+  const deep = ['toEqual', 'toStrictEqual'].includes(key);
+  const detail = title + '\n\n' + (!isNot && deep && structureDiff(expected, actual) ||
+    (bare ? '' : 'Expected: ' + (isNot ? 'not ' : '') + display(expected) + '\n') + 'Received: ' + display(actual));
   const error = new assert.AssertionError({actual, expected, operator, message: message ? message + '\n\n' + detail : detail});
   error.matcherResult = {name: key, pass: Boolean(pass), actual, expected, message: () => error.message};
   throw error;
@@ -629,6 +725,24 @@ async function poll(probe, {intervals = [100, 250, 500, 1000], timeout}, origin)
   throw error;
 }
 
+// These describe one capture. Upstream ignores them in the project config.
+const callOnlyScreenshotOptions = new Set(['clip', 'fullPage', 'mask', 'maskColor', 'omitBackground', 'signal', 'type']);
+const screenshotDefaults = options => options &&
+  Object.fromEntries(Object.entries(options).filter(([key]) => !callOnlyScreenshotOptions.has(key)));
+
+function stepTitle(key, [name], opts, isNot, message) {
+  if (key === 'toHaveScreenshot') {
+    if (name && typeof name === 'object' && !Array.isArray(name)) name = name.name;
+    if (Array.isArray(name)) name = name.join(sep);
+    if (name) key += '(' + name + ')';
+  }
+  if (message) return message;
+  return 'Expect "' + (opts.poll ? 'poll ' : '') + (opts.soft ? 'soft ' : '') + (isNot ? 'not ' : '') + key + '"';
+}
+
+const isBuiltin = name => [states, values, predicates].some(set => Object.hasOwn(set, name)) ||
+  ['toBeOK', 'toPass', 'toHaveScreenshot', 'toMatchSnapshot', 'toThrow', 'toThrowError'].includes(name);
+
 const matcherSets = new WeakMap();
 
 // Combine custom matchers without mutating the source assertions or leaking
@@ -638,7 +752,7 @@ export function mergeExpects(...assertions) {
   return createExpect({}, Object.assign(Object.create(null), ...matchers));
 }
 
-function createExpect(defaults = {}, custom = {}) {
+function createExpect(defaults = {}, custom = {}, root = false) {
   const messageOf = msg => (typeof msg === 'string' ? msg : msg?.message) ?? defaults.message;
   const assertion = (actual, msg, opts) =>
     chain(actual, messageOf(msg), opts, typeof actual === 'function' ? new Error() : undefined);
@@ -676,8 +790,12 @@ function createExpect(defaults = {}, custom = {}) {
     };
     function run(value, key, args) {
       if (Object.hasOwn(custom, key)) {
-        const result = custom[key].call({isNot, equals: matches}, value, ...args);
-        const verifyCustom = r => verify(r.pass, key, value, args[0], isNot, r.message?.());
+        const timeout = opts.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? 5000;
+        const result = custom[key].call(matcherContext(isNot, opts.promise, timeout), value, ...args);
+        const verifyCustom = r => {
+          if (Boolean(r.pass) !== isNot) return;
+          verify(r.pass, key, value, args[0], isNot, r.message?.());
+        };
         return result?.then ? result.then(verifyCustom) : verifyCustom(result);
       }
       if (Object.hasOwn(states, key) || Object.hasOwn(values, key)) {
@@ -696,9 +814,17 @@ function createExpect(defaults = {}, custom = {}) {
         }
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
         const project = getActiveTestContext()?.info?.project;
-        const defaults = project?.expect?.toHaveScreenshot;
+        const defaults = screenshotDefaults(project?.expect?.toHaveScreenshot);
+        // The step context adds frames of its own between here and the caller.
+        const inner = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
+        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !inner.some(part => line.includes(part)));
         const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
-        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout));
+        return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout))
+          .catch(error => {
+            // Report the assertion instead of the client's own frames.
+            if (error?.matcherResult && frame) error.stack = error.toString() + '\n' + frame;
+            throw error;
+          });
       }
       if (key === 'toPass') {
         if (typeof value !== 'function') throw TypeError('Expected a function');
@@ -730,7 +856,31 @@ function createExpect(defaults = {}, custom = {}) {
       if (key === 'resolves' || key === 'rejects') return chain(actual, message, {...opts, promise: key}, origin);
       return (...args) => {
         const ctx = getActiveTestContext();
-        const step = ctx?.info?._reportStep?.('expect', 'Expect "' + key + '"', ctx.activeStep);
+        // Debug only the matcher name. Arguments and custom messages may contain secrets.
+        if (process.env.DEBUG?.split(/[,\s]+/).includes('pw:api'))
+          console.error('pw:api => Expect ' + JSON.stringify(key) + ' started');
+        const locator = ctx?.info?._reportStep && actual?._page?._apiStep && typeof actual._selector === 'string' ? String(actual) : '';
+        const step = ctx?.info?._reportStep?.('expect', stepTitle(key, args, opts, isNot, message), ctx.activeStep);
+        if (locator && step?.record) Object.assign(step.record, {subtitle:locator, params:{locator}});
+        else if (step?.record?.stepId && args[0]) step.record.params = {expected:args[0]};
+        // Attachments, API calls and assertions made while this one runs
+        // belong to its step.
+        const within = callback => step?.record ?
+          runWithTestContext({...ctx, activeStep:step.record}, callback) : callback();
+        const invoke = (value, ...rest) => within(() => run(value, ...rest));
+        // A boxed test.step reports its caller for assertions inside it.
+        const end = error => {
+          if (ctx?.boxedStack) ctx.info._boxError?.(error, ctx.boxedStack);
+          step?.end(error);
+        };
+        // Each probe of expect.poll is an assertion of its own.
+        const probeStep = async value => {
+          const child = step?.record && ctx.info._reportStep('expect',
+            'Expect "' + (isNot ? 'not ' : '') + key + '"', step.record,
+            ctx.info._userLocation?.(origin?.stack) ?? null);
+          try { await run(value, key, args); child?.end(); }
+          catch (error) { child?.end(error); return {error}; }
+        };
         try {
           let result;
           if (opts.poll) {
@@ -738,37 +888,54 @@ function createExpect(defaults = {}, custom = {}) {
                 ['toBeOK', 'toPass', 'toHaveScreenshot', 'toMatchSnapshot'].includes(key))
               throw Error('`expect.poll()` does not support "' + (opts.promise ?? key) + '" matcher.');
             const timeout = opts.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? 5000;
-            result = poll(async () => {
-              const value = await actual();
-              try { await run(value, key, args); }
-              catch (error) { return {error}; }
-            }, {timeout, intervals:opts.intervals}, origin);
+            result = within(() => poll(async () => {
+              return probeStep(await actual());
+            }, {timeout, intervals:opts.intervals}, origin));
           } else if (opts.promise) {
             const promise = typeof actual === 'function' ? actual() : actual;
-            if (!promise?.then) throw TypeError('Expected a promise');
+            if (!promise?.then) throw promiseFailure(opts.promise, isNot, key, 'none');
+            const wrong = value => { throw promiseFailure(opts.promise, isNot, key, 'settled', value); };
             result = Promise.resolve(promise).then(
-              value => { if (opts.promise === 'rejects') assert.fail('Expected rejected promise, received ' + util.inspect(value)); return run(value, key, args); },
-              error => { if (opts.promise === 'resolves') throw error; return run(error, key, args); },
+              value => opts.promise === 'rejects' ? wrong(value) : invoke(value, key, args),
+              error => opts.promise === 'resolves' ? wrong(error) : invoke(error, key, args),
             );
-          } else result = run(actual, key, args);
+          } else result = invoke(actual, key, args);
           if (result?.then) return result.then(value => { step?.end(); return value; },
-            error => { step?.end(error); return fail(error); });
+            error => { end(error); return fail(error); });
           step?.end();
           return result;
-        } catch (e) { step?.end(e); return fail(e); }
+        } catch (e) { end(e); return fail(e); }
       };
     }});
   }
   matcherSets.set(api, custom);
-  return Object.assign(api, {
+  // Every custom matcher also works inside an equality check.
+  const asymmetricMatcher = (name, inverted) => (...args) => ({
+    [asymmetric]: actual => Boolean(custom[name].call(matcherContext(inverted, '', 5000), actual, ...args).pass) !== inverted,
+    toString: () => (inverted ? 'not.' : '') + name + '<' + args.map(arg => display(arg)).join(', ') + '>',
+  });
+  const resolveTimeout = opts => opts.timeout ?? getActiveTestContext()?.info?.project?.expect?.timeout ?? 5000;
+  const result = Object.assign(api, {
     soft,
     poll: pollOf(defaults.soft),
     configure: opts => createExpect({...defaults, ...opts}, custom),
-    extend: extra => createExpect(defaults, {...custom, ...extra}),
+    getState: () => matcherContext(Boolean(defaults.isNot), '', resolveTimeout(defaults)),
+    // As in Playwright, extend() on the root expect also registers there, for
+    // callers which ignore the result. Derived expects stay isolated, and
+    // overrides of built-in matchers apply only to the returned expect.
+    extend: extra => {
+      for (const name of Object.keys(extra)) {
+        if (!root || isBuiltin(name)) continue;
+        custom[name] = extra[name];
+        register(name);
+      }
+      return createExpect(defaults, {...custom, ...extra});
+    },
     any: Ctor => {
       if (typeof Ctor !== 'function')
         throw new Error('any() expects to be passed a constructor function. Please pass one or use anything() to match any object.');
-      return {[asymmetric]: v => v instanceof Ctor || (v != null && v.constructor === Ctor)};
+      return {[asymmetric]: v => v instanceof Ctor || (v != null && v.constructor === Ctor),
+        toString: () => 'Any<' + Ctor.name + '>'};
     },
     anything: () => ({[asymmetric]: v => v != null}),
     objectContaining: obj => {
@@ -777,13 +944,36 @@ function createExpect(defaults = {}, custom = {}) {
       return {[asymmetric]: v => v != null && typeof v === 'object' && matches(v, obj, true)};
     },
     arrayContaining: arr => ({[asymmetric]: v => Array.isArray(v) && arr.every(item => v.some(x => matches(x, item)))}),
-    arrayOf: item => ({[asymmetric]: v => Array.isArray(v) && v.every(x => matches(x, item))}),
+    arrayOf: item => ({[asymmetric]: v => Array.isArray(v) && v.every(x =>
+      typeof item === 'function' ? api.any(item)[asymmetric](x) : matches(x, item)),
+      toString: () => 'ArrayOf ' + (typeof item === 'function' ? String(api.any(item)) : pretty(item))}),
     stringContaining: s => ({[asymmetric]: v => typeof v === 'string' && v.includes(s)}),
     stringMatching: re => ({[asymmetric]: v => typeof v === 'string' && new RegExp(re).test(v)}),
     closeTo: (v, n) => {
       if (typeof v !== 'number') throw new Error('Expected is not a Number');
       return {[asymmetric]: actual => predicates.toBeCloseTo(actual, v, n)};
     },
+    not: {
+      arrayOf: item => {
+        const inner = api.arrayOf(item);
+        return {[asymmetric]: v => !inner[asymmetric](v), toString: () => 'Not' + inner};
+      },
+      objectContaining: obj => {
+        if (typeof obj !== 'object' || obj === null)
+          throw new Error("You must provide an object to ObjectContaining, not '" + (obj === null ? 'null' : typeof obj) + "'.");
+        return {[asymmetric]: v => !(v != null && typeof v === 'object' && matches(v, obj, true))};
+      },
+      arrayContaining: arr => ({[asymmetric]: v => !(Array.isArray(v) && arr.every(item => v.some(x => matches(x, item))))}),
+      stringContaining: s => ({[asymmetric]: v => typeof v !== 'string' || !v.includes(s)}),
+      stringMatching: re => ({[asymmetric]: v => typeof v !== 'string' || !new RegExp(re).test(v)}),
+    },
   });
+  function register(name) {
+    // Built-in helpers such as any() keep their names.
+    if (!Object.hasOwn(result, name)) result[name] = asymmetricMatcher(name, false);
+    if (!Object.hasOwn(result.not, name)) result.not[name] = asymmetricMatcher(name, true);
+  }
+  Object.keys(custom).forEach(register);
+  return result;
 }
-export const expect = createExpect();
+export const expect = createExpect({}, {}, true);

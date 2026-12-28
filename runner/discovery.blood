@@ -9,7 +9,7 @@ priv struct SpecInput {
 // only contribute test modules, never helpers or arbitrary executables.
 priv fn test_module(name: str) -> bool {
     let .Some(ext) = std.path.extension_view(name) else { return false }
-    if ext != "ts" && ext != "js" && ext != "mts" && ext != "mjs" && ext != "cts" && ext != "cjs" {
+    if ext != "ts" && ext != "js" && ext != "mts" && ext != "mjs" && ext != "cts" && ext != "cjs" && ext != "tsx" && ext != "jsx" {
         return false
     }
     let stem = name[0..(name.len() - ext.len() - 1)]
@@ -17,7 +17,7 @@ priv fn test_module(name: str) -> bool {
 }
 
 priv fn is_js_spec(path: str) -> bool {
-    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".cjs")
+    path.ends_with(".ts") || path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".mts") || path.ends_with(".cts") || path.ends_with(".cjs") || path.ends_with(".tsx") || path.ends_with(".jsx")
 }
 
 priv fn excluded_dir(name: str) -> bool {

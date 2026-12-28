@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { installEvents, installPageEvents } from './events.js';
@@ -5,30 +6,47 @@ import { waitForSelector } from './selector-wait.js';
 import { checkEvaluationOptions, frameChain, installHandles, ElementHandle, serializeArgument } from './handles.js';
 import { actionProgress, installInput, pointerOptions, tapOptions } from './input.js';
 import { installTracing } from './tracing.js';
-import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin } from './storage.js';
+import { captureLocation, installDebugger, installDebuggerPage } from './debugger.js';
+import { initializeStorage, installPageStorage, installStorage, recordStorageOrigin, storageOrigins } from './storage.js';
+import { createCredentials } from './credentials.js';
 import { Queries, Locator, selectors, customEngines, testIdAttribute } from './locators.js';
 export { selectors };
 export { errors } from './errors.js';
 export { devices } from './third_party/device-descriptors.js';
 import { documentReplaced, installBindings, installContextBindings } from './bindings.js';
-import { contextMediaOptions, installCapture, normalizeViewportSize } from './capture.js';
+import { checkWindowViewport, contextMediaOptions, installCapture, normalizeViewportSize } from './capture.js';
 import { attachBrowser, attachPage, closeSessions, installCoverage } from './coverage.js';
-import { dropPayload, installUploads } from './uploads.js';
+import { installTraceCoverage } from './istanbul-coverage.js';
+import { dropPayload, installUploads, normalizeUploadPayload } from './uploads.js';
 export { request, APIResponse, APIRequestContext } from './api.js';
 import { installRoutes } from './routes.js';
 import { installHar } from './har.js';
+import { installHarTracing } from './har-tracing.js';
 import { checkRecordHar, observeHarPage, recordHar, saveHars, settleHarPage } from './har-recorder.js';
 import { installWebSocketRoutes } from './websocket-routes.js';
+import { installServiceWorkers } from './service-workers.js';
 import { installNetwork, headerList, resolveURL, matchesURL as urlMatches } from './network.js';
 import { formatErrorStack, TimeoutError } from './errors.js';
-import { browserRequests } from './api.js';
-import { checkLaunchArgs, showScrollbars, connect, launchPersistent, requireFreePort, watchBrowser } from './attachment.js';
+import { abortable, command, outsideOperation, pause, settled, trackCallLog } from './abort.js';
+import { browserRequests, contextRequestCertificates } from './api.js';
+import { installCloseHook, launchOptions, checkLaunchArgs, checkLaunchOnly, ignoredDefaults, connect as connectCDP, launchPersistent, requireFreePort, runBeforeLaunch, watchBrowser } from './attachment.js';
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
+import { openCertificateProxy } from './client-certificates.js';
+import { Screencast } from './screencast.js';
+import { installScreencastActions } from './screencast-actions.js';
+import { hooks } from './instrumentation.js';
 import { runLocatorHandlers } from './locator-handlers.js';
-import { chromium, firefox, webkit, _registerBrowserImpl } from './browser-types.js';
-export { chromium, firefox, webkit };
+import { WebMCP } from './webmcp.js';
+import { logCalls } from './logger.js';
+import { launchSelenium, seleniumURL } from './selenium.js';
+import { channelExecutable } from './channels.js';
+import { bind, connect, launchServer, unbind } from './browser-server.js';
+import { disconnectFromReusedContext, newContextForReuse, rememberReuseShape } from './reuse.js';
+import { chromium, firefox, webkit, blood, _registerBrowserImpl } from './browser-types.js';
+export { chromium, firefox, webkit, blood };
+export { _android } from './android.js';
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -50,22 +68,59 @@ function httpCredentials(input) {
 export function _browserTypeImpl(type, engine) {
   return {
     async launch(options = {}) {
+      options = launchOptions(type, options);
+      checkLaunchOnly(options);
+      if (options.userDataDir !== undefined)
+        throw Error('userDataDir option is not supported in `browserType.launch`. Use `browserType.launchPersistentContext` instead');
+      if (engine === 'blood' && options.headless === false)
+        throw Error('Blood Browser only supports headless launches');
+      const grid = seleniumURL(options);
+      if (grid) return launchSelenium(Browser, type, grid, options);
+      const channel = !options.executablePath && channelExecutable(engine, options.channel);
+      if (channel) options = {...options, executablePath:channel};
       const args = checkLaunchArgs(engine, options.args);
-      const visible = showScrollbars(engine, options.ignoreDefaultArgs);
+      const ignored = ignoredDefaults(engine, options.ignoreDefaultArgs);
       const proxy = launchProxy(options.proxy);
+      const headed = options.headless === false;
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      const browser = new Browser(type, { ...options, proxy, engine,
-        setup: args || visible || proxy ? {args, showScrollbars:visible, proxy:driverProxy(proxy)} : undefined });
-      await browser._driver.ready();
-      if (args) await watchBrowser(browser, args);
-      return browser;
+      return runBeforeLaunch(options, async () => {
+        // The driver reads the environment while it is constructed.
+        const browser = withEnvironment(options.env, () => new Browser(type, { ...options, proxy, engine,
+          setup: args || Object.keys(ignored).length || proxy || headed ?
+            {args, ...(headed && {headed}), ...ignored, proxy:driverProxy(proxy)} : undefined }));
+        await browser._driver.ready();
+        if (args) await watchBrowser(browser, args);
+        installCloseHook(browser, options);
+        hooks.browserLaunched?.(browser);
+        return browser;
+      }, options.executablePath || browserExecutablePath(engine, headed));
     },
-    launchPersistentContext: (userDataDir, options) => launchPersistent(Browser, type, userDataDir, options),
-    connectOverCDP: (endpoint, options) => connect(Browser, type, endpoint, options),
+    async launchPersistentContext(userDataDir, options) {
+      return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));
+    },
+    connectOverCDP: (endpoint, options) => connectCDP(Browser, type, endpoint, options),
+    connect: (endpoint, options) => connect(Browser, type, endpoint, options),
+    launchServer: async options => launchServer(type, launchOptions(type, options)),
   };
 }
 _registerBrowserImpl(_browserTypeImpl);
+
+// Overlay the caller's variables for one synchronous spawn, then restore them.
+function withEnvironment(env, spawn) {
+  if (!env || env === process.env) return spawn();
+  const saved = Object.keys(env).map(name => [name, process.env[name]]);
+  const set = (name, value) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = String(value);
+  };
+  try {
+    for (const [name] of saved) set(name, env[name]);
+    return spawn();
+  } finally {
+    for (const [name, value] of saved) set(name, value);
+  }
+}
 
 // Match Playwright's context defaults. A null viewport keeps the native window size.
 function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
@@ -84,15 +139,15 @@ function contextMetrics({ viewport, screen, deviceScaleFactor, isMobile }) {
   };
 }
 
-function contextSettings(options, downloadsPath, recordVideo) {
+function contextSettings(browser, options, downloadsPath, recordVideo, downloadsFlat, certificates) {
   if (options.serviceWorkers !== undefined && !['allow','block'].includes(options.serviceWorkers))
     throw TypeError('serviceWorkers must be "allow" or "block"');
   if (options.strictSelectors !== undefined && typeof options.strictSelectors !== 'boolean') throw TypeError('strictSelectors must be a boolean');
+  if (options.locateOnlyVisible !== undefined && typeof options.locateOnlyVisible !== 'boolean') throw TypeError('locateOnlyVisible must be a boolean');
   if (options.offline !== undefined && typeof options.offline !== 'boolean') throw TypeError('offline must be a boolean');
   const credentials = options.httpCredentials === undefined ? undefined : httpCredentials(options.httpCredentials);
   const headers = options.extraHTTPHeaders && headerList(options.extraHTTPHeaders);
   const baseURL = options.baseURL === undefined ? undefined : new URL(options.baseURL).href;
-  if (options.bypassCSP !== undefined && typeof options.bypassCSP !== 'boolean') throw TypeError('bypassCSP must be a boolean');
   if (options.hasTouch !== undefined && typeof options.hasTouch !== 'boolean') throw TypeError('hasTouch must be a boolean');
   const emulation = {};
   for (const name of ['locale', 'timezoneId', 'userAgent']) {
@@ -106,67 +161,116 @@ function contextSettings(options, downloadsPath, recordVideo) {
     throw new TypeError('userAgent contains invalid header characters');
   const har = checkRecordHar(options.recordHar);
   const metrics = contextMetrics(options);
+  checkWindowViewport(browser, metrics.viewport);
   const proxy = normalizeProxySettings(options.proxy);
   const media = contextMediaOptions(options);
   if (Object.keys(media).length) emulation.mediaOptions = JSON.stringify(media);
   const video = options.recordVideo ? recordVideo(options.recordVideo, metrics.viewport) : undefined;
-  const settings = { ...emulation, ...metrics, video, downloadsPath, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy), bypassCSP:options.bypassCSP };
+  const settings = { ...emulation, ...metrics, video, downloadsPath, downloadsFlat: downloadsFlat || undefined, acceptDownloads:options.acceptDownloads, hasTouch:options.hasTouch, proxy:driverProxy(proxy) };
+  const installCertificates = contextRequestCertificates(certificates?.entries ?? options.clientCertificates);
   return {settings, credentials, headers, apply(context) {
+    installCertificates(context);
     // New workers and emulated subframes can start paused even when the
     // test is only waiting on a server, without any page event listeners.
     context._strictSelectors = options.strictSelectors ?? false;
+    context._locateOnlyVisible = options.locateOnlyVisible ?? false;
     // Recording also needs the frames while the test is idle.
     context._watchTargets = !!video || (!!context._driver.version && context._driver.engine !== 'firefox');
     context._video = video?.key;
     context._viewport = metrics.viewport ?? null;
     context._media = media;
+    context._isMobile = !!metrics.isMobile;
     context._ignoreHTTPSErrors = options.ignoreHTTPSErrors === true;
-    context._headers = headers;
     if (context._driver.engine === 'webkit' && process.platform === 'win32')
       context._language = emulation.locale || 'en-US';
+    context._headers = headers;
     context._scriptsDisabled = options.javaScriptEnabled === false;
     context._baseURL = baseURL;
     context._userAgent = emulation.userAgent;
     context._httpCredentials = options.httpCredentials;
     context._proxy = proxy ?? context._browser._proxy;
-    context._proxyLogin = proxyLogin(context._driver.engine, context._proxy);
+    if (certificates) Object.defineProperty(context, '_certificates', {value:certificates});
+    // The certificate proxy logs in to the caller's proxy itself.
+    context._proxyLogin = certificates ? [] : proxyLogin(context._driver.engine, context._proxy);
+    context._logger = options.logger ?? context._browser._logger;
+    logCalls(context, 'browserContext', context._logger);
     if (har) recordHar(context, har);
     return context;
   }};
 }
 
+// Everything else a context is created with cannot change afterwards. These are
+// the exceptions of Playwright 1.66.1.
+const REUSABLE = ['colorScheme', 'forcedColors', 'reducedMotion', 'contrast', 'screen', 'userAgent', 'viewport', 'storageState'];
+function reuseKey(options) {
+  const fixed = Object.entries(options).filter(([key, value]) => value !== undefined && !REUSABLE.includes(key));
+  return JSON.stringify(fixed.sort(([a], [b]) => a < b ? -1 : 1),
+    (_, value) => typeof value === 'function' || value instanceof RegExp ? String(value) : value);
+}
+
+// The in-page console helpers of PWDEBUG=console, from the injected library.
+async function consoleHelpers(driver) {
+  const library = await driver.send('recorder.source');
+  const options = {isUnderTest:false, sdkLanguage:'javascript', testIdAttributeName:testIdAttribute(), stableRafCount:1,
+    browserName:driver.engine, isUtilityWorld:false, customEngines:[]};
+  return `(() => { const module = {};\n${library}\n;
+    new (module.exports.InjectedScript())(window, ${JSON.stringify(options)}).consoleApi.install();
+  })()`;
+}
+
 class Browser {
   _contexts = new Set();
   #closed = false;
-  #type;
   #launchOptions;
   #isolated = new Set();
+  #type;
 
   constructor(type, options) {
-    this.#type = type;
     if (type.name() === 'webkit' && process.platform === 'win32') this.#launchOptions = {...options};
+    this.#type = type;
+    if (fixtureBrowsers) this.options = {sdkLanguage:'javascript'};
+    if (options.tracesDir !== undefined) this._tracesDir = resolve(options.tracesDir);
     const downloadsPath = options.downloadsPath ?? options.artifactsDir;
     if (downloadsPath !== undefined) this._downloadsPath = resolve(downloadsPath);
+    this._downloadsFlat = options.downloadsPath === undefined && options.artifactsDir !== undefined;
     this._proxy = options.proxy;
+    this._launchArgs = options.setup?.args;
+    this._headed = !!options.setup?.headed;
     this._artifactsDir = options.artifactsDir;
-    this._recordVideo = (video, viewport) => this._driver.videos.configure(video, viewport, this._artifactsDir);
+    // A remote browser records into the artifacts directory of its server.
+    this._recordVideo = (video, viewport) => this._driver.videos.configure(
+      this._remote ? {...video, dir:undefined} : video, viewport, this._remote?.artifactsDir ?? options.artifactsDir, type._videoEncoder);
     installEvents(this);
     this._driver = new Driver(options, () => {
+      for (const child of this.#isolated) child.close().catch(() => {});
       fixtureBrowsers?.delete(this);
       this.#closed = true;
-      for (const child of this.#isolated) child.close().catch(() => {});
       this._driver.videos?.disconnect();
       for (const context of this._contexts)
         context._didClose();
+      this._driver._sessions.clear();
       closeSessions(this._driver);
-      this._emit('disconnected', this);
+      this._releaseSession?.().catch(() => {});
+      if (!this._remote) return void this._emit('disconnected', this);
+      // Pending operations of a remote browser report their failure first.
+      this._ended = new Promise(resolve => setImmediate(() => {
+        try { this._emit('disconnected', this); } finally { resolve(); }
+      }));
     });
-    fixtureBrowsers?.add(this);
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1')
+    if (fixtureBrowsers) {
+      fixtureBrowsers.add(this);
+      this._connection = this._driver;
+      this._driver._rootObject = type._connection._rootObject;
+    }
+    this._logger = options.logger;
+    logCalls(this, 'browser', this._logger);
+    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+      this._connection = this._driver;
       this._channel = {
         killForTests: () => this._driver.close({abort:true}),
         defaultUserAgentForTest: async () => JSON.parse(await this._driver.run(() => this._driver.send('browser.versionInfo'))),
       };
+    }
   }
 
   browserType() { return this.#type; }
@@ -177,16 +281,16 @@ class Browser {
   async _ensureVideos() {
     if (!this._driver.videos) {
       const { Videos } = await import('./video.js');
-      this._driver.videos ??= new Videos(this._driver);
+      this._driver.videos ??= new Videos(this._driver, !!this._remote);
     }
   }
   // The browser already owns this context and possibly some of its pages.
-  _attachContext(options = {}, connection) {
+  _attachContext(options = {}, connection, certificates) {
     return this._driver.run(async () => {
       if (options.recordVideo) await this._ensureVideos();
-      const {settings, credentials, headers, apply} = contextSettings({...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo);
+      const {settings, credentials, headers, apply} = contextSettings(this, {...(connection && {viewport:null}), ...options, proxy:undefined}, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
       const value = JSON.stringify({...settings, ...connection});
-      const {context:id, version, pages} = JSON.parse(await this._driver.send('browser.attach', {value}));
+      const {context:id, version, pages, serviceWorkers} = JSON.parse(await this._driver.send('browser.attach', {value}));
       this._version = version;
       const context = apply(new BrowserContext(this, id, false));
       context._default = true;
@@ -204,13 +308,38 @@ class Browser {
         page.mainFrame()._url = url;
         adopted.set(id, page);
         await context._preparePage(page);
+        // Existing frames committed before this client subscribed to events.
+        if (connection) await this._driver.send('frameTree', {context:context._id, page:id});
+      }
+      for (const {id, url} of serviceWorkers ?? []) {
+        context._serviceWorkers.created(id, url);
       }
       return context;
     });
   }
 
-  async #createContext(owned, options = {}) {
-    const defaults = this._contextDefaults?.();
+  // A context which another client of a shared browser has created.
+  _adoptContext(id, options) {
+    return this._driver.run(async () => {
+      const {settings, headers, apply} = contextSettings(this, {...options, proxy:undefined}, undefined, undefined, undefined);
+      const {persistent} = options;
+      // Its creator receives the downloads. Keep the directory they go to.
+      await this._driver.send('browser.adoptContext', {value:JSON.stringify({...settings, id, noDefaults:true})});
+      const context = apply(new BrowserContext(this, id, false));
+      if (persistent) context._default = true;
+      if (headers) await this._driver.send('setContextHeaders', {context:id, value:JSON.stringify(headers)});
+      await initializeStorage(context, options, (method, value) => this._driver.send(method, {context:id, value}));
+      if (options.offline) await this._driver.send('setOffline', {context:id, value:'true'});
+      this._contexts.add(context);
+      this._emit('context', context);
+      return context;
+    });
+  }
+
+  #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
+
+  async #createContext(owned, options = {}, reused) {
+    const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
     // override its own network process so it cannot change another context.
@@ -239,13 +368,28 @@ class Browser {
       }
     }
     if (options.recordVideo) await this._ensureVideos();
-    const {settings, credentials, headers, apply} = contextSettings(options, this._downloadsPath, this._recordVideo);
+    if (options.clientCertificates?.length && this._driver.engine === 'webkit' && process.platform === 'darwin')
+      throw Error('WebKit on macOS can bypass the client certificate proxy. Use Chromium or Firefox.');
+    if (options.clientCertificates?.length && (this._remote || this._shared))
+      throw Error('Client certificates require a local, unshared browser');
+    const certificates = await openCertificateProxy(options, this._proxy);
+    try { return await this.#openContext(owned, options, defaults, certificates, reused); }
+    catch (error) {
+      certificates?.close();
+      throw error;
+    }
+  }
+
+  async #openContext(owned, options, defaults, certificates, reused) {
+    const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
+    if (certificates) settings.proxy = certificates.settings(this._driver.engine);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    const id = await this._driver.send('newContext', {value});
+    if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
+    const id = reused?.id ?? await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
     try {
-      if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
-      if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
+      if (defaults?.actionTimeout) context.setDefaultTimeout(defaults.actionTimeout);
+      if (defaults?.navigationTimeout) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
       const initial = [...(headers ?? []), ...context._proxyLogin];
@@ -261,6 +405,7 @@ class Browser {
           console.warn('Service Worker registration blocked by Playwright');
         };
       });
+      if (process.env.PWDEBUG === 'console') await context.addInitScript(await consoleHelpers(this._driver));
       this._emit('context', context);
       return context;
     } catch (error) {
@@ -271,10 +416,53 @@ class Browser {
     }
   }
 
+  // One context for consecutive tests. It keeps its identity in the browser, but
+  // starts each time without pages, cookies, storage or permissions.
+  #reusable;
+  async _newWorkerContextForReuse(options = {}) {
+    const merged = {...this.#defaults()?.options, ...options};
+    // A client certificate proxy belongs to one context lifetime. Never
+    // retain key material in the reuse key or reset a context onto a closed port.
+    const key = merged.clientCertificates?.length ? Symbol('certificate context') : reuseKey(merged);
+    const held = this.#reusable;
+    this.#reusable = undefined;
+    const usable = held && held.key === key && !held.context._discarded && this._driver.engine === 'chromium';
+    const context = await this._driver.run(async () => {
+      if (held && !usable && !held.context._discarded) await this._driver.send('closeContext', {context:held.id});
+      if (!usable) return this.#createContext(false, options);
+      const context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
+      await context._createPage();
+      return context;
+    });
+    await Promise.all(context.pages().map(page => page._bindingSetup));
+    context._reused = true;
+    this.#reusable = {key, id:context._id, context};
+    return context;
+  }
+  // End the test's view of the context without giving up the context itself.
+  async _releaseReusedContext(reason) {
+    const {context} = this.#reusable ?? {};
+    if (!context || context.isClosed()) return;
+    await context._stopTestCapture?.();
+    context._closeReason ??= reason;
+    context.request._abort(reason);
+    const failure = await saveHars(context);
+    if (context._recorder) await context._recorder.stop({keepAppRef:true});
+    for (const page of context._pages) page._beginClose();
+    await this._driver.run(async () => {
+      if (context.isClosed()) return;
+      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id}).catch(() => {});
+      context._didClose();
+    });
+    if (failure) throw failure;
+  }
+
   // Only the context fixture of the test runner passes recordVideo separately.
   async newContext(options, recordVideo) {
-    const defaults = this._contextDefaults?.();
+    const defaults = this.#defaults();
     const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options));
+    if (this._shared) await this._shared.shareContext(context, {...defaults?.options, ...options});
+    if (this._remote) await this._driver._doSlowMo();
     // The test fixture manages its own capture. Extra contexts created by
     // tests need a separate trace, including ones they close themselves.
     if (defaults && defaults.options !== options) {
@@ -286,6 +474,30 @@ class Browser {
 
 
   newPage(options) {
+    const defaults = this.#defaults();
+    const create = async () => {
+      const context = await this._driver.run(() => this.#createContext(true, options));
+      try {
+        // Outside the queue: starting a trace queues its own command.
+        context._stopTestCapture = await defaults.capture(context);
+        const page = await this._driver.run(() => context._createPage());
+        await page._bindingSetup;
+        return page;
+      } catch (error) {
+        await context.close().catch(() => {});
+        throw error;
+      }
+    };
+    if (defaults) return create();
+    if (this._shared) return (async () => {
+      const context = await this._driver.run(() => this.#createContext(true, options));
+      await this._shared.shareContext(context, options);
+      try {
+        const page = await this._driver.run(() => context._createPage());
+        await page._bindingSetup;
+        return page;
+      } catch (error) { await context.close().catch(() => {}); throw error; }
+    })();
     return this._driver.run(async () => {
       const context = await this.#createContext(true, options);
       try {
@@ -303,6 +515,13 @@ class Browser {
   }
 
   newBrowserCDPSession() { return attachBrowser(this._driver); }
+  get _instrumentation() { return this.#type._instrumentation; }
+  _newContextForReuse(options = {}) { return newContextForReuse(this, options); }
+  _disconnectFromReusedContext(reason) { return disconnectFromReusedContext(this, reason); }
+  bind(title, options) { return bind(this, title, options); }
+  unbind() { return unbind(this); }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
 
   #tracePath;
   async startTracing(page, {path, screenshots = false, categories} = {}) {
@@ -336,10 +555,24 @@ class Browser {
   }
 
   close() {
+    if (!this._closing && this._localReuse) rememberReuseShape(this);
+    if (this._remote) return this.#leave();
+    return this.#close();
+  }
+  // The pages can outlive this connection. Do not leave work behind in them.
+  async #leave() {
+    if (this._shared && !this.#closed && !this._closing)
+      await Promise.race([Promise.allSettled([...this._contexts].flatMap(context => [...context._pages]).map(page => page._cancelWaits())),
+        new Promise(resolve => setTimeout(resolve, 1000).unref())]);
+    await this.#close();
+    await this._ended;
+  }
+  #close() {
     this._closing = true;
     for (const context of this._contexts) for (const page of context._pages) page._beginClose();
     const videos = this._driver.videos?.close();
-    const done = videos ? this._driver.close().finally(() => videos) : this._driver.close();
+    const closed = videos ? this._driver.close().finally(() => videos) : this._driver.close();
+    const done = this._releaseSession ? closed.finally(this._releaseSession) : closed;
     if (!this.#isolated.size) return done;
     return Promise.all([done, ...Array.from(this.#isolated, child => child.close())]).then(() => {});
   }
@@ -352,10 +585,14 @@ class BrowserContext {
   _pages = new Set();
 
   constructor(browser, id, owned) {
-    installEvents(this, name => { for (const page of this._pages) page._listen(name); });
+    installEvents(this, name => {
+      for (const page of this._pages) page._listen(name);
+      if (name === 'serviceworker' || name === 'console') this._serviceWorkers?.listen();
+    });
     this._browser = browser;
     this._driver = browser._driver;
     this._id = id;
+    this._guid = 'browser-context@' + id;
     this._owned = owned;
     this.request = browserRequests(this);
     this.clock = new Clock(this);
@@ -363,13 +600,26 @@ class BrowserContext {
     installRoutes(this);
     installHar(this);
     installWebSocketRoutes(this);
+    this._driver.contexts.set(id, this);
+    this._serviceWorkers = installServiceWorkers(this,
+      (method, selector, value) => this._driver.run(() => this._driver.send(method, {context: this._id, selector, value})),
+      installEvents,
+      {onListen: () => { for (const page of this._pages) page._listen(); }});
     for (const install of [installStorage, installTracing]) install(this, (method, value) => this._driver.contextCommand(this, method, value, () => {
-      if (this.isClosed()) throw Error('Context is closed');
+      if (this.isClosed()) throw Error('Target page, context or browser has been closed (Context is closed)');
       return this._driver.send(method, {context:this._id, value});
     }));
+    this.credentials = createCredentials(this);
+    installTraceCoverage(this);
+    installHarTracing(this);
+    installDebugger(this);
   }
 
   browser() { return this._parentBrowser ?? this._browser; }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
+  // Manifest V2 background pages were removed in Chromium.
+  backgroundPages() { return []; }
   pages() { return [...this._pages].filter(page => !page._pendingPage); }
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
@@ -410,11 +660,12 @@ class BrowserContext {
     return attachPage(target._page, target._parent ? target._id : '');
   }
 
-  newPage() {
+  newPage({background = false} = {}) {
     return this._driver.run(() => {
+      if (typeof background !== 'boolean') throw TypeError('background must be a boolean');
       if (this._owned)
         throw new Error('Please use browser.newContext() to create multiple pages');
-      return this._createPage();
+      return this._createPage(false, background);
     }).then(async page => {
       try { await page._bindingSetup; }
       catch (error) { await page.close().catch(() => {}); throw error; }
@@ -422,28 +673,37 @@ class BrowserContext {
     });
   }
 
-  async _createPage() {
+  async _createPage(pending = false, background = false) {
     if (this.isClosed())
       throw new Error('Context is closed');
-    const id = await this._driver.send('newPage', {context:this._id});
-    const page = this._addPage(id);
+    if (this._video) this._browser.browserType()._videoEncoder?.validate('browserContext.newPage');
+    const id = await this._driver.send('newPage', {context:this._id, value:background ? 'background' : ''});
+    const page = this._addPage(id, null, pending);
     await this._preparePage(page);
     return page;
   }
 
   async _preparePage(page) {
     if (this._routes.length) await page._syncRoutes();
-    if (this._ignoreHTTPSErrors) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
-    if ((this._language || this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
+    // The certificate proxy checks servers. The browser only sees its local certificate.
+    if (this._ignoreHTTPSErrors || this._certificates) await this._driver.send('network.ignoreHTTPSErrors',{context:this._id,page:page._id});
+    if ((this._headers || this._proxyLogin.length) && this._driver.engine !== 'firefox') await page._applyHeaders(this._headers);
   }
 
   _addPage(id, opener = null, pending = false, viewport = this._viewport) {
     const page = new Page(this, id, opener, viewport);
     this._pages.add(page);
+    // A service worker can outlive its last page. Hand polling back to the
+    // context without installing a user-removable pageclose listener.
+    const closed = page._closed;
+    page._closed = () => {
+      closed();
+      this._serviceWorkers.listen();
+    };
     if (this._hars) observeHarPage(page);
     // Keep draining the new target until its first document arrives even
     // when the caller only inspects context.pages() and has no listeners.
-    if (pending || this._watchTargets) page._listen();
+    if (pending || this._watchTargets || this._serviceWorkers.active()) page._listen();
     if (pending && this._routes.length) {
       page._routing = {context:true,page:false};
       page._refreshRoutes();
@@ -474,6 +734,7 @@ class BrowserContext {
       } else announce();
     };
     if (this._video) page._video = this._driver.videos.of(id);
+    if (page._video) page._guid = page._video._name;
     if (!pending) page._publish();
     return page;
   }
@@ -491,12 +752,24 @@ class BrowserContext {
   _closeAfterCapture(options) {
     if (!this.isClosed()) this._closeReason ??= options?.reason;
     this.request._abort(this._closeReason ?? 'Request context disposed.');
+    if (this.isClosed()) return Promise.resolve();
+    if (!this._instrumentedClose && !this._browser._instrumentation?._hasListener('runBeforeCloseBrowserContext'))
+      return this.#saveAndStop();
+    // Listeners may still use the page and finish a trace. Do not hold the driver queue.
+    if (!this._instrumentedClose) {
+      this._instrumentedClose = Promise.resolve()
+        .then(() => this._browser._instrumentation?.runBeforeCloseBrowserContext(this))
+        .finally(() => this.#saveAndStop());
+    }
+    return this._instrumentedClose;
+  }
+  #saveAndStop() {
     const saved = saveHars(this);
     if (!saved) return this.#stop();
     return saved.then(error => this.#stop().then(() => { if (error) throw error; }));
   }
   #stop() {
-    if (this._recorder) return this._recorder.stop().then(() => this.#close());
+    if (this._recorder) return this._recorder.stop({keepAppRef:true}).then(() => this.#close());
     return this.#close();
   }
   #close() {
@@ -513,11 +786,13 @@ class BrowserContext {
   async _startRecording(options, log) { await (await recorderFor(this)).startRecording(options, log); }
   async _stopRecording() { await this._recorder?.stopRecording(); }
   async _showRecorder(options) { await (await recorderFor(this)).show(options); }
+  _wrapApiCall(fn, options) { return this.debugger._wrapApiCall(fn, options); }
 
   async _close() {
     if (this.isClosed())
       return;
     await this._driver.send('closeContext', { context: this._id });
+    this._discarded = true;
     this._didClose();
   }
 
@@ -528,6 +803,7 @@ class BrowserContext {
       this._isolatedClosed = this._closeIsolated();
       this._isolatedClosed.catch(() => {});
     }
+    this._certificates?.close();
     if (this._video) this._driver.videos.release(this._video);
     // Release response bodies even if user code removed all close listeners.
     this.request.dispose().catch(() => {});
@@ -537,6 +813,10 @@ class BrowserContext {
       this._driver.routes.delete(page._id);
       this._driver.pages.delete(page._id);
     }
+    this.tracing?._dispose();
+    this.debugger?._dispose();
+    this._serviceWorkers?.close();
+    this._driver.contexts.delete(this._id);
     this._emit('close',this);
   }
 }
@@ -553,43 +833,82 @@ function installActionDelay(page) {
   if (!driver.slowMo && !fixtureBrowsers) return;
   for (const name of pacedActions) {
     const action = page[name];
-    Object.defineProperty(page, name, {configurable:true, writable:true, value:function(...args) {
-      // An upstream fixture can install its own delay later. Without one, add no extra promise.
-      if (!driver.slowMo && !Object.hasOwn(driver, '_doSlowMo')) return action.apply(this, args);
-      return (async () => {
-        try { return await action.apply(this, args); }
-        finally { await driver._doSlowMo(this); }
-      })();
+    Object.defineProperty(page, name, {configurable:true, writable:true, value:async function(...args) {
+      let aborted = false;
+      try { return await action.apply(this, args); }
+      catch (error) { aborted = error?.name === 'AbortError'; throw error; }
+      finally { if (!aborted) await driver._doSlowMo(this); }
     }});
   }
 }
+
+// Keep the formatter outside the page constructor. The driver survives
+// context teardown and must not keep the last page alive through a closure.
+const referenceFormatter = {_channel:{asLocatorDescription:async ({selector, sdkLanguage}) => {
+  const {locatorDescription} = await import('./recorder/locators.js');
+  return {description:locatorDescription(sdkLanguage, selector)};
+}}};
+function referenceLocalUtils() { return referenceFormatter; }
+
+// A retained Page facade can outlive its protocol session. Release the
+// session and its selector cache as soon as the target closes.
+class PageChannel {
+  #engines = '[]';
+  #testId = 'data-testid';
+  constructor(driver, context, page) {
+    this.driver = driver;
+    this.context = context;
+    this.page = page;
+  }
+  send(method, selector, value) {
+    return this.driver.send(method, {context:this.context, page:this.page, selector, value});
+  }
+  syncSelectors() {
+    const custom = JSON.stringify(customEngines());
+    const testId = testIdAttribute();
+    if (custom === this.#engines && testId === this.#testId) return;
+    return this.send('selectorEngines', testId, custom).then(() => {
+      this.#testId = testId;
+      this.#engines = custom;
+    });
+  }
+}
+
+// Shared by every page of the reference driver. A closure allocated in the
+// Page constructor would retain the first page even after context.close().
+function referenceImplementation(object) { return object; }
 
 class Page extends Queries {
   constructor(context, id, opener, viewport) {
     super();
     this._context = context;
+    if (fixtureBrowsers) this.attribution = {browser:context.browser()};
     this.request = context.request;
     this.clock = context.clock;
+    this.screencast = new Screencast(this);
     this._opener = opener;
     this._navigations = 0;
     this._generation = 0;
     this._loadStates = new Set(['domcontentloaded', 'load']);
     this._driver = context._driver;
     this._id = id;
+    this._sessionChannel = new PageChannel(this._driver, context._id, id);
     this._driver.pages.set(id, this);
     const request = this.#request.bind(this);
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
-      // Expose the local formatter through the upstream inspector protocol.
-      const localUtils = {_channel:{asLocatorDescription:async ({selector, sdkLanguage}) => {
-        const {locatorDescription} = await import('./recorder/locators.js');
-        return {description:locatorDescription(sdkLanguage, selector)};
-      }}};
       this._connection = this._driver;
-      this._connection.localUtils = () => localUtils;
+      this._connection.localUtils = referenceLocalUtils;
+      // The reference fixtures use the same Page object on both sides.
+      this._connection.toImpl ??= referenceImplementation;
       // The pinned crash fixture uses this private inspector entry point on
       // Firefox and WebKit. It accepts no arbitrary protocol method or args.
       const _contextIdToContext = new Map();
-      this.delegate = {_contextIdToContext, _mainFrameSession:{_contextIdToContext}, _session:{send:async method => {
+      const _client = {send:async (method, params) => {
+        if (method !== 'Emulation.setFocusEmulationEnabled' || typeof params?.enabled !== 'boolean')
+          throw Error('Unsupported inspector command');
+        return request('page.testFocusEmulation', '', JSON.stringify(params.enabled));
+      }};
+      this.delegate = {_contextIdToContext, _mainFrameSession:{_contextIdToContext, _client}, _session:{send:async method => {
         if (method !== 'Page.crash') throw Error('Unsupported inspector command');
         return request('page.testCrash');
       }}};
@@ -600,6 +919,9 @@ class Page extends Queries {
     installCapture(this, request, viewport, context._media);
     installCoverage(this, request);
     installUploads(this, request);
+    const {setInputFiles} = this;
+    this.setInputFiles = (selector, files, options) => options?.signal ?
+      this.#setInputFiles(setInputFiles, selector, files, options) : setInputFiles(selector, files, options);
     installBindings(this);
     installRoutes(this);
     installHar(this);
@@ -607,22 +929,22 @@ class Page extends Queries {
     installPageEvents(this, request);
     installWebSocketRoutes(this);
     installActionDelay(this);
+    logCalls(this, 'page', context._logger);
+    installScreencastActions(this);
+    installDebuggerPage(this);
   }
 
+  get webmcp() { return this.mainFrame().webmcp; }
   context() { return this._context; }
+  [Symbol.asyncDispose]() { return this.close(); }
+  [Symbol.dispose]() { void this.close().catch(() => {}); }
   async opener() { return this._opener?.isClosed() ? null : this._opener; }
   isClosed() { return !this._context._pages.has(this); }
   video() { return this._video ?? null; }
 
-  #engines = '[]';
-  #testId = 'data-testid';
-  #eventFailure;
-  get _eventFailure() { return this.#eventFailure; }
-  set _eventFailure(error) {
-    this.#eventFailure = error;
-    if (error) this._driver?._notifyEvent?.();
-  }
-  async #send(method, selector, value) {
+  // Retain running commands until they settle and stop queued ones on abort.
+  #send(method, selector, value) { return command(method, selector, () => this.#dispatch(method, selector, value)); }
+  async #dispatch(method, selector, value) {
     if (this.isClosed())
       throw new Error(this._closeReason ?? 'Target page, context or browser has been closed');
     if (this._crashed && method !== 'closePage') throw Error('Page crashed');
@@ -631,13 +953,9 @@ class Page extends Queries {
       this._eventFailure = undefined;
       throw error;
     }
-    const custom = JSON.stringify(customEngines());
-    const testId = testIdAttribute();
-    if (custom !== this.#engines || testId !== this.#testId) {
-      await this._driver.send('selectorEngines', {context:this._context._id, page:this._id, selector:testId, value:custom});
-      this.#testId = testId;
-      this.#engines = custom;
-    }
+    const channel = this._sessionChannel;
+    const sync = channel.syncSelectors();
+    if (sync) await sync;
     if (method === 'frameTree') {
       this._framesDirty = false;
       if (this._framePaths.size) value = 'inspectOwners';
@@ -652,13 +970,26 @@ class Page extends Queries {
       for (const id of ids) {
         const remote = this._remotes.get(id);
         if (!remote) continue;
-        await this._driver.send('handle.adopt', {context:this._context._id, page:this._id, value:JSON.stringify({id,...remote})});
+        await channel.send('handle.adopt', '', JSON.stringify({id,...remote}));
         this._remotes.delete(id);
       }
     }
-    if (method === 'handle.evaluate' && this._context._scriptsDisabled && this._driver.engine === 'firefox')
-      value = JSON.stringify({ ...JSON.parse(value), synchronous: true });
-    const result = await this._driver.send(method, { context: this._context._id, page: this._id, selector, value });
+    if (this._context._scriptsDisabled && this._driver.engine === 'firefox' &&
+        ['handle.evaluate', 'handle.locatorEvaluate', 'handle.locatorEvaluateAll'].includes(method)) {
+      // Firefox will not schedule a page promise here. Retry only a missing
+      // element, before the callback has had any opportunity to run.
+      const payload = JSON.parse(value);
+      value = JSON.stringify({...payload, synchronous:true});
+      if (method === 'handle.locatorEvaluate' && payload.strict !== false) {
+        const deadline = performance.now() + payload.timeout;
+        for (;;) {
+          const result = await channel.send(method, selector, value);
+          if (!JSON.parse(result).missing || !(performance.now() < deadline)) return result;
+          await delay(Math.min(25, deadline - performance.now()));
+        }
+      }
+    }
+    const result = await channel.send(method, selector, value);
     if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
       this._framesDirty = false;
       await this._driver.send('frameTree', {context:this._context._id, page:this._id,
@@ -728,7 +1059,18 @@ class Page extends Queries {
   }
 
   async snapshot() { return JSON.parse(await this.#request("snapshot")); }
-  async pause() { await (await recorderFor(this._context)).pause(this); }
+  async pause(options) {
+    // As in Playwright, there is no inspector for a browser on a server.
+    if (this._context._browser._remote) return;
+    const location = captureLocation();
+    hooks.willPause?.(options);
+    const dbg = this._context.debugger;
+    if (dbg?._hasPausedArming() && !this._context._recorder?.isShowing()) {
+      return dbg._runCall({ method: 'pause', title: 'Pause', location, isPauseCall: true, isPausable: true, isAutoWaiting: false }, () => {});
+    }
+    await (await recorderFor(this._context)).pause(this, options, location);
+  }
+  _wrapApiCall(fn, options) { return this._context.debugger._wrapApiCall(fn, options); }
   async pickLocator() {
     const token = this._picking = {};
     const recorder = await recorderFor(this._context);
@@ -746,6 +1088,7 @@ class Page extends Queries {
   goto(url, options) {
     url = completeURL(resolveURL(url, this._context._baseURL));
     const navigation = this.#navigate('goto', url, options).catch(error => {
+      if (error instanceof Error && /net::ERR_\w+$/.test(error.message)) error.message += ' at ' + url;
       if (error instanceof Error) error.message += '\nCall log:\n  - navigating to "' + url + '", waiting until "' + (options?.waitUntil ?? 'load') + '"';
       throw error;
     });
@@ -789,6 +1132,8 @@ class Page extends Queries {
         if (result === 'content') {
           await wait(() => opened || started === 'content');
           await this._refreshDocument();
+          if (this._context._liveSnapshot || this._context.tracing._snapshots)
+            await this.#request('page.contentSnapshot', marker);
         }
       });
     } catch (error) {
@@ -829,7 +1174,12 @@ class Page extends Queries {
           await this.#request('events');
         }
       }
-    }).catch(error => { redirect.error = error; }).finally(() => { redirect.done = true; this._driver._notifyEvent?.(); });
+    }).catch(error => { redirect.error = error; }).finally(() => {
+      // The final load event can arrive while a HAR redirect is still
+      // waiting for its commit. Its completion is itself a state change.
+      redirect.done = true;
+      this._driver._notifyEvent?.();
+    });
   }
   #followRedirect(run) {
     const before = this._redirect;
@@ -846,6 +1196,8 @@ class Page extends Queries {
   // Snapshot at command dispatch, before any interleaved protocol events.
   // Never occupy the serialized driver queue while waiting for load.
   async #navigate(method, value, options) {
+    if (method === 'goto' && typeof value === 'string' && /^\s*(?:view-source:)?(?:chrome|edge):/i.test(value))
+      await checkWebUI(this, value);
     return this.#withNavigationTimeout(this[method], options, this.#followRedirect(async (wait, check) => {
       let generation, navigations, previous, aborted, previousDownload, committedRequest;
       const started = await this._driver.run(() => {
@@ -905,18 +1257,26 @@ class Page extends Queries {
             committedRequest === this._documentRequest && /^https?:/.test(address) && address === committedRequest.url() &&
             !this._framesDirty && !this._children?.length && !this._framePaths.size) {
           this._document({url:address, main:committedRequest._frameId, groups:[]});
+        } else if ((options?.waitUntil === 'commit' && !this._loadStates.has('load')) || this._dialog) {
+          // A modal opened by the document can block frame inspection.
+          // The commit already supplied the URL. Resolve the tree on demand.
+          this._framesDirty = true;
+        } else if ((options?.waitUntil === 'commit' && !this._loadStates.has('load')) || this._dialog) {
+          // A modal opened by the document can block frame inspection.
+          // The commit already supplied the URL. Resolve the tree on demand.
+          this._framesDirty = true;
         } else await this._refreshDocument();
       } else if (this._documentRequest !== previous) {
         // Older line-protocol drivers return a completed URL directly.
         committedRequest = this._documentRequest;
       }
+      if (this._context._liveSnapshot || this._context.tracing._snapshots) await this.#request('page.navigationSnapshot');
       return committedRequest?.existingResponse() ?? null;
     }));
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];
     const merged = new Map();
-    if (this._context._language) merged.set('accept-language', {name:'Accept-Language', value:this._context._language});
     for (const field of [...(contextHeaders || []), ...this._context._proxyLogin, ...(pageHeaders || [])]) merged.set(field.name.toLowerCase(), field);
     await this.#send('network.headers', '', JSON.stringify([...merged.values()]));
   }
@@ -964,12 +1324,74 @@ class Page extends Queries {
       throw error;
     }
   }
+  // Native waits hold the driver until they finish. With a signal, wait here
+  // for a match first, so that a cancellation never leaves one behind.
+  async #waitForMatch(selector, options) {
+    if (typeof selector !== 'string') throw TypeError('Expected string selector');
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const end = timeout ? performance.now() + timeout : Infinity;
+    for (;;) {
+      try { if (await this.count(selector)) return end; }
+      catch (error) {
+        if (this._closing || !(/waiting for |while resolving a frame/.test(error.message) || documentReplaced(error))) throw error;
+      }
+      const left = end - performance.now();
+      if (left <= 0) throw new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting for ' + this.locator(selector));
+      await pause(Math.min(15, left));
+    }
+  }
+  async #setInputFiles(upload, selector, files, options) {
+    return abortable(options.signal, async () => {
+      normalizeUploadPayload(files, {timeout:options.timeout});
+      const end = await this.#waitForMatch(selector, options);
+      const left = end === Infinity ? 0 : Math.max(1, Math.ceil(end - performance.now()));
+      return upload(selector, files, {...options, timeout:left});
+    }, selector);
+  }
+  // Typing nothing focuses the target like the native keyboard actions do.
+  async #focusForKeys(selector) { await this.#request('type', selector, JSON.stringify({text:'', delay:0})); }
+  #holdKeys(keys, delay) {
+    return settled(async () => {
+      const held = [];
+      try {
+        for (const key of keys) {
+          await this.#request('input.keyboard.down', '', JSON.stringify({key}));
+          held.unshift(key);
+        }
+        await pause(delay);
+      } finally {
+        for (const key of held) await this.#request('input.keyboard.up', '', JSON.stringify({key}));
+      }
+    });
+  }
   async press(selector, key, options = {}) {
+    if (options.signal) {
+      if (typeof key !== 'string') throw TypeError('Expected a key');
+      await this.#waitForMatch(selector, options);
+      await this.#focusForKeys(selector);
+      if (options.delay) await this.#holdKeys(splitKeys(key), options.delay);
+      else await this.#request('input.keyboard.press', '', JSON.stringify({key}));
+      return;
+    }
     if (options.delay) await this.#request('pressDelayed',selector,JSON.stringify({text:key, delay:options.delay}));
     else await this.#request('press',selector,key);
   }
-  async type(selector, text, {delay=0} = {}) {
+  async type(selector, text, {delay=0, ...options} = {}) {
     if (typeof text !== 'string') throw TypeError('Expected text');
+    if (options.signal) {
+      await this.#waitForMatch(selector, options);
+      await this.#focusForKeys(selector);
+      for (const char of text) {
+        if (!delay) { await this.#request('input.keyboard.type', '', JSON.stringify({text:char})); continue; }
+        try { await this.#holdKeys([char], delay); }
+        catch (error) {
+          if (!error.message.includes('Unknown key')) throw error;
+          await pause(delay);
+          await this.#request('input.keyboard.insertText', '', JSON.stringify({text:char}));
+        }
+      }
+      return;
+    }
     await this.#request('type',selector,JSON.stringify({text,delay}));
   }
   _navigateChild(id, url, referer) {
@@ -998,12 +1420,13 @@ class Page extends Queries {
       const remaining = deadline - performance.now();
       if (timeout && remaining <= 0)
         throw new TimeoutError('Timeout ' + timeout + 'ms exceeded waiting to tap ' + selector + ': ' + status);
-      await new Promise(resolve => setTimeout(resolve, timeout ? Math.min(15, remaining) : 15));
+      await pause(timeout ? Math.min(15, remaining) : 15);
     }
   }
   #nextAction = 0;
-  async #action(method, selector, options, timeout, end, frame) {
-    const payload = method === 'focus' || method === 'blur' ? {} : pointerOptions(options, method);
+  async #action(method, selector, options, timeout, end, frame, drag) {
+    const pointer = method !== 'focus' && method !== 'blur';
+    const payload = pointer ? {...pointerOptions(options, method), ...drag} : {};
     if (method === 'click' && options.strict === undefined) payload.strict = this._context._strictSelectors;
     if (method === 'click' && options.modifiers !== undefined) {
       if (!Array.isArray(options.modifiers)) throw TypeError('Expected an array of click modifiers');
@@ -1012,7 +1435,7 @@ class Page extends Queries {
     const progress = actionProgress(method, selector, options, timeout, end);
     const {__testHookBeforeStable, __testHookAfterStable, __testHookBeforeHitTarget,
       __testHookBeforePointerAction, __testHookAfterPointerAction} = options;
-    const prepare = options.signal || __testHookAfterStable || __testHookBeforeHitTarget || __testHookBeforePointerAction;
+    const prepare = (pointer && options.signal) || __testHookAfterStable || __testHookBeforeHitTarget || __testHookBeforePointerAction;
     // During a native drag WebKit can delay animation frames. Avoid repeating
     // a delivered mouse move while waiting for the two stability samples.
     const interval = method === 'hover' ? 500 : 100;
@@ -1037,7 +1460,7 @@ class Page extends Queries {
     };
     for (;;) {
       progress.check();
-      const retryInClient = !options.force && this._locatorHandlers?.size &&
+      const retryInClient = !options.force && !drag && this._locatorHandlers?.size &&
         await runLocatorHandlers(this, end, failure, {log, signal:options.signal});
       if (retryInClient) payload.clientAttempt = ++attempt;
       else delete payload.clientAttempt;
@@ -1060,7 +1483,7 @@ class Page extends Queries {
         if (retry) {
           await progress.retry(retry);
           if (retryInClient && performance.now() < end)
-            await this.waitForTimeout(Math.min(15, end - performance.now()));
+            await pause(Math.min(15, end - performance.now()));
           continue;
         }
         if (__testHookAfterStable) await progress.wait(__testHookAfterStable());
@@ -1072,11 +1495,11 @@ class Page extends Queries {
       if (__testHookAfterPointerAction) this.on('framenavigated', navigated);
       try {
         const pending = dispatch(payload);
-        const retry = method === 'click' ? await progress.wait(pending) : await pending;
+        const retry = method === 'click' ? await progress.wait(pending, true) : await pending;
         if (retry) {
           await progress.retry(retry);
           if (retryInClient && performance.now() < end)
-            await this.waitForTimeout(Math.min(15, end - performance.now()));
+            await pause(Math.min(15, end - performance.now()));
           continue;
         }
         if (__testHookAfterPointerAction) {
@@ -1128,13 +1551,14 @@ class Page extends Queries {
     const log = [];
     let result;
     const failure = (log, reason) => actionFailure(timeout, selector, log, reason, result?.slice(1));
+    trackCallLog(() => '\nCall log:\n  - ' + ['waiting for ' + this.locator(selector), ...log, ...(result ? [result.slice(1)] : [])].join('\n  - '));
     for (;;) {
       if (result && performance.now() >= end) {
         if (log.length) throw failure(log);
         throw Error(method + ': Timeout ' + timeout + 'ms exceeded\nCall log:\n  - ' + result.slice(1));
       }
       const retryInClient = precheck && this._locatorHandlers?.size &&
-        await runLocatorHandlers(this, end, failure, {log});
+        await runLocatorHandlers(this, end, failure, {log, signal:options?.signal});
       let command = retryInClient ? method + '.once' : method;
       if (!retryInClient && this._driver.pushEvents && Number.isFinite(end)) {
         const remaining = Math.ceil(end - performance.now());
@@ -1149,7 +1573,7 @@ class Page extends Queries {
       }
       if (!result.startsWith('~')) return result;
       if (retryInClient && performance.now() < end)
-        await this.waitForTimeout(Math.min(15, end - performance.now()));
+        await pause(Math.min(15, end - performance.now()));
     }
   }
   async fill(selector, value, options = {}) {
@@ -1196,6 +1620,7 @@ class Page extends Queries {
     await Promise.all([...this.#highlights.keys()].map(frame => this._highlight(frame, undefined, false)));
   }
   _restoreHighlights(frame) {
+    if (!frame.parentFrame()) this.screencast._restore();
     if (!this.#highlights.has(frame)) return;
     this._driver.detached(async () => {
       const current = this.#highlights.get(frame);
@@ -1217,14 +1642,18 @@ class Page extends Queries {
     await this.#control('control.dispatchEvent', selector, JSON.stringify(payload), options);
   }
   #nextAriaFrame = 0;
-  ariaSnapshot(selector, options) { return this.#ariaSnapshot('ariaSnapshot', selector, options); }
-  ariaSnapshotJSON(selector, options) { return this.#ariaSnapshot('ariaSnapshotJSON', selector, options); }
+  _failureAriaSnapshot(options) {
+    return abortable(options.signal, () => this.#ariaSnapshot('failureAriaSnapshot', options));
+  }
+  ariaSnapshot(selector, options) { return abortable((typeof selector === 'string' ? options : selector)?.signal, () => this.#ariaSnapshot('ariaSnapshot', selector, options)); }
+  ariaSnapshotJSON(selector, options) { return abortable((typeof selector === 'string' ? options : selector)?.signal, () => this.#ariaSnapshot('ariaSnapshotJSON', selector, options)); }
   async #ariaSnapshot(method, selector, options = {}) {
     if (typeof selector !== 'string') {
       options = selector || {};
       selector = 'body, frameset, :root:not(html) >> nth=0';
     }
-    const payload = JSON.stringify({...options, nextFrame:this.#nextAriaFrame});
+    const {signal, ...settings} = options;
+    const payload = JSON.stringify({...settings, nextFrame:this.#nextAriaFrame});
     const result = await this.#control('control.' + method, selector, payload, options);
     if (options.mode !== 'ai') return method === 'ariaSnapshotJSON' ? JSON.parse(result) : result;
     const {snapshot, nextFrame} = JSON.parse(result);
@@ -1251,7 +1680,9 @@ class Page extends Queries {
   }
   _selectorVisible(handle) { return handle._visible(true); }
   waitForSelector(selector, options) { return waitForSelector(this, this, selector, options); }
-  async waitForTimeout(ms) { await new Promise(resolve => setTimeout(resolve, ms)); }
+  async waitForTimeout(ms) {
+    return this._context.tracing._wait(this, 'waitForTimeout', String(ms), delay(ms));
+  }
   async #withNavigationTimeout(api, {waitUntil = 'load', timeout = this._navigationTimeout ?? this._timeout ?? this._context._navigationTimeout ?? this._context._timeout ?? 30000} = {}, run) {
     checkedTimeout(timeout);
     if (waitUntil === 'networkidle0') waitUntil = 'networkidle';
@@ -1266,11 +1697,6 @@ class Page extends Queries {
       if (expired) throw failure;
       if (this._crashed) throw Error('Page crashed');
       if (this._closing || this.isClosed()) throw Error('Target page, context or browser has been closed');
-      if (this._eventFailure) {
-        const error = this._eventFailure;
-        this._eventFailure = undefined;
-        throw error;
-      }
     };
     const wait = async matches => {
       for (;;) {
@@ -1316,6 +1742,9 @@ class Page extends Queries {
     } finally { this.off('framenavigated', observe); }
   }
   async waitForLoadState(state = 'load', options) {
+    return this._context.tracing._wait(this, 'waitForLoadState', state, () => this.#waitForLoadState(state, options));
+  }
+  async #waitForLoadState(state, options) {
     await this.#withNavigationTimeout(this.waitForLoadState, {...options, waitUntil:state}, async wait => {
       // The first popup may already have loaded before its session attached.
       if (this._opener && !this._generation) {
@@ -1334,6 +1763,9 @@ class Page extends Queries {
     });
   }
   async waitForNavigation(options = {}) {
+    return this._context.tracing._wait(this, 'waitForNavigation', '', this.#waitForNavigation(options));
+  }
+  async #waitForNavigation(options) {
     const before = this._navigations;
     const previous = this._documentRequest;
     let aborted = this._navigationAborted, redirect = this._redirect;
@@ -1367,7 +1799,7 @@ class Page extends Queries {
   inputValue(selector, options) { return this._readControl(null, 'inputValue', selector, options); }
   async _readControlOnce(frame, method, selector, arg = '') {
     const value = frame ? await this._frameRead(frame, method, selector, arg) : await this.#request(method, selector, arg);
-    return method === 'getAttribute' ? JSON.parse(value) : value;
+    return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
   }
   async _readControl(frame, method, selector, options = {}, arg) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
@@ -1377,11 +1809,11 @@ class Page extends Queries {
       try {
         return await this._readControlOnce(frame, method, target, arg);
       } catch (error) {
-        const missing = /^(?:handle\.inFrame|textContent|inputValue|getAttribute): (?:Error: )?waiting for /.test(error.message);
+        const missing = /^(?:handle\.inFrame|textContent|inputValue|getAttribute|innerHTML|innerText|is[A-Z]\w+): (?:Error: )?waiting for /.test(error.message);
         if (this._closing || frame?.isDetached() || (!missing && !documentReplaced(error))) throw error;
         if (performance.now() >= end)
           throw new TimeoutError(method + ': Timeout ' + timeout + 'ms exceeded waiting for ' + this.locator(selector));
-        await this.waitForTimeout(Math.min(15, end - performance.now()));
+        await pause(Math.min(15, end - performance.now()));
       }
     }
   }
@@ -1402,12 +1834,17 @@ class Page extends Queries {
     return result === 'true';
   }
 
-  async innerHTML(selector) { return await this.#request('innerHTML', selector); }
-  async innerText(selector) { return await this.#request('innerText', selector); }
-  async isChecked(selector) { return JSON.parse(await this.#request('isChecked', selector)); }
-  async isEnabled(selector) { return JSON.parse(await this.#request('isEnabled', selector)); }
-  async isDisabled(selector) { return JSON.parse(await this.#request('isDisabled', selector)); }
-  async isEditable(selector) { return JSON.parse(await this.#request('isEditable', selector)); }
+  // Without a signal these reads observe the page once. A cancellable read
+  // waits for its element, like upstream, but keeps the strict selection.
+  _cancellableRead(frame, method, selector, options) {
+    return this._readControl(frame, method, selector, {strict:true, ...options});
+  }
+  async innerHTML(selector, options) { return options?.signal ? this._cancellableRead(null, 'innerHTML', selector, options) : await this.#request('innerHTML', selector); }
+  async innerText(selector, options) { return options?.signal ? this._cancellableRead(null, 'innerText', selector, options) : await this.#request('innerText', selector); }
+  async isChecked(selector, options) { return options?.signal ? this._cancellableRead(null, 'isChecked', selector, options) : JSON.parse(await this.#request('isChecked', selector)); }
+  async isEnabled(selector, options) { return options?.signal ? this._cancellableRead(null, 'isEnabled', selector, options) : JSON.parse(await this.#request('isEnabled', selector)); }
+  async isDisabled(selector, options) { return options?.signal ? this._cancellableRead(null, 'isDisabled', selector, options) : JSON.parse(await this.#request('isDisabled', selector)); }
+  async isEditable(selector, options) { return options?.signal ? this._cancellableRead(null, 'isEditable', selector, options) : JSON.parse(await this.#request('isEditable', selector)); }
   async allTextContents(selector) { return JSON.parse(await this.#request('allTextContents', selector)); }
   async allInnerTexts(selector) { return JSON.parse(await this.#request('allInnerTexts', selector)); }
   getAttribute(selector, name, options) { return this._readControl(null, 'getAttribute', selector, options, name); }
@@ -1415,6 +1852,10 @@ class Page extends Queries {
   async #elementAction(method, selector, options = {}) {
     const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
     await this.#action(method, selector, options, timeout, timeout ? performance.now() + timeout : Infinity);
+  }
+  // A drag endpoint which releases the driver queue while it is not ready.
+  _dragPoint(selector, options, timeout, end) {
+    return this.#action('hover', selector, options, timeout, end, undefined, {strict:!!options.strict, steps:options.steps});
   }
   hover(selector, options) { return this.#elementAction('hover', selector, options); }
   focus(selector, options) { return this.#elementAction('focus', selector, options); }
@@ -1438,6 +1879,7 @@ class Page extends Queries {
       this.#highlights.delete(frame);
       frame._interruptReads('Frame was detached');
     }
+    if (name === 'framenavigated' && !frame.parentFrame()) this.screencast._restore();
     this._context._emit(name, frame);
     this._emit(name, frame);
   }
@@ -1492,13 +1934,14 @@ class Page extends Queries {
     const add = (id, parent, index, slot, name, url, remote) => {
       const current = previous.get(id);
       const frame = current ?? new Frame(this);
+      const effectiveUrl = remote && current?._commits > 0 && current._url ? current._url : url;
       if (!current) attached.push(frame);
-      if (!current || current._url !== url) navigated.push(frame);
+      if (!current || current._url !== effectiveUrl) navigated.push(frame);
       frame._id = id;
       frame._parent = parent;
       frame._name = name;
-      frame._url = url;
-      recordStorageOrigin(this._context, url);
+      frame._url = effectiveUrl;
+      recordStorageOrigin(this._context, effectiveUrl);
       frame._remote = remote || !!parent._remote;
       frame._protocolOnly = !!parent._protocolOnly;
       frame._prefix = parent._prefix + 'iframe, frame >> nth=' + index + ' >> internal:control=enter-frame >> ';
@@ -1508,8 +1951,15 @@ class Page extends Queries {
       known.set(id,frame);
       return frame;
     };
-    for (const {main,ids,frames} of groups) {
+    for (const {main,url:own,ids,frames} of groups) {
       const local = [known.get(main)];
+      // The parent cannot read the address of a frame of another origin. A
+      // reported commit is at least as recent as the frame's own answer.
+      const [frame] = local;
+      if (own && frame !== root && frame?._remote && !frame._commits && frame._url !== own) {
+        frame._url = own;
+        if (!navigated.includes(frame)) navigated.push(frame);
+      }
       for (const [i,entry] of frames.entries()) {
         const {parent,index,slot,name,url,opaque,initial} = entry;
         // An interrupted javascript: load can leave the initial empty document
@@ -1539,9 +1989,11 @@ class Page extends Queries {
     if (times === 0) return;
     if (times !== Infinity && (!Number.isSafeInteger(times) || times < 1))
       throw TypeError('times must be a positive integer');
-    (this._locatorHandlers ??= new Set()).add({locator, handler, times, noWaitAfter});
+    await this._context.tracing._event(this, 'registerLocatorHandler', locator._selector);
+    (this._locatorHandlers ??= new Set()).add({locator, handler:locator => outsideOperation(() => handler(locator)), times, noWaitAfter});
   }
   async removeLocatorHandler(locator) {
+    await this._context.tracing._event(this, 'unregisterLocatorHandler');
     for (const entry of this._locatorHandlers ?? []) {
       if (entry.locator._frame === locator._frame && entry.locator._selector === locator._selector)
         this._locatorHandlers.delete(entry);
@@ -1555,6 +2007,8 @@ class Page extends Queries {
   setChecked(selector, value, options) { return value ? this.check(selector, options) : this.uncheck(selector, options); }
 
   close({reason, runBeforeUnload = false} = {}) {
+    if (this._context._owned && !this._popup && (this._context._stopTestCapture || this._context._captureClosing))
+      return this._context.close({reason});
     if (runBeforeUnload && (!this._context._owned || this._popup)) {
       return this._driver.closePage(this, async () => {
         if (this.isClosed() || this._closing) return;
@@ -1640,6 +2094,18 @@ async function addTag(frame, kind, options) {
   },{kind,url,type,content});
 }
 
+// WebUI redirects to the original profile can terminate an isolated browser.
+const restrictedWebUI = new Set(['apps', 'extensions', 'help', 'history', 'password-manager', 'settings']);
+async function checkWebUI(page, url) {
+  if (page._driver.engine !== 'chromium' || page._context._default) return;
+  const match = /^(?:view-source:)?(?:chrome|edge):[\\/]*([^/?#]+)/i.exec(url.trim());
+  if (!match) return;
+  const host = URL.parse('http://' + match[1])?.hostname;
+  if (!restrictedWebUI.has(host)) return;
+  if (host !== 'history' && (await page._driver.userAgent()).includes('Edg/')) return;
+  throw Error(`Cannot navigate to "${url}" in an isolated browser context. Use browserType.launchPersistentContext() instead.`);
+}
+
 function completeURL(url) {
   return typeof url === 'string' && /^(?:localhost|127\.0\.0\.1)(?:[/:?#]|$)/.test(url) ? 'http://' + url : url;
 }
@@ -1653,6 +2119,16 @@ function navigationReferer(page, value) {
   headerList({referer:value});
   if (header !== undefined && header !== value) throw Error('"referer" is already specified as extra HTTP header');
   return value;
+}
+
+// A plus sign separates keys unless it is itself the next key.
+function splitKeys(combo) {
+  const keys = [''];
+  for (const char of combo) {
+    if (char === '+' && keys.at(-1)) keys.push('');
+    else keys[keys.length - 1] += char;
+  }
+  return keys;
 }
 
 function checkedTimeout(value) {
@@ -1675,6 +2151,20 @@ function navigationError(error, options, visited) {
   return error;
 }
 
+// Position of the options for each selector action and read with a signal.
+for (const [method, index] of Object.entries({
+  blur:1, check:1, click:1, dblclick:1, dispatchEvent:3, _drop:2, fill:2, focus:1, getAttribute:2, hover:1,
+  inputValue:1, press:2, _readControl:3, scrollIntoViewIfNeeded:1, selectOption:2, selectText:1, setChecked:2,
+  tap:1, textContent:1, type:2, uncheck:1, waitForSelector:1,
+})) {
+  const run = Page.prototype[method];
+  Page.prototype[method] = function(...args) {
+    const signal = args[index]?.signal;
+    return signal ? abortable(signal, () => run.apply(this, args), method === '_readControl' ? args[2] : args[0],
+      method === '_readControl' ? 'frame.' + args[1] : 'page.' + method) : run.apply(this, args);
+  };
+}
+
 class Frame extends Queries {
   _path = [];
   #url = 'about:blank';
@@ -1682,6 +2172,7 @@ class Frame extends Queries {
   _commits = 0;
   constructor(page) {
     super();
+    installEvents(this);
     this._frame = this;
     this._page = page;
     this._prefix = '';
@@ -1712,6 +2203,7 @@ class Frame extends Queries {
     page._children = [];
     for (const frame of previous.reverse()) page._emitFrame('framedetached',frame);
   }
+  get webmcp() { return this._webmcp ??= new WebMCP(this); }
   page() { return this._page; }
   url() { return this._url; }
   name() { return this._name; }
@@ -1766,6 +2258,7 @@ class Frame extends Queries {
     const commit = this._commits;
     const base = this._page._context._baseURL;
     const target = new URL(base ? url : completeURL(url), base).href;
+    await checkWebUI(this._page, target);
     await this._page._navigateChild(this._id, target, options.referer);
     await this.#waitForDocument(options, () => {
       const request = this._documentRequest;
@@ -1824,7 +2317,7 @@ class Frame extends Queries {
         this._url = state[0];
         return;
       }
-      await page.waitForTimeout(15);
+      await delay(15);
     }
   }
   click(selector, options) {
@@ -1896,19 +2389,20 @@ class Frame extends Queries {
   }
   waitForFunction(fn,arg,options) { return this._page._waitForFunction('',fn,arg,options,this._path); }
   waitForSelector(selector, options) {
-    if (!this._parent) return this._page.waitForSelector(selector, options);
-    return waitForSelector(this, this._page, selector, options);
+    return abortable(options?.signal, () =>
+      waitForSelector(this._parent ? this : this._page, this._page, selector, options, undefined, 'frame.waitForSelector'),
+      selector, 'frame.waitForSelector');
   }
   async setContent(html, options) {
     if (!this._parent) return this._page.setContent(html, options);
     if (this.isDetached()) throw Error('Frame was detached');
-    return this.evaluate(html => {
+    return this._page._evaluateInFrame(this, html => {
       const doc = document;
       return new Promise(resolve => {
         doc.open(); window.addEventListener('load', () => resolve(), {once:true});
         doc.write(html); doc.close();
       });
-    }, html);
+    }, html, false, undefined, 'setContent');
   }
   async evaluate(fn, arg, options) {
     checkEvaluationOptions(arguments.length, options);
@@ -1932,7 +2426,11 @@ for (const method of ['innerHTML', 'innerText', 'textContent', 'inputValue', 'ge
     if (method === 'getAttribute') return this._page._readControl(this, method, selector, options, arg);
     if (method === 'inputValue' || method === 'textContent')
       return this._page._readControl(this, method, selector, arg);
+    if (arg?.signal && method !== 'isVisible') return this._page._cancellableRead(this, method, selector, arg);
     const value = await this._page._frameRead(this, method, selector);
     return method.startsWith('is') ? JSON.parse(value) : value;
   };
 }
+
+// Constructor identities for the reference heap inspector.
+export const _scopeClasses = fixtureBrowsers && {Browser, BrowserContext, Page:PageChannel};

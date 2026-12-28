@@ -20,14 +20,16 @@ function add(category, name, description, args = {}, options = {}, flags = {}) {
 }
 
 add('core', 'open', 'Open the browser', {url:['string?', 'The URL to navigate to']}, {
-  browser:['string?', 'Browser to use, possible values: chromium, firefox, webkit'],
+  browser:['string?', 'Browser to use, possible values: chromium, chrome, firefox, webkit, blood'],
+  mobile:['boolean?', 'Emulate a mobile device'],
+  device:['string?', 'Emulate a named device such as iPhone 15'],
   config:['string?', 'Path to the configuration file, defaults to .playwright/cli.config.json'],
   headed:['boolean?', 'Run browser in headed mode (not supported yet)'],
   'idle-timeout':['number?', 'Close the session after this many milliseconds without a command. Defaults to one hour. Pass 0 to disable'],
-  persistent:['boolean?', 'Reuse a temporary browser profile for this session'],
-  profile:['string?', 'Path to a browser profile in the system temporary directory'],
+  persistent:['boolean?', 'Reuse a temporary Chromium profile for this session'],
+  profile:['string?', 'Path to a Chromium profile in the system temporary directory'],
 });
-add('core', 'close', 'Close the browser');
+add('core', 'close', 'Close the browser', {}, {all:['boolean?', 'Close all browser sessions in this workspace']});
 add('core', 'goto', 'Navigate to a URL', {url:['string', 'The URL to navigate to']});
 add('core', 'type', 'Type text into the focused element', {text:['string', 'Text to type']}, {submit:['boolean?', 'Press Enter after typing']});
 for (const [name, text] of [['click','Perform click on a web page'],['dblclick','Perform double click on a web page']])
@@ -141,25 +143,69 @@ add('network', 'network-state-set', 'Set the browser network state', {state:['on
 add('devtools', 'console', 'List console messages', {'min-level':['one:error|warning|info|debug?', 'Least severe level to print, defaults to info']}, {
   all:['boolean?', 'Include messages from before the last navigation'], clear:['boolean?', 'Clear the list'],
 });
+add('devtools', 'recording-start', 'Start recording actions as Playwright code');
+add('devtools', 'recording-stop', 'Stop recording actions and print the recorded Playwright code');
 add('devtools', 'tracing-start', 'Start trace recording');
 add('devtools', 'tracing-stop', 'Stop trace recording and save the trace');
+add('devtools', 'video-start', 'Start video recording', {filename:['string?', 'Path to save the video file']}, {
+  size:['string?', 'Video size as WxH, for example 800x600'],
+  fps:['number?', 'Frames per second'],
+  cursor:['boolean?', 'Show an animated mouse cursor for pointer actions'],
+});
+add('devtools', 'video-stop', 'Stop video recording and save the video');
+add('devtools', 'video-chapter', 'Show a chapter title card in the video', {title:['string', 'Chapter title']}, {
+  description:['string?', 'Chapter description'],
+  duration:['number?', 'Duration in milliseconds'],
+});
+add('devtools', 'video-show-actions', 'Show action annotations during video recording', {}, {
+  duration:['number?', 'Annotation duration in milliseconds'],
+  position:['one:top-left|top|top-right|bottom-left|bottom|bottom-right?', 'Position of the action title'],
+  'font-size':['number?', 'Font size in pixels'],
+  cursor:['one:none|pointer?', 'Cursor style'],
+});
+add('devtools', 'video-hide-actions', 'Hide action annotations during video recording');
 add('devtools', 'run-code', 'Run trusted Playwright code in the session process', {code:['string?', 'Function that receives page']}, {filename:['string?', 'Load code from this file']});
 add('devtools', 'highlight', 'Highlight matching elements', {target:['string?', TARGET]}, {
   hide:['boolean?', 'Remove highlights'], style:['string?', 'CSS declarations for the highlight'],
 });
 add('devtools', 'generate-locator', 'Generate a locator for the given element', {target:['string', TARGET]});
 add('install', 'install', 'Initialize workspace', {}, {
-  skills:['string?', 'Install agent skills (not supported yet)'], global:['boolean?', 'Install skills into the home directory (alias: -g)'],
+  skills:['flag?', 'Install agent skills (claude or agents)'], global:['boolean?', 'Install skills into the home directory (alias: -g)'],
+});
+add('install', 'install-browser', 'Inspect or dry-run browser installations', {browser:['string?', 'Browser name']}, {
+  list:['boolean?', 'List available browser builds'],
+  'dry-run':['boolean?', 'Show what would be installed without downloading'],
+  shell:['boolean?', 'Include headless shell build (use --no-shell to exclude)'],
+});
+add('devtools', 'webmcp-list', 'List WebMCP tools registered on the current page');
+add('devtools', 'webmcp-call', 'Call a WebMCP tool registered on the page', {name:['string', 'WebMCP tool name']}, {
+  params:['string?', 'JSON object with tool parameters'],
+  frame:['string?', 'Frame URL or selector to disambiguate'],
 });
 add('config', 'config-print', 'Print the resolved configuration', {}, {}, {hidden:true});
+add('browsers', 'attach', 'Attach to a browser server by name, or to a running Chromium browser over CDP', {name:['string?', 'Title of a browser server from browser.bind()']}, {
+  cdp:['string?', 'Loopback CDP URL or browser channel, for example chrome or chrome-dev'],
+  endpoint:['string?', 'Browser server endpoint (not supported yet)'],
+  extension:['flag?', 'Connect through the local test extension (reference fixtures only)'],
+  'session-color':['string?', 'Color for the extension tab group'],
+  'tab-group':['boolean?', 'Group the approved tabs'],
+  config:['string?', 'Path to the configuration file, defaults to .playwright/cli.config.json'],
+  'idle-timeout':['number?', 'Close the session after this many milliseconds without a command. Defaults to one hour. Pass 0 to disable'],
+});
+add('browsers', 'detach', 'Disconnect an attached session and leave its browser running', {}, {
+  'close-tabs':['boolean?', 'Close the extension session tabs on detach'],
+});
+add('browsers', 'show', 'Start the local dashboard', {}, {
+  port:['number?', 'Port on 127.0.0.1, defaults to a free port'],
+  annotate:['boolean?', 'Wait for screenshot feedback in the dashboard'],
+  kill:['boolean?', 'Stop the dashboard'],
+});
 add('browsers', 'list', 'List browser sessions', {}, {all:['boolean?', 'Include all workspaces']});
 add('browsers', 'close-all', 'Close all browser sessions in this workspace');
 add('browsers', 'kill-all', 'Close all registered sessions');
 
 export {commands};
-export const unsupported = new Set(['attach', 'detach', 'show', 'install-browser', 'tray', 'recording-start', 'recording-stop',
-  'video-start', 'video-stop', 'video-chapter', 'video-show-actions', 'video-hide-actions',
-  'pause-at', 'resume', 'step-over', 'webmcp-list', 'webmcp-call']);
+export const unsupported = new Set(['tray', 'pause-at', 'resume', 'step-over']);
 
 const globals = new Set(['json', 'raw', 'session', 'help', 'version']);
 const booleans = new Set(['json', 'raw', 'help', 'version']);

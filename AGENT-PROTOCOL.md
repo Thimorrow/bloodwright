@@ -1,6 +1,6 @@
 # Browser sessions for agents
 
-Run `./pw install` once. `./pw agent chromium` starts a single isolated browser and reads newline-delimited JSON from standard input. Replace `chromium` with `firefox` or `webkit` to change engines. Each line produces one JSON reply. Keep the process alive between turns. Blood builds the executable if needed. No Node process or network listener is required in agent mode.
+Run `./pw install` once. `./pw agent chromium` starts a single isolated browser and reads newline-delimited JSON from standard input. Replace `chromium` with `firefox`, `webkit` or `blood` to change engines. For `blood`, install `blood-browser` separately on PATH or set `BLOOD_BROWSER` to its path. Each line produces one JSON reply. Keep the process alive between turns. Blood builds the executable if needed. No Node process or network listener is required in agent mode.
 
 ## Try it locally
 

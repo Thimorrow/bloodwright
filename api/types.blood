@@ -73,6 +73,16 @@ pub struct ProxySettings {
     pub password: str = "",
 }
 
+@derive(std.Json)
+pub struct ClientCertificate {
+    pub origin: str = "",
+    pub certBase64: str = "",
+    pub keyBase64: str = "",
+    pub pfxBase64: str = "",
+    pub passphrase: str = "",
+    pub tlsError: str = "",
+}
+
 // Milliseconds since the start of the final hop. -1 means not applicable.
 @derive(std.Json)
 pub struct Timing {
@@ -104,6 +114,7 @@ priv struct ApiContext {
     next_cookie_order: u64,
     http_credentials: Vec<HttpCredentials> = [],
     proxy: Option<ProxySettings> = .None,
+    client_certificates: Vec<ClientCertificate> = [],
 }
 
 @derive(std.Json)
@@ -141,6 +152,7 @@ priv struct ContextOptionsJson {
     storageState: Option<StorageState> = .None,
     httpCredentials: Vec<HttpCredentials> = [],
     proxy: Option<ProxySettings> = .None,
+    clientCertificates: Vec<ClientCertificate> = [],
 }
 
 @derive(std.Json)

@@ -2,7 +2,7 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid') => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
 "#
@@ -10,9 +10,10 @@ const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTes
 const SELECT_TAIL: str = r#"
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
-        testIdAttributeName, stableRafCount: 1, customEngines
+        testIdAttributeName, stableRafCount: 1, isUtilityWorld, customEngines: isUtilityWorld ? customEngines.filter(e => e.contentScript) : customEngines
     })
     probe.scriptsDisabled = scriptsDisabled
+    probe.interactive = isInteractive
     probe.dom = dom
     probe.browserName = browserName
     // The private handle serializer also uses Map after evaluating page code.
@@ -22,6 +23,18 @@ const SELECT_TAIL: str = r#"
     const parse = selector => {
         try { return dom.parseSelector(selector) }
         catch (e) { throw new SyntaxError(e.message) }
+    }
+    // Inspect parsed engines, including nested selectors, without running a query.
+    probe.useUtility = selector => {
+        if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
+        let isolated = false
+        const allowed = parsed => parsed.parts.every(part => {
+            const engine = customEngines.find(e => e.name === part.name)
+            if (engine && !engine.contentScript) return false
+            if (engine) isolated = true
+            return !part.body?.parsed || allowed(part.body.parsed)
+        })
+        return allowed(parse(selector)) && isolated
     }
     // Validate the entire chain even if the first frame does not exist yet.
     const validateFrames = (selector, parsed, nested = false) => {
@@ -68,24 +81,38 @@ const SELECT_TAIL: str = r#"
     // Measure up to this probe's viewport. A selector may have walked into
     // same-origin descendants, whereas a frame-scoped handle starts in that
     // frame's own world. The inspector supplies owners across world boundaries.
+    // DOMRect includes transforms on ancestors. Child coordinates, borders
+    // and padding are layout pixels, before those transforms are applied.
+    probe.frameGeometry = (frame, rect = frame.getBoundingClientRect()) => {
+        const style = frame.ownerDocument.defaultView.getComputedStyle(frame)
+        // offsetWidth/Height round layout dimensions to the nearest pixel.
+        const ratio = (size, layout) => layout && Math.abs(size - layout) > 0.5 ? size / layout : 1
+        const scaleX = ratio(rect.width, frame.offsetWidth)
+        const scaleY = ratio(rect.height, frame.offsetHeight)
+        return {
+            x:rect.left + (frame.clientLeft + (parseFloat(style.paddingLeft) || 0)) * scaleX,
+            y:rect.top + (frame.clientTop + (parseFloat(style.paddingTop) || 0)) * scaleY,
+            scaleX, scaleY
+        }
+    }
     probe.boundingBox = (el, frameOrigin = false) => {
         if (!el.getClientRects().length) return null
-        let {x, y, width, height} = el.getBoundingClientRect()
-        const inset = frame => {
-            const style = frame.ownerDocument.defaultView.getComputedStyle(frame)
-            x += frame.clientLeft + parseFloat(style.paddingLeft)
-            y += frame.clientTop + parseFloat(style.paddingTop)
-        }
-        if (frameOrigin) inset(el)
+        const rect = el.getBoundingClientRect()
+        let {x, y, width, height} = rect
+        let scaleX = 1, scaleY = 1
+        if (frameOrigin) ({x, y, scaleX, scaleY} = probe.frameGeometry(el, rect))
         for (let view = el.ownerDocument.defaultView; view !== window; view = view.parent) {
             const owner = view?.frameElement
             if (!owner?.getClientRects().length) return null
-            const rect = owner.getBoundingClientRect()
-            x += rect.x
-            y += rect.y
-            inset(owner)
+            const origin = probe.frameGeometry(owner)
+            x = origin.x + x * origin.scaleX
+            y = origin.y + y * origin.scaleY
+            width *= origin.scaleX
+            height *= origin.scaleY
+            scaleX *= origin.scaleX
+            scaleY *= origin.scaleY
         }
-        return {x, y, width, height}
+        return frameOrigin ? {x, y, width, height, scaleX, scaleY} : {x, y, width, height}
     }
     // A custom selector can run page code. Do not query it speculatively
     // when the entire frame tree is accessible in the current world.
@@ -207,7 +234,12 @@ const SELECT_TAIL: str = r#"
         if (method === 'boundingBox') {
             const box = this.boundingBox(el)
             if (!box || origin === null) return 'null'
-            if (origin) { box.x += origin.x; box.y += origin.y }
+            if (origin) {
+                box.x = origin.x + box.x * (origin.scaleX ?? 1)
+                box.y = origin.y + box.y * (origin.scaleY ?? 1)
+                box.width *= origin.scaleX ?? 1
+                box.height *= origin.scaleY ?? 1
+            }
             return JSON.stringify(box)
         }
         if (method === 'inputValue') {
@@ -233,6 +265,7 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
+    let _ = p.helpers.remove("${p.session} utility")
     if engines != previous.engines {
         let _ = p.helpers.remove(p.session)
     } else if p.helpers.get_cloned(p.session) is .Some(handle) {
@@ -243,7 +276,7 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
 
 // Cache the JSON-escaped static body once per browser process so creating a
 // new document probe only encodes the small per-page settings suffix.
-fn Page.dom_expression_json(mut p: Page) -> str {
+fn Page.dom_expression_json(mut p: Page, utility: bool = false) -> str {
     if p.probe_json_prefix.is_empty() {
         let head = "$SELECT_HEAD$DOM_SCRIPT\nprobe.control=$CONTROL;\n$SELECT_TAIL($PROBE,"
         let encoded = std.json.encode(head)
@@ -251,7 +284,7 @@ fn Page.dom_expression_json(mut p: Page) -> str {
     }
     let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
     let disabled = p.scripts_disabled()
-    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)})"
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive})"
     let encoded_tail = std.json.encode(tail)
     "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
 }

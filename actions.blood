@@ -20,6 +20,7 @@ pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
     while !p.loaded.contains(loader) {
         let frame = p.receive(deadline)?
         p.observe(std.json.Cursor.new(frame))?
+        if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() { return }
     }
 }
 
@@ -93,7 +94,13 @@ const PROBE: str = r#"({
     // transform origin, translations and scrolling.
     function project(el, rect, x, y) {
         const transform = getComputedStyle(el).transform
-        if (transform === 'none') return {x:rect.left+x, y:rect.top+y}
+        if (transform === 'none') {
+            if (el.localName === 'iframe' || el.localName === 'frame') {
+                const {scaleX, scaleY} = probe.frameGeometry(el, rect)
+                return {x:rect.left + x * scaleX, y:rect.top + y * scaleY}
+            }
+            return {x:rect.left+x, y:rect.top+y}
+        }
         const m = new DOMMatrix(transform)
         const dx = x - el.offsetWidth / 2, dy = y - el.offsetHeight / 2
         return {x:rect.left + rect.width/2 + m.a*dx + m.c*dy,
@@ -266,7 +273,7 @@ const PROBE: str = r#"({
         const control = el.closest('button,input,a[href]')
         const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
         const guarded = !force && !trial && !probe.scriptsDisabled && action !== 'hover'
-        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded})
+        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded,box:probe.boundingBox(el)})
         let size = box
         let entered = false
         function check() {
@@ -279,6 +286,7 @@ const PROBE: str = r#"({
                 if (dom.retarget(el,'follow-label') !== checkbox) return 'replaced'
                 if (dom.elementState(checkbox,'checked').matches === goal) return 'state changed'
             }
+            if (force) return
             const now = measure(el, node)
             if (!now || now.x !== box.x || now.y !== box.y) return 'moving'
             if (now.width !== size.width || now.height !== size.height) {
@@ -336,27 +344,37 @@ const PROBE: str = r#"({
         // listeners on the window. Observe it where the target is visible.
         const root = target.getRootNode()
         const listener = root.host ? root : win
-        listener.addEventListener('mouseover', moved, true)
-        listener.addEventListener('mousemove', moved, true)
+        // During a native drag the destination document receives drag events
+        // instead of the mousemove dispatched in the source document.
+        const movement = ['mouseover', 'mousemove']
+        if (action === 'hover') movement.push('dragenter', 'dragover')
+        for (const type of movement) listener.addEventListener(type, moved, true)
         // Start observing immediately. Mouse movement happens between these
         // samples and the final synchronous hit test, before the button goes down.
-        let frame, timer
+        let frame, timer, tick
         const sampleFrames = duration => new Promise((resolve, reject) => {
             let samples = 0
+            // Background tabs can suspend animation frames indefinitely.
+            // Still sample geometry twice and verify the actual hit target.
+            function schedule() {
+                if (document.hidden) tick = clock.setTimeout(sample, 16)
+                else frame = clock.requestAnimationFrame(sample)
+            }
             function sample() {
                 try {
                     const reason = check()
                     if (reason === 'resized') samples = 0
                     else if (reason || ++samples === 2) return resolve(reason)
-                    frame = clock.requestAnimationFrame(sample)
+                    schedule()
                 } catch (error) {
                     reject(error)
                 }
             }
-            frame = clock.requestAnimationFrame(sample)
+            schedule()
             timer = clock.setTimeout(() => resolve('frame timeout'), duration)
         }).finally(() => {
             clock.clearTimeout(timer)
+            clock.clearTimeout(tick)
             clock.cancelAnimationFrame(frame)
         })
         const stable = force ? Promise.resolve() : sampleFrames(Math.max(0, end - clock.performance.now()))
@@ -377,8 +395,7 @@ const PROBE: str = r#"({
                 if (prepare) probe.prepared = {id:prepare, node:new WeakRef(node), local}
                 return confirmed()
             } finally {
-                listener.removeEventListener('mouseover', moved, true)
-                listener.removeEventListener('mousemove', moved, true)
+                for (const type of movement) listener.removeEventListener(type, moved, true)
             }
         }}
     }
@@ -446,17 +463,17 @@ fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdi
     let _ = p.call("Runtime.releaseObject", "{\"objectId\":${std.json.encode(id)}}")?
 }
 
+fn Page.remote_object_json(mut p: Page, encoded_expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
+    let params = "{\"expression\":$encoded_expression$world}"
+    let reply = p.call("Runtime.evaluate", params)?
+    remote_result(reply)?.field("objectId")?.as_str()?
+}
+
 fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.remote_object_json(std.json.encode(expression))?
-}
-
-fn Page.remote_object_json(mut p: Page, expression_json: str) -> str needs { std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
-    let params = "{\"expression\":$expression_json$world}"
-    let reply = p.call("Runtime.evaluate", params)?
-    remote_result(reply)?.field("objectId")?.as_str()?
 }
 
 fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
@@ -576,21 +593,26 @@ fn Page.click_until(mut p: Page, selector: str, button: str, times: u64, timeout
 
 // A short wait lets the driver accept navigation and DOM updates between
 // attempts. Only retry before mouse-down, never after dispatching a click.
-fn Page.action_step(mut p: Page, selector: str, action: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture: Option<TraceScreenshot> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     let options = if value.starts_with("{") { value.clone() } else { "" }
-    let timeout = if !options.is_empty() { std.json.Cursor.new(options).u64_or("timeout", 100)? }
-        else if !value.is_empty() { std.json.Cursor.new(value).as_u64()? }
-        else { 100 }
-    let retry_in_client = !options.is_empty() && std.json.Cursor.new(options).u64_or("clientAttempt", 0)? > 0
-    let remaining = if options.is_empty() { 0 } else { std.json.Cursor.new(options).u64_or("remaining", 0)? }
-    let deadline = if remaining > 0 { started / 1000000 + remaining } else { 0 }
+    let timeout: u64 = 100
+    let retry_in_client = false
+    let remaining: u64 = 0
     let framed = ""
-    if action == "click" && p.scope.is_empty() {
-        let path = if options.is_empty() { "" } else { std.json.Cursor.new(options).str_or("framePath", "")? }
-        framed = path
+    if !options.is_empty() {
+        let cursor = std.json.Cursor.new(options)
+        timeout = cursor.u64_or("timeout", 100)?
+        retry_in_client = cursor.u64_or("clientAttempt", 0)? > 0
+        remaining = cursor.u64_or("remaining", 0)?
+        if action == "click" && p.scope.is_empty() {
+            framed = cursor.str_or("framePath", "")?
+        }
+    } else if !value.is_empty() {
+        timeout = std.json.Cursor.new(value).as_u64()?
     }
+    let deadline = if remaining > 0 { started / 1000000 + remaining } else { 0 }
     let point = try {
         if framed.is_empty() { p.wait_for(selector, action, options, timeout, retry_in_client)? }
         else { p.frame_click(selector, framed, options, timeout, retry_in_client)? }
@@ -607,8 +629,17 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str) -> str 
     }
     if point == "ok" { return "" }
     if !point.starts_with("{") { return point }
-    if action == "hover" || std.json.Cursor.new(point).bool_or("trial", false)? { return "" }
-    let missed = p.commit_click(point, std.json.Cursor.new(point).u64_or("clickCount", 1)?, deadline)?
+    let parsed_point = std.json.Cursor.new(point)
+    if action == "hover" || parsed_point.bool_or("trial", false)? { return "" }
+    // Capture only when the hit target is ready and the action is committed.
+    if capture is .Some(shot) {
+        let box = if parsed_point.opt_field("box")? is .Some(bounds) { std.text.from_utf8_lossy(bounds.raw()?) } else { "null" }
+        let x = parsed_point.field("x")?.as_f64()?
+        let y = parsed_point.field("y")?.as_f64()?
+        p.tracing.record_input(shot, "{\"x\":$x,\"y\":$y}", box)
+        capture_action_shot(mut p, shot)
+    }
+    let missed = p.commit_click(point, parsed_point.u64_or("clickCount", 1)?, deadline)?
     if !missed.is_empty() { return missed }
     if action == "check" || action == "uncheck" {
         p.verify_checked(selector)?
@@ -635,8 +666,6 @@ priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, s
     let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify?.() ?? ''}")?
 }
 
-// Presses the button. The reply names the reason when the press missed the
-// target. The page has not seen that press, so the caller can try again.
 fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let before = p.navigations

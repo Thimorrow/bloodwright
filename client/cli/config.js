@@ -1,5 +1,6 @@
 // Merge defaults, the global file, the project file, environment and options.
 import { existsSync, readFileSync } from 'node:fs';
+import { devices } from '../third_party/device-descriptors.js';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 
@@ -12,8 +13,25 @@ function merge(base, extra) {
   }
   return result;
 }
+// Dotted keys, one per line: browser.isolated=false
+function parseIni(text) {
+  const config = {};
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*([^#;=\s][^=]*?)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const keys = match[1].split('.');
+    if (keys.includes('__proto__') || keys.includes('constructor')) throw Error('Invalid configuration key: ' + match[1]);
+    let value = match[2];
+    try { value = JSON.parse(value); } catch {}
+    let target = config;
+    for (const key of keys.slice(0, -1)) target = isObject(target[key]) ? target[key] : (target[key] = {});
+    target[keys.at(-1)] = value;
+  }
+  return config;
+}
 function load(file) {
-  const config = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+  const config = file.endsWith('.ini') ? parseIni(text) : JSON.parse(text);
   if (!isObject(config)) throw Error('Expected an object in ' + file);
   const base = dirname(file);
   if (config.outputDir) config.outputDir = resolve(base, config.outputDir);
@@ -47,13 +65,36 @@ export function resolveConfig({cwd, workspace, options}) {
     timeouts:{action:number('PLAYWRIGHT_MCP_TIMEOUT_ACTION'), navigation:number('PLAYWRIGHT_MCP_TIMEOUT_NAVIGATION'), idle:options['idle-timeout']},
   });
   const {browser} = config;
-  if (!['chromium', 'firefox', 'webkit'].includes(browser.browserName))
-    throw Error(`Browser "${browser.browserName}" is not supported. Use chromium, firefox or webkit.`);
+  const chrome = browser.browserName === 'chrome';
+  if (chrome) {
+    browser.browserName = 'chromium';
+    browser.launchOptions.executablePath ??= env.CHROME_PATH || ({
+      darwin:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      linux:'/opt/google/chrome/chrome',
+    })[process.platform];
+    if (!browser.launchOptions.executablePath || !existsSync(browser.launchOptions.executablePath))
+      throw Error('Chrome not found. Set CHROME_PATH to its executable.');
+  }
+  if (options.device !== undefined || options.mobile) {
+    const name = options.device ?? (browser.browserName === 'webkit' ? 'iPhone 15' : 'Pixel 10');
+    if (!Object.hasOwn(devices, name)) throw Error('Unknown device: ' + name);
+    const {defaultBrowserType, ...emulation} = devices[name];
+    browser.contextOptions = {...browser.contextOptions, ...emulation};
+  }
+  if (!['chromium', 'firefox', 'webkit', 'blood'].includes(browser.browserName))
+    throw Error(`Browser "${browser.browserName}" is not supported. Use chromium, firefox, webkit or blood.`);
   // Report missing driver features instead of silently using a different mode.
-  if (!browser.launchOptions.headless) throw Error('Headed mode is not supported by Playwright in Blood yet.');
+  if (!browser.launchOptions.headless && !options.cdp?.startsWith('extension://')) throw Error('Headed mode is not supported by Playwright in Blood yet.');
   if (options.profile !== undefined) browser.userDataDir = resolve(cwd, options.profile);
   if (options.persistent || browser.userDataDir) browser.isolated = false;
-  browser.launchOptions.channel = browser.browserName === 'chromium' ? 'chrome-for-testing' : undefined;
-  browser.launchOptions.executablePath ??= env[browser.browserName.toUpperCase()];
+  if (!browser.isolated && browser.browserName !== 'chromium')
+    throw Error('Persistent profiles are only supported in Chromium.');
+  browser.launchOptions.channel = chrome ? 'chrome' : browser.browserName === 'chromium' ? 'chrome-for-testing' : undefined;
+  if (browser.launchOptions.executablePath && browser.browserName === 'chromium' &&
+      /chromium-\d+/.test(browser.launchOptions.executablePath) && !existsSync(browser.launchOptions.executablePath) &&
+      env.CHROMIUM && existsSync(env.CHROMIUM)) {
+    browser.launchOptions.executablePath = env.CHROMIUM;
+  }
+  browser.launchOptions.executablePath ??= env[browser.browserName === 'blood' ? 'BLOOD_BROWSER' : browser.browserName.toUpperCase()];
   return config;
 }

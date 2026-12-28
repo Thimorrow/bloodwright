@@ -2,25 +2,29 @@ import { JSHandle, encodeFunctionOrExpression, remoteValue, parseResult, seriali
 
 const closedMessage = 'Target page, context or browser has been closed';
 
+// Drop the transport callback on termination, including when a caller
+// keeps the Worker object for its URL or close event.
+export class WorkerChannel {
+  constructor(request, id) { this.request = request; this.id = id; }
+  send(method, value) { return this.request(method, this.id, value); }
+}
+
 class Worker {
-  #id;
   #url;
   #page;
-  #request;
-  #closed = false;
+  #channel;
   #starting;
   #ready;
   #nextRemote = 0;
   #remotes = new Map();
 
   constructor(page, request, {id, url}, installEvents) {
-    this.#id = id;
+    this.#channel = new WorkerChannel(request, id);
     this.#url = url;
     this.#page = page;
-    this.#request = request;
     installEvents(this, () => page._listen());
     const waitForEvent = this.waitForEvent;
-    this.waitForEvent = (name, options) => this.#closed
+    this.waitForEvent = (name, options) => !this.#channel
       ? Promise.reject(Error(closedMessage))
       : waitForEvent(name, options);
   }
@@ -28,12 +32,12 @@ class Worker {
   get _timeout() { return this.#page._timeout ?? this.#page._context._timeout; }
   url() { return this.#url; }
 
-  #isClosed() { return this.#closed || this.#page._closing || this.#page.isClosed(); }
+  #isClosed() { return !this.#channel || this.#page._closing || this.#page.isClosed(); }
 
   async #send(method, value) {
     if (this.#isClosed()) throw Error(closedMessage);
     try {
-      return JSON.parse(await this.#request(method, this.#id, value));
+      return JSON.parse(await this.#channel.send(method, value));
     } catch (error) {
       if (this.#isClosed()) throw Error(closedMessage);
       throw error;
@@ -112,7 +116,7 @@ class Worker {
   isClosed() { return this.#isClosed(); }
 
   _close() {
-    this.#closed = true;
+    this.#channel = undefined;
     this.#remotes.clear();
     this._emit('close', this);
   }

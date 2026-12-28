@@ -438,8 +438,7 @@ test('timeouts, failOnStatusCode, invalid inputs, connection refused, and dispos
   const tempServer = await startServer(t, (_req, res) => res.end('ok'));
   const deadPort = tempServer.port;
   await new Promise(resolve => tempServer.server.close(resolve));
-  // Windows retries a refused TCP connection for just over two seconds.
-  const deadCtx = await request.newContext({ timeout: process.platform === 'win32' ? 6000 : 2000 });
+  const deadCtx = await request.newContext({ timeout: 2000 });
   await assert.rejects(deadCtx.get(`http://127.0.0.1:${deadPort}/`), /Connect failed|refused|network/i);
   await deadCtx.dispose();
   assert.ok(closedPort > 0);
@@ -574,4 +573,30 @@ test('HTTPS fallback enforces TLS verification, ignoreHTTPSErrors, binary body, 
   const redir = await insecureCtx.get('/redir');
   assert.equal(redir.url(), `${baseURL}/echo`);
   assert.equal((await redir.json()).cookie, 'tls_sid=xyz');
+});
+
+test('request traces record actions and isolate the network archive between recordings', async t => {
+  const {ZipArchive} = await import('../har-zip.js');
+  const dir = mkdtempSync(join(tmpdir(), 'blood-request-trace-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const {baseURL} = await startServer(t, (_, res) => res.end('response'));
+  const api = await request.newContext();
+  t.after(() => api.dispose());
+  for (const snapshots of [true, false]) {
+    const path = join(dir, snapshots + '.zip');
+    await api.tracing.start({snapshots});
+    await assert.rejects(api.tracing.start(), /already/);
+    await api.post(baseURL + '/' + snapshots, {data:'payload'});
+    await api.tracing.stop({path});
+    const zip = new ZipArchive(readFileSync(path));
+    const events = (await zip.read('trace.trace', 100000)).toString().trim().split('\n').map(JSON.parse);
+    assert.deepEqual(events.map(event => event.type), ['context-options','before','after']);
+    assert.equal(events[1].params.method, 'POST');
+    assert.equal(events[1].callId, events[2].callId);
+    if (snapshots) {
+      const entry = JSON.parse((await zip.read('trace.network', 100000)).toString()).snapshot;
+      assert.equal(entry.request.url, baseURL + '/true');
+      assert.equal((await zip.read(entry.request.postData._file, 100000)).toString(), 'payload');
+    } else assert.equal(zip.names().includes('trace.network'), false);
+  }
 });

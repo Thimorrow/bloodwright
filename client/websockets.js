@@ -30,7 +30,13 @@ class WebSocket {
   url() { return this.#url; }
   isClosed() { return this.#closed; }
 
-  dispatch({type, opcode, payload, error}) {
+  _recorders = new Set();
+
+  dispatch(event) {
+    for (const record of this._recorders) record(event);
+    const {type, opcode, payload, error} = event;
+    if (type === 'handshake') return;
+    if (type === 'close') this._recorders.clear();
     this.#tail = this.#tail.then(() => {
       if (this.#closed) return;
       if (type === 'close') {
@@ -61,22 +67,28 @@ export function installWebSockets(page, installEvents) {
     if (!sockets.size && !observed()) return;
     const id = data.requestId;
     if (name === 'request' && resource === 'websocket') {
-      handshakes.set(id, {frame:data.frameId, url:data.url.replace(/^http/, 'ws')});
+      handshakes.set(id, {frame:data.frameId, url:data.url.replace(/^http/, 'ws'), headers:data.headers});
       return;
     }
     const request = handshakes.get(id);
     if (!request) return;
-    if (name === 'response' && data.status >= 400 && [...sockets.values()].some(entry => matches(entry, request))) {
-      request.error = data.statusText + ': ' + data.status;
-    } else if (!request.error && (name === 'response' || name === 'requestfinished' || name === 'requestfailed')) {
-      handshakes.delete(id);
+    if (name === 'response') {
+      request.response = {status:data.status, statusText:data.statusText, headers:data.headers};
+      if (data.status >= 400) request.error = data.statusText + ': ' + data.status;
+    } else if (name === 'requestfailed' || name === 'requestfinished') {
+      if (!request.response || ![...sockets.values()].some(entry => matches(entry, request))) handshakes.delete(id);
     }
+  }
+
+  function handshake(entry, id, request) {
+    handshakes.delete(id);
+    entry.socket.dispatch({type:'handshake', data:{request, response:request.response}});
   }
 
   function closeError(entry, fallback) {
     for (const [id, request] of handshakes) {
       if (request.error && matches(entry, request)) {
-        handshakes.delete(id);
+        handshake(entry, id, request);
         return request.error;
       }
     }
@@ -96,6 +108,8 @@ export function installWebSockets(page, installEvents) {
     if (!entry) return;
     if (type === 'opened') {
       entry.opened = true;
+      const request = handshakes.get(data.requestId);
+      if (request) handshake(entry, data.requestId, request);
       return;
     }
     if (type === 'close') {

@@ -27,7 +27,7 @@ try {
       const ctx = await browser.newContext();
       const page = await ctx.newPage();
       const path = join(temp,engine + '.zip');
-      await ctx.tracing.start({title:'grouped test',screenshots:true});
+      await ctx.tracing.start({title:'grouped test',screenshots:true,snapshots:true});
       await ctx.tracing.group('form');
       await page.goto(url);
       await page.fill('input','private-input-value');

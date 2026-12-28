@@ -1,7 +1,7 @@
 // Runs in every frame of a recorded context. `InjectedScript` is the DOM helper
 // already compiled into the Blood driver. All other code here is the recorder.
 export function installRecorder(InjectedScript, options) {
-  const key = Symbol.for('blood.recorder');
+  const key = Symbol.for(options.key ?? 'blood.recorder');
   if (window[key]?.document === document) return;
   const dom = new InjectedScript(window, {
     isUnderTest:options.underTest, sdkLanguage:'javascript', browserName:options.browserName, frameSeq:0,
@@ -78,7 +78,7 @@ export function installRecorder(InjectedScript, options) {
     const element = previousTree && dom.utils.findNewElement(previousTree, tree);
     previousTree = tree;
     const model = element && describe(element);
-    if (model) send({type:'action', action:{name:'assertVisible', selector:qualify(model.selector)}});
+    if (model) send({type:'action', automatic:true, action:{name:'assertVisible', selector:qualify(model.selector)}});
   }
   function record(action, model) {
     if (action.name !== 'fill') proposeAssertion();
@@ -123,11 +123,11 @@ export function installRecorder(InjectedScript, options) {
     const selector = qualify(model.selector);
     let action;
     if (mode === 'inspecting') {
-      setMode(state.recordAfterPick ? 'recording' : 'standby');
+      if (!state.continuousPick) setMode(state.recordAfterPick ? 'recording' : 'standby');
       clear();
       let ariaSnapshot = '';
       try { ariaSnapshot = dom.ariaSnapshot(model.target, {mode:'default'}); } catch {}
-      send({type:'picked', selector, ariaSnapshot});
+      api.pendingPick = send({type:'picked', selector, ariaSnapshot});
       return;
     }
     if (mode === 'assertingVisibility') action = {name:'assertVisible'};
@@ -432,7 +432,13 @@ export function installRecorder(InjectedScript, options) {
     }
     if (state.paused) window.__pw_resume = () => send({type:'resume'});
     else delete window.__pw_resume;
-    if (toolbar || highlighted || isRecording() || isPicking()) showOverlay();
+    if (isTop && state.actionPoint && typeof state.actionPoint.x === 'number' && typeof state.actionPoint.y === 'number') {
+      showOverlay();
+      overlay.showActionPoint(state.actionPoint.x, state.actionPoint.y);
+    } else {
+      overlay.hideActionPoint();
+    }
+    if (toolbar || highlighted || isRecording() || isPicking() || (isTop && state.actionPoint)) showOverlay();
     else { overlay.uninstall(); hiddenOverlay = false; }
   }
 
@@ -467,7 +473,7 @@ export function installRecorder(InjectedScript, options) {
   }
   const keepAlive = () => {
     if (window[key] !== api || moved()) return;
-    if (hiddenOverlay || !glass.isConnected && (toolbar || highlighted)) showOverlay();
+    if (hiddenOverlay || !glass.isConnected && (toolbar || highlighted || (isTop && state.actionPoint))) showOverlay();
     builtins.setTimeout(keepAlive, 250);
   };
   let ready = false;

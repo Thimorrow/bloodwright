@@ -584,6 +584,15 @@ priv fn Page.capture_emulate_media(mut p: Page, value: str)
     if p.engine == "chromium" {
         let setting = chromium_media(opts)
         let _ = p.call(setting.method, setting.params)?
+        // Chromium applies this per renderer. Keep it with the owning tab
+        // for cross-origin frames created after the override.
+        if p.tabs.get_cloned(p.session) is .Some(tab) {
+            tab.media_override = setting.params.clone()
+            p.tabs.insert(p.session.clone(), tab)
+        }
+        for renderer in p.page_isolated_sessions(p.session) {
+            p.send_quietly(renderer, setting.method, setting.params)?
+        }
         return
     }
     if p.engine == "firefox" {
@@ -630,6 +639,14 @@ fn Page.webkit_page_settings(p: Page, session: str) -> Vec<WebKitCommand> {
     if settings.is_empty() { settings = webkit_media(MediaOptions {
         media: .None, color_scheme: .None, reduced_motion: .None, forced_colors: .None, contrast: .None
     }) }
+    // WebKit replaces the target on cross-process navigation.
+    if p.tabs.get_view(session) is .Some(tab) {
+        if p.storage_overrides.get_cloned(tab.context) is .Some(overrides) {
+            for cmd in overrides {
+                if cmd.method.starts_with("Page.") { settings.push(WebKitCommand { method: cmd.method.clone(), params: cmd.params.clone() }) }
+            }
+        }
+    }
     // Use the desktop Safari profile shipped with the pinned WebKit build.
     settings.push(WebKitCommand { method: "Page.overrideUserAgent", params: "{\"value\":${std.json.encode(WEBKIT_USER_AGENT)}}" })
     settings.push(WebKitCommand { method: "Page.setTouchEmulationEnabled", params: "{\"enabled\":${p.page_has_touch(session)}}" })

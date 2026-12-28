@@ -3,6 +3,8 @@ import { actionCode, findLanguage, generateSource, languages } from './codegen.j
 import { formatLocator, parseLocator } from './locators.js';
 import { installRecorder } from './injected.js';
 import { installApp, html as appHTML } from './app.js';
+import { runWithInternal } from '../debugger.js';
+import { testIdAttribute } from '../locators.js';
 
 const BINDING = '__blood_recorder__';
 const CLOSED = 'Target page, context or browser has been closed';
@@ -60,10 +62,19 @@ export class Recorder {
   #language = 'playwright-test';
   #log;
   #app;
+  #unsubDebugger;
+  #resumeRequested = false;
+  // Clients of a shared browser can record the same page independently.
+  #scope = '';
 
   constructor(context) {
     this.#context = context;
-    context.on('close', () => { this.#cancelPick(CLOSED); this.stop().catch(() => {}); });
+    if (context._browser?._shared) this.#scope = randomUUID().replaceAll('-', '');
+    context.on('close', () => { this.#cancelPick(CLOSED); this.stop({keepAppRef:true}).catch(() => {}); });
+  }
+
+  isShowing() {
+    return this.#owner === 'app';
   }
 
   static for(context) {
@@ -76,8 +87,9 @@ export class Recorder {
     if (this.#owner === 'app') throw Error('Recorder is shown, close it before starting a recording.');
     if (this.#owner) throw Error('Recording is already in progress.');
     this.#owner = 'api';
-    this.#log = log;
+    // Pages which are already open are not actions of this recording.
     this.#begin(options);
+    this.#log = log;
     try { await this.#install({mode:'recording', api:true, ui:false}); }
     catch (error) { await this.stop(); throw error; }
   }
@@ -92,28 +104,82 @@ export class Recorder {
     this.#begin(options);
     try {
       if (options.window !== false) await this.#openApp();
-      await this.#install({mode:options.mode ?? 'recording', ui:true, api:false});
+      await this.#install({mode:options.mode ?? 'recording', ui:true, api:false, autoAssert:!!options.generateAutoExpect, continuousPick:!!options.onInspect});
     } catch (error) { await this.stop(); throw error; }
     this.#changed();
   }
-  async pause(page) {
+  async pause(page, options = {}, location = undefined) {
     if (!this.#owner) {
       this.#owner = 'app';
       this.#begin({});
       this.#state = {mode:'none', ui:true};
     }
-    const resumed = Promise.withResolvers();
-    this.#paused.add(resumed);
+    this.#resumeRequested = false;
+    const dbg = this.#context.debugger;
+    if (dbg) {
+      dbg._setUiActive(true);
+      this.#ensureDebuggerSubscription(dbg);
+    }
     try {
       await this.#install({paused:true});
       await this.#openApp();
     } catch (error) {
-      this.#paused.delete(resumed);
       if (!page.isClosed()) throw error;
       return;
     }
+    if (this.#resumeRequested) {
+      this.#resumeRequested = false;
+      return;
+    }
+    if (dbg) {
+      if (!dbg.isPaused()) await dbg.requestPause();
+      this.#pushDebuggerState(dbg);
+      await dbg._runCall({
+        method: 'pause',
+        title: 'Pause',
+        location,
+        isPauseCall: true,
+        isPausable: true,
+        isAutoWaiting: false,
+      }, () => {});
+      return;
+    }
+    const resumed = Promise.withResolvers();
+    this.#paused.add(resumed);
     this.#changed();
     await resumed.promise;
+  }
+  #ensureDebuggerSubscription(dbg) {
+    if (this.#unsubDebugger) return;
+    this.#unsubDebugger = dbg._addInspectorListener(event => {
+      if (!this.#owner) return;
+      if (event.type === 'paused') {
+        const snap = dbg._snapshotState();
+        this.#state.paused = true;
+        this.#state.actionPoint = snap.actionPoint || undefined;
+        this.#state.highlight = snap.highlightSelector || undefined;
+        this.#apply().catch(() => {});
+        this.#pushDebuggerState(dbg, snap);
+      } else if (event.type === 'resumed') {
+        const snap = dbg._snapshotState();
+        this.#state.paused = snap.paused;
+        this.#state.actionPoint = undefined;
+        this.#state.highlight = undefined;
+        this.#apply().catch(() => {});
+        this.#pushDebuggerState(dbg, snap);
+      } else if (event.type === 'calls') {
+        this.#pushDebuggerState(dbg);
+      }
+    });
+  }
+  #pushDebuggerState(dbg, snapshot) {
+    const snap = snapshot ?? dbg._snapshotState();
+    this.#push({
+      paused: snap.paused || this.#paused.size > 0,
+      pausedLocation: snap.pausedLocation,
+      sourceFiles: snap.files,
+      calls: snap.calls,
+    });
   }
   pickLocator(page) {
     this.#cancelPick('Locator picking was cancelled');
@@ -131,15 +197,19 @@ export class Recorder {
     await this.#apply();
   }
 
-  async stop() {
+  async stop({keepAppRef = false} = {}) {
     this.#owner = undefined;
     this.#log = undefined;
     this.#entries = [];
+    this.#unsubDebugger?.();
+    this.#unsubDebugger = undefined;
+    this.#context.debugger?._setUiActive(false);
+    this.#context.debugger?._forceResume();
     this.#resume();
     this.#state = {mode:'none', ui:false};
     const app = this.#app;
     this.#app = undefined;
-    this.#context.recorderAppForTest = undefined;
+    if (!keepAppRef) this.#context.recorderAppForTest = undefined;
     const installed = this.#installed;
     this.#installed = undefined;
     if (installed) {
@@ -155,7 +225,8 @@ export class Recorder {
 
   #begin(options) {
     this.#options = options;
-    this.#language = findLanguage(options.language ?? 'playwright-test').id;
+    const defaultLang = (underTest() && process.env.TEST_INSPECTOR_LANGUAGE) || 'playwright-test';
+    this.#language = findLanguage(options.language ?? defaultLang).id;
     this.#entries = [];
     this.#pages = new Map();
     this.#aliases = {page:0, dialog:0, download:0};
@@ -169,9 +240,14 @@ export class Recorder {
     pick.reject(Error(message));
   }
   #resume() {
+    const dbg = this.#context.debugger;
+    if (dbg?.isPaused()) {
+      dbg.resume().catch(() => {});
+    }
     for (const item of this.#paused) item.resolve();
     this.#paused.clear();
     this.#state.paused = false;
+    this.#state.actionPoint = undefined;
   }
 
   async #install(state) {
@@ -181,28 +257,30 @@ export class Recorder {
     await this.#apply();
   }
   async #inject() {
-    const context = this.#context;
-    const removals = [await context.exposeBinding(BINDING, (source, message) => this.#receive(source, message))];
-    const options = {binding:BINDING, testId:this.#testId, browserName:context._driver.engine, underTest:underTest()};
-    const source = '(() => { const module = {};\n' + await domSource(context) + '\n;(' + installRecorder + ')(module.exports.InjectedScript(), ' + JSON.stringify(options) + '); })()';
-    removals.push(await context.addInitScript({content:source}));
-    for (const page of context.pages())
-      for (const frame of page.frames()) await frame.evaluate(source).catch(error => { if (frame === page.mainFrame() && !page.isClosed()) throw error; });
+    return runWithInternal(true, async () => {
+      const context = this.#context;
+      const removals = [await context.exposeBinding(BINDING + this.#scope, (source, message) => this.#receive(source, message))];
+      const options = {binding:BINDING + this.#scope, key:'blood.recorder' + this.#scope, testId:this.#testId, browserName:context._driver.engine, underTest:underTest()};
+      const source = '(() => { const module = {};\n' + await domSource(context) + '\n;(' + installRecorder + ')(module.exports.InjectedScript(), ' + JSON.stringify(options) + '); })()';
+      removals.push(await context.addInitScript({content:source}));
+      for (const page of context.pages())
+        for (const frame of page.frames()) await frame.evaluate(source).catch(error => { if (frame === page.mainFrame() && !page.isClosed()) throw error; });
 
-    const listeners = {
-      page: page => { if (this.#owner) this.#track(page); this.#changed(); },
-      framenavigated: frame => { if (frame === frame.page().mainFrame()) this.#navigated(frame.page(), frame.url()); },
-      pageclose: page => this.#closed(page),
-      download: download => this.#signal(download.page(), 'download'),
-    };
-    for (const [name, listener] of Object.entries(listeners)) context.on(name, listener);
-    context._onDialogOpened = page => this.#signal(page, 'dialog');
-    return {removals, unlisten:() => {
-      for (const [name, listener] of Object.entries(listeners)) context.off(name, listener);
-      context._onDialogOpened = undefined;
-    }};
+      const listeners = {
+        page: page => { if (this.#owner) this.#track(page); this.#changed(); },
+        framenavigated: frame => { if (frame === frame.page().mainFrame()) this.#navigated(frame.page(), frame.url()); },
+        pageclose: page => this.#closed(page),
+        download: download => this.#signal(download.page(), 'download'),
+      };
+      for (const [name, listener] of Object.entries(listeners)) context.on(name, listener);
+      context._onDialogOpened = page => this.#signal(page, 'dialog');
+      return {removals, unlisten:() => {
+        for (const [name, listener] of Object.entries(listeners)) context.off(name, listener);
+        context._onDialogOpened = undefined;
+      }};
+    });
   }
-  get #testId() { return this.#options.testIdAttributeName ?? 'data-testid'; }
+  get #testId() { return this.#options.testIdAttributeName ?? testIdAttribute(); }
   #pageState() { return {...this.#state, revision:this.#revision, testId:this.#testId, language:findLanguage(this.#language).locator}; }
   #apply() {
     this.#revision++;
@@ -210,13 +288,13 @@ export class Recorder {
   }
   async #publish() {
     const state = this.#pageState();
-    await Promise.all(this.#context.pages().map(page => page.evaluate(state => {
-      const key = Symbol.for('blood.recorder');
+    await runWithInternal(true, () => Promise.all(this.#context.pages().map(page => page.evaluate(({state, name}) => {
+      const key = Symbol.for(name);
       (function visit(view) {
         try { view[key]?.setState(state); } catch {}
         for (let i = 0; i < view.frames.length; i++) visit(view.frames[i]);
       })(window);
-    }, state).catch(() => {})));
+    }, {state, name:'blood.recorder' + this.#scope}).catch(() => {}))));
   }
 
   #receive({page}, message) {
@@ -227,6 +305,8 @@ export class Recorder {
       const action = checkedAction(data.action);
       if (!action || !this.#owner) return;
       if (this.#state.api) for (const key of ['ref','ariaSnapshot']) if (text(data[key])) action[key] = data[key];
+      if (this.#options.generateAutoExpect && data.automatic === true && action.name === 'assertVisible')
+        action.automatic = true;
       this.#record(page, action);
     } else if (data?.type === 'mode' && modes.has(data.mode)) {
       if (this.#pick || this.#state.api) return;
@@ -243,14 +323,19 @@ export class Recorder {
         pick.resolve(page.locator(data.selector));
         return this.#apply();
       }
-      this.#push({locator:formatLocator(findLanguage(this.#language).locator, data.selector), ariaSnapshot:data.ariaSnapshot, locatorError:null, ariaError:null});
+      const locator = formatLocator(findLanguage(this.#language).locator, data.selector);
+      this.#options.onInspect?.({selector:data.selector, locator, ariaSnapshot:data.ariaSnapshot});
+      this.#push({locator, ariaSnapshot:data.ariaSnapshot, locatorError:null, ariaError:null});
     } else if (data?.type === 'perform' && this.#owner === 'app' && text(data.selector)) {
       const locator = page.locator(data.selector);
-      if (data.kind === 'hover') return locator.hover();
-      if (data.kind === 'dblclick') return locator.dblclick();
-      if (data.kind === 'click') return locator.click();
-      if (data.kind === 'rightClick') return locator.click({button:'right'});
-    } else if (data?.type === 'resume' && this.#paused.size) {
+      return runWithInternal(true, () => {
+        if (data.kind === 'hover') return locator.hover();
+        if (data.kind === 'dblclick') return locator.dblclick();
+        if (data.kind === 'click') return locator.click();
+        if (data.kind === 'rightClick') return locator.click({button:'right'});
+      });
+    } else if (data?.type === 'resume' && (this.#paused.size || this.#context.debugger?.isPaused() || this.#state.paused)) {
+      this.#resumeRequested = true;
       this.#resume();
       return this.#apply().then(() => this.#push());
     }
@@ -270,7 +355,7 @@ export class Recorder {
       this.#amend(cause, 'popup', item.alias);
     } else {
       this.#add(page, {name:'openPage', url:page.url()});
-      if (page.url() !== 'about:blank' && page.url()) this.#add(page, {name:'navigate', url:page.url()});
+      if ((page.url() !== 'about:blank' || this.#options.recordInitialNavigation) && page.url()) this.#add(page, {name:'navigate', url:page.url()});
     }
     return item;
   }
@@ -352,7 +437,8 @@ export class Recorder {
       this.#scheduled = false;
       if (!this.#owner) return;
       const sources = this.sources();
-      this.#options.onSource?.(sources.find(source => source.id === this.#language).text);
+      const source = sources.find(source => source.id === this.#language);
+      this.#options.onSource?.(source.text, source);
       this.#push({sources});
     });
   }
@@ -362,7 +448,8 @@ export class Recorder {
     const app = this.#app;
     if (!app) return;
     const url = this.#context.pages()[0]?.url();
-    app.pending = {...app.pending, mode:this.#state.mode, paused:this.#paused.size > 0, language:this.#language,
+    const isPaused = this.#paused.size > 0 || !!this.#context.debugger?.isPaused();
+    app.pending = {...app.pending, mode:this.#state.mode, paused:isPaused, language:this.#language,
       title:'Playwright Inspector' + (url ? ' - ' + url : ''), ...update};
     app.sending ??= (async () => {
       try {
@@ -384,7 +471,7 @@ export class Recorder {
     let browser, page;
     for (const engine of new Set(['chromium', this.#context._driver.engine])) {
       try {
-        browser = await engines[engine].launch();
+        browser = await engines[engine].launch({headless:!this.#context._browser._headed});
         page = await browser.newPage();
         break;
       } catch (error) {
@@ -412,7 +499,7 @@ export class Recorder {
       const {mode} = this.#state;
       if (message.mode === 'inspecting') this.#state.recordAfterPick = mode === 'recording';
       this.#state.mode = message.mode === mode ? 'none' : message.mode;
-      if (message.mode === 'recording' && this.#paused.size && this.#state.mode === 'recording') this.#language = 'playwright-test';
+      if (message.mode === 'recording' && (this.#paused.size || this.#context.debugger?.isPaused()) && this.#state.mode === 'recording') this.#language = 'playwright-test';
     } else if (message.type === 'clear') {
       this.#entries = [];
       for (const [page, {alias, guid}] of this.#pages) {
@@ -425,12 +512,23 @@ export class Recorder {
     } else if (message.type === 'language') this.#language = findLanguage(message.language).id;
     else if (message.type === 'autoAssert') this.#state.autoAssert = message.value === true;
     else if (message.type === 'resume') this.#resume();
+    else if (message.type === 'step') {
+      const dbg = this.#context.debugger;
+      if (dbg?.isPaused()) {
+        await dbg.next();
+      } else {
+        this.#resume();
+      }
+      await this.#apply();
+      this.#push();
+      return;
+    }
     else if (message.type === 'locator' || message.type === 'aria') {
       let failure = null;
       this.#state.highlight = undefined;
       if (message.text.trim()) {
         try {
-          this.#state.highlight = message.type === 'locator' ? parseLocator(message.text)(this.#testId)
+          this.#state.highlight = message.type === 'locator' ? parseLocator(message.text, findLanguage(this.#language).locator)(this.#testId)
             : 'aria-template=' + await command(this.#context, 'recorder.ariaTemplate', message.text);
         } catch (error) {
           failure = {text:message.text, start:message.text.trimEnd().lastIndexOf('\n') + 1, message:error.message};

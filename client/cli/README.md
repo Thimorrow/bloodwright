@@ -11,6 +11,16 @@
 
 `open`, clicks and navigation save a snapshot under `.playwright-cli/`. `snapshot` prints one. Elements accept a reference such as `e6`, a CSS selector or a locator in JavaScript, Python, Java or C# syntax. Locators are parsed as data and never evaluated. Run `./pw cli --help` for all commands. `--json` and `--raw` change the output format, and `-s=NAME` selects a session. A failed command exits with 1.
 
+## Device emulation
+
+Use `./pw cli open --mobile URL` for the Pixel 10 preset in Chromium or the iPhone 15 preset in WebKit. Choose a device with `./pw cli open --device="iPhone 15" URL`. The chosen browser engine stays the same. To launch a local Chrome installation in a disposable profile, use `--browser=chrome`. Set `CHROME_PATH` when Chrome is outside its standard macOS or Linux location.
+
+## Dashboard feedback
+
+Run `./pw cli show` and open the printed loopback URL. Choose a session and click **Take screenshot**. Drag a rectangle, type a note and press Enter. **Done annotating** keeps the capture in the sidebar. Add another screenshot, reopen a thumbnail or remove it. **Submit** saves a ZIP containing numbered PNGs and `feedback.md` with page details, pixel coordinates and notes. Cancelling the save picker keeps the collection open.
+
+With an open session, `./pw cli -s=demo show --annotate` waits for feedback at the printed URL. **Submit** sends this collection to the waiting CLI, which saves PNGs under `.playwright-cli/` and prints Markdown. **Cancel** or removing the last capture ends the request without saving. The dashboard accepts one pending request and up to 64 MiB of encoded data per submission. It shows still images from the current workspace. Use `./pw cli show --kill` to stop it before switching workspaces. Use only disposable test sessions and review screenshots and URLs before sharing.
+
 ## Chromium profiles
 
 By default, closing a session discards its browser storage. Use `./pw cli -s=demo open --persistent` to reuse a managed profile for that workspace and session. The OS can clean the temporary directory. This is suitable for test data, not long-term storage. `./pw cli -s=demo delete-data` stops the session and removes only its managed profile.
@@ -29,7 +39,7 @@ The daemon reads `~/.playwright/cli.config.json`, then `.playwright/cli.config.j
 
 ## Limits
 
-The CLI does not support headed mode, `attach`, `show`, video, recording, WebMCP, test debugging, `install-browser` and `install --skills`. Use `./pw install` for browsers. References inside frames with an opaque origin, such as `data:` URLs, appear in snapshots but cannot be used yet. Service worker messages and requests are not listed. `tracing-stop` writes a zip file instead of Playwright CLI's directory. A dialog that stays open for 30 seconds is dismissed. The daemon needs Unix sockets, so Windows is not supported.
+The CLI does not support headed mode, `attach`, video, recording, WebMCP, test debugging, `install-browser` and `install --skills`. Use `./pw install` for browsers. References inside frames with an opaque origin, such as `data:` URLs, appear in snapshots but cannot be used yet. Service worker messages and requests are not listed. `tracing-stop` writes a zip file instead of Playwright CLI's directory. A dialog that stays open for 30 seconds is dismissed. The daemon needs Unix sockets, so Windows is not supported.
 
 ## Upstream tests
 
@@ -38,3 +48,16 @@ The conformance host loads the pinned `tests/mcp/cli-fixtures.ts` and its specs 
 ```sh
 python3 tools/conformance.py --browser chromium --timeout 45000 mcp/cli-core mcp/cli-route
 ```
+
+## Local dashboard
+
+Run `./pw cli show` and open the printed loopback URL. The dashboard groups
+sessions by workspace and shows tabs from CLI daemons and browsers bound over
+private Unix sockets. Use `-s=NAME show` to choose the initial session.
+`./pw cli show --kill` stops the dashboard without closing those browsers.
+
+Select a tab to view it. Enable interactive mode and focus the screen to send
+keyboard input. The address bar navigates the selected tab. Changing tabs,
+leaving the screen or disconnecting releases held keys. In a Chromium viewer,
+Record video captures the displayed frames as WebM. Stop and save the recording
+before leaving the page. Treat the dashboard URL and captured data as private.

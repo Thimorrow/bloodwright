@@ -1,3 +1,4 @@
+import { traceLocations } from './tracing.js';
 import { resolveRoute } from './routes.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +8,12 @@ import { createInterface } from 'node:readline';
 import { browserExecutablePath, findExecutable, fixtureBrowsers } from './browser-types.js';
 
 export { browserExecutablePath, fixtureBrowsers };
+import { hooks } from './instrumentation.js';
+
+// Chromium may exit before its ProcessSingleton diagnostic reaches stderr.
+// Own each explicit temporary profile until the corresponding process closes.
+const persistentProfiles = new Set();
+const profileError = 'Chromium failed to create a ProcessSingleton. This usually means that the profile is already in use by another instance of Chromium.';
 
 function routedUserAgent(event) {
   const headers = event.request?.headers ?? event.headers ?? {};
@@ -22,10 +29,45 @@ const inspections = new Set(['events','frameTree','expect','count','url','title'
   'isVisible','isChecked','isEnabled','isDisabled','isEditable']);
 const yieldsToRoutes = method => inspections.has(method) || method.startsWith('handle.');
 
+const FIREFOX_PREF_NAME = /^[A-Za-z0-9_.-]{1,256}$/;
+
+function encodeFirefoxUserPrefs(prefs) {
+  if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs))
+    throw new TypeError('firefoxUserPrefs must be a plain object');
+  const validated = {};
+  for (const [name, value] of Object.entries(prefs)) {
+    if (!FIREFOX_PREF_NAME.test(name))
+      throw new Error(`Invalid Firefox user preference name: ${name}`);
+    if (typeof value === 'boolean') {
+      validated[name] = value;
+    } else if (typeof value === 'string') {
+      if (/[\0\u2028\u2029]/.test(value))
+        throw new Error(`Invalid character in Firefox user preference value for ${name}`);
+      validated[name] = value;
+    } else if (typeof value === 'number') {
+      if (!Number.isSafeInteger(value) || value < -2147483648 || value > 2147483647)
+        throw new RangeError(`Firefox user preference ${name} must be a 32-bit signed integer`);
+      validated[name] = value;
+    } else {
+      throw new TypeError(`Firefox user preference ${name} must be a string, boolean, or integer`);
+    }
+  }
+  return Object.keys(validated).length ? JSON.stringify(validated) : '';
+}
+
 export class Driver {
   routes = new Map();
   pages = new Map();
+  contexts = new Map();
   sessions = new Map();
+  // Raw Chromium targets also include auto-attached pages, frames and workers.
+  _sessions = new Map();
+
+  #detachTarget(id) {
+    if (!this._sessions.delete(id)) return;
+    for (const [child, target] of this._sessions)
+      if (target.parent === id) this.#detachTarget(child);
+  }
   // Set by the first context with recordVideo.
   videos;
   #userAgent;
@@ -37,18 +79,20 @@ export class Driver {
   #blockingRoutes = 0;
   #child;
   #probeVersion;
+  #profileConflict = false;
   #exited;
   #onClose;
   #shutdownAcknowledged = false;
   #failure;
+  #shutdownRequested = false;
   #pending;
   #nextId = 1;
   #contentPrefix = '__blood_content_' + randomUUID() + '_';
   #contentSequence = 0;
   #tail = Promise.resolve();
+  #traceLocation = new AsyncLocalStorage();
   #eventReads = new WeakMap();
   #backgroundRead;
-  #inspections = [];
 
   // Delay once at the action boundary, outside the serialized transport.
   // Retried probes, event reads and route callbacks must keep making progress.
@@ -56,21 +100,39 @@ export class Driver {
     if (this.slowMo) await new Promise(resolve => setTimeout(resolve, this.slowMo));
   }
 
-  constructor({ driverPath, executablePath, engine, _referenceProxyPort, setup, slowMo = 0 }, onClose) {
+  constructor({ driverPath, executablePath, channel, engine, _referenceProxyPort, setup, slowMo = 0, firefoxUserPrefs, env: launchEnv }, onClose) {
     if (!Number.isFinite(slowMo) || slowMo < 0 || slowMo > 2147483647)
       throw new TypeError('slowMo must be a non-negative number of milliseconds up to 2147483647');
     this.slowMo = slowMo;
-    this.engine = engine;
+    // Route protocol operations through CDP while retaining the launch backend.
+    this.engine = engine === 'blood' ? 'chromium' : engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
     delete env.BLOOD_REFERENCE_PROXY_PORT;
+    delete env.BLOOD_FIREFOX_PREFS;
     if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)
       env.BLOOD_REFERENCE_PROXY_PORT = String(_referenceProxyPort);
     // Never inherit a profile, port or endpoint from the surrounding process.
-    if (setup) env.BLOOD_BROWSER_SETUP = JSON.stringify(setup);
+    if (setup) env.BLOOD_BROWSER_SETUP = JSON.stringify(setup.transport ? {...setup, world:randomUUID()} : setup);
     else delete env.BLOOD_BROWSER_SETUP;
-    const key = engine.toUpperCase();
-    const executable = executablePath ?? browserExecutablePath(engine);
+    if (engine === 'firefox') {
+      if (firefoxUserPrefs !== undefined) {
+        const encoded = encodeFirefoxUserPrefs(firefoxUserPrefs);
+        if (encoded) env.BLOOD_FIREFOX_PREFS = encoded;
+      }
+      if (launchEnv && typeof launchEnv === 'object' && Object.hasOwn(launchEnv, 'PLAYWRIGHT_FIREFOX_POLICIES_JSON')) {
+        const policies = launchEnv.PLAYWRIGHT_FIREFOX_POLICIES_JSON;
+        if (policies === undefined) delete env.PLAYWRIGHT_FIREFOX_POLICIES_JSON;
+        else if (typeof policies !== 'string') throw new TypeError('PLAYWRIGHT_FIREFOX_POLICIES_JSON must be a string');
+        else env.PLAYWRIGHT_FIREFOX_POLICIES_JSON = policies;
+      }
+    } else if (firefoxUserPrefs !== undefined) {
+      throw new Error('firefoxUserPrefs is only supported in Firefox');
+    }
+    const key = engine === 'blood' ? 'BLOOD_BROWSER' : engine.toUpperCase();
+    const executable = executablePath ?? browserExecutablePath(engine, setup?.headed || channel === 'chromium');
+    if (engine === 'blood' && !findExecutable(executable))
+      throw Error('Cannot launch Blood Browser at ' + executable + '. Install blood-browser or set BLOOD_BROWSER or executablePath.');
     if (executable || executablePath !== undefined) {
       env[key] = executable;
     } else if (engine !== 'chromium') {
@@ -83,14 +145,39 @@ export class Driver {
     const driver = driverPath || env.BLOOD_DRIVER || './form-test';
     // Windows CreateProcess does not recognize Node shebangs.
     const script = process.platform === 'win32' && /\.[cm]?js$/i.test(driver);
+    const profile = engine === 'chromium' && setup?.persistent && setup.profile;
+    if (profile && persistentProfiles.has(profile)) throw Error(profileError);
     const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
-      env, stdio: ['pipe', 'pipe', engine === 'chromium' ? 'pipe' : 'inherit'],
+      env, stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
     });
+    if (profile) {
+      persistentProfiles.add(profile);
+      child.once('close', () => persistentProfiles.delete(profile));
+    }
     // Chromium Headless Shell mirrors console.debug to stderr as well as
     // CDP. Keep genuine site logs and browser diagnostics visible.
     if (child.stderr) {
+      // A fixed port does not always produce a DevToolsActivePort file.
+      // Accept only this child's exact loopback startup line, before the
+      // caller has been given a page. Discovery still checks the browser ID.
+      const fixed = setup?.args?.find(arg => /^--remote-debugging-port=[1-9]\d*$/.test(arg));
+      const endpoint = fixed && Promise.withResolvers();
+      if (endpoint) {
+        this.debuggingEndpoint = endpoint.promise;
+        child.once('close', () => endpoint.resolve(undefined));
+      }
       const stderr = createInterface({input:child.stderr, crlfDelay:Infinity});
       stderr.on('line', line => {
+        if (endpoint && line.startsWith('DevTools listening on ')) {
+          const match = /^DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)(\/devtools\/browser\/[a-f0-9-]+)$/.exec(line);
+          if (match && fixed === '--remote-debugging-port=' + match[1]) endpoint.resolve([match[1], match[2]]);
+        }
+        if (setup?.persistent && !line.includes(':INFO:CONSOLE:') && line.includes('Failed to create a ProcessSingleton'))
+          this.#profileConflict = true;
+        const sig = line.match(/Browser error: \w+ ended by signal (\d+)/);
+        if (sig) this._browserSignal = Number(sig[1]);
+        const code = line.match(/Browser error: \w+ exit code (\d+)/);
+        if (code) this._browserExitCode = Number(code[1]);
         if (!line.includes(':INFO:CONSOLE:') || !line.includes(this.#contentPrefix))
           process.stderr.write(line + '\n');
       });
@@ -98,7 +185,9 @@ export class Driver {
     }
     this.#exited = new Promise(resolve => {
       child.once('close', (code, signal) => {
-        this.#fail(new Error(`Blood driver exited (${signal || code})`));
+        this.#fail(new Error(this.#shutdownRequested && code === 0
+          ? 'Target page, context or browser has been closed'
+          : `Blood driver exited (${signal || code})`));
         resolve(code);
       });
     });
@@ -122,11 +211,12 @@ export class Driver {
       this.version = await this.send('browser.version');
     } catch (error) {
       await this.close().catch(() => {});
+      if (this.#profileConflict)
+        throw Error(profileError, {cause:error});
       throw error;
     }
   }
 
-  // Queue whole operations, including creation of an owned context and file reads.
   _notifyEvent() {
     if (!this.#eventWaiters.size) return;
     for (const wake of [...this.#eventWaiters]) wake();
@@ -148,33 +238,24 @@ export class Driver {
     });
   }
 
+  // Queue whole operations, including creation of an owned context and file reads.
   run(operation) {
     const route = this.#inRoute.getStore();
     // A deferred route no longer owns the pipe. Queue the operation behind
     // the current command without propagating the callback into its events.
     if (route?.pollable || route?.done) return this.detached(operation);
     if (route) return Promise.reject(new Error('Nested driver operations inside a synchronous route are unsupported'));
-    const result = this.#tail.then(operation);
+    // Capture the caller before queueing loses the synchronous user stack.
+    let frame;
+    for (const ctx of this.contexts.values()) {
+      if (!ctx.tracing?._recording) continue;
+      const frames = traceLocations();
+      if (frames.length) frame = frames;
+      break;
+    }
+    const result = this.#tail.then(frame ? () => this.#traceLocation.run(frame, operation) : operation);
     this.#tail = result.catch(() => {});
     return result;
-  }
-
-  // A session command can release the very call which blocks the pipe. While a
-  // page is stopped in the debugger, the driver fetches it ahead of its turn.
-  async inspect(session, request, wanted) {
-    const entry = {session, request, wanted};
-    this.#inspections.push(entry);
-    const claim = () => {
-      const index = this.#inspections.indexOf(entry);
-      return index >= 0 && this.#inspections.splice(index, 1) && wanted();
-    };
-    try {
-      return await this.run(() => {
-        if (!claim()) return '';
-        return request ? this.send('cdp.send', {selector:session, value:JSON.stringify(request)}) :
-          this.send('cdp.detach', {selector:session});
-      });
-    } finally { claim(); }
   }
 
   // All waiters for this page observe the same ordered event stream. A
@@ -260,15 +341,32 @@ export class Driver {
       throw this.#failure;
     const id = String(this.#nextId);
     const request = { id, method, context, page, selector, value };
+    let call = hooks.currentCall?.();
+    if (method === 'expect' && !call?.id && this.contexts.get(context)?.tracing?._recording) {
+      const {traceAssertion, matcher} = JSON.parse(value);
+      if (Number.isSafeInteger(traceAssertion))
+        call = {...call, id:'assert@' + traceAssertion, title:'Expect ' + JSON.stringify(matcher)};
+    }
+    if (call) request.call = JSON.stringify(call);
+
+    const location = this.#traceLocation.getStore();
+    if (location && this.contexts.get(context)?.tracing?._recording)
+      request.location = JSON.stringify(location);
     if (Object.values(request).some(field => typeof field !== 'string'))
       throw new TypeError(`${method} requires string arguments`);
     this.#nextId++;
-    const reply = Promise.withResolvers();
-    this.#pending = { id, method, page, ...reply };
+    const reply = { id, method, page, ...Promise.withResolvers() };
+    this.#pending = reply;
     const written = new Promise((resolve, reject) => {
       this.#child.stdin.write(JSON.stringify(request) + '\n', error => error ? reject(error) : resolve());
     });
     const [result] = await Promise.all([reply.promise, written]);
+    // Deliver the notification in the caller's async context. The pipe
+    // reader belongs to the first attempt that opened this browser.
+    if (reply.artifact) {
+      if (process.env.DEBUG?.split(',').includes('pw:channel')) console.error('pw:channel', JSON.stringify(reply.artifact));
+      this.contexts.get(context)?.tracing._artifactReady(reply.artifact.params);
+    }
     return result;
   }
 
@@ -286,6 +384,12 @@ export class Driver {
     }
     const allowEvent = Boolean(pending || this.pushEvents);
     if (allowEvent && ['signal','dialog','filechooser'].includes(response?.event)) {
+      if (response.serviceWorker && response.event === 'signal') {
+        try { this.contexts.get(response.context)?._serviceWorkers?.signal(response); }
+        catch (err) { if (pending) pending.routeError = err; }
+        this._notifyEvent();
+        return;
+      }
       const page = this.pages.get(response.page);
       const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
       try {
@@ -304,17 +408,25 @@ export class Driver {
       try { this.videos?.receive(response); } catch (err) { if (pending) pending.routeError = err; }
       return;
     }
+    if (response?.event === 'cdpTarget') {
+      const {session, parent, kind} = response;
+      if (kind === null) this.#detachTarget(session);
+      else this._sessions.set(session, {parent, kind});
+      return;
+    }
+    if (pending && response?.event === 'artifact') {
+      pending.artifact = response;
+      return;
+    }
+    if (pending && response?.event === 'traceSnapshot') {
+      try { this.contexts.get(response.context)?._liveSnapshot?.(response); }
+      catch (error) { pending.routeError = error; }
+      return;
+    }
     if (allowEvent && response?.event === 'cdp') {
       // A throwing listener must not fail an unrelated command.
       try { this.sessions.get(response.session)?._message(response); }
       catch (error) { queueMicrotask(() => { throw error; }); }
-      return;
-    }
-    if (allowEvent && response?.event === 'debugger') {
-      const commands = this.#inspections.splice(0).filter(entry => entry.wanted())
-        .map(({session, request}) => ({session, request}));
-      const cancel = Boolean(pending && pending.method !== 'closePage' && this.pages.get(pending.page)?._closing === true);
-      this.#child.stdin.write(JSON.stringify({commands, cancel}) + '\n');
       return;
     }
     if (allowEvent && response?.event === 'popup') {
@@ -355,7 +467,8 @@ export class Driver {
         this.#child.stdin.write(JSON.stringify({id:response.id, action:'abort'}) + '\n');
         return;
       }
-      this.#handleRoute(response, pending).catch(error => this.#fail(error));
+      const handler = response.serviceWorker ? this.#handleSwRoute(response) : this.#handleRoute(response, pending);
+      handler.catch(error => this.#fail(error));
       return;
     }
     if (!pending || response?.id !== pending.id || typeof response.ok !== 'boolean' ||
@@ -450,6 +563,47 @@ export class Driver {
     });
   }
 
+  async #handleSwRoute(event) {
+    const context = this.contexts.get(event.context);
+    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    if (!context || !context._routes?.length) return write({action:'continue'});
+    const request = context._serviceWorkers.routeRequest(event.serviceWorker, event);
+    if (!request) return write({action:'continue'});
+    const pageAdapter = {
+      _driver: this,
+      _context: context,
+      _closing: context.isClosed(),
+      _routeRequest: () => request,
+      _routeCancellations: new Set(),
+      request: context.request,
+      _eventFailure: undefined,
+    };
+    const state = {page:pageAdapter, write, pollable:true, userAgent:() => routedUserAgent(event), cancel:result => closed.resolve(result), key:JSON.stringify([event.serviceWorker,event.id]), tail:Promise.resolve()};
+    const closed = Promise.withResolvers();
+    const resumed = Promise.withResolvers();
+    const decision = this.#inRoute.run(state, () => resolveRoute(context._routes, event, pageAdapter, resumed.promise, state));
+    let deferred = false;
+    try {
+      const ready = await Promise.race([decision, new Promise(resolve => setImmediate(resolve))]);
+      if (ready) return write(ready.action === 'stall' ? {action:'defer'} : ready);
+      deferred = true;
+      write({action:'defer'});
+      const result = await Promise.race([decision, closed.promise]);
+      await state.tail;
+      if (result.action !== 'stall' && !context.isClosed()) {
+        await this.run(() => context.isClosed() ? undefined : this.send('sw.resume', {context:context._id, selector:event.serviceWorker, value:JSON.stringify({id:event.id, ...result})}));
+      }
+    } catch {
+      if (!deferred) return write({action:'abort'});
+      if (!context.isClosed()) {
+        await this.run(() => context.isClosed() ? undefined : this.send('sw.resume', {context:context._id, selector:event.serviceWorker, value:JSON.stringify({id:event.id, action:'abort'})})).catch(() => {});
+      }
+    } finally {
+      state.done = true;
+      resumed.resolve();
+    }
+  }
+
   // Give up on a driver which cannot answer in time.
   abort(error) { this.#fail(error); }
 
@@ -469,6 +623,7 @@ export class Driver {
   }
 
   async close({abort = false} = {}) {
+    this.#shutdownRequested = true;
     // Include time waiting for an unanswered request ahead of closeBrowser.
     const timeout = new Error('Blood driver shutdown timed out');
     let timer = setTimeout(() => this.#fail(timeout), 5000);
@@ -477,9 +632,12 @@ export class Driver {
         if (this.#failure)
           return;
         await this.send('closeBrowser', {value:abort ? 'abort' : ''});
-        // The driver waits 8 seconds for the browser, then removes its files. Killing it earlier leaves them behind.
-        clearTimeout(timer);
-        timer = setTimeout(() => this.#fail(timeout), 15000);
+        // Once the driver has acknowledged the command, let its bounded
+        // eight-second browser shutdown finish before terminating it.
+        if (process.platform === 'win32') {
+          clearTimeout(timer);
+          timer = setTimeout(() => this.#fail(timeout), 9000);
+        }
         this.#child.stdin.end();
         if (await this.#exited !== 0)
           throw this.#failure;

@@ -30,13 +30,17 @@ export class Download {
     }
   }
 
-  path() { return this.#command('path'); }
+  async path() {
+    if (this.#page.context().browser()._remote)
+      throw Error('Path is not available when connecting remotely. Use saveAs() to save a local copy.');
+    return this.#command('path');
+  }
   async failure() { return JSON.parse(await this.#command('failure')) || null; }
   async cancel() { await this.#command('cancel'); }
   async saveAs(path) { await this.#command('saveAs', resolve(path)); }
   async delete() { await (this.#deletion ??= this.#command('delete')); }
   async createReadStream() {
-    const file = await open(await this.path(), 'r');
+    const file = await open(await this.#command('path'), 'r');
     return file.createReadStream();
   }
 }

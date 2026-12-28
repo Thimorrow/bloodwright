@@ -64,3 +64,45 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     });
   });
 }
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' assertions settle while page scripts are disabled', {
+    skip: !process.env[name.toUpperCase()], timeout: 25000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const context = await browser.newContext({javaScriptEnabled:false});
+    const page = await context.newPage();
+    await page.setContent('<title>Plain</title><h1>Static</h1><input value="a"><noscript>fallback</noscript>' +
+      '<script>document.querySelector("h1").textContent = "Scripted"</script>');
+    const heading = page.locator('h1');
+    await expect(heading).toHaveText('Static');
+    await expect(heading).not.toHaveText('Scripted');
+    await expect(heading).toHaveText(['Static']);
+    await expect(heading).toBeVisible();
+    await expect(page.locator('input')).toHaveValue('a');
+    await expect(page.locator('h1')).toHaveCount(1);
+    await expect(page.locator('#absent')).toBeHidden();
+    await expect(page).toHaveTitle('Plain');
+    for (const timeout of [60, 400, 3000]) {
+      const started = performance.now();
+      await assert.rejects(expect(heading).toHaveText('never', {timeout}), error => {
+        assert.equal(error.matcherResult.actual, 'Static');
+        return true;
+      });
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed >= timeout - 5 && elapsed < timeout + 3000, timeout + ' took ' + elapsed);
+    }
+    const pending = expect(heading).toHaveText('Later', {timeout:3000});
+    await page.setContent('<h1>Later</h1>');
+    await pending;
+    if (name === 'firefox') {
+      assert.equal(await heading.evaluate(el => el.textContent), 'Later');
+      assert.deepEqual(await heading.evaluateAll(nodes => nodes.map(el => el.tagName)), ['H1']);
+      await assert.rejects(heading.evaluate(async el => el.textContent), /Cannot await/);
+      await assert.rejects(expect(heading).toBeInViewport(), /not supported in Firefox with JavaScript disabled/);
+      await heading.evaluate(el => el.remove());
+      await expect(heading).toHaveCount(0);
+    }
+  });
+}

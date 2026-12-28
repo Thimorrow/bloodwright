@@ -40,7 +40,7 @@ export declare class FileChooser {
 }
 
 export interface UploadHooks {
-  setInputFiles(selector: string, files: InputFiles, options?: SetInputFilesOptions): Promise<void>;
+  setInputFiles(selector: string, files: InputFiles, options?: SetInputFilesOptions & {signal?: AbortSignal}): Promise<void>;
   setFileChooserIntercept(enabled: boolean): Promise<void>;
   createFileChooser(info: FileChooserEventInfo): FileChooser;
 }

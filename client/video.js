@@ -183,8 +183,12 @@ class Video {
   #saves = [];
   #disconnected;
 
-  constructor(settings, disconnected) {
-    this.#path = join(settings.dir, 'page@' + randomUUID().replaceAll('-', '') + '.webm');
+  #remote;
+
+  constructor(settings, disconnected, remote = false) {
+    this._name = 'page@' + randomUUID().replaceAll('-', '');
+    this.#path = join(settings.dir, this._name + '.webm');
+    this.#remote = remote;
     this.#disconnected = disconnected;
     this.#encoder = new Encoder(settings, this.#path);
   }
@@ -211,7 +215,10 @@ class Video {
     })();
   }
 
-  async path() { return this.#path; }
+  async path() {
+    if (this.#remote) throw Error('Path is not available when connecting remotely. Use saveAs() to save a local copy.');
+    return this.#path;
+  }
 
   async saveAs(path) {
     if (typeof path !== 'string' || !path) throw TypeError('Expected a non-empty path');
@@ -242,20 +249,23 @@ export class Videos {
   #driver;
   #settings = new Map();
   #active = new Map();
+  // Recordings which page.screencast.start() owns.
+  #manual = new Set();
   #temporary;
   #disconnected = false;
+  #remote;
 
-  constructor(driver) { this.#driver = driver; }
+  constructor(driver, remote = false) { this.#driver = driver; this.#remote = remote; }
 
   // Validate everything before the browser creates a context.
-  configure({dir, size, fps, showActions, ...unknown}, viewport, artifactsDir) {
+  configure({dir, size, fps, showActions, ...unknown}, viewport, artifactsDir, encoder) {
     if (showActions !== undefined || Object.keys(unknown).length)
       throw Error('Unsupported recordVideo option ' + (showActions === undefined ? Object.keys(unknown)[0] : 'showActions'));
     if (dir !== undefined && typeof dir !== 'string') throw TypeError('recordVideo.dir must be a string');
     if (fps !== undefined && !(Number.isFinite(fps) && fps > 0))
       throw Error('"recordVideo.fps" must be a positive number, got ' + fps);
     const fixed = size === undefined ? undefined : dimensions(size, 'recordVideo.size');
-    const ffmpeg = ffmpegPath();
+    const ffmpeg = encoder?.path ?? ffmpegPath();
     dir ||= artifactsDir;
     const directory = dir ? resolve(dir) : this.#temporary ??= mkdtempSync(join(tmpdir(), 'blood-videos-'));
     mkdirSync(directory, {recursive:true});
@@ -268,12 +278,27 @@ export class Videos {
   receive(event) {
     if (event.event === 'frame') this.#active.get(event.page)?.video._frame(event, this.#driver.engine !== 'chromium');
     else if (this.#settings.has(event.key)) {
-      const video = new Video(this.#settings.get(event.key), () => this.#disconnected);
+      const video = new Video(this.#settings.get(event.key), () => this.#disconnected, this.#remote);
       this.#active.set(event.page, {key:event.key, video});
     }
   }
 
   of(page) { return this.#active.get(page)?.video; }
+
+  // page.screencast.start() records through the settings made by configure().
+  // It feeds the frames itself and finishes the video.
+  claim(key) {
+    const settings = this.#settings.get(key);
+    this.#settings.delete(key);
+    return {
+      dir:settings.dir,
+      record:() => {
+        const video = new Video(settings, () => this.#disconnected, this.#remote);
+        this.#manual.add(video);
+        return video;
+      },
+    };
+  }
 
   async finishPage(page) {
     await this.of(page)?._finish();
@@ -297,6 +322,8 @@ export class Videos {
 
   async close() {
     await Promise.all([...this.#active.keys()].map(page => this.finishPage(page)));
+    await Promise.all([...this.#manual].map(video => video._finish()));
+    this.#manual.clear();
     if (this.#temporary) rmSync(this.#temporary, {recursive:true, force:true});
     this.#temporary = undefined;
   }

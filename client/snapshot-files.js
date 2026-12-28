@@ -36,18 +36,14 @@ function textDiff(expected, received) {
 }
 
 // Undefined means equal.
-function compare(info, received, expected, mime, options) {
+function compare(received, expected, mime, options) {
   if (typeof received === 'string') {
     const text = withoutFinalNewline(Buffer.from(received)), reference = withoutFinalNewline(expected);
     if (reference.equals(text)) return;
     return {message:textDiff(reference, text)};
   }
   if (expected.equals(received)) return;
-  if (mime === 'image/png') return imageMismatch(expected, received, options, matcher);
-  if (mime && info._referenceImageComparator) {
-    const mismatch = info._referenceImageComparator(mime)(received, expected, options);
-    return mismatch && {message:mismatch.errorMessage, image:mismatch.diff?.()};
-  }
+  if (mime) return imageMismatch(expected, received, options, matcher, mime);
   return {message:'Buffers differ (' + expected.length + ' expected bytes, ' + received.length + ' received bytes).'};
 }
 
@@ -68,7 +64,7 @@ export function matchSnapshot(value, name, isNot, message, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) throw TypeError('Expected snapshot options');
   options = {...info.project?.expect?.toMatchSnapshot, ...options};
   for (const key of Object.keys(options))
-    if (!['threshold', 'maxDiffPixels', 'maxDiffPixelRatio'].includes(key))
+    if (!['threshold', 'maxDiffPixels', 'maxDiffPixelRatio', '_comparator'].includes(key))
       throw TypeError('Unsupported snapshot option: ' + key);
   imageTolerance(options, matcher);
   const {parts, label} = snapshotTarget(info, name, valueExtension(value));
@@ -87,7 +83,7 @@ export function matchSnapshot(value, name, isNot, message, options = {}) {
     console.log(path + ' is not the same, writing actual.');
     return;
   }
-  const mismatch = compare(info, value, expected, mime, options);
+  const mismatch = compare(value, expected, mime, options);
   if (!!mismatch === isNot) return;
   if (mode === 'changed') {
     writeSnapshot(path, value);
@@ -104,7 +100,7 @@ export function matchSnapshot(value, name, isNot, message, options = {}) {
     const artifacts = snapshotArtifacts(info, label, contentType);
     artifacts.expected(path, expected);
     result.actual = artifacts.write('-actual', value);
-    lines.push('Expected: ' + path, 'Received: ' + result.actual);
+    lines.push('Snapshot: ' + label, 'Expected: ' + path, 'Received: ' + result.actual);
     if (mismatch.image) lines.push('Diff:     ' + (result.diff = artifacts.write('-diff', mismatch.image)));
     result.attachments = artifacts.attachments;
   }

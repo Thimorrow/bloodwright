@@ -1,0 +1,50 @@
+namespace playwright
+
+// A traces directory holds the running trace as plain files, as Playwright's
+// does: NAME.trace, NAME.network and the resources both refer to. The archive
+// of a chunk still comes from memory.
+struct LiveTrace {
+    dir: str = ""
+    name: str = ""
+    trace_bytes: u64 = 0
+    network_bytes: u64 = 0
+    resources: u64 = 0
+    created: bool = false
+}
+
+priv fn append_from(path: str, text: str, start: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()[start..text.len()])?
+}
+
+// A trace name becomes a file name, never a path.
+fn LiveTrace.begin(dir: str, trace_name: str, chunk: u64) -> LiveTrace needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { return LiveTrace {} }
+    let base = trace_name.replace("/", "_").replace("\\", "_")
+    std.sys.Fs.make_dir_all("$dir/resources")?
+    LiveTrace { dir: dir.clone(), name: if chunk <= 1 { base } else { "$base-chunk${chunk - 1}" } }
+}
+
+fn LiveTrace.trace_path(l: LiveTrace) -> str { "${l.dir}/${l.name}.trace" }
+
+fn LiveTrace.append(mut l: LiveTrace, trace: str, network: str, network_name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = l.trace_path()
+    let requests = "${l.dir}/$network_name.network"
+    // An earlier trace of the same name must not become a part of this one.
+    if !l.created && std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    if !l.created && l.network_bytes == 0 && std.sys.Fs.exists(requests)? { std.sys.Fs.remove(requests)? }
+    if trace.len() > l.trace_bytes || !l.created { append_from(path, trace, l.trace_bytes)? }
+    if network.len() > l.network_bytes || !l.created { append_from(requests, network, l.network_bytes)? }
+    l.trace_bytes = trace.len()
+    l.network_bytes = network.len()
+    l.created = true
+}
+
+fn LiveTrace.add_resource(l: LiveTrace, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${l.dir}/$name"
+    if std.sys.Fs.exists(path)? { return }
+    let folder = std.text.split(name, "/")[0].clone()
+    std.sys.Fs.make_dir_all("${l.dir}/$folder")?
+    std.sys.Fs.write_atomic(path, bytes)?
+}

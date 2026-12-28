@@ -182,7 +182,7 @@ test('installHandles validates ownership, disposal, and request framing with moc
   assert.equal(await p1.$('.none'), null);
 
   await assert.rejects(() => p2.evaluate(x => x, { nested: h1 }), /same|context they were created/i);
-  await assert.rejects(() => p1.evaluate(123), TypeError);
+  await assert.rejects(() => p1.evaluate({}), TypeError);
   await assert.rejects(() => p1._locatorElementHandle('div', { timeout: -1 }), TypeError);
   await assert.rejects(() => h1.getProperty(42), TypeError);
 

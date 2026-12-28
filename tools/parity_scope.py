@@ -87,7 +87,7 @@ group('playwright-test', 'adapter', 'generated nested projects, resolver, compil
     babel cache config coverage loader resolver types types-2 playwright.config
 ''')
 group('playwright-test', 'adapter', 'nested traces, snapshots, artifacts or API fixtures', '''
-    aria-snapshot-file golden playwright.artifacts playwright.fetch playwright.trace
+    aria-snapshot-file playwright.artifacts playwright.fetch playwright.trace
     playwright.unhandled snapshot-path-template test-step
 ''')
 group('playwright-test', 'adapter', 'custom reporter lifecycle or child output contract', '''

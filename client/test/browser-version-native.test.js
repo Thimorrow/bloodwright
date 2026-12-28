@@ -42,10 +42,14 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
   });
 }
 
+test('launch rejects a missing executable before starting a browser', async () => {
+  await assert.rejects(engines.chromium.launch({executablePath:resolve('missing-browser')}), /spawn ENOENT/);
+});
+
 test('closing the driver before the first browser command does not start a missing executable', {
   skip: !existsSync(process.env.BLOOD_DRIVER || './form-test'), timeout: 10000,
 }, async t => {
-  const browser = await engines.chromium.launch({executablePath:resolve('missing-browser')});
+  const browser = await engines.chromium.launch({driverPath:process.env.BLOOD_DRIVER || './form-test', executablePath:resolve('missing-browser')});
   t.after(() => browser.isConnected() && browser.close());
   assert.equal(browser.version(), '');
   await browser.close();
