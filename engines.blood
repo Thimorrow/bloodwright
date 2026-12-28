@@ -173,6 +173,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     let frame_scope = if p.engine == "webkit" && method == "Runtime.callFunctionOn" { p.scope.clone() } else { "" }
     let frame_world: Option<str> = if frame_scope.is_empty() { .None } else { p.worlds.get_cloned(frame_scope) }
     loop {
+        if !p.open_dialogs.is_empty() { deadline = std.sys.Clock.now() + 40000000000 }
         let raw = p.next_message(deadline)?
         if method.starts_with("Runtime.") && p.has_crashed(active) { fail BrowserError { message: "Page crashed" } }
         if active != p.session && !method.starts_with("Browser.") && !method.starts_with("Playwright.") && method != "Page.close" {

@@ -128,10 +128,6 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("cdp.") { return p.inspector_command(c.method, c.selector, c.value)? }
     if c.method == "userAgent" { return p.default_user_agent()? }
     if c.context.is_empty() { fail BrowserError { message: "Missing browser context" } }
-    if c.method == "dialog.handle" {
-        p.handle_dialog(c.page, c.value)?
-        return ""
-    }
     if c.method.starts_with("sw.") {
         return p.sw_command(c.context, ServiceWorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
     }
@@ -641,6 +637,7 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             browser.try_pop_client_line()?
         }
         if incoming is .Some(line) {
+            if browser.take_dialog_reply(line)? { continue }
             let request = try { parse_command(line)? } catch {
                 std.json.Bad { .. } => {
                     respond("", false, "Invalid driver request")?
