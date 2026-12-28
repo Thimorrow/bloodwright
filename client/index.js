@@ -398,8 +398,8 @@ class Browser {
     const id = reused?.id ?? await this._driver.send('newContext', {value});
     const context = apply(new BrowserContext(this, id, owned));
     try {
-      if (defaults?.actionTimeout) context.setDefaultTimeout(defaults.actionTimeout);
-      if (defaults?.navigationTimeout) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
+      if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
+      if (defaults?.navigationTimeout !== undefined) context.setDefaultNavigationTimeout(defaults.navigationTimeout);
       if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') await options.__testHookBeforeSetStorageState?.();
       if (credentials) await this._driver.send('setHTTPCredentials', {context:id, value:credentials});
       const initial = [...(headers ?? []), ...context._proxyLogin];
@@ -1339,7 +1339,7 @@ class Page extends Queries {
   // for a match first, so that a cancellation never leaves one behind.
   async #waitForMatch(selector, options) {
     if (typeof selector !== 'string') throw TypeError('Expected string selector');
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     for (;;) {
       try { if (await this.count(selector)) return end; }
@@ -1556,7 +1556,7 @@ class Page extends Queries {
   setDefaultTimeout(value) { this._timeout = checkedTimeout(value); }
   setDefaultNavigationTimeout(value) { this._navigationTimeout = value === undefined ? undefined : checkedTimeout(value); }
   async #control(method, selector, payload, options) {
-    const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options?.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     const precheck = method === 'control.drop' || method === 'fill' || method === 'control.selectOption' || method === 'control.selectText';
     const log = [];
@@ -1813,7 +1813,7 @@ class Page extends Queries {
     return method === 'getAttribute' || method.startsWith('is') ? JSON.parse(value) : value;
   }
   async _readControl(frame, method, selector, options = {}, arg) {
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     const end = timeout ? performance.now() + timeout : Infinity;
     const target = (options.strict ?? this._context._strictSelectors) ? selector : this.locator(selector).first()._selector;
     for (;;) {
@@ -1861,7 +1861,7 @@ class Page extends Queries {
   getAttribute(selector, name, options) { return this._readControl(null, 'getAttribute', selector, options, name); }
   async boundingBox(selector) { return JSON.parse(await this.#request('boundingBox', selector)); }
   async #elementAction(method, selector, options = {}) {
-    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 3000);
+    const timeout = checkedTimeout(options.timeout ?? this._timeout ?? this._context._timeout ?? 30000);
     await this.#action(method, selector, options, timeout, timeout ? performance.now() + timeout : Infinity);
   }
   // A drag endpoint which releases the driver queue while it is not ready.

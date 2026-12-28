@@ -541,6 +541,14 @@ async function verifyOK(value, isNot, message) {
   throw error;
 }
 
+function checkNumeric(value, role, allowBigInt) {
+  if (typeof value === 'number' || (allowBigInt && typeof value === 'bigint')) return;
+  const kind = allowBigInt ? 'number or bigint' : 'number';
+  const label = role[0].toUpperCase() + role.slice(1);
+  const typeLine = value === null || value === undefined ? '' : `\n${label} has type:  ${typeof value}`;
+  throw new TypeError(`Matcher error: ${role} value must be a ${kind}\n${typeLine}\n${label} has value: ${display(value)}`);
+}
+
 const predicates = {
   toBe: Object.is,
   toEqual: (a, b) => matches(a, b),
@@ -557,9 +565,11 @@ const predicates = {
     return a.length === b;
   },
   toBeInstanceOf: (a, b) => a instanceof b,
-  toBeGreaterThan: (a, b) => a > b, toBeGreaterThanOrEqual: (a, b) => a >= b,
-  toBeLessThan: (a, b) => a < b, toBeLessThanOrEqual: (a, b) => a <= b,
-  toBeCloseTo: (a, b, n = 2) => a === b || Math.abs(a - b) < 0.5 * 10 ** -n,
+  toBeGreaterThan: (a, b) => (checkNumeric(a, 'received', true), checkNumeric(b, 'expected', true), a > b),
+  toBeGreaterThanOrEqual: (a, b) => (checkNumeric(a, 'received', true), checkNumeric(b, 'expected', true), a >= b),
+  toBeLessThan: (a, b) => (checkNumeric(a, 'received', true), checkNumeric(b, 'expected', true), a < b),
+  toBeLessThanOrEqual: (a, b) => (checkNumeric(a, 'received', true), checkNumeric(b, 'expected', true), a <= b),
+  toBeCloseTo: (a, b, n = 2) => (checkNumeric(a, 'received', false), checkNumeric(b, 'expected', false), a === b || Math.abs(a - b) < 0.5 * 10 ** -n),
   toMatch: (a, b) => {
     if (typeof a !== 'string') throw TypeError('Matcher value must be a string');
     if (typeof b !== 'string' && !(b instanceof RegExp)) throw TypeError('Expected value must be a string or regular expression');
@@ -951,7 +961,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
     stringMatching: re => ({[asymmetric]: v => typeof v === 'string' && new RegExp(re).test(v)}),
     closeTo: (v, n) => {
       if (typeof v !== 'number') throw new Error('Expected is not a Number');
-      return {[asymmetric]: actual => predicates.toBeCloseTo(actual, v, n)};
+      return {[asymmetric]: actual => typeof actual === 'number' && predicates.toBeCloseTo(actual, v, n)};
     },
     not: {
       arrayOf: item => {

@@ -804,8 +804,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           const context = await fixtureOperation('context', undefined, () => browser._newWorkerContextForReuse(_combinedContextOptions));
           if (info?._reportStep) _instrumentContext(context, info);
           try {
-            if (actionTimeout) context.setDefaultTimeout(actionTimeout);
-            if (navigationTimeout) context.setDefaultNavigationTimeout(navigationTimeout);
+            if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
+            if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
             watchPauses(context, info);
             await info?._captures?.start(context, trace, screenshot);
             await use(context);
@@ -822,8 +822,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         try {
           recording?.follow(context);
           await configureReferenceClock(context);
-          if (actionTimeout) context.setDefaultTimeout(actionTimeout);
-          if (navigationTimeout) context.setDefaultNavigationTimeout(navigationTimeout);
+          if (actionTimeout !== undefined) context.setDefaultTimeout(actionTimeout);
+          if (navigationTimeout !== undefined) context.setDefaultNavigationTimeout(navigationTimeout);
           await recording?.showTitles?.(context);
           watchPauses(context, info);
           const stop = await info?._captures?.start(context, trace, screenshot);

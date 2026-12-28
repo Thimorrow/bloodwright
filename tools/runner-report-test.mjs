@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { jsonReport } from '../client/project-report.mjs';
 
 const dir = mkdtempSync(join(tmpdir(), 'blood reports #'));
 const write = (file, source) => writeFileSync(join(dir,file), source);
@@ -133,5 +134,39 @@ try {
   assert.deepEqual(timed.specs.map(s => s.attempts[0].timeout), [8000,80,1800]);
   write('orders.spec.ts', "import {test} from '@playwright/test'; test('wait',async()=>new Promise(r=>setTimeout(r,15000)));");
   assert.match(run(['--reporter=null','--global-timeout=1000'],1).errors[0].message,/Global timeout/);
+
+  const specConfig = {rootDir:dir, projects:[{id:'p', name:'p'}]};
+  const noAttemptReport = jsonReport(specConfig, {specs:[{
+    projectId:'p', path:join(dir, 'a.spec.ts'), title:'example',
+    outcome:'unexpected', error:'setup failed', attempts:[],
+  }]}, new Date());
+  assert.equal(noAttemptReport.suites[0].specs[0].ok, false);
+  assert.equal(noAttemptReport.suites[0].specs[0].tests[0].results.length, 1);
+  assert.equal(noAttemptReport.suites[0].specs[0].tests[0].results[0].error.message, 'setup failed');
+
+  const withAttemptReport = jsonReport(specConfig, {specs:[{
+    projectId:'p', path:join(dir, 'a.spec.ts'), title:'example',
+    outcome:'unexpected', error:'setup failed',
+    attempts:[{retry:0, duration:10, workerIndex:0, parallelIndex:0, status:'failed', error:'attempt failed'}],
+  }]}, new Date());
+  assert.equal(withAttemptReport.suites[0].specs[0].tests[0].results.length, 1);
+  assert.equal(withAttemptReport.suites[0].specs[0].tests[0].results[0].error.message, 'attempt failed');
+
+  if (process.env.CHROMIUM) {
+    write('orders.spec.ts', `
+      import {test, expect} from '@playwright/test';
+      test('delayed fill uses test budget', async ({page}) => {
+        await page.setContent('<script>setTimeout(()=>document.body.innerHTML="<input>",3500)</script>');
+        await page.locator('input').fill('ready');
+        await expect(page.locator('input')).toHaveValue('ready');
+      });
+      test('explicit fill timeout still fails', async ({page}) => {
+        await page.setContent('<div></div>');
+        await expect(page.locator('input').fill('ready', {timeout:200})).rejects.toThrow(/Timeout 200ms/);
+      });
+    `);
+    const delayed = run(['--project=desktop','--reporter=null','--retries=0','--timeout=15000']);
+    assert.deepEqual(delayed.specs.map(s => s.attempts[0].status), ['passed', 'passed']);
+  }
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

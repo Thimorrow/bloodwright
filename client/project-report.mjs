@@ -23,12 +23,22 @@ function resultFor(attempt) {
     steps:steps?.length ? steps : undefined};
 }
 
+function specError(error) {
+  return typeof error === 'string' ? {message:error} : error;
+}
+
 function testResult(spec, project) {
   const last = spec.attempts?.at(-1);
+  const results = (spec.attempts ?? []).map(resultFor);
+  if (spec.error && !results.some(r => r.error || r.errors.length)) {
+    const error = specError(spec.error);
+    results.push({workerIndex:-1, parallelIndex:-1, retry:results.length, duration:0, startTime:undefined,
+      status:'failed', annotations:[], attachments:[], error, errors:[error], stdout:[], stderr:[], steps:undefined});
+  }
   return {id:spec.id, repeatEachIndex:spec.repeat ?? 0, projectName:project.name, projectId:project.id, timeout:last?.timeout ?? project.timeout,
     annotations:last?.annotations ?? spec.definition?.annotations ?? [],
     expectedStatus:last?.expectedStatus ?? 'passed', status:spec.outcome ?? 'skipped',
-    results:(spec.attempts ?? []).map(resultFor)};
+    results};
 }
 
 // Merge runs of the same declaration across repeats and browser projects.

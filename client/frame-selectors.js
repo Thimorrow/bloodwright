@@ -37,7 +37,7 @@ export function installFrameSelectors(Locator) {
     const attempt = () => this._page[method](this._target, fn, arg, {...options, timeout:0});
     // Only repeat the attempt while there is no element. The callback itself
     // must never run twice, even if it navigates its own frame.
-    return retry(this, deadline(this, options, 3000), attempt, isNoMatch);
+    return retry(this, deadline(this, options, 30000), attempt, isNoMatch);
   };
   Locator.prototype.elementHandle = async function(options) {
     if (!entersFrame(this)) return elementHandle.call(this, options);
@@ -58,7 +58,7 @@ export function installFrameSelectors(Locator) {
       const attempt = method === 'textContent' || method === 'inputValue' || method === 'getAttribute'
         ? () => this._page._readControlOnce(null, method, this._target, method === 'getAttribute' ? args[0] : '')
         : () => this._page[method](this._target, ...args);
-      return retry(this, deadline(this, options, 3000), attempt, error =>
+      return retry(this, deadline(this, options, 30000), attempt, error =>
         /^\w+: (Error: )?waiting for /.test(error.message) || /Execution context was destroyed/.test(error.message));
     };
   }

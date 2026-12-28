@@ -304,3 +304,27 @@ test('mergeExpects preserves builtin matcher overrides without mutating base exp
   await expect(baseLocator).toBeVisible();
   assert.deepEqual(calls, ['base', 'merged', 'base']);
 });
+
+test('numeric ordering and toBeCloseTo matchers reject non-numeric values', () => {
+  for (const matcher of ['toBeGreaterThan', 'toBeGreaterThanOrEqual', 'toBeLessThan', 'toBeLessThanOrEqual']) {
+    for (const invalid of [null, undefined, '500', true, {}, []]) {
+      assert.throws(() => expect(invalid)[matcher](600), /received value must be a number or bigint/);
+      assert.throws(() => expect(invalid).not[matcher](600), /received value must be a number or bigint/);
+      assert.throws(() => expect(500)[matcher](invalid), /expected value must be a number or bigint/);
+      assert.throws(() => expect(500).not[matcher](invalid), /expected value must be a number or bigint/);
+    }
+  }
+  expect(500).toBeLessThanOrEqual(600);
+  expect(500n).toBeLessThanOrEqual(600n);
+  expect(500n).toBeLessThan(600);
+  expect(600).toBeGreaterThanOrEqual(500n);
+  assert.throws(() => expect(601).toBeLessThanOrEqual(600));
+
+  for (const invalid of [null, undefined, '500', 500n, {}]) {
+    assert.throws(() => expect(invalid).toBeCloseTo(500), /received value must be a number/);
+    assert.throws(() => expect(invalid).not.toBeCloseTo(500), /received value must be a number/);
+    assert.throws(() => expect(500).toBeCloseTo(invalid), /expected value must be a number/);
+  }
+  expect(0.1 + 0.2).toBeCloseTo(0.3);
+  expect('500').not.toEqual(expect.closeTo(500));
+});
