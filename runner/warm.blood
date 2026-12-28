@@ -152,33 +152,60 @@ priv fn consume_deadlines(mut bytes: std.bytes.Bytes, spent: u64, initial: u64, 
     .Some(budget)
 }
 
+// Keep the worker's stderr pipe drained during long requests so chatty
+// browsers (e.g. WebKit/Firefox inheriting fd 2) never stall on a full 64 KiB pipe.
+priv fn drain_stderr(mut worker: std.sys.IoChild, mut kept: std.bytes.Bytes, max_bytes: u64) {
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let got = try { worker.read_stderr_within(mut chunk, 1000000)? } catch {
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0 { break }
+        if kept.len() < max_bytes {
+            let room = max_bytes - kept.len()
+            let take = std.num.min(room, chunk.len())
+            kept.push_bytes(chunk.view_of()[0..take])
+        }
+        chunk = std.bytes.Bytes.new()
+    }
+}
+
 priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u64, start: u64,
     extra: str, failures: std.sync.Atomic<u64>, limit: u64, grouped: bool = true)
     -> WarmAttempt needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let line = "{\"title\":${std.json.encode(title)},\"retry\":$retry$extra}\n"
     worker.write_all(line)?
     let bytes = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
     // A project deadline starts with the callback, after module loading.
     let budget = if grouped { 20000000000 } else { initial }
     loop {
         let spent = std.sys.Clock.now() - start
         if budget > 0 && spent >= budget { fail std.sys.io(.TimedOut, "test") }
         let count = if limit == 0 {
-            if budget == 0 { worker.read_stdout_some(mut bytes)? }
-            else { worker.read_stdout_within(mut bytes, budget - spent)? }
+            let slice = if budget == 0 { 250000000 } else { std.num.min(budget - spent, 250000000) }
+            try { worker.read_stdout_within(mut bytes, slice)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    drain_stderr(mut worker, mut stderr_buf, 262144)
+                    continue
+                }
+                other => fail other,
+            }
         } else {
             if max_failures_reached(failures, limit) {
                 return WarmAttempt {retry, interrupted: true, error: "Stopped after max-failures"}
             }
             let slice = if budget == 0 { 50000000 } else { std.num.min(budget - spent, 50000000) }
             try { worker.read_stdout_within(mut bytes, slice)? } catch {
-                std.sys.IoError { kind: .TimedOut, .. } => continue,
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    drain_stderr(mut worker, mut stderr_buf, 262144)
+                    continue
+                }
                 other => fail other,
             }
         }
         if count == 0 {
-            let diagnostic = std.bytes.Bytes.new()
-            let _ = worker.read_stderr_within(mut diagnostic, 10000000) ?? 0
+            let _ = worker.read_stderr_within(mut stderr_buf, 10000000) ?? 0
             let exit = worker.wait_within(1000000000) ?? .None
             let detail = if exit is .Some(status) {
                 match status {
@@ -188,7 +215,7 @@ priv fn request(mut worker: std.sys.IoChild, title: str, retry: u64, initial: u6
                 }
             } else { "" }
             return WarmAttempt {retry, error: "Test host disconnected: worker process exited unexpectedly$detail",
-                stderr: diagnostic.to_str() ?? ""}
+                stderr: stderr_buf.to_str() ?? ""}
         }
         if bytes.len() > 4194304 { return WarmAttempt { retry, error: "Test host reply too large" } }
         // A warm host can prefix its JSON reply with one '!' for test.slow().
@@ -342,24 +369,28 @@ fn start_and_discover_warm(path: str, engine: str) -> (Option<PrewarmedHost>, Wa
         return (.None, .Error { message: "Discovery failed: $err" })
     }
     let bytes = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
     loop {
         let spent = std.sys.Clock.now() - start
         if spent >= budget {
             child.abort()
             return (.None, .Error { message: "timed out" })
         }
-        let count = try { child.read_stdout_within(mut bytes, budget - spent)? } catch {
+        let count = try { child.read_stdout_within(mut bytes, std.num.min(budget - spent, 250000000))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                drain_stderr(mut child, mut stderr_buf, 262144)
+                continue
+            }
             std.sys.IoError { kind, .. } => {
                 child.abort()
                 return (.None, .Error { message: kind.message() })
             }
         }
         if count == 0 {
-            let diag = std.bytes.Bytes.new()
-            let _ = child.read_stderr_within(mut diag, 200000000) ?? 0
+            let _ = child.read_stderr_within(mut stderr_buf, 200000000) ?? 0
             let _ = child.wait_within(1000000000) ?? .None
             child.abort()
-            let err = diag.to_str() ?? ""
+            let err = stderr_buf.to_str() ?? ""
             return (.None, .Error { message: "Discovery failed: $err" })
         }
         if bytes.len() > 4194304 {

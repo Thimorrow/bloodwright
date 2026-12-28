@@ -78,10 +78,13 @@ export class Driver {
   #eventWaiters = new Set();
   #blockingRoutes = 0;
   #child;
+  #browserPid;
+  #hasTransport = false;
   #probeVersion;
   #profileConflict = false;
   #exited;
   #onClose;
+  #exitHook;
   #shutdownAcknowledged = false;
   #failure;
   #shutdownRequested = false;
@@ -141,6 +144,7 @@ export class Driver {
       env[key] = engine;
     }
     // Alternative drivers can be used without installing a browser.
+    this.#hasTransport = Boolean(setup?.transport);
     this.#probeVersion = !setup?.transport && Boolean(executable && findExecutable(executable));
     const driver = driverPath || env.BLOOD_DRIVER || './form-test';
     // Windows CreateProcess does not recognize Node shebangs.
@@ -148,8 +152,22 @@ export class Driver {
     const profile = engine === 'chromium' && setup?.persistent && setup.profile;
     if (profile && persistentProfiles.has(profile)) throw Error(profileError);
     const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
-      env, stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
+      env,
+      stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
+      detached: process.platform !== 'win32',
     });
+    if (process.platform !== 'win32') {
+      const onExit = () => this.#killTree();
+      this.#exitHook = onExit;
+      process.once('exit', onExit);
+      child.once('close', () => {
+        this.#browserPid = undefined;
+        if (this.#exitHook) {
+          process.off('exit', this.#exitHook);
+          this.#exitHook = undefined;
+        }
+      });
+    }
     if (profile) {
       persistentProfiles.add(profile);
       child.once('close', () => persistentProfiles.delete(profile));
@@ -382,6 +400,10 @@ export class Driver {
       this.pushEvents = Boolean(response.pushEvents);
       return;
     }
+    if (response?.event === 'browserPid') {
+      if (Number.isInteger(response.pid) && response.pid > 0) this.#browserPid = response.pid;
+      return;
+    }
     const allowEvent = Boolean(pending || this.pushEvents);
     if (allowEvent && ['signal','dialog','filechooser'].includes(response?.event)) {
       if (response.serviceWorker && response.event === 'signal') {
@@ -391,7 +413,7 @@ export class Driver {
         return;
       }
       const page = this.pages.get(response.page);
-      const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
+      const reply = result => this.#writeLine(result);
       try {
         if (response.event === 'dialog' && (!page || pending?.method === 'closeBrowser')) reply({id:response.id,accept:false});
         else page?._signal(response,reply);
@@ -464,7 +486,7 @@ export class Driver {
     }
     if (allowEvent && response?.event === 'route') {
       if (pending?.method === 'closeBrowser') {
-        this.#child.stdin.write(JSON.stringify({id:response.id, action:'abort'}) + '\n');
+        this.#writeLine({id:response.id, action:'abort'});
         return;
       }
       const handler = response.serviceWorker ? this.#handleSwRoute(response) : this.#handleRoute(response, pending);
@@ -491,7 +513,7 @@ export class Driver {
 
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
-    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    const write = result => this.#writeLine({id:event.id, ...result});
     // A stalled request stays paused in the browser without a decision.
     const decide = result => write(result.action === 'stall' ? {action:'defer'} : result);
     // A click can deliver a navigation request before mouse-up returns.
@@ -565,7 +587,7 @@ export class Driver {
 
   async #handleSwRoute(event) {
     const context = this.contexts.get(event.context);
-    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    const write = result => this.#writeLine({id:event.id, ...result});
     if (!context || !context._routes?.length) return write({action:'continue'});
     const request = context._serviceWorkers.routeRequest(event.serviceWorker, event);
     if (!request) return write({action:'continue'});
@@ -604,6 +626,40 @@ export class Driver {
     }
   }
 
+  #writeLine(payload) {
+    if (this.#failure || !this.#child.stdin || this.#child.stdin.destroyed || this.#child.stdin.writableEnded)
+      return;
+    this.#child.stdin.write(JSON.stringify(payload) + '\n', error => {
+      if (error && !this.#shutdownRequested) this.#fail(error);
+    });
+  }
+
+  #killTree() {
+    if (this.#child?.exitCode !== null || this.#child?.signalCode !== null)
+      return;
+    if (process.platform !== 'win32') {
+      // Blood spawns the browser child in its own process group, so signaling
+      // only the driver's group would leave stalled browsers orphaned.
+      // Connected transports (e.g. Selenium) must survive driver exit so they
+      // can clean up any late remote session on EOF.
+      if (this.#browserPid && !this.#hasTransport) {
+        try { process.kill(-this.#browserPid, 'SIGKILL'); } catch (error) {
+          if (error?.code !== 'ESRCH') {
+            try { process.kill(this.#browserPid, 'SIGKILL'); } catch {}
+          }
+        }
+      }
+      const pid = this.#child?.pid;
+      if (pid) {
+        try { process.kill(-pid, 'SIGKILL'); return; }
+        catch (error) { if (error?.code === 'ESRCH') return; }
+      }
+    }
+    if (this.#child?.exitCode === null && this.#child?.signalCode === null) {
+      try { this.#child.kill('SIGKILL'); } catch {}
+    }
+  }
+
   // Give up on a driver which cannot answer in time.
   abort(error) { this.#fail(error); }
 
@@ -618,8 +674,10 @@ export class Driver {
     this.#onClose();
     this.#pending?.reject(error);
     this.#pending = undefined;
-    if (this.#child.exitCode === null && this.#child.signalCode === null)
-      this.#child.kill('SIGKILL');
+    this.#killTree();
+    // Release inherited stdio handles so close() cannot hang on escaped descendants.
+    this.#child.stdout?.destroy();
+    this.#child.stderr?.destroy();
   }
 
   async close({abort = false} = {}) {
