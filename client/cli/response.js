@@ -1,5 +1,5 @@
 // Collects one command's result and renders it as text or JSON.
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export const quote = text => "'" + String(text).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n').replace(/\r/g, '\\r') + "'";
@@ -50,12 +50,15 @@ export class Response {
     await mkdir(parent, {recursive:true, mode:0o700});
     // Replace the destination so new data never inherits an existing file's permissions or follows symlinks.
     const staging = await mkdtemp(join(parent, '.pwb-export-'));
+    const staged = join(staging, 'export');
+    let moved = false;
     try {
-      const staged = join(staging, 'export');
       await writeFile(staged, data, {flag:'wx', mode:0o600});
       await rename(staged, file);
+      moved = true;
     } finally {
-      await rm(staging, {recursive:true, force:true});
+      if (!moved) await unlink(staged).catch(() => {});
+      await rmdir(staging).catch(() => {});
     }
     return {name:this.link(file), link:`- [${title}](${this.link(file)})`};
   }

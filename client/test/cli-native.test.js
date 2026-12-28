@@ -85,6 +85,7 @@ test('CLI exports stay private under a permissive umask, including overwrites an
     assert.equal(await readFile(link, 'utf8'), state);
     assert.equal(await readFile(target, 'utf8'), 'keep');
     assert.equal(await mode(link), 0o600);
+    assert.deepEqual((await readdir(shared)).sort(), ['link.json', 'state.json', 'untouched.json']);
   } finally {
     process.umask(umask);
     await rm(cwd, {recursive:true, force:true});
