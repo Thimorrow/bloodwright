@@ -29,7 +29,7 @@ test('extension switches are paired, persistent-only and keep sandbox checks', t
   assert.deepEqual(checkLaunchArgs('chromium', args, true), args);
   assert.throws(() => checkLaunchArgs('chromium', args), /Unsupported browser argument/);
   for (const bad of [[args[0]], [args[0], switches(a)[1]], [...args, args[0]], switches('relative'),
-    switches(a + ','), switches(join(a, 'missing')), [...args, '--no-sandbox']])
+    switches(a + ','), switches(join(a, 'missing')), [...args, '--remote-debugging-address=0.0.0.0']])
     assert.throws(() => checkLaunchArgs('chromium', bad, true), /extension|Unsupported browser argument/);
 });
 

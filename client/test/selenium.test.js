@@ -87,7 +87,7 @@ test('unsupported launch options fail before a session starts', async t => {
   const {requests, url} = await hub(t, (_, response) => reply(response, {}));
   environment(t, {SELENIUM_REMOTE_URL:url});
   await assert.rejects(firefox.launch(), /only supported by Chromium/);
-  await assert.rejects(chromium.launch({args:['--no-sandbox']}), /Unsupported browser argument/);
+  await assert.rejects(chromium.launch({args:['--remote-debugging-address=0.0.0.0']}), /Unsupported browser argument/);
   await assert.rejects(chromium.launch({proxy:{server:'http://127.0.0.1:1'}}), /does not support proxy/);
   assert.equal(requests.length, 0);
 });

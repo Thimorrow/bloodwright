@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { closeSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 assert.equal(process.argv.length, 2);
@@ -62,6 +62,17 @@ lines.on('line', line => {
     case 'click':
       if (selector === '.hang')
         return;
+      // Stay alive after losing the client pipe or the browser.
+      if (selector === '.close-stdin') {
+        setTimeout(() => {}, 30000);
+        process.stdin.destroy();
+        try { closeSync(0); } catch {}
+        break;
+      }
+      if (selector === '.browser-closed') {
+        setTimeout(() => {}, 30000);
+        return process.stdout.write('{"event":"browserClosed","message":"Browser closed the debugging pipe (signal 9)"}\n');
+      }
       if (selector === '.exit')
         process.exit(7);
       if (selector === '.bad-id')

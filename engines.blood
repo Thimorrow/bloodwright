@@ -164,7 +164,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
         "{\"id\":${p.id},\"method\":\"Target.sendMessageToTarget\",\"params\":{\"targetId\":\"$target\",\"message\":$inner},\"pageProxyId\":\"${p.session}\"}\0"
     }
     let outer = p.id
-    p.process.write_all(request)?
+    p.write_pipe(request)?
     let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     let epoch = p.epoch
     let active = p.session.clone()

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { forwardableArgs, resolveClientOptions, resolveConfig } from './reference-mcp-config.mjs';
+import { DriverProcess } from './reference-mcp-http.mjs';
 
 const top = mkdtempSync(join(tmpdir(), 'mcp-config-'));
 try {
@@ -258,11 +259,22 @@ try {
   assert.equal(refused.status, 1);
   assert.match(String(refused.stderr), /Device emulation is not supported with cdpEndpoint\./);
 
+  // Launch settings cannot reach a browser which is already running.
+  assert.deepEqual(run({config:{browser:{cdpEndpoint:'http://localhost:1', launchOptions:{args:['--site-per-process']}}}}).config.unenforced, ['launchArgs']);
+
   // Isolated contexts never use a profile. Only accepted switches are forwarded.
   assert.equal(run({args:['--isolated', '--user-data-dir=profile']}).config.userDataDir, undefined);
   assert.equal(run({config:{browser:{launchOptions:{args:['--enable-features=WebMCP']}}}}).config.unenforced, undefined);
   assert.equal(run({config:{browser:{launchOptions:{ignoreDefaultArgs:['--password-store=basic']}}}}).config.unenforced, undefined);
   assert.deepEqual(forwardableArgs(['--enable-features=WebMCP', '--site-per-process', '--no-sandbox', '--disable-web-security',
     '--remote-debugging-port=9222', '--enable-features=Other', '--user-data-dir=/x']), ['--enable-features=WebMCP', '--site-per-process']);
+
+  // The HTTP server starts its own driver and must keep the sandbox as well.
+  const fake = join(top, 'driver.mjs');
+  writeFileSync(fake, `#!${process.execPath}\nconsole.error(process.env.BLOOD_BROWSER_SETUP);\n`, {mode:0o755});
+  const proc = new DriverProcess({driverPath:fake, browser:'chromium', browserExecutable:process.execPath, cwd:top,
+    config:{launchArgs:['--no-sandbox', '--disable-setuid-sandbox', '--no-zygote', '--single-process', '--remote-debugging-port=0']}});
+  await new Promise(resolve => proc.child.once('close', resolve));
+  assert.deepEqual(JSON.parse(proc.stderr).args, ['--remote-debugging-port=0']);
   console.log('MCP reference configuration passed');
 } finally { rmSync(top, {recursive:true, force:true}); }

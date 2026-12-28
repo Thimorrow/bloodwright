@@ -3,10 +3,16 @@ namespace playwright
 @derive(Show)
 pub struct BrowserError { message: str }
 
+// Match ENGINE_TIMEOUT in engines.blood so concurrent browser cold starts
+// do not abort prematurely on startup commands like browser.version.
+priv const DEFAULT_CALL_TIMEOUT_NS: u64 = 30000000000
+
 pub struct Page {
     priv stdin_ch: Option<std.sync.Channel<str>> = .None
     priv deferred_commands: Vec<str> = []
     priv open_dialogs: Set<str> = Set.new()
+    priv pipe_closed: str = ""
+    priv exit_status: Option<std.sys.Exit> = .None
     priv page_tasks: Map<u64, PageTask>
     priv utility_worlds: Map<str, str>
     priv workers: Map<str, WorkerTarget>
@@ -253,9 +259,13 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     }
 }
 
+pub fn Page.browser_pid(p: Page) -> u32 {
+    p.process.pid()
+}
+
 pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BrowserError } {
     p.tracing.clear()
-    let Page { process, profile, engine, downloads, abort_on_close, attachment, stdin_ch, .. } = move p
+    let Page { process, profile, engine, downloads, abort_on_close, attachment, stdin_ch, exit_status, .. } = move p
     defer { match move stdin_ch { .Some(ch) => ch.release(), .None => {} } }
     defer profile.close()?
     defer downloads.clear()?
@@ -284,7 +294,10 @@ pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { st
     }
     // Release the Windows adapter's pending stdin read before waiting for it.
     if std.os.windows() || engine == "firefox" || attachment.connected { process.close_stdin() }
-    let status = process.wait_within(8000000000)?
+    let status = match exit_status {
+        .Some(cached) => Option.Some(cached),
+        .None => process.wait_within(8000000000)?,
+    }
     if status is .Some(.Code(code)) {
         if code != 0 { fail BrowserError { message: "$engine exit code $code" } }
     } else if status is .Some(.Signal(number)) {
@@ -388,6 +401,43 @@ fn Page.read_sub_reply(mut p: Page, eof_msg: str, size_msg: str) -> str
     std.text.from_utf8_slice(bytes.view_of()[0..bytes.len() - 1])?
 }
 
+priv fn format_exit_status(status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "exit code $code",
+        .Signal(number) => "signal $number",
+        .Unknown => "unknown exit status",
+    }
+}
+
+fn Page.pipe_closed_error(mut p: Page) -> BrowserError needs { std.sys.Clock } {
+    if p.attachment.connected {
+        return BrowserError { message: "Target page, context or browser has been closed" }
+    }
+    if p.exit_status is .None {
+        // The pipe can close just before the process has exited.
+        let deadline = std.sys.Clock.now() + 250000000
+        loop {
+            p.exit_status = match (try p.process.try_wait()).ok() {
+                .Some(.Some(status)) => .Some(status),
+                _ => .None,
+            }
+            if p.exit_status is .Some(_) || std.sys.Clock.now() >= deadline { break }
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    if p.exit_status is .Some(status) {
+        return BrowserError { message: "Browser closed the debugging pipe (${format_exit_status(status)})" }
+    }
+    BrowserError { message: "Browser closed the debugging pipe" }
+}
+
+fn Page.write_pipe(mut p: Page, data: str) needs { std.sys.Clock } fails { std.sys.IoError, BrowserError } {
+    try { p.process.write_all(data)? } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
+        e => fail e,
+    }
+}
+
 fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
     fails { std.sys.IoError, BrowserError, std.Malformed } {
     let start = p.pending_pos
@@ -406,12 +456,15 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
             if wait > 5000000 { wait = 5000000 }
         }
         let count = try { p.process.read_stdout_within(mut p.pending, wait)? } catch {
-            std.sys.IoError { kind: .TimedOut, .. } if !p.open_dialogs.is_empty() => continue,
-            _ => ?
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                if !p.open_dialogs.is_empty() || std.sys.Clock.now() < deadline { continue }
+                fail BrowserError { message: "Browser response timeout" }
+            }
+            std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
+            e => fail e,
         }
         if count == 0 {
-            // The transport of a connected browser ends with the connection.
-            fail BrowserError { message: if p.attachment.connected { "Target page, context or browser has been closed" } else { "Browser closed the debugging pipe" } }
+            fail p.pipe_closed_error()
         }
     }
 }
@@ -566,8 +619,8 @@ fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = 
     let active = p.session.clone()
     let session = if p.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":${std.json.encode(p.session)}" }
     let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":${p.default_scope(method, params)}$session}\0"
-    p.process.write_all(request)?
-    let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 10000000000 }
+    p.write_pipe(request)?
+    let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { DEFAULT_CALL_TIMEOUT_NS }
     let started = std.sys.Clock.now()
     let deadline = started + limit_ns
     loop {

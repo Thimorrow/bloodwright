@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,10 +13,10 @@ const { chromium } = await import('../index.js');
 test('launch defaults pass through validation for ordinary and persistent browsers', async t => {
   const defaults = chromium._playwright._defaultLaunchOptions;
   t.after(() => { delete defaults.args; });
-  defaults.args = ['--no-sandbox'];
+  defaults.args = ['--remote-debugging-address=0.0.0.0'];
   await assert.rejects(chromium.launch(), /Unsupported browser argument/);
   await assert.rejects(chromium.launchPersistentContext(''), /Unsupported browser argument/);
-  assert.deepEqual(defaults.args, ['--no-sandbox']);
+  assert.deepEqual(defaults.args, ['--remote-debugging-address=0.0.0.0']);
 });
 
 test('headed launch checks the requested Linux display before starting the driver', {
@@ -99,7 +101,7 @@ test('Selenium launch rejects unsafe destinations and switches before opening a 
   await assert.rejects(chromium.launch(), /loopback/);
   process.env.SELENIUM_REMOTE_URL = 'http://127.0.0.1:4444/wd/hub';
   await assert.rejects(firefox.launch(), /only supported by Chromium/);
-  await assert.rejects(chromium.launch({args:['--no-sandbox']}), /Unsupported browser argument/);
+  await assert.rejects(chromium.launch({args:['--remote-debugging-address=0.0.0.0']}), /Unsupported browser argument/);
   await assert.rejects(chromium.launch({args:['--remote-debugging-port=9339']}), /manages the debugging port/);
 });
 
@@ -130,4 +132,63 @@ test('launch timeout reaps a driver stalled at browser.version', async t => {
   }), /Timeout 2000ms/);
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
+});
+
+test('a driver that stays alive after losing its pipe or browser cannot block the client', {
+  skip:process.platform === 'win32', timeout:20000,
+}, async () => {
+  const launch = async () => {
+    const driverPath = join(import.meta.dirname, '../fixtures/driver.js');
+    const browser = await chromium.launch({driverPath, executablePath:process.execPath});
+    return {browser, page:await browser.newPage()};
+  };
+  await Promise.all([
+    (async () => {
+      const {browser, page} = await launch();
+      await page.click('.close-stdin');
+      await new Promise(resolve => setTimeout(resolve, 200));
+      await assert.rejects(page.title(), /EPIPE|closed|exited/i);
+      await browser.close().catch(() => {});
+    })(),
+    (async () => {
+      const {browser, page} = await launch();
+      await assert.rejects(page.click('.browser-closed'), /Browser closed the debugging pipe \(signal 9\)/);
+      await browser.close().catch(() => {});
+      assert.equal(browser.isConnected(), false);
+    })(),
+  ]);
+});
+
+test('a driver stops with the process group of a killed test worker', {
+  skip:process.platform === 'win32', timeout:20000,
+}, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-killed-worker-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const pidFile = join(dir, 'pid');
+  // The runner starts each worker as a group leader and kills that group.
+  const worker = spawn(process.execPath, ['--input-type=module', '-e', `
+    const { chromium } = await import(${JSON.stringify(new URL('../index.js', import.meta.url).href)});
+    await chromium.launch({driverPath:${JSON.stringify(join(import.meta.dirname, '../fixtures/driver.js'))},
+      executablePath:process.execPath, env:{MOCK_STALL_VERSION:${JSON.stringify(pidFile)}}});
+  `], {detached:true, stdio:'ignore'});
+  const exited = once(worker, 'exit');
+  t.after(() => { try { process.kill(-worker.pid, 'SIGKILL'); } catch {} });
+  while (!existsSync(pidFile) || !readFileSync(pidFile, 'utf8')) {
+    t.signal.throwIfAborted();
+    assert.equal(worker.exitCode ?? worker.signalCode, null, 'the worker stopped before its driver started');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(pid, 'SIGKILL'); } catch {} });
+  process.kill(-worker.pid, 'SIGKILL');
+  await exited;
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      // A container's first process may leave killed orphans as zombies.
+      return process.platform !== 'linux' || !readFileSync(`/proc/${pid}/stat`, 'utf8').includes(') Z ');
+    } catch { return false; }
+  };
+  for (const end = Date.now() + 2000; alive() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(alive(), false);
 });

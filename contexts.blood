@@ -152,7 +152,7 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
 
 priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let deadline = std.sys.Clock.now() + 10000000000
+    let deadline = std.sys.Clock.now() + DEFAULT_CALL_TIMEOUT_NS
     while p.spare.waiting != 0 {
         let raw = p.receive(deadline)?
         p.observe(std.json.Cursor.new(raw))?

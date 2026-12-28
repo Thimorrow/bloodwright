@@ -41,7 +41,7 @@ test('launch options are validated with Playwright messages', async () => {
   await assert.rejects(chromium.launch({args:['--user-data-dir=x']}), profile);
   await assert.rejects(chromium.launch({userDataDir:'x'}), /userDataDir option is not supported/);
   await assert.rejects(chromium.launch({args:['--remote-debugging-pipe']}), /manages remote debugging connection/);
-  await assert.rejects(chromium.launch({args:['--no-sandbox']}), /Unsupported browser argument/);
+  await assert.rejects(chromium.launch({args:['--remote-debugging-address=0.0.0.0']}), /Unsupported browser argument/);
   assert.deepEqual(checkLaunchArgs('chromium', ['--disable-web-security']), ['--disable-web-security']);
 });
 

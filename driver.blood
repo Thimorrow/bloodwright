@@ -109,6 +109,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         return ""
     }
     if c.method == "browser.version" { return p.browser_version()? }
+    if !p.pipe_closed.is_empty() { fail BrowserError { message: p.pipe_closed.clone() } }
     if c.method == "browser.startTracing" {
         if !c.page.is_empty() { let _ = p.validate_tab(c.context, c.page)? }
         p.begin_performance_trace(c.page, c.value)?
@@ -648,13 +649,22 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             return .Some(request)
         }
         if browser.client_eof() { return .None }
+        if !browser.pipe_closed.is_empty() {
+            // Notify the client immediately so disconnected/isConnected update
+            // and unwind serve() into active.close() to release temporary files.
+            std.sys.Stdio.write_out("{\"event\":\"browserClosed\",\"message\":${std.json.encode(browser.pipe_closed)}}\n")?
+            return .None
+        }
         // Drain any already-buffered browser frames immediately, yielding as
         // soon as a client command arrives.
         let drained = false
         while browser.has_pending() && !browser.has_client_line() {
             let ok = try { browser.pump_within(500000)? } catch {
                 BrowserError { message } => {
-                    if message == "Browser closed the debugging pipe" { return .None }
+                    if message.starts_with("Browser closed the debugging pipe") || message == "Target page, context or browser has been closed" {
+                        browser.pipe_closed = message
+                        break
+                    }
                     false
                 },
                 std.json.Bad { .. } | std.Malformed { .. } => false,
@@ -663,6 +673,7 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             if !ok { break }
             drained = true
         }
+        if !browser.pipe_closed.is_empty() { continue }
         if drained {
             idle_us = 0
             continue
@@ -671,8 +682,12 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
         let slice_ns: u64 = if idle_us < 20000 { 500000 } else if idle_us < 100000 { 1000000 } else if idle_us < 300000 { 4000000 } else { 12000000 }
         let got = try { browser.pump_within(slice_ns)? } catch {
             BrowserError { message } => {
-                if message == "Browser closed the debugging pipe" { return .None }
-                false
+                if message.starts_with("Browser closed the debugging pipe") || message == "Target page, context or browser has been closed" {
+                    browser.pipe_closed = message
+                    false
+                } else {
+                    false
+                }
             },
             std.json.Bad { .. } | std.Malformed { .. } => false,
             _ => ?
@@ -721,6 +736,10 @@ fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
                 .Some(active) => {
                     let close_err = try {
                         defer active.close()?
+                        let browser_pid = active.browser_pid()
+                        if browser_pid > 0 {
+                            std.sys.Stdio.write_out("{\"event\":\"browserPid\",\"pid\":$browser_pid}\n")?
+                        }
                         if opt_first is .Some(initial) {
                             let request = initial.clone()
                             loop {
@@ -738,7 +757,11 @@ fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
                         std.sys.IoError { kind, path } => "I/O error: ${kind.message()}: $path",
                     }
                     if !close_err.is_empty() {
-                        loop_error.with { mut e => e = close_err.clone() }
+                        // Slot 0 (pump_stdin_feed) can still be blocked on read(0)
+                        // waiting for the client. Exit immediately after active.close()
+                        // has reaped the browser so the driver never deadlocks on shutdown.
+                        std.sys.Stdio.eprintln("Browser error: $close_err")
+                        std.sys.Process.exit(1)
                     }
                 }
                 .None => {}

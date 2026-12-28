@@ -78,10 +78,13 @@ export class Driver {
   #eventWaiters = new Set();
   #blockingRoutes = 0;
   #child;
+  #browserPid;
+  #hasTransport = false;
   #probeVersion;
   #profileConflict = false;
   #exited;
   #onClose;
+  #exitHook;
   #shutdownAcknowledged = false;
   #failure;
   #shutdownRequested = false;
@@ -141,6 +144,7 @@ export class Driver {
       env[key] = engine;
     }
     // Alternative drivers can be used without installing a browser.
+    this.#hasTransport = Boolean(setup?.transport);
     this.#probeVersion = !setup?.transport && Boolean(executable && findExecutable(executable));
     const driver = driverPath || env.BLOOD_DRIVER || './form-test';
     // Windows CreateProcess does not recognize Node shebangs.
@@ -148,8 +152,21 @@ export class Driver {
     const profile = engine === 'chromium' && setup?.persistent && setup.profile;
     if (profile && persistentProfiles.has(profile)) throw Error(profileError);
     const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
-      env, stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
+      env,
+      stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
     });
+    if (process.platform !== 'win32') {
+      const onExit = () => this.#killTree();
+      this.#exitHook = onExit;
+      process.once('exit', onExit);
+      child.once('close', () => {
+        this.#browserPid = undefined;
+        if (this.#exitHook) {
+          process.off('exit', this.#exitHook);
+          this.#exitHook = undefined;
+        }
+      });
+    }
     if (profile) {
       persistentProfiles.add(profile);
       child.once('close', () => persistentProfiles.delete(profile));
@@ -192,8 +209,16 @@ export class Driver {
       });
     });
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    for (const stream of [child, child.stdin, lines])
+    for (const stream of [child, lines])
       stream.on('error', error => this.#fail(error));
+    child.stdin.on('error', error => {
+      // On EPIPE the driver may have already written a final browserClosed
+      // diagnostic on stdout before exiting; let stdout drain before failing.
+      if (error?.code !== 'EPIPE' && error?.code !== 'ERR_STREAM_DESTROYED')
+        return this.#fail(error);
+      // A driver can also close stdin and stay alive without a diagnostic.
+      setTimeout(() => { if (!this.#failure) this.#fail(error); }, 1000).unref();
+    });
     lines.on('line', line => this.#receive(line));
     lines.on('close', () => {
       if (!this.#shutdownAcknowledged)
@@ -358,7 +383,10 @@ export class Driver {
     const reply = { id, method, page, ...Promise.withResolvers() };
     this.#pending = reply;
     const written = new Promise((resolve, reject) => {
-      this.#child.stdin.write(JSON.stringify(request) + '\n', error => error ? reject(error) : resolve());
+      this.#child.stdin.write(JSON.stringify(request) + '\n', error => {
+        if (!error || error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') resolve();
+        else reject(error);
+      });
     });
     const [result] = await Promise.all([reply.promise, written]);
     // Deliver the notification in the caller's async context. The pipe
@@ -382,6 +410,21 @@ export class Driver {
       this.pushEvents = Boolean(response.pushEvents);
       return;
     }
+    if (response?.event === 'browserPid') {
+      if (Number.isInteger(response.pid) && response.pid > 0) this.#browserPid = response.pid;
+      return;
+    }
+    if (response?.event === 'browserClosed') {
+      // Browser has already exited; clear its PID before reporting closure so
+      // #killTree() never signals a reused process group while letting the
+      // driver unwind and clean up its temporary profile.
+      this.#browserPid = undefined;
+      const message = typeof response.message === 'string' && response.message
+        ? response.message
+        : 'Browser closed the debugging pipe';
+      this.#fail(new Error(message), { preserveChild: true });
+      return;
+    }
     const allowEvent = Boolean(pending || this.pushEvents);
     if (allowEvent && ['signal','dialog','filechooser'].includes(response?.event)) {
       if (response.serviceWorker && response.event === 'signal') {
@@ -391,7 +434,7 @@ export class Driver {
         return;
       }
       const page = this.pages.get(response.page);
-      const reply = result => this.#child.stdin.write(JSON.stringify(result) + '\n');
+      const reply = result => this.#writeLine(result);
       try {
         if (response.event === 'dialog' && (!page || pending?.method === 'closeBrowser')) reply({id:response.id,accept:false});
         else page?._signal(response,reply);
@@ -464,7 +507,7 @@ export class Driver {
     }
     if (allowEvent && response?.event === 'route') {
       if (pending?.method === 'closeBrowser') {
-        this.#child.stdin.write(JSON.stringify({id:response.id, action:'abort'}) + '\n');
+        this.#writeLine({id:response.id, action:'abort'});
         return;
       }
       const handler = response.serviceWorker ? this.#handleSwRoute(response) : this.#handleRoute(response, pending);
@@ -491,7 +534,7 @@ export class Driver {
 
   async #handleRoute(event, pending) {
     const page = this.pages.get(event.page);
-    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    const write = result => this.#writeLine({id:event.id, ...result});
     // A stalled request stays paused in the browser without a decision.
     const decide = result => write(result.action === 'stall' ? {action:'defer'} : result);
     // A click can deliver a navigation request before mouse-up returns.
@@ -565,7 +608,7 @@ export class Driver {
 
   async #handleSwRoute(event) {
     const context = this.contexts.get(event.context);
-    const write = result => this.#child.stdin.write(JSON.stringify({id:event.id, ...result}) + '\n');
+    const write = result => this.#writeLine({id:event.id, ...result});
     if (!context || !context._routes?.length) return write({action:'continue'});
     const request = context._serviceWorkers.routeRequest(event.serviceWorker, event);
     if (!request) return write({action:'continue'});
@@ -604,12 +647,46 @@ export class Driver {
     }
   }
 
+  #writeLine(payload) {
+    if (this.#failure || !this.#child.stdin || this.#child.stdin.destroyed || this.#child.stdin.writableEnded)
+      return;
+    this.#child.stdin.write(JSON.stringify(payload) + '\n', error => {
+      if (error && !this.#shutdownRequested) this.#fail(error);
+    });
+  }
+
+  #killTree() {
+    if (this.#child.exitCode !== null || this.#child.signalCode !== null)
+      return;
+    if (process.platform !== 'win32') {
+      // Blood spawns the browser child in its own process group, so killing
+      // only the driver would leave stalled browsers orphaned. The driver stays
+      // in our group, so a runner which kills that group stops it as well.
+      // Connected transports (e.g. Selenium) must survive driver exit so they
+      // can clean up any late remote session on EOF.
+      if (this.#browserPid && !this.#hasTransport) {
+        try { process.kill(-this.#browserPid, 'SIGKILL'); } catch (error) {
+          if (error?.code !== 'ESRCH') {
+            try { process.kill(this.#browserPid, 'SIGKILL'); } catch {}
+          }
+        }
+      }
+    }
+    this.#child.kill('SIGKILL');
+  }
+
   // Give up on a driver which cannot answer in time.
   abort(error) { this.#fail(error); }
 
-  #fail(error) {
-    if (this.#failure)
+  #fail(error, { preserveChild = false } = {}) {
+    if (this.#failure) {
+      if (!preserveChild) {
+        this.#killTree();
+        this.#child.stdout?.destroy();
+        this.#child.stderr?.destroy();
+      }
       return;
+    }
     this.#failure = error;
     for (const wake of [...this.#eventWaiters]) wake(error);
     this.#eventWaiters.clear();
@@ -618,8 +695,15 @@ export class Driver {
     this.#onClose();
     this.#pending?.reject(error);
     this.#pending = undefined;
-    if (this.#child.exitCode === null && this.#child.signalCode === null)
-      this.#child.kill('SIGKILL');
+    if (preserveChild) {
+      // Let the driver finish unwinding active.close() (profile/downloads cleanup).
+      this.#child.stdin?.end();
+      return;
+    }
+    this.#killTree();
+    // Release inherited stdio handles so close() cannot hang on escaped descendants.
+    this.#child.stdout?.destroy();
+    this.#child.stderr?.destroy();
   }
 
   async close({abort = false} = {}) {
@@ -648,8 +732,9 @@ export class Driver {
       this.#fail(error);
       throw error;
     } finally {
-      clearTimeout(timer);
+      // A driver kept alive to clean up after its browser can stall as well.
       await this.#exited;
+      clearTimeout(timer);
     }
   }
 }

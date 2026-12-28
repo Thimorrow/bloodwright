@@ -18,12 +18,42 @@ import { driverProxy, launchProxy } from './proxy.js';
 import { hooks } from './instrumentation.js';
 import { openCertificateProxy } from './client-certificates.js';
 
-const allowedSwitches = new Set(['--use-mock-keychain', '--password-store=basic',
+const allowedSwitches = new Set([
+  '--use-mock-keychain', '--password-store=basic',
   '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--disable-http2', '--site-per-process', '--enable-features=WebMCP',
   '--enable-features=IsolateSandboxedIframes',
   '--enable-features=AllowDevtoolsConnectedDiscard',
-  '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars']);
+  '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars',
+  // Explicit container/CI sandbox opt-in (never enabled by default).
+  '--no-sandbox', '--disable-setuid-sandbox', '--no-zygote',
+  // Shared memory, GPU, and headless Linux switches.
+  '--disable-dev-shm-usage', '--disable-gpu', '--disable-gpu-compositing',
+  '--disable-software-rasterizer', '--enable-unsafe-swiftshader',
+  '--headless=new', '--headless=old',
+  // Standard Playwright/CI switches.
+  '--disable-extensions', '--disable-background-networking', '--disable-default-apps',
+  '--disable-sync', '--disable-translate', '--metrics-recording-only',
+  '--mute-audio', '--no-first-run', '--no-default-browser-check',
+  '--hide-scrollbars', '--single-process',
+]);
+const allowedUseGl = new Set(['angle', 'egl', 'swiftshader', 'swiftshader-webgl', 'desktop', 'disabled', 'osmesa', 'vulkan']);
+const allowedUseAngle = new Set(['swiftshader', 'swiftshader-webgl', 'gl', 'gles', 'vulkan', 'd3d11', 'metal', 'default']);
+const allowedColorProfiles = new Set(['srgb', 'scrgb-linear', 'display-p3-d65', 'generic-rgb', 'color-spin-gamma24', 'rec2020']);
+const WINDOW_SIZE = /^--window-size=([1-9]\d{0,4}),([1-9]\d{0,4})$/;
+const LANG_FLAG = /^--lang=[A-Za-z0-9_-]{1,35}$/;
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
+
+function isAllowedFlagValue(arg) {
+  if (arg.startsWith('--use-gl=')) return allowedUseGl.has(arg.slice('--use-gl='.length));
+  if (arg.startsWith('--use-angle=')) return allowedUseAngle.has(arg.slice('--use-angle='.length));
+  if (arg.startsWith('--force-color-profile=')) return allowedColorProfiles.has(arg.slice('--force-color-profile='.length));
+  const size = WINDOW_SIZE.exec(arg);
+  if (size) {
+    const w = Number(size[1]), h = Number(size[2]);
+    return w >= 1 && w <= 16384 && h >= 1 && h <= 16384;
+  }
+  return LANG_FLAG.test(arg);
+}
 
 function localResolverRules(arg) {
   const prefix = '--host-resolver-rules=';
@@ -37,9 +67,10 @@ function localResolverRules(arg) {
   });
 }
 
-// The driver repeats this check. It never passes on a switch which could
-// weaken the sandbox or expose the port to a network. --disable-web-security
-// is an explicit caller choice for testing cross-origin pages.
+// The driver repeats this check. The sandbox stays enabled by default; callers
+// may explicitly opt into standard Linux/CI/container switches (such as
+// --no-sandbox) and --disable-web-security. Unknown or dangerous switches
+// (such as --remote-debugging-address or --user-data-dir) are refused.
 export function checkLaunchArgs(engine, args, persistent = false) {
   if (args === undefined || (Array.isArray(args) && !args.length)) return undefined;
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw TypeError('args must be an array of strings');
@@ -59,7 +90,7 @@ export function checkLaunchArgs(engine, args, persistent = false) {
     if (arg.startsWith('--user-data-dir'))
       throw Error("Pass userDataDir parameter to 'browserType.launchPersistentContext' instead of specifying '--user-data-dir' argument");
     if (arg.startsWith('--remote-debugging-pipe')) throw Error('Playwright manages remote debugging connection itself.');
-    if (!allowedSwitches.has(arg) && !localResolverRules(arg) && !/^--user-agent=[\x20-\x7e]+$/.test(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
+    if (!allowedSwitches.has(arg) && !isAllowedFlagValue(arg) && !localResolverRules(arg) && !/^--user-agent=[\x20-\x7e]+$/.test(arg) && !(Number(PORT.exec(arg)?.[1] ?? NaN) <= 65535))
       throw Error('Unsupported browser argument ' + arg);
   }
   if (extensions.get('--load-extension') !== extensions.get('--disable-extensions-except'))

@@ -52,9 +52,10 @@ async function eventually(check) {
 
 test('launch args reject arbitrary feature switches and unsafe flags', async () => {
   assert.deepEqual(checkLaunchArgs('chromium', ['--disable-http2']), ['--disable-http2']);
-  for (const arg of ['--no-sandbox', '--disable-setuid-sandbox', '--remote-debugging-address=0.0.0.0',
+  for (const arg of ['--disable-gpu-sandbox', '--remote-debugging-address=0.0.0.0',
     '--remote-debugging-port', '--remote-debugging-port=', '--remote-debugging-port=65536', '--remote-debugging-port=1 --no-sandbox',
-    '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other']) {
+    '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other',
+    '--use-gl=foo;bar', '--use-gl=', '--window-size=0,0', '--lang=en;rm', '--force-color-profile=hdr', '--no-sandbox --foo']) {
     await assert.rejects(chromium.launch({args:[arg]}), /Unsupported browser argument/, arg);
   }
   for (const rule of ['MAP * 127.0.0.1', 'MAP app.test 192.0.2.1', 'MAP example.com 127.0.0.1',
@@ -77,7 +78,7 @@ test('Firefox can launch and close a temporary persistent context', {skip:!proce
 
 test('the driver refuses unsafe args without the client check', {skip:!process.env.CHROMIUM}, async () => {
   const { Driver } = await import('../driver.js');
-  const driver = new Driver({engine:'chromium', setup:{args:['--no-sandbox']}}, () => {});
+  const driver = new Driver({engine:'chromium', setup:{args:['--remote-debugging-address=0.0.0.0']}}, () => {});
   // The initial version probe now contacts the driver before newContext.
   await assert.rejects(driver.ready(), /driver exited|closed stdout|EPIPE/);
 });
