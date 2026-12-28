@@ -21,7 +21,7 @@ test('headed launch checks the requested Linux display before starting the drive
   skip:process.platform !== 'linux',
 }, async () => {
   await assert.rejects(chromium.launch({headless:false, env:{}}), /XServer.*xvfb-run/);
-  await assert.rejects(chromium.launchServer({headless:false, env:{DISPLAY:':1'}}), /not supported for browser servers/);
+  await assert.rejects(chromium.launchServer({headless:false, env:{}}), /XServer.*xvfb-run/);
 });
 
 test('headed mode opens the full Chromium build with its sandbox', {
@@ -118,4 +118,16 @@ test('Selenium removes the Grid session if the debugger address is missing', {ti
   const __testHookSeleniumRemoteURL = 'http://127.0.0.1:' + server.address().port + '/wd/hub';
   await assert.rejects(chromium.launch({__testHookSeleniumRemoteURL}), /Missing Selenium debugger address/);
   assert.deepEqual(requests, [['POST', '/wd/hub/session'], ['DELETE', '/wd/hub/session/test-session']]);
+});
+
+test('launch timeout reaps a driver stalled at browser.version', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-stuck-launch-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const driverPath = join(import.meta.dirname, '../fixtures/driver.js');
+  const pidFile = join(dir, 'pid');
+  await assert.rejects(chromium.launch({
+    driverPath, executablePath:process.execPath, env:{MOCK_STALL_VERSION:pidFile}, timeout:2000,
+  }), /Timeout 2000ms/);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
 });

@@ -460,3 +460,26 @@ test('continues issuing events after closing reused page, resets routeWebSocket,
     }
   });
 });
+
+test('reuse restores offline mode and headers on surviving and new pages', async () => {
+  await withServer({'/headers': (req, res) => res.end(req.headers['x-session'] ?? 'absent')}, async ({origin}) => {
+    await withLaunchScenario(async ({reusedContext}) => {
+      for (const options of [{}, {extraHTTPHeaders:{'x-session':'original'}}]) {
+        const first = await reusedContext(options);
+        const page = await first.newPage();
+        await first.setExtraHTTPHeaders({'x-session':'changed'});
+        assert.equal(await (await page.goto(origin + '/headers')).text(), 'changed');
+        await page.setExtraHTTPHeaders({'x-session':'page override'});
+        await first.setOffline(true);
+        const next = await reusedContext(options);
+        assert.equal(next, first);
+        for (const target of [page, await next.newPage()])
+          assert.equal(await (await target.goto(origin + '/headers')).text(), options.extraHTTPHeaders?.['x-session'] ?? 'absent');
+      }
+      const offline = await reusedContext({offline:true});
+      await offline.setOffline(false);
+      assert.equal(await reusedContext({offline:true}), offline);
+      await assert.rejects((await offline.newPage()).goto(origin + '/headers'), /ERR_INTERNET_DISCONNECTED/);
+    });
+  });
+});

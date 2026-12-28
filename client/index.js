@@ -84,17 +84,27 @@ export function _browserTypeImpl(type, engine) {
       const headed = options.headless === false;
       // Otherwise start the driver now, with the environment the caller has set.
       if (args) await requireFreePort(args);
-      return runBeforeLaunch(options, async () => {
-        // The driver reads the environment while it is constructed.
-        const browser = withEnvironment(options.env, () => new Browser(type, { ...options, proxy, engine,
-          setup: args || Object.keys(ignored).length || proxy || headed ?
-            {args, ...(headed && {headed}), ...ignored, proxy:driverProxy(proxy)} : undefined }));
-        await browser._driver.ready();
-        if (args) await watchBrowser(browser, args);
-        installCloseHook(browser, options);
-        hooks.browserLaunched?.(browser);
-        return browser;
-      }, options.executablePath || browserExecutablePath(engine, headed));
+      let browser;
+      try {
+        return await runBeforeLaunch(options, async () => {
+          // The driver reads the environment while it is constructed.
+          browser = withEnvironment(options.env, () => new Browser(type, { ...options, proxy, engine,
+            setup: args || Object.keys(ignored).length || proxy || headed ?
+              {args, ...(headed && {headed}), ...ignored, proxy:driverProxy(proxy)} : undefined }));
+          await browser._driver.ready();
+          if (args) await watchBrowser(browser, args);
+          installCloseHook(browser, options);
+          hooks.browserLaunched?.(browser);
+          return browser;
+        }, options.executablePath || browserExecutablePath(engine, headed));
+      } catch (error) {
+        // A timeout can win while ready() is still waiting for browser.version.
+        if (browser) {
+          browser._driver.abort(error);
+          await browser.close().catch(() => {});
+        }
+        throw error;
+      }
     },
     async launchPersistentContext(userDataDir, options) {
       return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));

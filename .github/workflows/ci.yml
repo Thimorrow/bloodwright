@@ -72,7 +72,7 @@ jobs:
           blood lint
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
-      - name: Build release binaries and install Chromium
+      - name: Build release binaries and install Chromium and Firefox
         run: |
           # Match ./pw install. System Chrome can differ in CDP port-file
           # behavior and cross-origin frame isolation from Headless Shell.
@@ -81,7 +81,7 @@ jobs:
           # Download while the compiler runs. wait reports a failed install.
           (
             npm ci --prefix bench --ignore-scripts --no-audit --no-fund
-            PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium
+            PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox
           ) & install=$!
           ./pw build
           wait "$install"
@@ -98,6 +98,8 @@ jobs:
           . ./tools/engines.sh
           [[ "${CHROMIUM:-}" == "$PW_BROWSER_DIR/"* && -x "$CHROMIUM" ]]
           "$CHROMIUM" --version
+          [[ "${FIREFOX:-}" == "$PW_BROWSER_DIR/"* && -x "$FIREFOX" ]]
+          "$FIREFOX" --version
           # Each file runs in its own process and passes when it exits with 0.
           node --test --test-concurrency=4 \
             tools/runner-test.mjs \

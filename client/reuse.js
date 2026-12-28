@@ -391,6 +391,12 @@ async function resetForReuse(context, state, options) {
   if (page && !page.isClosed())
     await page.goto('about:blank').catch(() => {});
 
+  // Reset mutable network state before restoring storage for the next user.
+  // Page headers take precedence over context headers, even after navigation.
+  if (page?._headers && !page.isClosed()) await page.setExtraHTTPHeaders({});
+  await context.setExtraHTTPHeaders(options.extraHTTPHeaders ?? {});
+  await context.setOffline(options.offline ?? false);
+
   // 7. Dispose tracked context and page bindings / init scripts.
   await disposeAllTracked(state);
 
