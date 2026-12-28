@@ -2,11 +2,15 @@ namespace playwright
 
 // Keep the owner nodes alongside the snapshot while the inspector resolves
 // their browsing context IDs. DOM order and WindowProxy order can differ.
-priv const FRAME_TREE: str = r#"function(inspectOwners) {
+priv const FRAME_TREE: str = r#"function(inspectOwners, webkit) {
     // A primitive crosses the protocol by value, even in reference mode.
     // Shadow-tree frames may be absent from window.frames even after load.
     if (!inspectOwners && !window.length) return location.href
     const frames = [], owners = []
+    // Sandboxing is inherited, so children of an opaque frame are opaque too.
+    // Only opaque frames are inspected through their own window.
+    // A data: document shares its origin with such children.
+    const inherited = webkit && window !== top && origin === 'null' && location.protocol !== 'data:'
     function visit(doc, parent) {
         const view = doc.defaultView
         let index = 0
@@ -14,13 +18,14 @@ priv const FRAME_TREE: str = r#"function(inspectOwners) {
             for (const owner of root.querySelectorAll('*')) {
                 if (owner.shadowRoot) scan(owner.shadowRoot)
                 if (!['iframe','frame'].includes(owner.localName) || !owner.contentWindow) continue
-                const sandboxed = owner.hasAttribute('sandbox') && !(owner.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin')
+                // WebKit logs a console error for each read of an opaque document.
+                const sandboxed = inherited || webkit && owner.hasAttribute('sandbox') && !(owner.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin')
                 const inner = sandboxed ? null : owner.contentDocument
                 const slot = Array.prototype.indexOf.call(view.frames, owner.contentWindow)
                 const id = owners.push(owner)
                 const url = inner?.URL || (owner.hasAttribute('srcdoc') ? 'about:srcdoc' : owner.src) || 'about:blank'
                 frames.push({parent, index:index++, slot, name:owner.name || owner.id || '', url,
-                    opaque:!inner, nested:!inner && !sandboxed && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
+                    opaque:!inner, nested:!inner && owner.contentWindow.length > 0, initial:url === 'about:blank' && owner.src?.startsWith('javascript:')})
                 if (inner) visit(inner, id)
             }
         }
@@ -98,7 +103,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
     // nested, cross-origin and closed-shadow frames.
     let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
     let gesture = if p.engine == "firefox" { ",\"userGesture\":false" } else { "" }
-    let reply = p.call("Runtime.evaluate", "{\"expression\":${std.json.encode("($FRAME_TREE)($inspect_owners)")}$world$gesture}")?
+    let reply = p.call("Runtime.evaluate", "{\"expression\":${std.json.encode("($FRAME_TREE)($inspect_owners, ${p.engine == "webkit"})")}$world$gesture}")?
     let reference = remote_result(reply)?
     if reference.opt_str("value")? is .Some(url) {
         groups.push("{\"main\":${std.json.encode(main)},\"url\":${std.json.encode(url)},\"ids\":[],\"frames\":[]}")

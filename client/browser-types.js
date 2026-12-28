@@ -73,7 +73,7 @@ function headlessShellCandidates() {
     return [
       ...plats.map(p => `chrome-headless-shell-${p}/chrome-headless-shell`),
       ...plats.map(p => `chrome-${p}/headless_shell`),
-      ...(arm ? [] : ['chrome-linux/headless_shell']),
+      'chrome-linux/headless_shell',
     ];
   }
   return [];

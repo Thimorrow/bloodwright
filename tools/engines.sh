@@ -52,13 +52,8 @@ _bw_candidate_in_dir() {
                 if _bw_is_exec "$_exe"; then BW_FOUND=$_exe; return 0; fi
             done
             if [ "$_bw_os" != Darwin ]; then
-                case "$_bw_arch" in
-                    arm64|aarch64) ;;
-                    *)
-                        _exe="$_dir/chrome-linux/headless_shell"
-                        if _bw_is_exec "$_exe"; then BW_FOUND=$_exe; return 0; fi
-                        ;;
-                esac
+                _exe="$_dir/chrome-linux/headless_shell"
+                if _bw_is_exec "$_exe"; then BW_FOUND=$_exe; return 0; fi
             fi
             ;;
         full)

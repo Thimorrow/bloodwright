@@ -131,3 +131,28 @@ test('launch timeout reaps a driver stalled at browser.version', async t => {
   const pid = Number(readFileSync(pidFile, 'utf8'));
   assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
 });
+
+test('a driver that stays alive after losing its pipe or browser cannot block the client', {
+  skip:process.platform === 'win32', timeout:20000,
+}, async () => {
+  const launch = async () => {
+    const driverPath = join(import.meta.dirname, '../fixtures/driver.js');
+    const browser = await chromium.launch({driverPath, executablePath:process.execPath});
+    return {browser, page:await browser.newPage()};
+  };
+  await Promise.all([
+    (async () => {
+      const {browser, page} = await launch();
+      await page.click('.close-stdin');
+      await new Promise(resolve => setTimeout(resolve, 200));
+      await assert.rejects(page.title(), /EPIPE|closed|exited/i);
+      await browser.close().catch(() => {});
+    })(),
+    (async () => {
+      const {browser, page} = await launch();
+      await assert.rejects(page.click('.browser-closed'), /Browser closed the debugging pipe \(signal 9\)/);
+      await browser.close().catch(() => {});
+      assert.equal(browser.isConnected(), false);
+    })(),
+  ]);
+});

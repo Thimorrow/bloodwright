@@ -33,6 +33,9 @@ const requestedEngines = optionValue('engines', process.env.IPC_TEST_ENGINES || 
   .split(',')
   .map(s => s.trim())
   .filter(Boolean);
+if (!requestedEngines.length || requestedEngines.some(name => !['chromium', 'webkit'].includes(name))) {
+  throw new RangeError(`--engines must list chromium or webkit (got ${requestedEngines.join(',')})`);
+}
 const skipMocks = args.includes('--skip-mocks');
 const skipBrowsers = args.includes('--skip-browsers');
 const allowNoSandbox = args.includes('--allow-no-sandbox') || process.env.IPC_TEST_ALLOW_NO_SANDBOX === '1';

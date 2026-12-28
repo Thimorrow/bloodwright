@@ -216,7 +216,9 @@ export class Driver {
       // On EPIPE the driver may have already written a final browserClosed
       // diagnostic on stdout before exiting; let stdout drain before failing.
       if (error?.code !== 'EPIPE' && error?.code !== 'ERR_STREAM_DESTROYED')
-        this.#fail(error);
+        return this.#fail(error);
+      // A driver can also close stdin and stay alive without a diagnostic.
+      setTimeout(() => { if (!this.#failure) this.#fail(error); }, 1000).unref();
     });
     lines.on('line', line => this.#receive(line));
     lines.on('close', () => {
@@ -737,8 +739,9 @@ export class Driver {
       this.#fail(error);
       throw error;
     } finally {
-      clearTimeout(timer);
+      // A driver kept alive to clean up after its browser can stall as well.
       await this.#exited;
+      clearTimeout(timer);
     }
   }
 }

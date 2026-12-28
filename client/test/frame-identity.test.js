@@ -133,4 +133,26 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await assert.rejects(page.evaluate(node => node.innerHTML, body), /Unable to adopt/);
     assert.equal(await page.evaluate(() => location.pathname), '/');
   });
+
+  test(name + ' sandboxed frames keep their children, handles and a quiet console', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    const messages = [];
+    page.on('console', message => messages.push(message.text()));
+    await page.setContent('<iframe name="box" sandbox="allow-scripts" srcdoc="<iframe name=inner srcdoc=child></iframe>"></iframe>' +
+      '<iframe name="late" srcdoc="<b>text</b>"></iframe>');
+    await page.frame({name:'late'}).waitForSelector('b');
+    // Waiting inside the sandboxed frames would itself read their parents.
+    while (!page.frame({name:'inner'})) await page._refreshDocument();
+    // Inspect the complete tree again after every frame has loaded.
+    await page._refreshDocument();
+    assert.ok(page.frames().some(frame => frame.name() === 'inner'));
+    assert.deepEqual(messages, []);
+    if (name === 'webkit') return;
+    // The attribute applies to the next document, not to the loaded one.
+    await page.evaluate(() => document.querySelector('[name=late]').setAttribute('sandbox', 'allow-scripts'));
+    const text = await page.frame({name:'late'}).$('b');
+    assert.equal(await page.evaluate(node => node.textContent, text), 'text');
+  });
 }

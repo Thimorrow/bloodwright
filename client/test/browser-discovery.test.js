@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { _browserExecutablePathForTest } from '../browser-types.js';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
+// Tests replace PATH, but the shell script still needs uname.
+const systemPath = process.env.PATH;
 const enginesScript = join(repoRoot, 'tools/engines.sh');
 
 const isMac = process.platform === 'darwin';
@@ -69,7 +71,8 @@ function withEnv(t, overrides) {
 }
 
 function emptyIsolate(t, prefix) {
-  const base = mkdtempSync(join(tmpdir(), prefix));
+  // The shell reports the physical path of a symlinked macOS temp directory.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const cwd = join(base, 'cwd');
   const repoBrowserDir = join(cwd, '.reference/browsers');
@@ -86,7 +89,7 @@ function emptyIsolate(t, prefix) {
 }
 
 function sourceEngines(cwd, envOverrides) {
-  const env = { PATH: process.env.PATH };
+  const env = { PATH: systemPath };
   for (const [key, value] of Object.entries(envOverrides)) {
     if (value !== undefined) env[key] = value;
   }
