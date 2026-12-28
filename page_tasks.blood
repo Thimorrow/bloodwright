@@ -4,6 +4,7 @@ namespace playwright
 // for a page event. Keep the browser pipe available to other commands. Only
 // the tab that issued the operation can fetch or discard its reply.
 struct PageTask {
+    context: str
     page: str
     kind: str
     reply: str = ""
@@ -22,7 +23,8 @@ fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_sessi
     } else {
         p.send_quietly(p.session, method, params)?
     }
-    p.page_tasks.insert(id, PageTask { page: p.session.clone(), kind: kind.clone() })
+    let context = if p.tabs.get_view(p.session) is .Some(tab) { tab.context.clone() } else { "" }
+    p.page_tasks.insert(id, PageTask { context, page: p.session.clone(), kind: kind.clone() })
     "pending:$id"
 }
 

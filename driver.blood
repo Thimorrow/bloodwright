@@ -196,7 +196,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     }
     if c.method == "page.poll" || c.method == "page.discard" {
         let .Some(id) = (try std.num.parse_u64(c.value)).ok() else { fail BrowserError { message: "Invalid page operation" } }
-        let finished = p.page_tasks.get_view(id) is .Some(task) && task.page == c.page && !task.reply.is_empty()
+        let finished = p.page_tasks.get_view(id) is .Some(task) && task.context == c.context && task.page == c.page && !task.reply.is_empty()
         if !finished { let _ = p.validate_tab(c.context, c.page)? }
         let call_id = if p.page_tasks.get_view(id) is .Some(task) { task.trace_call.clone() } else { "" }
         let result = try { p.poll_task(c.page, c.value, c.method == "page.discard")? } catch {
