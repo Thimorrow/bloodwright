@@ -2,12 +2,15 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false) => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
 "#
 
 const SELECT_TAIL: str = r#"
+    // Highlights and other rarely used parts of the library can follow later.
+    probe.extend = module.link
+    if (extension) module.link(extension)
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
         testIdAttributeName, stableRafCount: 1, isUtilityWorld, customEngines: isUtilityWorld ? customEngines.filter(e => e.contentScript) : customEngines
@@ -250,6 +253,11 @@ const SELECT_TAIL: str = r#"
         if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),frameVisible && this.frameVisible(el)).matches)
         throw Error('Unknown read ' + method)
     }
+    if (warmLayout && document.body) {
+        document.body.getBoundingClientRect()
+        probe.select('body')
+        dom.elementState(document.body, 'visible', true)
+    }
     return probe
 })"#
 
@@ -275,6 +283,20 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
 }
 
+// The rarely used part of the DOM library, as a function for probe.extend().
+fn dom_extension() -> str { DOM_SCRIPT[DOM_EXTENSION_START..DOM_EXTENSION_END].clone() }
+
+// Every document receives these scripts. Leave out indentation and comments.
+// None of them has a string or template that continues on another line.
+priv fn compact_script(source: str) -> str {
+    let lines: Vec<str> = []
+    for line in source.split("\n") {
+        let text = line.trim()
+        if !text.is_empty() && !text.starts_with("//") { lines.push(text) }
+    }
+    std.text.join(lines, "\n")
+}
+
 // Cache the JSON-escaped static body once per browser process so creating a
 // new document probe only encodes the small per-page settings suffix.
 fn Page.dom_expression_json(mut p: Page, utility: bool = false) -> str {
@@ -283,13 +305,17 @@ fn Page.dom_expression_json(mut p: Page, utility: bool = false) -> str {
     p.dom_expression_with(settings, disabled, utility)
 }
 
-priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabled: bool, utility: bool) -> str {
+priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabled: bool, utility: bool, warm_layout: bool = false) -> str {
     if p.probe_json_prefix.is_empty() {
-        let head = "$SELECT_HEAD$DOM_SCRIPT\nprobe.control=$CONTROL;\nprobe.expect=$EXPECT;\n$SELECT_TAIL($PROBE,"
+        let own = compact_script("probe.control=$CONTROL;\nprobe.expect=$EXPECT;\n$SELECT_TAIL($PROBE,")
+        let head = "${compact_script(SELECT_HEAD)}\n${DOM_SCRIPT[0..DOM_CORE_END]}\n$own"
         let encoded = std.json.encode(head)
         p.probe_json_prefix = encoded[0..encoded.len() - 1].clone()
     }
-    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive})"
+    // An agent asks for locators in other languages without naming a script to
+    // load. Its few pages get the entire library, those of a test suite do not.
+    let extension = if p.interactive { "null" } else { dom_extension() }
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout)"
     let encoded_tail = std.json.encode(tail)
     "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
 }
@@ -311,7 +337,7 @@ fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
     // The client registers custom engines per page, which needs a new helper.
     if p.selector_settings.get_view(p.session) is .Some(settings) && settings.engines != "[]" { return }
     let session = p.spare.session.clone()
-    let expression = p.dom_expression_with(SelectorSettings {}, false, false)
+    let expression = p.dom_expression_with(SelectorSettings {}, false, false, p.is_blood)
     let id = p.id + 1
     p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
     p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })

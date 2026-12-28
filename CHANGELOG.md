@@ -3,9 +3,10 @@
 ## Unreleased
 
 - `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
+- Reduced runner startup and per-test overhead across Blood Browser and Chromium: native Node TypeScript loading without eager `typescript.js`, in-process npm CLI wrapper (`tools/npm/bin.mjs`), lazy client/reporter/server imports, batched CDP page setup and `reuseContext` single-page resets, split core/lazy `DOM_SCRIPT` probe (−53% wire size on hot paths), zero-polling channel multiplexing in the Blood driver, fast-path `PageTask` completion, dynamic worker file stealing, early worker standby boot, and Blood Browser spare layout/utility-world pre-warming.
+- Fixed JSON line framing in `client/driver.js` so raw U+2028/U+2029 characters inside JSON payloads no longer split replies, and fixed a WebKit `setOffline` race when popups close mid-update.
 
 ## 0.1.3
-
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.
 - Chromium accepts common Linux and container launch arguments such as `--disable-dev-shm-usage` and `--use-gl=angle`. `--no-sandbox` works only if you pass it yourself. The sandbox stays on by default.
 - Bloodwright finds browsers in the standard Playwright caches. If no cache has the pinned revision, it uses the newest one in the first cache with that browser.

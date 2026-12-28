@@ -7,8 +7,162 @@ pub struct BrowserError { message: str }
 // do not abort prematurely on startup commands like browser.version.
 priv const DEFAULT_CALL_TIMEOUT_NS: u64 = 30000000000
 
+// Everything which can end the driver's wait arrives through one channel.
+priv enum DriverEvent {
+    Client(str),
+    ClientFailed(str),
+    ClientEnded,
+    Browser(std.bytes.Bytes),
+    BrowserEnded,
+}
+
+// The browser process and the two directions of its protocol. Commands always go
+// through IoChild. Its output pipe can only be read by its owner, which cannot
+// wait for the client as well. The driver therefore sends browser output through
+// a private FIFO, and a reader task forwards it to the event channel. Without a
+// FIFO, for example on Windows, IoChild carries the output too.
+pub struct BrowserPipe {
+    child: std.sys.IoChild
+    fifo: str = ""
+    events: Option<std.sync.Channel<DriverEvent>> = .None
+    output: std.bytes.Bytes
+    output_ended: bool = false
+    lines: Vec<str> = []
+    client_error: str = ""
+    client_ended: bool = false
+}
+
+priv fn sh_quote(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
+priv fn make_fifo(path: str) -> bool needs { std.sys.Process } {
+    if std.os.windows() { return false }
+    let cmd = std.sys.command("mkfifo")
+    cmd.args = ["-m", "600", path.clone()]
+    try { std.sys.Process.run_status(cmd)?.status == .Code(0) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn BrowserPipe.spawn(cmd: std.sys.Command, fifo: str) -> BrowserPipe needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    if fifo.is_empty() || !make_fifo(fifo) {
+        return BrowserPipe { child: std.sys.spawn_io(cmd, opts)?, output: std.bytes.Bytes.new() }
+    }
+    // Opening the FIFO blocks until pump_browser_output opens it, so leave this
+    // to the shell. exec keeps the process ID of the command.
+    opts.stdout = .Null
+    let redirected = cmd.clone()
+    let redirect = "exec >${sh_quote(fifo)}; "
+    if cmd.program == "/bin/sh" && cmd.args.len() > 1 && cmd.args[0] == "-c" {
+        redirected.args[1] = "$redirect${cmd.args[1]}"
+    } else {
+        redirected.program = "/bin/sh"
+        redirected.args = ["-c", "${redirect}exec \"$$0\" \"$$@\"", cmd.program.clone()]
+        for arg in cmd.args { redirected.args.push(arg.clone()) }
+    }
+    BrowserPipe { child: std.sys.spawn_io(redirected, opts)?, fifo: fifo.clone(), output: std.bytes.Bytes.new() }
+}
+
+// One read normally takes everything the browser has queued.
+priv const OUTPUT_BLOCK_BYTES: u64 = 65536
+
+fn pump_browser_output(move sink: std.sync.Sink<DriverEvent>, fifo: str) needs { std.sys.Fs } {
+    defer sink.release()
+    let fd = try { std.sys.Fs.open(fifo, .Read)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = sink.send(.BrowserEnded)
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        let block = std.bytes.Bytes.with_capacity(OUTPUT_BLOCK_BYTES)
+        let count = try { std.sys.Fs.read_some_max(fd, mut block, OUTPUT_BLOCK_BYTES)? } catch { std.sys.IoError { .. } => 0 }
+        if count == 0 {
+            let _ = sink.send(.BrowserEnded)
+            return
+        }
+        let released = block.view_of()[count - 1] == 10
+        // A closing driver no longer listens, but its browser may still write.
+        if sink.send(.Browser(move block)) is .Err(_) && released { return }
+    }
+}
+
+// End pump_browser_output even if the browser never opened the FIFO, or if one
+// of its descendants still holds it. Opening both ends does not block.
+priv fn release_browser_output(fifo: str) needs { std.sys.Fs } {
+    if fifo.is_empty() { return }
+    let fd = try { std.sys.Fs.open(fifo, .ReadWrite)? } catch { std.sys.IoError { .. } => return }
+    let _ = try { std.sys.Fs.write_all(fd, "\n")?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn BrowserPipe.pid(b: BrowserPipe) -> u32 { b.child.pid() }
+priv fn BrowserPipe.try_wait(mut b: BrowserPipe) -> Option<std.sys.Exit> fails { std.sys.IoError } { b.child.try_wait()? }
+fn BrowserPipe.write_all(mut b: BrowserPipe, data: str) fails { std.sys.IoError } { b.child.write_all(data)? }
+
+fn BrowserPipe.connect(mut b: BrowserPipe, move ch: std.sync.Channel<DriverEvent>) {
+    match move std.mem.replace(mut b.events, .Some(move ch)) { .Some(old) => old.release(), .None => {} }
+}
+
+fn BrowserPipe.is_shared(b: BrowserPipe) -> bool { !b.fifo.is_empty() && b.events is .Some(_) }
+fn BrowserPipe.has_output(b: BrowserPipe) -> bool { !b.output.is_empty() || b.output_ended }
+
+priv fn BrowserPipe.take(mut b: BrowserPipe, move event: DriverEvent) {
+    match move event {
+        .Client(line) => b.lines.push(move line),
+        .ClientFailed(message) => { b.client_error = message },
+        .ClientEnded => { b.client_ended = true },
+        .Browser(block) => if b.output.is_empty() { b.output = move block } else { b.output.push_bytes(block.view_of()) },
+        .BrowserEnded => { b.output_ended = true },
+    }
+}
+
+priv fn BrowserPipe.next_line(mut b: BrowserPipe) -> Option<str> {
+    if b.lines.is_empty() { b.poll_events() }
+    (try b.lines.remove(0)).ok()
+}
+
+// Take every event which has already arrived.
+priv fn BrowserPipe.poll_events(mut b: BrowserPipe) {
+    loop {
+        let next: Option<DriverEvent> = if b.events is .Some(ch) { ch.try_recv().ok() } else { .None }
+        match move next { .Some(event) => b.take(move event), .None => return }
+    }
+}
+
+// Sleep until the next event. Without a limit, only an event ends the wait.
+fn BrowserPipe.wait_event(mut b: BrowserPipe, timeout_ns: Option<u64> = .None) -> bool {
+    let next: Option<DriverEvent> = if b.events is .Some(ch) {
+        if timeout_ns is .Some(ns) { ch.recv_timeout(ns).ok() } else { (try ch.recv()).ok() }
+    } else { .None }
+    match move next {
+        .Some(event) => { b.take(move event); true },
+        .None => false,
+    }
+}
+
+// Append at least one byte of output. Zero is the end of the stream. Client
+// lines which arrive meanwhile stay queued in order.
+fn BrowserPipe.read_stdout_within(mut b: BrowserPipe, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    if !b.is_shared() { return b.child.read_stdout_within(mut into, timeout_ns)? }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let left = timeout_ns
+    loop {
+        if !b.output.is_empty() {
+            let block = std.mem.replace(mut b.output, std.bytes.Bytes.new())
+            let count = block.len()
+            if into.is_empty() { into = move block } else { into.push_bytes(block.view_of()) }
+            return count
+        }
+        if b.output_ended { return 0 }
+        if !b.wait_event(.Some(left)) { fail std.sys.io(.TimedOut, "browser pipe") }
+        let now = std.sys.Clock.now()
+        left = if now < deadline { deadline - now } else { 0 }
+    }
+}
+
 pub struct Page {
-    priv stdin_ch: Option<std.sync.Channel<str>> = .None
     priv deferred_commands: Vec<str> = []
     priv open_dialogs: Set<str> = Set.new()
     priv pipe_closed: str = ""
@@ -59,7 +213,7 @@ pub struct Page {
     priv docs: Map<str, Document>
     priv offered: str = ""
     priv creating: str = ""
-    priv process: std.sys.IoChild
+    priv process: BrowserPipe
     priv session: str = ""
     priv loaded: Set<str>
     priv id: u64 = 0
@@ -126,7 +280,7 @@ pub struct Page {
     priv profile: std.r#test.TempDir
 }
 
-pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std.sys.Fs }
+pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { std.sys.IoError } {
     let backend = std.sys.Env.var("BLOOD_ENGINE") ?? "chromium"
     // Blood Browser speaks CDP on the same pair of descriptors as Chromium.
@@ -170,11 +324,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         "--disable-dev-shm-usage", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
         "--disable-popup-blocking", "--disable-prompt-on-repost", "--allow-pre-commit-input", "--no-service-autorun",
         "--metrics-recording-only", "--enable-unsafe-swiftshader", "--disable-infobars",
-        if !std.os.macos() && !std.os.windows() {
-            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies,NetworkServiceInProcess2"
-        } else {
-            "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies"
-        },
+        "--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies",
         "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying,WebUIOmniboxPopup,WebUIOmniboxAimPopup,AimEnabled,PreconnectToSearch,TcpPortRandomizationWin"]
     let ff_profile = if engine == "firefox" && setup.persistent && !setup.profile.is_empty() { setup.profile.clone() } else { dir.path().clone() }
     if backend == "blood" {
@@ -186,6 +336,13 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
     } else if engine == "webkit" {
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
+    } else if !std.os.macos() && !std.os.windows() {
+        for i in 0..cmd.args.len() {
+            if cmd.args[i].starts_with("--enable-features=") {
+                cmd.args[i] = "${cmd.args[i]},NetworkServiceInProcess2"
+                break
+            }
+        }
     }
     if std.os.windows() {
         // Keep the four launch fields before browser flags used by BrowserSetup.apply.
@@ -221,9 +378,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
             }
         }
     }
-    let opts = std.sys.SpawnOptions.piped()
-    opts.stderr = .Inherit
-    let process = try { std.sys.spawn_io(cmd, opts)? } catch {
+    let process = try { BrowserPipe.spawn(cmd, if shared { "${dir.path()}/driver-output" } else { "" })? } catch {
         e => {
             dir.close_quiet()
             fail e
@@ -275,10 +430,12 @@ pub fn Page.browser_pid(p: Page) -> u32 {
 
 pub fn Page.close(move p: Page) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BrowserError } {
     p.tracing.clear()
-    let Page { process, profile, engine, downloads, abort_on_close, attachment, stdin_ch, exit_status, .. } = move p
-    defer { match move stdin_ch { .Some(ch) => ch.release(), .None => {} } }
+    let Page { process, profile, engine, downloads, abort_on_close, attachment, exit_status, .. } = move p
+    let BrowserPipe { child: process, fifo, events, .. } = move process
+    match move events { .Some(ch) => ch.release(), .None => {} }
     defer profile.close()?
     defer downloads.clear()?
+    defer release_browser_output(fifo)
     defer process.abort()
     // The upstream crash fixture terminates the owned process tree without
     // sending a graceful close. Still reap it and dispose all temporary files.
@@ -335,63 +492,39 @@ fn next_frame(mut buf: std.bytes.Bytes, mut pos: u64, start: u64) -> Option<str>
 }
 
 fn Page.has_pending(p: Page) -> bool {
-    p.pending_pos < p.pending.len()
+    p.pending_pos < p.pending.len() || !p.process.output.is_empty()
 }
 
 fn Page.try_pop_client_line(mut p: Page) -> Option<str> fails { BrowserError } {
     if !p.deferred_commands.is_empty() {
         return try { .Some(p.deferred_commands.remove(0)?) } catch { std.NotFound { .. } => .None }
     }
-    if p.stdin_ch is .Some(ch) {
-        return match ch.try_recv() {
-            .Ok(line) => {
-                if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
-                .Some(move line)
-            }
-            .Err(_) => .None,
-        }
-    }
-    .None
-}
-
-fn Page.wait_client_line(mut p: Page, timeout_ns: u64) -> Option<str> fails { BrowserError } {
-    if !p.deferred_commands.is_empty() {
-        return try { .Some(p.deferred_commands.remove(0)?) } catch { std.NotFound { .. } => .None }
-    }
-    if p.stdin_ch is .Some(ch) {
-        return match ch.recv_timeout(timeout_ns) {
-            .Ok(line) => {
-                if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
-                .Some(move line)
-            }
-            .Err(_) => .None,
-        }
-    }
+    if p.process.next_line() is .Some(line) { return .Some(line.clone()) }
+    if !p.process.client_error.is_empty() { fail BrowserError { message: p.process.client_error.clone() } }
     .None
 }
 
 fn Page.client_eof(p: Page) -> bool {
-    if !p.deferred_commands.is_empty() { return false }
-    if p.stdin_ch is .Some(ch) { return ch.is_closed() && ch.len() == 0 }
-    false
+    p.process.client_ended && p.deferred_commands.is_empty() && p.process.lines.is_empty()
 }
 
-fn Page.has_client_line(p: Page) -> bool {
+fn Page.has_client_line(mut p: Page) -> bool {
     if !p.deferred_commands.is_empty() { return true }
-    if p.stdin_ch is .Some(ch) { return ch.len() > 0 }
-    false
+    if p.process.lines.is_empty() { p.process.poll_events() }
+    !p.process.lines.is_empty()
 }
 
 // Read a synchronous reply for a dialog or route callback. If a regular client
 // command crossed with a pushed event on stdin, queue it for the main loop.
 fn Page.read_sub_reply(mut p: Page, eof_msg: str, size_msg: str) -> str
     needs { std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if p.stdin_ch is .Some(ch) {
+    if p.process.events is .Some(_) {
         loop {
-            let line = try { ch.recv()? } catch {
-                std.sync.ChannelClosed { .. } => fail BrowserError { message: eof_msg.clone() }
+            while p.process.lines.is_empty() {
+                if !p.process.client_error.is_empty() { fail BrowserError { message: p.process.client_error.clone() } }
+                if p.process.client_ended || !p.process.wait_event() { fail BrowserError { message: eof_msg.clone() } }
             }
-            if line.starts_with("\0ERR:") { fail BrowserError { message: line[5..line.len()].clone() } }
+            let .Some(line) = p.process.next_line() else { continue }
             if line.len() > 16777216 { fail BrowserError { message: size_msg.clone() } }
             if p.take_dialog_reply(line)? { continue }
             let cursor = std.json.Cursor.new(line)
@@ -459,11 +592,14 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
         let wait = deadline - now
         if !p.open_dialogs.is_empty() {
             // The answer to an open dialog has to overtake the command it blocks.
-            if p.stdin_ch is .Some(ch) && ch.try_recv() is .Ok(line) {
-                if !p.take_dialog_reply(line)? { p.deferred_commands.push(move line) }
+            if p.process.next_line() is .Some(line) {
+                if !p.take_dialog_reply(line)? { p.deferred_commands.push(line.clone()) }
                 continue
             }
-            if wait > 1000000 { wait = 1000000 }
+            if p.process.is_shared() {
+                if !p.process.has_output() && !p.process.wait_event(.Some(wait)) { continue }
+                if !p.process.has_output() { continue }
+            } else if wait > 1000000 { wait = 1000000 }
         }
         let count = try { p.process.read_stdout_within(mut p.pending, wait)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => {
@@ -479,11 +615,34 @@ fn Page.receive(mut p: Page, deadline: u64) -> str needs { std.sys.Clock }
     }
 }
 
+// The outer fields of a protocol message. Chromium writes the session after the
+// payload, so looking up each field alone would scan a large event repeatedly.
+priv struct MessageHeader { source: str = "", method: str = "", id: u64 = 0, failed: bool = false }
+
+priv fn read_header(msg: std.json.Cursor) -> MessageHeader fails { std.json.Bad } {
+    let header = MessageHeader {}
+    let fields = msg
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_raw
+        if std.bytes.eq(key, "params") || std.bytes.eq(key, "result") || field.value.kind()? is .Null { continue }
+        if std.bytes.eq(key, "method") { header.method = field.value.as_str()? }
+        else if std.bytes.eq(key, "sessionId") { header.source = field.value.as_str()? }
+        else if std.bytes.eq(key, "id") { header.id = field.value.as_u64()? }
+        else if std.bytes.eq(key, "error") { header.failed = true }
+    }
+    header
+}
+
 // Load may arrive before the navigate response. Match it to the document, not the URL.
 fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
-    let source = msg.str_or("sessionId", "")?
-    let method = msg.str_or("method", "")?
+    p.observe_message(msg, read_header(msg)?)?
+}
+
+priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageHeader) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
+    let source = header.source.clone()
+    let method = header.method.clone()
 
     if !p.web_tools.is_empty() && (method == "Page.frameNavigated" || method == "Page.frameDetached") {
         let params = msg.field("params")?
@@ -523,7 +682,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         p.web_reply = std.text.from_utf8_slice(msg.field("params")?.raw()?)?
         return
     }
-    let id = msg.u64_or("id", 0)?
+    let id = header.id
     if p.spare.waiting != 0 && id == p.spare.waiting { return p.advance_spare(msg)? }
     if p.quiet.remove(id) {
         if p.task_reply(msg)? { return }
@@ -531,7 +690,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         p.preload_reply(source, msg)?
         return p.popup_tree(source, msg)?
     }
-    // Events have no id. Looking for one scans the whole message.
+    // Events have no id.
     if id != 0 {
         if p.worker_reply(msg)? { return }
         if p.sw_reply(msg)? { return }
@@ -603,7 +762,7 @@ fn Page.observe(mut p: Page, msg: std.json.Cursor) needs { std.sys.Clock, std.sy
         if p.auth_requests.remove("$source $id") is .Some(key) { p.forget_challenges(key) }
     }
     if method == "Fetch.requestPaused" { return p.intercept(source, msg.field("params")?, "")? }
-    if msg.opt_field("error")? is .Some(err) {
+    if header.failed && msg.opt_field("error")? is .Some(err) {
         fail BrowserError { message: err.str_or("message", "Route command failed")? }
     }
     if method == "Page.frameNavigated" {
@@ -633,6 +792,7 @@ fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = 
     let session = if p.session.is_empty() || method.starts_with("Target.") || method.starts_with("Browser.") { "" } else { ",\"sessionId\":${std.json.encode(p.session)}" }
     let request = "{\"id\":${p.id},\"method\":\"$method\",\"params\":${p.default_scope(method, params)}$session}\0"
     p.write_pipe(request)?
+    let reply_start = "{\"id\":$expected,"
     let limit_ns = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { DEFAULT_CALL_TIMEOUT_NS }
     let started = std.sys.Clock.now()
     let deadline = started + limit_ns
@@ -654,8 +814,9 @@ fn Page.call(mut p: Page, method: str, params: str, unless_after: Option<u64> = 
             e => { fail e }
         }
         let msg = std.json.Cursor.new(frame)
-        if msg.u64_or("id", 0)? != expected {
-            p.observe(msg)?
+        let header = if frame.starts_with(reply_start) { MessageHeader { id: expected } } else { read_header(msg)? }
+        if header.id != expected {
+            p.observe_message(msg, header)?
             if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() && !method.ends_with("handleJavaScriptDialog") && !method.ends_with("handleDialog") {
                 let _ = p.quiet.insert(expected)
                 return "{}"
@@ -759,5 +920,42 @@ user_pref("ui.allPointerCapabilities", 6);"#)
     }
     if !content.is_empty() {
         std.sys.Fs.write_atomic("$profile/user.js", std.bytes.of_str(content))?
+    }
+}
+
+test "a shared pipe keeps client lines and split browser frames in order" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("driver-output")?
+        defer dir.close()?
+        let fifo = "${dir.path()}/it's a pipe"
+        let writer = std.sys.command("/bin/sh")
+        writer.args = ["-c", r#"exec 4>&1 >/dev/null; printf 'one\0tw' >&4; read -r _; printf 'o\0' >&4"#]
+        let pipe = BrowserPipe.spawn(writer, fifo)?
+        defer {
+            let BrowserPipe { child, events, .. } = move pipe
+            match move events { .Some(open) => open.release(), .None => {} }
+            child.abort()
+        }
+        let ch = std.sync.Channel.unbounded<DriverEvent>()
+        let client = ch.sink()
+        defer client.release()
+        pipe.connect(move ch)
+        let _ = client.send(.Client("first"))
+        let _ = client.send(.Client("second"))
+        pipe.write_all("continue\n")?
+        // Returns once the writer has exited and closed the FIFO.
+        if pipe.events is .Some(open) { pump_browser_output(open.sink(), fifo) }
+
+        let pending = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        assert pipe.is_shared()
+        while pipe.read_stdout_within(mut pending, 1000000000)? > 0 {}
+        assert pipe.has_output()
+        assert pipe.next_line() == .Some("first")
+        assert pipe.next_line() == .Some("second")
+        assert !pipe.wait_event(.Some(1000000))
+        assert next_frame(mut pending, mut pos, 0)? == .Some("one")
+        assert next_frame(mut pending, mut pos, pos)? == .Some("two")
     }
 }

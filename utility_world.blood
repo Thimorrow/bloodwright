@@ -55,7 +55,8 @@ fn Page.execution_contexts(p: Page, session: str) -> str {
 }
 
 fn Page.utility_world_params(p: Page) -> str {
-    "{\"source\":\"\",\"worldName\":${std.json.encode(p.utility_world_name())},\"runImmediately\":true}"
+    let source = if p.is_blood { "void 0" } else { "" }
+    "{\"source\":\"$source\",\"worldName\":${std.json.encode(p.utility_world_name())},\"runImmediately\":true}"
 }
 
 fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }

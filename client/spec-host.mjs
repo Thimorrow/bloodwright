@@ -527,7 +527,9 @@ class WorkerSession {
 
   async ensureBrowser(options, engine = this.engineName) {
     if (this.engineName === 'blood' && process.env.BLOOD_UPSTREAM_URL) engine = 'blood';
-    if (this.prelaunched && (engine !== this.engineName || (options && Object.keys(options).length > 0))) {
+    const defaultLaunch = !options || Object.entries(options).every(([k, v]) =>
+      v === undefined || (k === 'headless' && v === true));
+    if (this.prelaunched && (engine !== this.engineName || !defaultLaunch)) {
       this.prelaunched = false;
       const pending = this.browserLaunchPromise;
       this.browserLaunchPromise = null;

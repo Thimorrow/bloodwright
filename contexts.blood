@@ -182,6 +182,8 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
         p.spare.measuring = true
         let query = window_query(p.spare.target)
         p.spare_send("", query.method, query.params)?
+    } else if p.spare.prepared {
+        p.warm_spare_probe()?
     }
 }
 
