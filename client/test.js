@@ -923,6 +923,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
 export function buildUpstreamFixtures(engine) {
   const raw = process.env.BLOOD_UPSTREAM_URL;
   if (!raw) return null;
+  // Upstream specs choose their Firefox expectations for names they do not know.
+  if (engine === 'blood') engine = 'chromium';
   const browserVersion = JSON.parse(process.env.BLOOD_UPSTREAM_VERSIONS || '{}')[engine];
   const withSlash = raw.endsWith('/') ? raw : raw + '/';
   let emptyPage = withSlash + 'empty.html';

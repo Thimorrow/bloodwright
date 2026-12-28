@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
+
 ## 0.1.3
 
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.

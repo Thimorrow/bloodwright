@@ -250,7 +250,7 @@ def main():
                             help=f'Run {len(files)} complete files ({scope})')
     parser.add_argument('--channel', choices=['msedge'], help='Run explicit Chromium specs against installed Microsoft Edge')
     parser.add_argument('--headed', action='store_true', help='Run reference browser fixtures in a visible window')
-    parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'all'])
+    parser.add_argument('--browser', choices=['chromium', 'firefox', 'webkit', 'blood', 'all'])
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--timeout', type=int)
     parser.add_argument('--filter')

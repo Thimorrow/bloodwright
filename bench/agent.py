@@ -94,7 +94,7 @@ def one(engine):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--browser', choices=['chromium','firefox','webkit'], default='chromium')
+    parser.add_argument('--browser', choices=['chromium','firefox','webkit','blood'], default='chromium')
     parser.add_argument('--rounds', type=int, default=5)
     opts = parser.parse_args()
     if not 1 <= opts.rounds <= 100:

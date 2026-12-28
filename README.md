@@ -71,9 +71,14 @@ Discovery imports test modules and runs their top-level code. An API inventory e
 
 ## Optional Blood Browser backend
 
-Install `blood-browser` separately on PATH or set `BLOOD_BROWSER` to its executable path. The source build starts it headlessly over a private CDP pipe. Tested with Blood Browser 0.1.1.
+[Blood Browser](https://github.com/context-dot-dev/blood-browser) starts faster and uses less memory than Chromium, which suits agents that open many short sessions. It is experimental.
+
+**Use it only for pages you trust.** Blood Browser has [no browser sandbox and no security audit](https://github.com/context-dot-dev/blood-browser/blob/main/SECURITY.md). Use Chromium for everything else.
+
+`./pw install blood` (`npx bloodwright install blood` in the npm package) downloads the tested release 0.1.12 and compares it with a SHA-256 digest stored in this repository. It runs on Apple silicon Macs with macOS 15 and on glibc Linux (arm64 or x64), not on Windows. Set `BLOOD_BROWSER` to use another executable. Without either, the first `blood-browser` on PATH is used. Bloodwright starts it headlessly over a private CDP pipe.
 
 ```sh
+./pw install blood
 ./pw test --browser blood examples/guest.spec.ts
 ./pw agent blood
 ./pw mcp blood
@@ -81,6 +86,17 @@ Install `blood-browser` separately on PATH or set `BLOOD_BROWSER` to its executa
 ```
 
 In JavaScript, import `blood` from `./client/index.js` and call `await blood.launch()`. You can also select `--project blood` or set `use.browserName` to `'blood'`. Chromium remains the default. `--browser all` runs Chromium, Firefox and WebKit. Blood Browser support is experimental. Persistent profiles and custom launch arguments are unsupported. `browser.version()` returns the CDP compatibility version. Run `blood-browser version` for the installed release.
+
+Results with 0.1.12 on an Apple silicon Mac, December 2026:
+
+| Check | Result |
+| --- | --- |
+| Agent and MCP tests: open, read, click, type, origin policy | Passed |
+| 190 original Playwright files, 3,523 cases | 3,421 passed, 65 failed, 31 skipped, 2 failed as expected, 4 passed although Chromium is expected to fail |
+| First page in an agent session, median | 24 ms, Chromium 145 ms |
+| Memory of the process tree after one form | 48 MB, Chromium 297 MB |
+
+30 of the 65 failures are recorder and inspector tests that need Chromium itself. Five hit the 10 second limit of that run and passed alone with 30 seconds. The other 30 are differences in Blood Browser or its integration, mainly resource timing, offline service workers, a few macOS shortcuts, user agent client hints and `page.url()` lagging briefly after a script changes the URL. The run hid Chromium so that no case could pass with it. Repeat it with `python3 tools/conformance.py --browser blood --extended`. Upstream specs then see the browser name `chromium`, because they fall back to Firefox expectations for unknown names.
 
 ## Android emulator tests
 

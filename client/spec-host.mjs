@@ -490,7 +490,7 @@ class WorkerSession {
     this.fixtureRunner.setExternal('browserName', engineName);
     const upstream = buildUpstreamFixtures(engineName);
     if (project || inline || upstream) {
-      let playwright = engines;
+      let playwright = upstream && engineName === 'blood' ? {...engines, chromium:engines.blood} : engines;
       if (inline || project) {
         const persistent = type => async (directory, options) => {
           const defaults = this.attemptInfo?._contextDefaults;
@@ -523,6 +523,7 @@ class WorkerSession {
   }
 
   async ensureBrowser(options, engine = this.engineName) {
+    if (this.engineName === 'blood' && process.env.BLOOD_UPSTREAM_URL) engine = 'blood';
     if (this.browser?.isConnected()) return this.browser;
     if (project && this.browser) {
       this.browser = null;
@@ -752,7 +753,8 @@ class WorkerSession {
       title: testTitle,
       retry: testRetry,
       file: specFile,
-      browserName: this.engineName,
+      // Upstream image baselines are stored per known browser name.
+      browserName: process.env.BLOOD_UPSTREAM_URL && this.engineName === 'blood' ? 'chromium' : this.engineName,
     });
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !project && !inlineSuite) {
       // Worker hooks can share files across attempts without writing into the source tree.

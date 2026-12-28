@@ -203,6 +203,15 @@ if [ -z "${BLOOD_FFMPEG:-}" ]; then
         BLOOD_FFMPEG=$BW_FOUND
     fi
 fi
+# Prefer the tested release from `install blood` over another one on PATH.
+if [ -z "${BLOOD_BROWSER:-}" ]; then
+    for _root in "$_bw_pw_dir" "$_bw_pw_path" "$_bw_local" "$_bw_mac_cache" "$_bw_xdg_cache"; do
+        if [ -n "$_root" ] && _bw_is_exec "$_root/blood-browser-0.1.12/blood-browser"; then
+            export BLOOD_BROWSER="$_root/blood-browser-0.1.12/blood-browser"
+            break
+        fi
+    done
+fi
 
 : "${PW_BROWSER_DIR:=$PWD/.reference/browsers}"
 export CHROMIUM FIREFOX WEBKIT

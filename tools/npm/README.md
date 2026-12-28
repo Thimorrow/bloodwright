@@ -14,6 +14,8 @@ npx bloodwright test tests
 
 Replace `tests` with a spec file or directory. Omit `chromium` to install all three browsers. Linux needs the system libraries required by Playwright browsers. No Blood compiler is required.
 
+`npx bloodwright install blood` adds the experimental Blood Browser for `--browser blood`, `agent blood` and `mcp blood` on Apple silicon Macs and Linux. It starts faster and uses less memory than Chromium but has no browser sandbox. Use it only for pages you trust.
+
 ## Try a test
 
 Save as `tests/example.spec.ts`. The runner resolves the test import inside its own process.

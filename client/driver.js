@@ -135,7 +135,7 @@ export class Driver {
     const key = engine === 'blood' ? 'BLOOD_BROWSER' : engine.toUpperCase();
     const executable = executablePath ?? browserExecutablePath(engine, setup?.headed || channel === 'chromium');
     if (engine === 'blood' && !findExecutable(executable))
-      throw Error('Cannot launch Blood Browser at ' + executable + '. Install blood-browser or set BLOOD_BROWSER or executablePath.');
+      throw Error('Cannot launch Blood Browser at ' + executable + '. Run bloodwright install blood, or set BLOOD_BROWSER or executablePath.');
     if (executable || executablePath !== undefined) {
       env[key] = executable;
     } else if (engine !== 'chromium') {
