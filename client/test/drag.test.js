@@ -130,7 +130,8 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         assert.deepEqual(await page.evaluate(() => window.buttons), [0, 0, 0, 0]);
       });
       await t.test('the dragged element may stay under the cursor', async () => {
-        await page.setContent(boxes);
+        // Without this, Linux drags the text selected by the first gesture.
+        await page.setContent(boxes + '<style>body { user-select: none }</style>');
         await page.evaluate(() => {
           const a = document.querySelector('#a');
           a.style.position = 'relative';
