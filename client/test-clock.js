@@ -153,9 +153,9 @@ export class CallbackClock {
       slot.elapsed += Math.max(0, (this.pausedAt ?? performance.now()) - running.start);
       onActiveError = undefined;
       this.running = undefined;
-      // Let timers already due in this turn deliver their final teardown
-      // output before the worker replies and exits. No additional budget.
-      if (timedOut && fixture?.phase === 'teardown') await new Promise(resolve => setImmediate(resolve));
+      // A teardown that ends together with its deadline still delivers its
+      // output before the worker exits. The native watchdog allows 250 ms.
+      if (timedOut && fixture?.phase === 'teardown') await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
 }

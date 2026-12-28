@@ -17,6 +17,7 @@
 - Fixed Firefox navigations that failed as interrupted when the error page of an earlier failed navigation arrived late.
 - Fixed Firefox resources that were reported as aborted when they started just before their document was committed. HAR recordings lost these responses and stalled when replayed.
 - A rejected Firefox WebSocket always reports its HTTP status. It was sometimes reported as `CLOSE_ABNORMAL`.
+- A fixture teardown that ends at the same moment as its timeout no longer loses its last output under load.
 - Added local Selenium Grid 3 and 4 support for Chromium and installed Google Chrome channels.
 - Fixed CDP attachment on Chrome versions that reject an explicit default context ID.
 
