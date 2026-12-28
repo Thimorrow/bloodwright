@@ -305,6 +305,9 @@ test('resets active service worker and hanging importScripts service worker', as
       await page.goto(`${origin}/page.html`);
       assert.equal(await page.title(), 'Page Title');
 
+      // The reload registered /sw.js again, so it may already control this origin.
+      ctx = await reusedContext();
+      page = ctx.pages()[0];
       await page.goto(`${origin}/hang-page.html`);
       assert.equal(await page.title(), 'Hang Page Title');
 
