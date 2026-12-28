@@ -91,22 +91,26 @@ priv const SNAPSHOT: str = r#"function(serial, textLimit) {
     // user typed, like the names above.
     function pageText(limit) {
         const walk = document.createTreeWalker(document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
+        const most = 2 * limit + 4096
         let result = '', block, visited = 0, cut = false
         for (let node; (node = walk.nextNode());) {
-            if (++visited > 20000 || result.length > 2 * limit + 4096) { cut = true; break }
-            if (node.nodeName === 'BR') result += '\n'
-            if (node.nodeType !== Node.TEXT_NODE) continue
-            if (!node.data.trim()) { result += ' '; continue }
+            if (++visited > 20000 || result.length > most) { cut = true; break }
+            const line = node.nodeName === 'BR'
+            if (!line && node.nodeType !== Node.TEXT_NODE) continue
+            const data = line ? '\n' : node.substringData(0, most)
+            if (!line && !data.trim()) { result += ' '; continue }
             let el = node.parentElement
-            if (el.closest(editable)) continue
+            if (el.closest(editable + ',[hidden],[aria-hidden=true i]') || getComputedStyle(el).visibility !== 'visible') continue
             // An element with display: contents has no box of its own.
             while (el.parentElement && getComputedStyle(el).display === 'contents') el = el.parentElement
             if (!visible(el)) continue
+            if (line) { result += data; continue }
+            if (node.length > most) cut = true
             const spaces = getComputedStyle(el).whiteSpace.startsWith('pre') ? /[^\S\n]+/g : /\s+/g
             while (el.parentElement && /^(inline|contents)/.test(getComputedStyle(el).display)) el = el.parentElement
             if (el !== block) result += '\n'
             block = el
-            result += node.data.replace(spaces, ' ')
+            result += data.replace(spaces, ' ')
         }
         const clean = hideUrls(result).replace(/\s*\n\s*/g, '\n').replace(/ +/g, ' ').trim()
         return {text:clean.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').toWellFormed(), textTruncated:cut || clean.length > limit}

@@ -28,6 +28,7 @@ fn observe_changes(mut previous: Option<Observation>, snapshot: str, full: bool)
     } else { "" }
     let revision: u64 = 1
     let response = ""
+    let kept = text.clone()
     if previous is .Some(before) {
         revision = before.revision + 1
         if !full {
@@ -48,6 +49,8 @@ fn observe_changes(mut previous: Option<Observation>, snapshot: str, full: bool)
             if title != before.title { response.push(",\"title\":${std.json.encode(title)}") }
             if truncated != before.truncated { response.push(",\"truncated\":$truncated") }
             if text != before.text { response.push(text) }
+            // A delta without text leaves the client with the text it has.
+            if text.is_empty() { kept = before.text.clone() }
             if !changed.is_empty() { response.push(",\"upsert\":[${std.text.join(changed, ",")}]") }
             if !removed.is_empty() { response.push(",\"removed\":${std.json.encode(removed)}") }
             if reordered { response.push(",\"order\":${std.json.encode(order)}") }
@@ -55,9 +58,10 @@ fn observe_changes(mut previous: Option<Observation>, snapshot: str, full: bool)
         }
     }
     if response.is_empty() || response.len() >= snapshot.len() + 40 {
+        kept = text
         response = "{\"kind\":\"full\",\"revision\":$revision,\"page\":$snapshot}"
     }
-    previous = .Some(Observation { items, title, truncated, text, revision })
+    previous = .Some(Observation { items, title, truncated, text: kept, revision })
     response
 }
 
@@ -87,5 +91,8 @@ test "delta sends page text again only after it changed" {
     let changed = observe_changes(mut previous, b, false)?
     assert changed.contains(r#""text":"Arrives tomorrow, or on another day","textTruncated":true"#)
     assert !observe_changes(mut previous, bare, false)?.contains("text")
+    assert !observe_changes(mut previous, b, false)?.contains("text")
+    // A full page without text replaces what the client had.
+    assert !observe_changes(mut previous, bare, true)?.contains("text")
     assert observe_changes(mut previous, b, false)?.contains("tomorrow")
 }

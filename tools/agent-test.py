@@ -82,7 +82,7 @@ class AgentTests(unittest.TestCase):
 
     def test_text_and_settling(self):
         page = """<title>Order</title><p>Arrives on <b>3 May</b>.</p><div style="display:contents">Paid</div>
-            <p hidden>secret-a</p><textarea>secret-b</textarea><div contenteditable>secret-c</div><p>See https://x.test/?token=1</p>
+            <p hidden>secret-a<br></p><div style="display:contents;visibility:hidden">secret-d</div><div style="display:contents" aria-hidden="true">secret-e</div><textarea>secret-b</textarea><div contenteditable>secret-c</div><p>See https://x.test/?token=1</p>
             <button onclick="setTimeout(()=>this.textContent='Saved',300)">Save</button>
             <a href="next.html" onclick="event.preventDefault();setTimeout(()=>location=this.href,200)">Next</a>"""
         with tempfile.TemporaryDirectory() as work:
@@ -99,6 +99,8 @@ class AgentTests(unittest.TestCase):
                     self.assertNotIn("text", send(p, {"includeText":1000})["observation"])
                     short = send(p, {"includeText":7})["observation"]
                     self.assertEqual((short["text"], short["textTruncated"]), ("Arrives", True))
+                    self.assertNotIn("text", send(p, {})["observation"])
+                    self.assertNotIn("text", send(p, {"includeText":7})["observation"])
                     click = {"op":"click", "selector":"button"}
                     self.assertNotIn("Saved", json.dumps(send(p, {"actions":[click]})))
                     send(p, {"actions":[go]})
