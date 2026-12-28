@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
+- Fixed `Cannot find module` errors in projects without `"type": "module"` when TypeScript configs or specs import local files without an extension, through `tsconfig` paths or from `@playwright/test`.
 
 ## 0.1.3
 

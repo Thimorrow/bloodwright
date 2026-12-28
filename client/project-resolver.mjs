@@ -1,7 +1,7 @@
 // Process-local resolution for configs, specs and their helpers. Defer package
 // exports, builtins and installed dependencies to Node.
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { createRequire, isBuiltin } from 'node:module';
+import { createRequire, isBuiltin, Module } from 'node:module';
 import { basename, dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isCommonJS, transformModule } from './module-transform.mjs';
@@ -104,6 +104,19 @@ function alias(name, options) {
     if (path) return path;
   }
   if (baseUrl) return candidate(resolve(baseUrl, name), true);
+}
+
+// Node bypasses registerHooks() for require() in CommonJS that it loads through
+// import, so apply the same resolver there. Returns a function that undoes it.
+export function hookRequire(resolveModule) {
+  const original = Module._resolveFilename;
+  Module._resolveFilename = function(request, parent, isMain, options) {
+    const parentURL = parent?.filename && !options?.paths ? pathToFileURL(parent.filename).href : undefined;
+    const result = resolveModule(request, {parentURL, conditions:['node', 'require']},
+      name => original.call(this, name, parent, isMain, options));
+    return typeof result === 'string' ? result : fileURLToPath(result.url);
+  };
+  return () => { Module._resolveFilename = original; };
 }
 
 export function projectResolver(tsconfig, configFile) {

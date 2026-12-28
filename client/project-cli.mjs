@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
 import { reporters } from './project-report.mjs';
@@ -144,16 +144,15 @@ Playwright projects
   const dir = dirname(configFile);
   const tsconfig = values.tsconfig && resolve(cwd, values.tsconfig);
   const resolveProject = projectResolver(tsconfig);
-  const hooks = registerHooks({
-    load: loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
-      if (name === 'playwright' || name === 'playwright-core')
-        return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
-      return resolveProject(name, context, next);
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
+    if (name === 'playwright' || name === 'playwright-core')
+      return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
+    return resolveProject(name, context, next);
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   const log = console.log;
   const controller = new AbortController();
   const interrupt = () => controller.abort(Error('Test run interrupted'));
@@ -278,7 +277,7 @@ Playwright projects
     process.off('SIGTERM', interrupt);
     console.log = log;
     process.chdir(root);
-    hooks.deregister();
+    hooks.deregister(); unhookRequire();
   }
 }
 

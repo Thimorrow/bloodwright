@@ -117,5 +117,25 @@ try {
       test('title ' + next(), () => {});`);
   write('titles/playwright.config.mjs', 'export default { workers:2 };');
   assert.equal(run(['-c', 'titles', '--isolate-tests']).stats.expected, 2);
+
+  // Without "type": "module" sources compile to require() calls, which need
+  // the same extensions, aliases and built-in test module as imports.
+  write('commonjs/package.json', '{}');
+  write('commonjs/tsconfig.json', '{"compilerOptions":{"target":"es5","baseUrl":".","paths":{"@lib/*":["./lib/*"]}}}');
+  write('commonjs/playwright.config.ts', `import { defineConfig } from '@playwright/test';
+    import { testDir } from './settings';
+    export default defineConfig({ testDir });`);
+  write('commonjs/settings.ts', "export const testDir: string = './checks';");
+  write('commonjs/lib/value.ts', "import { join } from 'path'; import { one } from './nested'; export const value: string = join('a', one);");
+  write('commonjs/lib/nested/index.ts', "export const one: string = 'b';");
+  write('commonjs/checks/constants.ts', 'export const count: number = 1;');
+  write('commonjs/checks/a.spec.ts', `import { test, expect } from '@playwright/test';
+    import { count } from './constants';
+    import { value } from '@lib/value';
+    test('commonjs', () => {
+      expect([count, value]).toEqual([1, require('path').join('a', 'b')]);
+      expect(require.resolve('./constants')).toBe(require('path').join(__dirname, 'constants.ts'));
+    });`);
+  assert.equal(run([], 0, join(dir, 'commonjs')).stats.expected, 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
