@@ -39,7 +39,7 @@ The daemon reads `~/.playwright/cli.config.json`, then `.playwright/cli.config.j
 
 ## Limits
 
-The CLI does not support headed mode, `attach`, video, recording, WebMCP, test debugging, `install-browser` and `install --skills`. Use `./pw install` for browsers. References inside frames with an opaque origin, such as `data:` URLs, appear in snapshots but cannot be used yet. Service worker messages and requests are not listed. `tracing-stop` writes a zip file instead of Playwright CLI's directory. A dialog that stays open for 30 seconds is dismissed. The daemon needs Unix sockets, so Windows is not supported.
+The CLI does not support `open --headed`, `attach --endpoint` and test debugging with `pause-at`, `resume` or `step-over`. `install-browser` lists builds and shows dry runs. Use `./pw install` to download browsers. Service worker messages and requests are listed in Chromium only. A dialog that stays open for 30 seconds is dismissed. On Windows the daemon uses a named pipe instead of a Unix socket.
 
 ## Upstream tests
 

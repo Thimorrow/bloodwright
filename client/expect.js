@@ -960,7 +960,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
     stringMatching: re => ({[asymmetric]: v => typeof v === 'string' && new RegExp(re).test(v)}),
     closeTo: (v, n) => {
       if (typeof v !== 'number') throw new Error('Expected is not a Number');
-      return {[asymmetric]: actual => predicates.toBeCloseTo(actual, v, n)};
+      return {[asymmetric]: actual => typeof actual === 'number' && predicates.toBeCloseTo(actual, v, n)};
     },
     not: {
       arrayOf: item => {

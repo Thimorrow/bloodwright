@@ -315,4 +315,5 @@ test('numeric matchers reject other types instead of converting them', () => {
   expect(500n).toBeLessThan(600);
   expect(500).toBeLessThan(600n);
   assert.throws(() => expect(5n).toBeCloseTo(5), /must be a number/);
+  expect({value:'5'}).not.toEqual({value:expect.closeTo(5)});
 });
