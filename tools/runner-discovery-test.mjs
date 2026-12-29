@@ -156,11 +156,19 @@ try {
       expect(process.env.BLOOD_NODE_OPTIONS).toBe(undefined);
     });`);
   assert.equal(run([], 0, join(dir, 'preload')).stats.expected, 1);
-  write('frozen/playwright.config.mjs', `process.env.NODE_OPTIONS = '--require ./patch.cjs --frozen-intrinsics --no-warnings';
+  write('frozen/playwright.config.mjs', `process.env.NODE_OPTIONS = '--require ./patch.cjs --import ./setup.mjs --frozen-intrinsics --no-warnings';
     export default {};`);
-  write('frozen/patch.cjs', "Object.defineProperty(Array.prototype, 'reviewPatch', {value:123});");
+  write('frozen/setup.mjs', 'globalThis.imported = true;');
+  write('frozen/patch.cjs', `
+    Object.defineProperty(Array.prototype, 'reviewPatch', {value:123});
+    if (!process.env.PRELOAD_CHILD) {
+      globalThis.childSetup = require('node:child_process').execFileSync(process.execPath,
+        ['-e', 'console.log([].reviewPatch, globalThis.imported)'],
+        {encoding:'utf8', timeout:5000, env:{...process.env, PRELOAD_CHILD:'1'}}).trim();
+    }`);
   write('frozen/a.spec.mjs', `import { test, expect } from '@playwright/test';
     test('preload before freeze', () => {
+      expect(globalThis.childSetup).toBe('123 true');
       expect([].reviewPatch).toBe(123);
       expect(Object.isFrozen(Array.prototype)).toBe(true);
     });`);
