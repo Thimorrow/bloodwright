@@ -188,4 +188,4 @@ These small local tests measure a workflow. They do not establish a general lang
 
 ## Contributing
 
-Start with [the roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [repository instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports. See the [release checklist](RELEASING.md) before distributing a source archive.
+Run `./pw check` to check and lint the Blood packages without downloading browsers. The [contribution guide](CONTRIBUTING.md) covers setup, focused tests and fork CI. See the [roadmap](ROADMAP.md) and [instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports. See the [release checklist](RELEASING.md) before distributing a source archive.

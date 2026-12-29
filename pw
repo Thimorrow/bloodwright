@@ -97,6 +97,16 @@ case "${1:-help}" in
         # Sessions and output files belong to the caller's workspace.
         cd "$caller"
         exec node "$root/client/cli/main.js" "$@" ;;
+    check)
+        if [ "$#" -ne 1 ]; then echo "Usage: ./pw check" >&2; exit 2; fi
+        if ! command -v blood >/dev/null 2>&1; then
+            echo "Install Blood 0.0.24 and add it to PATH. See CONTRIBUTING.md." >&2
+            exit 1
+        fi
+        for package in . runner api; do
+            echo "Checking $package"
+            (cd "$package" && blood check && blood lint) || exit 1
+        done ;;
     build) build_blood ;;
     run-server)
         ensure_driver
@@ -211,6 +221,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [blood | --reference | --headed] | run-server [options] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
+        echo "Usage: ./pw install [blood | --reference | --headed] | run-server [options] | check | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac
