@@ -368,8 +368,34 @@ const PROBE: str = r#"({
         // apart, so a target moved by a timer looks still in both of them. Make
         // the samples span a 60 Hz frame only when fast frames are enabled.
         const span = probe.fastFrames && !frozen ? 16 : 0
+        // Playwright compares two frames. The box measured above, the next frame
+        // and a last look after a full 60 Hz frame show the same movement
+        // without waiting for another frame to begin.
+        // Blood Browser runs a callback at once if no frame is due. The page then
+        // has no callback of its own waiting, except in a document which is still
+        // about to get its first frame. Without a running animation either,
+        // nothing moves between frames.
+        const single = probe.browserName === 'chromium' && action === 'click' && !trial && !prepare && !span && !frozen
+        const started = clock.performance.now()
+        // A transition which has just started has not moved yet, and none moves
+        // without a frame. Transitions of colors, e.g. on hover, move nothing,
+        // but a page can use its own --color for a position.
+        // Each shadow tree and frame around the target lists only its own.
+        const animated = framed => {
+            try {
+                for (let node = target; node;) {
+                    const scope = node.getRootNode()
+                    if (scope.getAnimations().some(a => !/^(opacity|(?!--).*(color|shadow))$/.test(a.transitionProperty) &&
+                        (a.pending || !a.currentTime || !framed && a.playState === 'running'))) return true
+                    node = scope.host ?? scope.defaultView?.frameElement
+                }
+                return false
+            } catch {
+                return true
+            }
+        }
         const sampleFrames = duration => new Promise((resolve, reject) => {
-            let samples = 0, first
+            let samples = 0, first, delayed = false
             // Background tabs can suspend animation frames indefinitely.
             // Still sample geometry twice and verify the actual hit target.
             function schedule() {
@@ -381,7 +407,21 @@ const PROBE: str = r#"({
                     const reason = check()
                     if (reason === 'resized') samples = 0
                     else if (reason) return resolve(reason)
-                    else if (++samples === 1) first = time
+                    else if (++samples === 1) {
+                        first = time
+                        const now = clock.performance.now()
+                        const framed = !probe.isBlood || now - started >= 1
+                        if (single && size === box && !document.hidden && !animated(framed)) {
+                            if (probe.isBlood ? framed || win === globalThis && now > 34 : now - started >= 17) return resolve()
+                            if (!probe.isBlood) {
+                                delayed = true
+                                tick = clock.setTimeout(sample, Math.ceil(17 - (now - started)))
+                                return
+                            }
+                        }
+                    }
+                    // An animation has started since the first frame, so begin again.
+                    else if (delayed && animated(true)) { samples = 0; delayed = false }
                     else if (time - first >= span) return resolve()
                     schedule()
                 } catch (error) {
@@ -497,6 +537,7 @@ fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock
 fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
+    p.probe_ahead = p.interactive && p.engine == "chromium"
     if p.helpers.get_cloned(key) is .Some(cached) {
         if !cached.starts_with(WARMING) {
             // A pointer action has a better moment for this, see probe_action().
@@ -537,7 +578,7 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     }
     if p.scripts_disabled() { sleep_ms(32) }
     p.guard = PressGuard { place: p.place(), probe: id.clone() }
-    // The page now waits for two animation frames. Prepare the next one meanwhile.
+    // The page now waits for animation frames. Prepare the next one meanwhile.
     p.warm_spare_probe()?
     p.invoke(id, "function(){return this.confirm()}")?
 }
