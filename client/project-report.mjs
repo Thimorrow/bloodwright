@@ -170,9 +170,18 @@ function blobPath(dir, options = {}, shard, configuredShard) {
   return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + suffix + '.zip'));
 }
 
+// The environment wins over the config, and only its paths start in the working directory.
+function outputPath(name, options = {}, dir) {
+  const env = key => process.env['PLAYWRIGHT_' + name.toUpperCase() + '_OUTPUT_' + key];
+  if (env('FILE')) return resolve(env('FILE'));
+  if (options.outputFile) return resolve(dir, options.outputFile);
+  const fileName = env('NAME') ?? options.fileName;
+  if (fileName) return resolve(env('DIR') ? resolve(env('DIR')) : resolve(dir, options.outputDir ?? '.'), fileName);
+}
+
 export async function reporters(setting, config, values) {
   const start = new Date();
-  const dir = dirname(config.configFile);
+  const dir = config.configDir;
   const entries = Array.isArray(setting) ? [...setting] : (setting ?? 'list').split(',').map(name => [name]);
   if (values.list && !entries.some(([name]) => name === 'list')) entries.push(['list']);
   const names = new Set(entries.map(([name]) => name));
@@ -181,7 +190,7 @@ export async function reporters(setting, config, values) {
     if (builtins.has(name)) continue;
     if (name === 'coverage') throw Error('Unsupported built-in reporter: ' + name);
     const path = resolve(dir, name);
-    const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(config.configFile).resolve(name);
+    const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(resolve(dir, 'noop.js')).resolve(name);
     const Reporter = (await import(pathToFileURL(file).href)).default;
     const instance = new Reporter(options ?? {});
     if (instance.version?.() === 'v2') await instance.onConfigure?.(config);
@@ -296,12 +305,11 @@ export async function reporters(setting, config, values) {
           htmlReport(view, resolve(dir, options?.outputFolder ?? 'playwright-report'), await htmlArchive(view));
           continue;
         }
-        const outputFile = options?.outputFile ?? process.env['PLAYWRIGHT_' + name.toUpperCase() + '_OUTPUT_FILE'];
+        const path = outputPath(name, options, dir);
         const text = name === 'json' ? JSON.stringify(view, null, 2) + '\n' :
           filtered ? junit(view,{options:options ?? {},onlyFailures:true,env:{},configDir:dir,
-            cwd:process.cwd(),path:outputFile && resolve(dir, outputFile)}, path => path) : junitReport(view, options);
-        if (outputFile) {
-          const path = resolve(dir, outputFile);
+            cwd:process.cwd(),path}, path => path) : junitReport(view, options);
+        if (path) {
           mkdirSync(dirname(path), {recursive:true});
           writeFileSync(path, text);
         } else if (!values.json) process.stdout.write(text);

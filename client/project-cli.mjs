@@ -128,20 +128,21 @@ Playwright projects
   --isolate-tests          Start a separate process for each attempt`);
     return status;
   }
-  if (!parsed.values.config && !parsed.values.tsconfig && !directory && !configAt(cwd))
-    return run(args).status;
+  const configured = parsed.values.config || parsed.values.tsconfig || directory || configAt(cwd);
+  if (!configured && nativeOnly(parsed)) return run(args).status;
   const { values, positionals } = parseArgs({args, options, allowPositionals:true});
   const requested = resolve(cwd, values.config ?? directory ?? '.');
   const selected = exists(requested) ? realpathSync(requested) : requested;
-  const configFile = exists(selected)?.isDirectory() ? configAt(selected) : selected;
+  // Without a config the folder itself is a project with default settings.
+  const configFile = !configured ? undefined : exists(selected)?.isDirectory() ? configAt(selected) : selected;
   if (!configFile && values.config === undefined && values.tsconfig) {
     const forwarded = args.slice();
     const index = forwarded.findIndex(arg => arg === '--tsconfig' || arg.startsWith('--tsconfig='));
     forwarded.splice(index, forwarded[index] === '--tsconfig' ? 2 : 1);
     return run(forwarded, { ...process.env, BLOOD_TEST_TSCONFIG:resolve(cwd, values.tsconfig) }).status;
   }
-  if (!configFile || !exists(configFile)?.isFile()) throw Error('No Playwright config at ' + selected);
-  const dir = dirname(configFile);
+  if (configured && (!configFile || !exists(configFile)?.isFile())) throw Error('No Playwright config at ' + selected);
+  const dir = configFile ? dirname(configFile) : cwd;
   const tsconfig = values.tsconfig && resolve(cwd, values.tsconfig);
   const resolveProject = projectResolver(tsconfig);
   const hooks = registerHooks({
@@ -163,7 +164,7 @@ Playwright projects
     console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
-    const config = await load(configFile);
+    const config = configFile ? await load(configFile) : {};
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
     const {plan, projects} = projectPlan(config, dir, values);
@@ -176,14 +177,16 @@ Playwright projects
       if (!Number.isSafeInteger(limit) || limit < 0 || limit > 2147483647) throw Error('Invalid timeout or failure limit');
     const full = {
       ...config, updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
-      projects, globalTimeout, maxFailures, configFile, rootDir:resolve(dir, config.testDir ?? '.'),
+      projects, globalTimeout, maxFailures, configFile, configDir:dir, rootDir:resolve(dir, config.testDir ?? '.'),
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
     let setting = values.reporter ?? config.reporter ?? (values.list ? 'list' : undefined);
-    if (values['add-reporter']) {
+    // Editors and wrappers append a reporter this way without touching the arguments.
+    const extra = [...values['add-reporter'] ?? [], ...process.env.PW_TEST_REPORTER ? [process.env.PW_TEST_REPORTER] : []];
+    if (extra.length) {
       const current = Array.isArray(setting) ? setting : setting?.split(',').map(name => [name]) ?? [];
-      setting = [...current, ...values['add-reporter'].map(name => [name])];
+      setting = [...current, ...extra.map(name => [name])];
     }
     const output = await reporters(setting, full, values);
     const report = { specs:[] };
@@ -282,6 +285,12 @@ Playwright projects
   }
 }
 
+// Programs and the options of the native runner have no project equivalent.
+function nativeOnly({values, positionals}) {
+  return Boolean(values.junit || values.project || values['last-failed-file']) ||
+    positionals.some(arg => exists(resolve(cwd, arg))?.isFile() && !/\.[cm]?[jt]sx?$/.test(arg));
+}
+
 // Exact paths (including spaces and regular-expression characters) take
 // priority. Otherwise Playwright treats positional arguments as regexps.
 function fileFilter(arg) {
@@ -297,7 +306,7 @@ function fileFilter(arg) {
 }
 
 function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
-  const dir = dirname(configFile);
+  const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
   const files = projectFiles({...options, testDir:project.testDir,
@@ -329,7 +338,7 @@ function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, r
   // different settings. Keep the native last-run records separate.
   const state = values['last-failed-file'] ?? process.env.BLOOD_LAST_FAILED_FILE;
   const lastRun = state ? resolve(cwd, state) : join(project.outputDir, '.blood-last-run.json');
-  const suffix = full.projects.length > 1 ? '.' + fileHash(configFile + '\0' + project.id).slice(0,16) : '';
+  const suffix = full.projects.length > 1 ? '.' + fileHash((configFile ?? dir) + '\0' + project.id).slice(0,16) : '';
   const flags = {
     'last-failed':!dependency && values['last-failed'],
     'last-failed-file':lastRun + suffix,
@@ -377,10 +386,10 @@ async function abortable(callback, signal) {
 }
 
 async function setup(config, plan, resources, signal) {
-  const dir = dirname(config.configFile);
+  const dir = config.configDir;
   async function hook(name) {
     const local = resolve(dir, name);
-    const fn = await load(exists(local)?.isFile() ? local : createRequire(config.configFile).resolve(name));
+    const fn = await load(exists(local)?.isFile() ? local : createRequire(join(dir, 'noop.js')).resolve(name));
     if (typeof fn !== 'function') throw Error('Expected a default function in ' + name);
     return fn(config);
   }
