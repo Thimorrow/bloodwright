@@ -124,14 +124,15 @@ function modern(reporter) {
 
 // The record for --last-failed, in Playwright's format.
 function lastRunReporter(path) {
-  let root;
+  let root, config;
   const missed = test => test.outcome() === 'skipped' && !test.results.some(({status}) => status === 'interrupted') &&
     (!test.results.length || test.expectedStatus !== 'skipped');
   return {
     printsToStdio:() => false,
+    onConfigure(value) { config = value; },
     onBegin(suite) { root = suite; },
     onEnd({status}) {
-      const failedTests = root?.allTests().filter(test => !test.ok() || missed(test)).map(test => test.id) ?? [];
+      const failedTests = root?.allTests().filter(test => !test.ok() || missed(test) || config.failOnFlakyTests && test.outcome() === 'flaky').map(test => test.id) ?? [];
       mkdirSync(dirname(path), {recursive:true});
       writeFileSync(path, JSON.stringify({status, failedTests}, undefined, 2));
     },

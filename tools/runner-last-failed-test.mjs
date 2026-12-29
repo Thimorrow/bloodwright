@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -192,6 +192,18 @@ try {
     const broken = project('shard-failure', {'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n"});
     broken(['--shard=2/2'], 1);
     assert.deepEqual(broken(['--shard=2/2', '--last-failed'], 1).ran, ['bad']);
+
+    // A flaky test which fails the run is repeated as well.
+    const flaky = project('flaky', {'a.spec.ts':load + say('stable') + "test('shaky', ({}, info) => { console.log('%%shaky' + info.retry); expect(info.retry).toBe(1); });\n"});
+    flaky(['--retries=1', '--fail-on-flaky-tests'], 1);
+    assert.deepEqual(flaky(['--retries=1', '--last-failed']).ran, ['shaky0', 'shaky1']);
+
+    // Titles which look the same in a path keep their own files.
+    const twins = project('twins', {'playwright.config.mjs':"export default {workers:1, preserveOutput:'failures-only'};", 'a.spec.ts':load +
+      "import { writeFileSync } from 'node:fs';\ntest('a b', ({}, info) => { writeFileSync(info.outputPath('proof'), ''); throw Error('no'); });\n" +
+      "test('a-b', ({}, info) => writeFileSync(info.outputPath('other'), ''));\n"});
+    twins([], 1);
+    assert.deepEqual(readdirSync(join(dir, 'twins/test-results/a-a-b')).filter(name => name === 'proof'), ['proof']);
 
     // A failure ends its serial group and a broken beforeAll its own group, although a new worker runs the next tests.
     const fails = (title, body = "throw Error('no');") => "test('" + title + "', ({}, info) => { console.log('%%" + title + "' + info.retry); " + body + ' });\n';

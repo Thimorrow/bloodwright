@@ -9,7 +9,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { Module, createRequire, registerHooks } from 'node:module';
 import { join, resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
-import { attemptDirectory } from './test-artifacts.js';
+import { attemptDirectory, fileHash, fileLabel } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -953,7 +953,12 @@ class WorkerSession {
           }
         } else {
           if (project) {
-            output = info._ownOutput = attemptDirectory(info, project, specFile);
+            output = attemptDirectory(info, project, specFile);
+            // Titles such as "a b" and "a-b" share one name. Later ones get their own, so that no test removes the files of another.
+            // shortcut: files such as a-b.spec.ts and a/b.spec.ts can still collide, as in Playwright.
+            const label = item => fileLabel([...item.scopes, item].map(({title}) => title).filter(Boolean).join(' '));
+            if ([...registry.values()].find(item => label(item) === label(entry)) !== entry) output += '-' + fileHash(testTitle).slice(0, 5);
+            info._ownOutput = output;
             mkdirSync(output, {recursive:true});
           } else {
             const root = resolvePath('test-results'), label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
