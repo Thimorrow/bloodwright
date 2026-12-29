@@ -32,7 +32,7 @@ priv fn discover_project(options: Options) -> u8
         if !is_js_spec(path) { return 2 }
     }
     let cmd = project_list_command(paths)
-    std.sys.timeout(mut cmd, 20000000000)
+    std.sys.timeout(mut cmd, std.num.max(20000000000, 1000000000 * paths.len()))
     let output = std.sys.Process.run_status(cmd)?
     if output.status != .Code(0) {
         std.sys.Stdio.eprintln("Project discovery failed: ${output.stderr}")

@@ -320,5 +320,60 @@ try {
   assert.equal(broken.stats.unexpected, 1);
   assert.match(JSON.stringify(broken.specs), /Discovery failed: exit 17/);
 
+  // Files importing node:test during project-list must not run tests on exit and
+  // break discovery of valid Playwright specs in the same project.
+  write('mixed/playwright.config.mjs', 'export default { testDir: "." };');
+  write('mixed/valid.spec.mjs', `import { test } from '@playwright/test'; test('pw ok', () => {});`);
+  write('mixed/node-runner.test.mjs', `import { test } from 'node:test'; test('boom', () => { throw Error('should not run during discovery'); });`);
+  const mixed = run(['-c', 'mixed', '--list'], 1);
+  assert.ok(mixed.specs.some(s => s.title === 'pw ok'));
+  assert.ok(mixed.specs.some(s => s.path.endsWith('node-runner.test.mjs') && /No test titles returned/.test(s.error)));
+
+  // Uncaught crash during project-list caps buffered stderr in bytes (64 KiB)
+  // and flushes the full crash message before exiting.
+  write('crash/playwright.config.mjs', 'export default { testDir: "." };');
+  write('crash/boom.spec.mjs', `
+    process.stderr.write('€'.repeat(40000));
+    setImmediate(() => { throw new Error('uncaught-discovery-sentinel'); });
+    await new Promise(resolve => setTimeout(resolve, 250));
+  `);
+  const crash = run(['-c', 'crash', '--list'], 1);
+  const crashError = crash.specs[0]?.error ?? '';
+  assert.match(crashError, /uncaught-discovery-sentinel/);
+  assert.ok(!crashError.includes('\uFFFD'), 'truncated stderr must not split a UTF-8 codepoint');
+  assert.ok(Buffer.byteLength(crashError, 'utf8') < 70000, `expected capped stderr, got ${Buffer.byteLength(crashError, 'utf8')} bytes`);
+
+  // Catalog completion must not overtake crash exit while buffered stderr is flushing.
+  write('crash-race/playwright.config.mjs', 'export default { testDir: "." };');
+  write('crash-race/race.spec.mjs', `
+    import { test } from '@playwright/test';
+    test('registered before crash', () => {});
+    process.stderr.write('x'.repeat(65536));
+    await new Promise(resolve => setImmediate(() => {
+      resolve();
+      throw new Error('crash-race-sentinel');
+    }));
+  `);
+  const race = run(['-c', 'crash-race', '--list'], 1);
+  assert.match(race.specs[0]?.error ?? '', /crash-race-sentinel/);
+
+  // Detached rejected promises created during module load must fail discovery instead
+  // of being suppressed by process.exit(0).
+  write('reject/playwright.config.mjs', 'export default { testDir: "." };');
+  write('reject/unhandled.spec.mjs', `
+    import { test } from '@playwright/test';
+    test('registered before rejection', () => {});
+    Promise.reject(new Error('detached-rejection-sentinel'));
+  `);
+  const rejected = run(['-c', 'reject', '--list'], 1);
+  assert.match(rejected.specs[0]?.error ?? '', /detached-rejection-sentinel/);
+  // A spec may signal failure during import without throwing.
+  write('exit-code/playwright.config.mjs', 'export default { testDir: "." };');
+  write('exit-code/fail.spec.mjs', `
+    import { test } from '@playwright/test';
+    test('registered before failure', () => {});
+    process.exitCode = 1;
+  `);
+  run(['-c', 'exit-code', '--list'], 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
