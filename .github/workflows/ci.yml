@@ -116,6 +116,7 @@ jobs:
             tools/runner-lifecycle-test.mjs \
             tools/runner-report-test.mjs \
             tools/runner-artifacts-test.mjs \
+            tools/runner-trace-test.mjs \
             tools/runner-last-failed-test.mjs \
             tools/reference-inline-report-test.mjs \
             tools/reference-inline-test.mjs \

@@ -23,8 +23,16 @@ priv fn Page.emulation_trace_options(p: Page, context: str) -> str {
 
 priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -> Vec<u8>
     needs { std.sys.Clock, std.sys.Stdio } {
-    if p.engine != "chromium" || session.is_empty() || request_id.is_empty() { return [] }
+    if session.is_empty() || request_id.is_empty() { return [] }
     try {
+        if p.engine != "chromium" {
+            if session != p.session { return [] }
+            let reply = p.send_engine("Network.getResponseBody", "{\"requestId\":${std.json.encode(request_id)}}", 500000000)?
+            let result = std.json.Cursor.new(reply)
+            if p.engine == "firefox" { return std.enc.base64_decode_vec(result.str_or("base64body", "")?, .Standard)? }
+            let body = result.str_or("body", "")?
+            return if result.bool_or("base64Encoded", false)? { std.enc.base64_decode_vec(body, .Standard)? } else { std.bytes.of_str(body) }
+        }
         p.id += 1
         let expected = p.id
         let active = p.session.clone()
