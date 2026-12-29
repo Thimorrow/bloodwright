@@ -860,6 +860,7 @@ class WorkerSession {
       info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
       info._captures = captures(info, project.resultsDir);
       info._steps = [];
+      Object.defineProperty(info, '_rebaselines', {value:project.rebaselines});
       reportAttempt(info);
     }
     if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');

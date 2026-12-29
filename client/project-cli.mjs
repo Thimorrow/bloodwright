@@ -15,6 +15,7 @@ import { plainError, readFailures, reporterEntries, reporters } from './project-
 import { collectResults, discoveredSpecs, focusedItems } from './project-results.mjs';
 import { PLAYWRIGHT_VERSION } from './version.js';
 import { fileHash } from './test-artifacts.js';
+import { applyRebaselines, sourceMethods } from './snapshot-source.js';
 import { projectFiles } from './project-files.mjs';
 import { changedFiles, listedFile, parseLocation, testList, toRegExp } from './project-select.mjs';
 
@@ -123,7 +124,7 @@ async function main() {
     'add-reporter':{type:'string',multiple:true}, 'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
     project: { type: 'string', multiple: true }, browser: { type: 'string' }, ...snapshotOptions,
     workers: { type: 'string', short: 'j' }, 'grep-invert': { type: 'string', short: 'G' }, 'fail-fast': { type: 'boolean', short: 'x' },
-    ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','shard','test-list','test-list-invert','only-changed','shuffle']
+    ...Object.fromEntries(['update-source-method','last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','shard','test-list','test-list-invert','only-changed','shuffle']
       .map(key => [key, {type:'string'}])),
     ...Object.fromEntries(['last-failed','fully-parallel','isolate-tests','quiet','list','json','reuse-browser','forbid-only','pass-with-no-tests','fail-on-flaky-tests','headed']
       .map(key => [key, {type:'boolean'}])),
@@ -154,6 +155,8 @@ Playwright projects
   --trace MODE             Override use.trace
   -u, --update-snapshots [MODE]
                            Write baselines: changed (default), all, missing or none
+  --update-source-method METHOD
+                           Change ARIA snapshots in test files: patch (default), overwrite or 3way
   --ignore-snapshots       Skip snapshot comparisons
   --global-timeout MS      Limit the run including server startup
   --fully-parallel         Allow multiple workers within a file
@@ -217,10 +220,12 @@ Playwright projects
       shard:shardOf(values.shard) ?? config.shard ?? null, metadata:{...config.metadata, ...values.shuffle && {shuffleSeed:values.shuffle}},
       webServer:Array.isArray(config.webServer) ? null : config.webServer ?? null,
       updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
+      updateSourceMethod:values['update-source-method'] ?? config.updateSourceMethod ?? 'patch',
       projects, globalTimeout, maxFailures, configFile, configDir:dir, rootDir:resolve(dir, config.testDir ?? '.'),
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
+    if (!sourceMethods.includes(full.updateSourceMethod)) throw Error('Invalid source update method: ' + full.updateSourceMethod + '. Expected ' + sourceMethods.join(', '));
     let setting = values.reporter || config.reporter;
     // Editors and wrappers append a reporter this way without touching the arguments.
     const extra = [...values['add-reporter'] ?? [], ...process.env.PW_TEST_REPORTER ? [process.env.PW_TEST_REPORTER] : []];
@@ -356,6 +361,19 @@ Playwright projects
           output.onError({message:'Testing stopped early after ' + maxFailures + ' maximum allowed failures.'});
         }
       }
+      if (!values.list) {
+        const {outputDir} = full.filteredProjects[0];
+        const roots = [cwd, dir, ...projects.flatMap(project => [project.testDir, project.outputDir])];
+        const applied = applyRebaselines(join(runtime, 'rebaselines.jsonl'), {method:full.updateSourceMethod, outputDir, cwd, safe(path) {
+          if (!roots.some(root => (resolve(path) + sep).startsWith(root + sep))) throw Error('Cannot update a file outside of the project: ' + path);
+          return resolve(path);
+        }});
+        if (applied.output) output.onOutput('stderr', applied.output);
+        for (const message of applied.errors) {
+          status = Math.max(status, 1);
+          output.onError({message:'Error: ' + message});
+        }
+      }
     } catch (error) {
       const thrown = [];
       while (error instanceof SuppressedError) {
@@ -436,7 +454,7 @@ function invocation(entry, {list, sharded, lists, changed, steps, liveFile, conf
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
+    ...details, cwd, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
