@@ -133,5 +133,20 @@ try {
   assert.equal(divided.stats.expected, 13);
   const slowPid = divided.specs.find(s => s.title === 'slow').attempts[0].stdout;
   assert.equal(divided.specs.filter(s => s.attempts[0].stdout === slowPid).length, 1);
+  write('hooks/playwright.config.mjs', 'export default { fullyParallel:true, workers:1 };');
+  write('hooks/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    let setups = 0;
+    test.beforeAll(() => { ++setups; });
+    test('before', () => expect(setups).toBe(1));
+    test.describe.serial('series', () => test('middle', () => expect(setups).toBe(1)));
+    test('after', () => expect(setups).toBe(1));`);
+  assert.equal(run(['-c', 'hooks']).stats.expected, 3);
+
+  write('override/playwright.config.mjs', 'export default { fullyParallel:true, workers:1, projects:[{workers:4}] };');
+  write('override/a.spec.mjs', `import { test } from '@playwright/test';
+    test.beforeAll(() => {});
+    for (let i = 0; i < 4; ++i) test('case ' + i, () => console.log(process.pid));`);
+  const override = run(['-c', 'override']);
+  assert.equal(pids(override), 4);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

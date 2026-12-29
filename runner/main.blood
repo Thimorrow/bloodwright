@@ -778,8 +778,8 @@ priv fn failure_limit(options: Options) -> u64 {
 priv fn lane_cases(jobs: Vec<Job>, indices: Vec<u64>) -> Vec<WarmCase> {
     let cases: Vec<WarmCase> = []
     for i in indices {
-        if jobs[i] is .Run { title, path, .. } {
-            cases.push(WarmCase { path: path.clone(), title: title.clone(), attempts: [] })
+        if jobs[i] is .Run { title, path, unit, .. } {
+            cases.push(WarmCase { keep_scopes: unit.starts_with("hooks ") || unit.starts_with("suite "), path: path.clone(), title: title.clone(), attempts: [] })
         }
     }
     cases

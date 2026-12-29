@@ -36,6 +36,7 @@ struct WarmAttempt {
 }
 
 struct WarmCase {
+    keep_scopes: bool
     path: str
     title: str
     attempts: Vec<WarmAttempt>
@@ -739,6 +740,11 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
+            // Reserve the following unit before the host decides which shared
+            // scopes to close. Independent tests stay available to idle workers.
+            if cases[at].keep_scopes && at + 1 == cases.len() {
+                for item in move more() { cases.push(move item) }
+            }
             let next = if at + 1 < cases.len() && cases[at + 1].path == cases[at].path {
                 cases[at + 1].title.clone()
             } else { "" }

@@ -439,7 +439,7 @@ function parallelUnits(entries) {
     if (suite) return 'suite ' + suite.id;
     return entry.scopes.some(scope => scope.beforeAll.length || scope.afterAll.length) ? 'hooks' : 'test';
   };
-  const size = Math.ceil(entries.filter(entry => kind(entry) === 'hooks').length / (project?.config?.workers || 1));
+  const size = Math.ceil(entries.filter(entry => kind(entry) === 'hooks').length / (project?.workers || project?.config?.workers || 1));
   let tests = 0, hooks = 0;
   return entry => {
     const unit = kind(entry);
