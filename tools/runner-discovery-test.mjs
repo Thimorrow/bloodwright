@@ -156,5 +156,14 @@ try {
       expect(process.env.BLOOD_NODE_OPTIONS).toBe(undefined);
     });`);
   assert.equal(run([], 0, join(dir, 'preload')).stats.expected, 1);
+  write('frozen/playwright.config.mjs', `process.env.NODE_OPTIONS = '--require ./patch.cjs --frozen-intrinsics --no-warnings';
+    export default {};`);
+  write('frozen/patch.cjs', "Object.defineProperty(Array.prototype, 'reviewPatch', {value:123});");
+  write('frozen/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('preload before freeze', () => {
+      expect([].reviewPatch).toBe(123);
+      expect(Object.isFrozen(Array.prototype)).toBe(true);
+    });`);
+  assert.equal(run([], 0, join(dir, 'frozen')).stats.expected, 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }
