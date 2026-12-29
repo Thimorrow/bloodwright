@@ -185,6 +185,37 @@ try {
     }
     assert.match(shards(['--shard=1/2', '--grep=nothing'], 1).output, /No tests found/);
 
+    // A shard remembers its own failures.
+    const broken = project('shard-failure', {'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n"});
+    broken(['--shard=2/2'], 1);
+    assert.deepEqual(broken(['--shard=2/2', '--last-failed'], 1).ran, ['bad']);
+
+    // A failure ends its serial group and a broken beforeAll its own group, although a new worker runs the next tests.
+    const fails = (title, body = "throw Error('no');") => "test('" + title + "', ({}, info) => { console.log('%%" + title + "' + info.retry); " + body + ' });\n';
+    const groups = project('groups', {'a.spec.ts':load + `
+      test.describe.serial('serial', () => {
+        ${fails('stops')} ${fails('lost')}
+        test.describe('inner', () => { ${fails('lost too')} });
+      });
+      test.describe.serial('recovers', () => { ${fails('flaky', "if (!info.retry) throw Error('no');")} ${fails('goes on', '')} });
+      test.describe('setup', () => {
+        test.beforeAll(() => { throw Error('no setup'); });
+        ${fails('never')} ${fails('never either')}
+      });
+      ${fails('independent', '')}`});
+    const stopped = groups([], 1);
+    assert.deepEqual(stopped.ran, ['stops0', 'flaky0', 'independent0']);
+    assert.match(stopped.output, /3 failed\n[^]*4 did not run\n[^]*1 passed/);
+    const retried = groups(['--retries=1'], 1);
+    assert.deepEqual(retried.ran, ['stops0', 'stops1', 'flaky0', 'flaky1', 'goes on0', 'independent0']);
+    assert.match(retried.output, /2 failed\n[^]*1 flaky\n[^]*3 did not run\n[^]*2 passed/);
+
+    // Whatever a finished test left behind does not hold up the run.
+    const timers = project('timers', {'a.spec.ts':load + "test('timer', () => { setInterval(() => {}, 1000); });\n"});
+    const started = performance.now();
+    timers();
+    assert.ok(performance.now() - started < 8000);
+
     // Mistakes in a config name the option and end with 1.
     for (const [index, [source, message]] of [
       ["{retries:-1}", /config\.retries must be a non-negative number/],

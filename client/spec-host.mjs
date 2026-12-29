@@ -33,7 +33,7 @@ import {
   traceLiveRequests,
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
-import { recordPath, testId, writeAttempt } from './project-results.mjs';
+import { readRecord, recordPath, testId, writeAttempt } from './project-results.mjs';
 import { retryLimit } from './project-config.mjs';
 import { trackImports } from './project-select.mjs';
 import { allTags, entryRetries, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
@@ -822,6 +822,7 @@ class WorkerSession {
         flushChildren?.();
         const info = this.lastInfo;
         info._captures.finish(result);
+        recordStop(title, result, options.repeat);
         const interrupted = info._clock?.interrupted && info.status === 'timedOut';
         if (interrupted) info.status = 'interrupted';
         const errors = flatten(failures(result.errors)).map(plainTimeout).filter(error => !interrupted || !error.message?.endsWith(INTERRUPTED));
@@ -838,7 +839,7 @@ class WorkerSession {
 
   async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow, repeat = 0 } = {}) {
     const entry = registry.get(testTitle);
-    if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
+    if (!entry) throw new Error(project ? 'Test not found in the worker process. Make sure test title does not change.' : 'Test changed since discovery: ' + testTitle);
 
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite && !unitSuite && !locatorSuite && !selectorRegistration) {
       if (!this.servers) {
@@ -982,6 +983,12 @@ class WorkerSession {
           return { ok: false, errors: shutdownErrors };
         }
       }
+      return { ok: true, status: 'skipped', errors: [] };
+    }
+
+    if (project && stopRecords(entry, repeat).some(({path}) => (readRecord(path)?.title ?? testTitle) !== testTitle)) {
+      info.status = 'skipped';
+      info.duration = Date.now() - info._startedAt;
       return { ok: true, status: 'skipped', errors: [] };
     }
 
@@ -1456,6 +1463,22 @@ function streamData(chunk, encoding) {
   return isUtf8(data) ? {text:data.toString()} : {buffer:data.toString('base64')};
 }
 
+// A failure ends its serial groups, a broken beforeAll the group it belongs to.
+// The next tests run in a new worker, so it learns from files what they lost.
+// shortcut: retries repeat only the failed test, Playwright repeats the whole serial group. Needs the scheduler.
+function stopRecords(entry, repeat = 0) {
+  return entry.scopes.map((scope, i) => ({scope, path:recordPath(project.resultsDir, 'stopped', specFile, engine, repeat, i,
+    entry.scopes.slice(0, i + 1).map(({title, location}) => [title, location?.line, location?.column]))}));
+}
+function recordStop(title, {ok, blocked}, repeat) {
+  for (const [i, {scope, path}] of stopRecords(registry.get(title), repeat).entries()) {
+    const setup = i === blocked - 1;
+    if (!ok && (setup || scope.mode === 'serial')) writeFileSync(path, JSON.stringify({title, setup}), {mode:0o600});
+    // A retry which passes frees the rest of a serial group.
+    else if (ok && scope.mode === 'serial' && readRecord(path)?.title === title && !readRecord(path).setup) rmSync(path);
+  }
+}
+
 let flushChildren;
 
 // A reused worker keeps the JS module and browser, never a test context.
@@ -1619,8 +1642,9 @@ async function serve() {
       process.exitCode = 1;
     }
     // Upstream clock fixtures leave native ticking timers in the disposable host.
+    // Timers and handles of a test which gave up must not delay the next worker either.
     // End only after fixture teardown and flushing the final protocol result.
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !project &&
+    if (project || process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
         specURL.includes('/.reference/playwright/tests/library/unit/')) {
       await new Promise(resolve => write('', resolve));
       await new Promise(resolve => signalExit('', resolve));

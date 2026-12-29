@@ -8,7 +8,7 @@ export function recordPath(dir, ...key) {
   return join(dir, fileHash(JSON.stringify(key)) + '.json');
 }
 
-function readRecord(path) {
+export function readRecord(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
@@ -63,7 +63,7 @@ export function collectResults(dir, specs, entry) {
       spec.location = item.location;
       spec.tags = item.tags;
       // Preserve the compact --json title while supplying describe boundaries to reporters.
-      Object.defineProperty(spec, 'definition', {value:item});
+      Object.defineProperty(spec, 'definition', {value:item, configurable:true});
     }
     for (const attempt of spec.attempts ?? []) {
       const record = readRecord(recordPath(dir, spec.path, spec.browser, spec.title, spec.repeat ?? 0, attempt.retry));
