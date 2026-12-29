@@ -113,7 +113,7 @@ export function paintBlackPixels(buffer, count) {
 
 export const countTimes = (text, part) => part ? text.split(part).length - 1 : 0;
 
-function command(file, args, cwd, project, configEnv = {}) {
+function command(file, args, cwd, project, configEnv = {}, timeout = 20000) {
   const env = { ...configEnv, PATH: toolPath, HOME: cwd, TMPDIR: cwd, NODE_NO_WARNINGS: '1' };
   if (process.platform === 'win32') Object.assign(env, {
     SystemRoot:process.env.SystemRoot, TEMP:cwd, TMP:cwd,
@@ -128,7 +128,7 @@ function command(file, args, cwd, project, configEnv = {}) {
     // resolved by the parent for tests that actually request a page.
     Object.assign(env, browserEnvironment());
   }
-  const result = spawnSync(file, args, { cwd, env, encoding: 'utf8', timeout: 20000, maxBuffer: 8 << 20 });
+  const result = spawnSync(file, args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 8 << 20 });
   if (result.error) throw result.error;
   if (result.signal) throw Error('Inline child terminated by ' + result.signal);
   return result;
@@ -1547,10 +1547,10 @@ function filters(dir, params, additionalArgs) {
   };
 }
 
-function runBlood(runtime, project, args, paths) {
+function runBlood(runtime, project, args, paths, timeout = 20000) {
   const manifest = join(runtime, 'project.json');
   writeFileSync(manifest, JSON.stringify(project));
-  const child = command(join(root, 'runner/runner'), ['--workers', String(project.workers ?? 1), '--json', ...args, ...paths], runtime, manifest);
+  const child = command(join(root, 'runner/runner'), ['--workers', String(project.workers ?? 1), '--json', ...args, ...paths], runtime, manifest, {}, timeout);
   if (child.status > 1 || !child.stdout) throw Error(child.stderr || 'No Blood report');
   return { ...JSON.parse(child.stdout), exitCode: child.status, diagnostics: child.stderr };
 }
@@ -1618,7 +1618,9 @@ function discover(runtime, project, filter, params) {
   const { testDir } = project;
   const paths = projectFiles(project, (file, path) => filter.file(file, path));
   if (!paths.length) return { specs: [], errors: [] };
-  const catalog = runBlood(runtime, {...project, files:paths}, ['--list', '--pass-with-no-tests'], paths);
+  // Match runner/project_discovery.blood's scaled budget (max(20s, 1s * files)) plus headroom.
+  const discoveryTimeout = Math.max(20000, 1000 * paths.length) + 5000;
+  const catalog = runBlood(runtime, {...project, files:paths}, ['--list', '--pass-with-no-tests'], paths, discoveryTimeout);
   const errors = catalog.specs.filter(item => item.error).map(item => discoveryError(item, project.dir));
   if (catalog.exitCode && !errors.length) throw Error(catalog.diagnostics);
   const specs = catalog.specs.filter(item => !item.error).map(item => ({

@@ -126,5 +126,19 @@ try {
   const mixed = run(['-c', 'mixed', '--list'], 1);
   assert.ok(mixed.specs.some(s => s.title === 'pw ok'));
   assert.ok(mixed.specs.some(s => s.path.endsWith('node-runner.test.mjs') && /No test titles returned/.test(s.error)));
+
+  // Uncaught crash during project-list caps buffered stderr in bytes (64 KiB)
+  // and flushes the full crash message before exiting.
+  write('crash/playwright.config.mjs', 'export default { testDir: "." };');
+  write('crash/boom.spec.mjs', `
+    process.stderr.write('€'.repeat(40000));
+    setImmediate(() => { throw new Error('uncaught-discovery-sentinel'); });
+    await new Promise(resolve => setTimeout(resolve, 250));
+  `);
+  const crash = run(['-c', 'crash', '--list'], 1);
+  const crashError = crash.specs[0]?.error ?? '';
+  assert.match(crashError, /uncaught-discovery-sentinel/);
+  assert.ok(!crashError.includes('\uFFFD'), 'truncated stderr must not split a UTF-8 codepoint');
+  assert.ok(Buffer.byteLength(crashError, 'utf8') < 70000, `expected capped stderr, got ${Buffer.byteLength(crashError, 'utf8')} bytes`);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

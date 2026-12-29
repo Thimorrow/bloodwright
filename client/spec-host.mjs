@@ -1470,6 +1470,7 @@ async function serve() {
 }
 
 async function listProject() {
+  const STDERR_BUFFER_LIMIT = 65536;
   const write = process.stdout.write.bind(process.stdout);
   const writeErr = process.stderr.write.bind(process.stderr);
   const bufferedStderr = [];
@@ -1477,23 +1478,46 @@ async function listProject() {
   for (const stream of ['stdout', 'stderr']) {
     process[stream].write = (chunk, encoding, callback) => {
       if (inline) inline.log(stream, chunk, encoding);
-      else if (stream === 'stderr' && bufferedBytes < 65536) {
-        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
-        bufferedStderr.push(text);
-        bufferedBytes += text.length;
+      else if (stream === 'stderr' && bufferedBytes < STDERR_BUFFER_LIMIT) {
+        let buf;
+        if (Buffer.isBuffer(chunk)) {
+          buf = chunk;
+        } else if (chunk instanceof Uint8Array) {
+          buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        } else {
+          const enc = typeof encoding === 'string' && Buffer.isEncoding(encoding) ? encoding : 'utf8';
+          buf = Buffer.from(String(chunk), enc);
+        }
+        const remaining = STDERR_BUFFER_LIMIT - bufferedBytes;
+        if (buf.byteLength > 0 && remaining > 0) {
+          let take = Math.min(buf.byteLength, remaining);
+          const truncated = buf.byteLength > remaining;
+          if (truncated && take > 0 && buf[take - 1] >= 0x80) {
+            let start = take - 1;
+            while (start > 0 && take - start < 4 && (buf[start] & 0xc0) === 0x80) start -= 1;
+            const lead = buf[start];
+            const seqLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+            if (take - start < seqLen) take = start;
+          }
+          if (take > 0) bufferedStderr.push(Buffer.from(buf.subarray(0, take)));
+          bufferedBytes = truncated ? STDERR_BUFFER_LIMIT : bufferedBytes + take;
+        }
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
       return true;
     };
   }
-  const flushBufferedStderr = () => {
-    if (bufferedStderr.length) writeErr(bufferedStderr.join(''));
-  };
+  let exitingOnCrash = false;
   process.once('uncaughtException', error => {
-    flushBufferedStderr();
-    writeErr(inspect(error, { depth: 4 }) + '\n');
-    process.exit(1);
+    if (exitingOnCrash) return;
+    exitingOnCrash = true;
+    process.stderr.write = writeErr;
+    const crashLine = Buffer.from(inspect(error, { depth: 4 }) + '\n', 'utf8');
+    const payload = bufferedStderr.length ? Buffer.concat([...bufferedStderr, crashLine]) : crashLine;
+    const finish = () => process.exit(1);
+    setTimeout(finish, 5000).unref();
+    writeErr(payload, finish);
   });
   const results = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
