@@ -137,5 +137,20 @@ try {
       expect(require.resolve('./constants')).toBe(require('path').join(__dirname, 'constants.ts'));
     });`);
   assert.equal(run([], 0, join(dir, 'commonjs')).stats.expected, 1);
+
+  // Preloads from NODE_OPTIONS run in the project, not in the package folder.
+  write('preload/package.json', '{"type":"module"}');
+  write('preload/node_modules/setup/package.json', '{"exports":{"./register":"./register.cjs"}}');
+  write('preload/node_modules/setup/register.cjs', 'globalThis.required = process.cwd();');
+  write('preload/with space.mjs', 'globalThis.imported = globalThis.required;');
+  write('preload/playwright.config.mjs', `process.env.NODE_OPTIONS = '--import "./with space.mjs" --require setup/register --no-warnings';
+    export default {};`);
+  write('preload/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('preload', () => {
+      expect([globalThis.required, globalThis.imported]).toEqual([process.cwd(), process.cwd()]);
+      expect(process.env.NODE_OPTIONS).toContain('--require setup/register');
+      expect(process.env.BLOOD_NODE_OPTIONS).toBe(undefined);
+    });`);
+  assert.equal(run([], 0, join(dir, 'preload')).stats.expected, 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

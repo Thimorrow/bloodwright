@@ -7,6 +7,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { withoutPreloads } from './preloads.mjs';
 import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
 import { reporters } from './project-report.mjs';
@@ -74,6 +75,10 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
   for (const [key, value] of Object.entries(inherited)) {
     if (value === null) delete env[key];
     else env[key] = value;
+  }
+  if (env.NODE_OPTIONS) {
+    env.BLOOD_NODE_OPTIONS = env.NODE_OPTIONS;
+    env.NODE_OPTIONS = withoutPreloads(env.NODE_OPTIONS);
   }
   const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
     cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'ignore' : 'inherit'],

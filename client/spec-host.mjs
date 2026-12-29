@@ -40,6 +40,7 @@ import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
+import { runPreloads } from './preloads.mjs';
 import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const engines = { chromium, firefox, webkit, blood, selectors, request: lazyRequest, errors: clientErrors, devices: clientDevices };
@@ -135,6 +136,11 @@ if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.endsWith('/.referenc
 const project = process.env.BLOOD_TEST_PROJECT ? JSON.parse(readFileSync(process.env.BLOOD_TEST_PROJECT, 'utf8')) : undefined;
 delete process.env.BLOOD_TEST_PROJECT;
 if (project) process.chdir(project.cwd);
+if (process.env.BLOOD_NODE_OPTIONS) {
+  process.env.NODE_OPTIONS = process.env.BLOOD_NODE_OPTIONS;
+  delete process.env.BLOOD_NODE_OPTIONS;
+  if (project) await runPreloads(process.env.NODE_OPTIONS, project.cwd);
+}
 const projectUse = inline?.use ?? project?.use;
 if (inline || project) installHooks();
 const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : undefined;
