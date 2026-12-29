@@ -439,6 +439,18 @@ priv fn decode_brotli(mut resp: HttpResponse) fails { ApiError } {
     }
 }
 
+// A failed decoder has no usable body, but the recorder still needs the HTTP metadata.
+priv fn decoded_response(move resp: HttpResponse) -> HttpResponse fails { ApiError } {
+    if (try decode_brotli(mut resp)) is .Err(err) {
+        fail ApiError {
+            code: err.code,
+            message: err.message,
+            response_json: encode_response(move resp, ""),
+        }
+    }
+    resp
+}
+
 priv fn bodyless_status(method: str, status: u16) -> bool {
     std.text.eq_ignore_ascii_case(method, "HEAD") || status == 204 || status == 304 || (status >= 100 && status < 200)
 }
@@ -1313,7 +1325,7 @@ priv fn execute_fetch(
         if is_redirect_status(resp.status) {
             if find_header(resp.headers.view_of(), "location") is .Some(loc) {
                 if max_redirects == 0 {
-                    if !req.followRedirectsInClient { decode_brotli(mut resp)? }
+                    if !req.followRedirectsInClient { return decoded_response(move resp)? }
                     return resp
                 }
                 if redirects >= max_redirects {
@@ -1358,17 +1370,17 @@ priv fn execute_fetch(
             }
         }
 
-        decode_brotli(mut resp)?
-        if fail_on_status && (resp.status < 200 || resp.status >= 400) {
+        let decoded = decoded_response(move resp)?
+        if fail_on_status && (decoded.status < 200 || decoded.status >= 400) {
             // Send a bounded prefix. The client decodes it and applies the limit in UTF-16 units.
-            let preview_len = std.num.min(resp.body.len(), MAX_STATUS_PREVIEW_BYTES)
+            let preview_len = std.num.min(decoded.body.len(), MAX_STATUS_PREVIEW_BYTES)
             fail ApiError {
                 code: "http_status",
-                message: "${resp.status} ${resp.status_text}",
-                body_preview_base64: std.enc.base64_str(resp.body.view_of()[0..preview_len], .Standard),
+                message: "${decoded.status} ${decoded.status_text}",
+                body_preview_base64: std.enc.base64_str(decoded.body.view_of()[0..preview_len], .Standard),
             }
         }
 
-        return resp
+        return decoded
     }
 }

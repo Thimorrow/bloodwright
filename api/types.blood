@@ -5,6 +5,7 @@ pub struct ApiError {
     pub message: str,
     pub code: str = "error",
     pub body_preview_base64: str = "",
+    pub response_json: str = "",
 }
 
 priv fn api_code_err(code: str, message: str) -> ApiError {

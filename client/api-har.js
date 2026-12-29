@@ -190,7 +190,8 @@ class Recording {
       const started = performance.now();
       let result;
       try {
-        result = await worker.send('fetch', {context, lookup, payload:JSON.stringify({
+        const onResponseError = entry ? metadata => this.#respond(entry, metadata, undefined, started) : undefined;
+        result = await worker.send('fetch', {context, lookup, onResponseError, payload:JSON.stringify({
           ...payload, url:target, params, method, headers, hasBody:!!body, bodyBase64:body?.toString('base64') ?? '',
           maxRedirects:0, failOnStatusCode:false, followRedirectsInClient:maxRedirects > 0,
           timeout:deadline ? Math.max(1, Math.ceil(deadline - started)) : 0,

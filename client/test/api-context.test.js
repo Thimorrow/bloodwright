@@ -145,6 +145,26 @@ test('Brotli bodies are decoded once for the response and HAR', async t => {
   assert.equal(entry.response.content.size, Buffer.byteLength(body));
 });
 
+test('HAR retains the HTTP response when Brotli decoding fails', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bw-invalid-br-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'response.har');
+  const { url } = await serve(t, (req, res) => {
+    res.writeHead(200, { 'content-encoding': 'br', 'x-request-id': 'test-42' });
+    res.end('Hello');
+  });
+  const api = await context(t);
+  await api.tracing.startHar(path);
+  await assert.rejects(api.get(url), /failed to decompress 'br' encoding/);
+  await api.tracing.stopHar();
+  const [{ response }] = JSON.parse(await readFile(path, 'utf8')).log.entries;
+  assert.equal(response.status, 200);
+  assert.equal(response.statusText, 'OK');
+  assert.ok(response.headers.some(h => h.name.toLowerCase() === 'x-request-id' && h.value === 'test-42'));
+  assert.match(response._failureText, /failed to decompress 'br' encoding/);
+  assert.equal(response.content.text, undefined);
+});
+
 test('a lookup hook replaces DNS on every hop and its errors reach the caller', async t => {
   const { url, port } = await serve(t, (req, res) => {
     if (req.url === '/') return res.writeHead(302, { location: `http://second.invalid:${port}/end` }).end();

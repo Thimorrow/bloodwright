@@ -25,7 +25,10 @@ priv fn respond_err(id: str, error: ApiError) needs { std.sys.Stdio } fails { st
     let body_field = if error.body_preview_base64.is_empty() { "" } else {
         ",\"bodyPreviewBase64\":${std.json.encode(error.body_preview_base64)}"
     }
-    std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":false,\"code\":${std.json.encode(error.code)},\"error\":${std.json.encode(error.message)}$body_field}\n")?
+    let response_field = if error.response_json.is_empty() { "" } else {
+        ",\"response\":${error.response_json}"
+    }
+    std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":false,\"code\":${std.json.encode(error.code)},\"error\":${std.json.encode(error.message)}$body_field$response_field}\n")?
 }
 
 priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { ApiError } {
@@ -70,6 +73,20 @@ priv fn new_context_from_json(payload: str, now_sec: f64) -> ApiContext fails { 
     ctx
 }
 
+priv fn encode_response(move resp: HttpResponse, move body_b64: str) -> str {
+    let out = ResponseJson {
+        url: resp.url,
+        status: resp.status,
+        statusText: resp.status_text,
+        headers: resp.headers,
+        bodyBase64: body_b64,
+        serverAddr: resp.server_addr,
+        timing: resp.timing,
+        tls: resp.tls,
+    }
+    std.json.encode(out)
+}
+
 priv fn dispatch(
     mut server: Server,
     cmd: Command,
@@ -112,17 +129,7 @@ priv fn dispatch(
         } else {
             std.enc.base64_str(resp.body.view_of(), .Standard)
         }
-        let out = ResponseJson {
-            url: resp.url,
-            status: resp.status,
-            statusText: resp.status_text,
-            headers: resp.headers,
-            bodyBase64: body_b64,
-            serverAddr: resp.server_addr,
-            timing: resp.timing,
-            tls: resp.tls,
-        }
-        return std.json.encode(out)
+        return encode_response(move resp, move body_b64)
     }
     if cmd.method == "storageState" {
         let state = export_storage_state(mut ctx, now_unix_secs())
