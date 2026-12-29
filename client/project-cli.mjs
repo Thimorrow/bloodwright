@@ -11,6 +11,7 @@ import { closure, projectPlan, selectProjects, updateModes, workers } from './pr
 import { maxRetries, retryRules, validateConfig, validateOptions } from './project-config.mjs';
 import { excluded } from './attempt-report.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
+import { shardSpecs, shardWeights } from './project-shard.mjs';
 import { plainError, readFailures, reporterEntries, reporters } from './project-report.mjs';
 import { collectResults, discoveredSpecs, focusedItems } from './project-results.mjs';
 import { PLAYWRIGHT_VERSION } from './version.js';
@@ -231,6 +232,7 @@ Playwright projects
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
+    const weights = full.shard && shardWeights(process.env.PWTEST_SHARD_WEIGHTS, full.shard.total);
     if (!sourceMethods.includes(full.updateSourceMethod)) throw Error('Invalid source update method: ' + full.updateSourceMethod + '. Expected ' + sourceMethods.join(', '));
     let setting = values.reporter || config.reporter;
     // Editors and wrappers append a reporter this way without touching the arguments.
@@ -247,7 +249,7 @@ Playwright projects
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
     const liveFile = output.live ? join(runtime, 'report-events.jsonl') : undefined;
     let status = 0;
-    let custom = false, stopped = false, focused = false;
+    let custom = false, stopped = false, focused = false, unmatched = false;
     let timedOut = false, phase = 'global setup';
     const timer = globalTimeout && !values.list ? setTimeout(() => {
       timedOut = true;
@@ -263,8 +265,7 @@ Playwright projects
         exclude:values['test-list-invert'] && testList(resolve(cwd, values['test-list-invert']))};
       const changed = values['only-changed'] && changedFiles(values['only-changed'], dir);
       const paths = positionals.map(fileFilter);
-      let sharded = !output.preprocesses;
-      const prepare = (entry, list) => invocation(entry, {list, sharded, lists, changed, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
+      const prepare = (entry, list) => invocation(entry, {list, lists, changed, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       // The first listing applies all filters. A dependency runs in full and needs another one.
       const listProject = async entry => {
@@ -293,6 +294,30 @@ Playwright projects
           for (const entry of focused) entry.focused = true;
           selected = closure(selected, focused);
         }
+        // All shards see the same order, whatever they shuffle.
+        const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+        const order = (a, b) => compare(a.path, b.path) || a.definition.location.line - b.definition.location.line ||
+          a.definition.location.column - b.definition.location.column || compare(a.title, b.title);
+        const divide = full.shard && (specs => shardSpecs(projects.map(project => ({fullyParallel:project.fullyParallel,
+          specs:specs.filter(spec => spec.projectId === project.id && !selected.find(entry => entry.project === project)?.dependency)
+            .sort(values.shuffle ? order : () => 0)})), full.shard, weights));
+        if (divide && !output.preprocesses) {
+          const own = selected.filter(entry => !entry.dependency), all = [];
+          for (const entry of own) {
+            const {specs} = entry.listed ?? {specs:[]};
+            for (const spec of specs) spec.projectId = entry.project.id;
+            collectResults(entry.resultsDir, specs, entry);
+            all.push(...specs.filter(spec => spec.definition));
+          }
+          unmatched = !all.length;
+          const kept = divide(all);
+          for (const entry of own) if (entry.listed) {
+            entry.planned = {};
+            entry.listed.specs = entry.listed.specs.filter(spec => !spec.definition || kept.has(spec));
+            for (const spec of entry.listed.specs) (entry.planned[spec.path] ??= {})[spec.title] = [];
+          }
+          selected = closure(selected, own.filter(entry => entry.listed?.specs.length || entry.listed?.status));
+        }
         // Shards stay the same, whatever failed in them.
         if (failedBefore) for (const entry of selected.filter(entry => !entry.dependency)) {
           const specs = (await listProject(entry))?.specs ?? [];
@@ -311,15 +336,13 @@ Playwright projects
           catalog.push(...specs);
         }
         const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
-        if (failedBefore) sharded = false;
         if (!output.preprocesses) output.begin(catalog, dependencies);
         else {
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
             selected = closure(selected, selected.filter(entry => !entry.dependency && left.has(entry.project.id)));
             return new Set(selected.map(entry => entry.project.id));
-          });
+          }, divide);
           custom = customShards;
-          sharded = !customShards && !failedBefore;
           for (const entry of selected) entry.planned = changes.get(entry.project.id);
         }
       }
@@ -396,7 +419,7 @@ Playwright projects
       rmSync(runtime, {recursive:true, force:true});
       if (!values.list) for (const {project} of plan) clearCaptures(project);
     }
-    if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !['only-changed','test-list','test-list-invert'].some(name => values[name]) && !values.shard && !full.shard) {
+    if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !['only-changed','test-list','test-list-invert'].some(name => values[name]) && (!full.shard || unmatched)) {
       if (!report.specs.length) report.errors = [{message:'No tests found'}];
       output.onError({message:'Error: No tests found' + (positionals.length ? '.\nMake sure that arguments are regular expressions matching test files.\n' +
         'You may need to escape symbols like "$" or "*" and quote the arguments.' : '')});
@@ -442,7 +465,7 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, sharded, lists, changed, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, lists, changed, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
@@ -490,7 +513,7 @@ function invocation(entry, {list, sharded, lists, changed, steps, liveFile, conf
     'fail-on-flaky-tests':values['fail-on-flaky-tests'] ?? full.failOnFlakyTests,
     'reuse-browser':!values['isolate-tests'],
     'file-workers':!values['isolate-tests'] && !values['fully-parallel'] && !options.fullyParallel,
-    filter:dependency ? undefined : values.filter, shard:dependency || !sharded ? undefined : values.shard ?? (full.shard && full.shard.current + '/' + full.shard.total),
+    filter:dependency ? undefined : values.filter,
     list,
   };
   const argv = [];

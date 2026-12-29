@@ -108,6 +108,8 @@ export function entryRetries(project, entry) {
   return retries === undefined ? project.retryRules : retryRules(retries);
 }
 
+const allHooks = scope => Boolean(scope.beforeAll?.length || scope.afterAll?.length);
+
 // Record every registered test and return the titles which run.
 export function writeCatalogs(project, modules) {
   return selectTests(project, modules).map(({path, matched, titles}, i) => {
@@ -117,8 +119,8 @@ export function writeCatalogs(project, modules) {
     for (const [title, entry] of modules[i].entries) {
       catalog[title] = {
         title:entry.title, location:entry.location,
-        groups:entry.scopes.filter(s => s.title).map(s => ({title:s.title, location:s.location, mode:s.mode ?? undefined})),
-        mode:entry.scopes.find(s => !s.title)?.mode ?? undefined, only:matched.has(title) ? focus(entry) : [],
+        groups:entry.scopes.filter(s => s.title).map(s => ({title:s.title, location:s.location, mode:s.mode ?? undefined, hooks:allHooks(s)})),
+        mode:entry.scopes.find(s => !s.title)?.mode ?? undefined, hooks:entry.scopes.some(s => !s.title && allHooks(s)), only:matched.has(title) ? focus(entry) : [],
         tags:allTags(entry, project.config?.tags), annotations:declaredAnnotations(entry, path),
         parallel:entry.scopes.findLast(s => s.mode)?.mode === 'parallel',
         selected:order.has(title), retryRules:entryRetries(project, entry),

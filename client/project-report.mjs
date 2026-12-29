@@ -12,7 +12,7 @@ import { failureReport, htmlArchive, onlyFailures } from './report-filter.mjs';
 import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
 import { junit } from './report-junit.mjs';
 import { htmlReport } from './project-output.mjs';
-import { keepProjects, testRun } from './report-plan.mjs';
+import { keepProjects, keepTests, testRun } from './report-plan.mjs';
 import { declaredStatus, describeError, jsonView, makeSuite, makeTest, reportData } from './report-model.mjs';
 import { DotReporter, FailuresReporter, GitHubReporter, LineReporter, ListReporter, ListingReporter } from './report-terminal.mjs';
 
@@ -404,9 +404,10 @@ export async function reporters(setting, config, values) {
     steps:report.steps, begin,
     preprocesses:report.preprocesses && !values.list,
     // Reporters may still change the plan. The answer tells which tests of a file are left and what was declared on them.
-    async preprocess(specs, dependencies, keep) {
+    async preprocess(specs, dependencies, keep, divide) {
       const root = modelFromSpecs(config, specs, dependencies), run = testRun(root, dependencies);
       try { await report.preprocess(root, run.api); } finally { run.close(); }
+      if (divide && !run.customShards) keepTests(root, divide(root.allTests().map(test => Object.assign(test._spec, {annotated:test._planned}))), dependencies);
       keepProjects(root, keep(new Set(root.allTests().map(test => test.parent.project().id))));
       const changes = new Map();
       const left = new Set(root.allTests().map(test => test._spec));

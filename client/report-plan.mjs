@@ -59,3 +59,8 @@ export function testRun(root, dependencies) {
 export function keepProjects(root, kept) {
   for (const suite of root.suites.slice()) if (!kept.has(suite.project().id)) detach(suite);
 }
+
+// Dependencies stay until it is clear who needs them.
+export function keepTests(root, kept, dependencies) {
+  for (const test of root.allTests()) if (!kept.has(test._spec) && !dependencies.has(test.parent.project().id)) detach(test);
+}

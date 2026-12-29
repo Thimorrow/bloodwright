@@ -172,6 +172,19 @@ try {
     assert.deepEqual([...shuffled].sort(), [' first', ' fourth', ' second', ' third']);
     assert.deepEqual(lists(['--workers=1', '--shuffle=seed']).ran, shuffled);
 
+    // Together the shards run every test once, also with random order and repetitions.
+    const shards = project('shards', {
+      'playwright.config.mjs':"export default {workers:1, projects:[{name:'one'}, {name:'two', fullyParallel:true, dependencies:['setup']}, {name:'setup', testMatch:/prepare/}]};",
+      'prepare.ts':load + say('ready'), 'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test.skip('left out', () => {});\n",
+    });
+    for (const args of [[], ['--shuffle'], ['--repeat-each=2'], ['--shuffle', '--repeat-each=2']]) {
+      const parts = [1, 2, 3].map(n => shards([...args, '--shard=' + n + '/3']).ran.filter(line => line !== 'setup ready'));
+      assert.ok(parts.every(part => part.length), JSON.stringify(parts));
+      const copies = args.includes('--repeat-each=2') ? 2 : 1;
+      assert.deepEqual(parts.flat().sort(), ['one', 'two'].flatMap(name => ['first', 'second', 'third'].flatMap(test => Array(copies).fill(name + ' ' + test))).sort());
+    }
+    assert.match(shards(['--shard=1/2', '--grep=nothing'], 1).output, /No tests found/);
+
     // Mistakes in a config name the option and end with 1.
     for (const [index, [source, message]] of [
       ["{retries:-1}", /config\.retries must be a non-negative number/],
