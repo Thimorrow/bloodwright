@@ -184,6 +184,9 @@ try {
       assert.deepEqual(parts.flat().sort(), ['one', 'two'].flatMap(name => ['first', 'second', 'third'].flatMap(test => Array(copies).fill(name + ' ' + test))).sort());
     }
     assert.match(shards(['--shard=1/2', '--grep=nothing'], 1).output, /No tests found/);
+    const empty = project('empty', {'playwright.config.mjs':'export default {projects:[]};', 'a.spec.ts':load + say('first')});
+    assert.match(empty([], 1).output, /No tests found/);
+    assert.doesNotMatch(empty([], 1).output, /destructure/);
 
     // A shard remembers its own failures.
     const broken = project('shard-failure', {'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n"});

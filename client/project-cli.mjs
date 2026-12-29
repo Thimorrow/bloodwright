@@ -409,7 +409,7 @@ Playwright projects
           output.onError({message:'Testing stopped early after ' + maxFailures + ' maximum allowed failures.'});
         }
       }
-      if (!values.list) {
+      if (!values.list && full.filteredProjects.length) {
         const {outputDir} = full.filteredProjects[0];
         const roots = [cwd, dir, ...projects.flatMap(project => [project.testDir, project.outputDir])];
         const applied = applyRebaselines(join(runtime, 'rebaselines.jsonl'), {method:full.updateSourceMethod, outputDir, cwd, safe(path) {
