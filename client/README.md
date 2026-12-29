@@ -257,6 +257,7 @@ Nur der exakt angegebene Ursprung erhält das Zertifikat, auch nach Weiterleitun
 - `response.securityDetails()` und `response.serverAddr()` beschreiben den lokalen Proxy, nicht den Server. HTTP/3 steht nicht zur Verfügung.
 - Chromium lehnt Service Worker auf HTTPS-Seiten in solchen Kontexten ab, wie bei `ignoreHTTPSErrors`.
 - Solange der Kontext offen ist, kann jeder lokale Prozess den Port verwenden und sich damit beim Server ausweisen. Verwende nur Testzertifikate.
+- Unter Linux kann WebKit 2413 beim Laden einer Seite hängen, wenn der Server ein optionales Clientzertifikat anfordert und der Browserkontext keine `clientCertificates` hat. Das tritt auch mit Playwright 1.66.1 auf.
 - WebKit unter macOS kann lokale Verbindungen am Proxy vorbeiführen. Deshalb lehnt der Client dort Browserkontexte mit Clientzertifikaten ab. Verwende für diese Tests lokales Chromium oder Firefox.
 - `launchPersistentContext()` lehnt die Option zusammen mit `--no-proxy-server` ab.
 
