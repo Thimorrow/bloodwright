@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { cases, mergeBlobs } from './project-blob.mjs';
 import { htmlReport, junitReport } from './project-output.mjs';
+import { isCommonJS } from './module-transform.mjs';
 import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const formats = new Set(['list','line','dot','failures','json','junit','html','null']);
@@ -24,6 +25,8 @@ async function settings(path) {
   const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
   const unhookRequire = hookRequire(resolveModule);
   try {
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(path)) await import('./test.js');
     const config = (await import(pathToFileURL(path))).default;
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a reporter configuration');
     return config;

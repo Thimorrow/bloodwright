@@ -8,8 +8,9 @@ import { isCommonJS, transformModule } from './module-transform.mjs';
 
 const require = createRequire(new URL('../bench/package.json', import.meta.url));
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
-const extensions = ['.ts', '.js', '.tsx', '.jsx', '.mts', '.mjs', '.cts', '.cjs'];
-const substitutions = new Map([['.js', ['.ts', '.tsx', '.jsx']], ['.mjs', ['.mts']], ['.cjs', ['.cts']]]);
+// The same search order as Playwright, so a compiled file wins over its source.
+const extensions = ['.js', '.ts', '.jsx', '.tsx', '.cjs', '.mjs', '.cts', '.mts'];
+const substitutions = new Map([['.js', ['.jsx', '.ts', '.tsx']], ['.jsx', ['.tsx']], ['.mjs', ['.mts']], ['.cjs', ['.cts']]]);
 
 function fileCandidate(path) {
   if (file(path)) return path;

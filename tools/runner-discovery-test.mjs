@@ -129,11 +129,14 @@ try {
   write('commonjs/lib/value.ts', "import { join } from 'path'; import { one } from './nested'; export const value: string = join('a', one);");
   write('commonjs/lib/nested/index.ts', "export const one: string = 'b';");
   write('commonjs/checks/constants.ts', 'export const count: number = 1;');
+  write('commonjs/checks/built.ts', "throw Error('source')");
+  write('commonjs/checks/built.js', 'exports.built = true;');
   write('commonjs/checks/a.spec.ts', `import { test, expect } from '@playwright/test';
     import { count } from './constants';
+    import { built } from './built';
     import { value } from '@lib/value';
     test('commonjs', () => {
-      expect([count, value]).toEqual([1, require('path').join('a', 'b')]);
+      expect([built, count, value]).toEqual([true, 1, require('path').join('a', 'b')]);
       expect(require.resolve('./constants')).toBe(require('path').join(__dirname, 'constants.ts'));
     });`);
   assert.equal(run([], 0, join(dir, 'commonjs')).stats.expected, 1);
@@ -143,12 +146,13 @@ try {
   write('preload/node_modules/setup/package.json', '{"exports":{"./register":"./register.cjs"}}');
   write('preload/node_modules/setup/register.cjs', 'globalThis.required = process.cwd();');
   write('preload/with space.mjs', 'globalThis.imported = globalThis.required;');
-  write('preload/playwright.config.mjs', `process.env.NODE_OPTIONS = '--import "./with space.mjs" --require setup/register --no-warnings';
+  write('preload/playwright.config.mjs', `process.env.NODE_OPTIONS = '--import "./with space.mjs" "--require=setup/register" --title="x -r y" --no-warnings';
     export default {};`);
   write('preload/a.spec.mjs', `import { test, expect } from '@playwright/test';
     test('preload', () => {
       expect([globalThis.required, globalThis.imported]).toEqual([process.cwd(), process.cwd()]);
-      expect(process.env.NODE_OPTIONS).toContain('--require setup/register');
+      expect(process.env.NODE_OPTIONS).toContain('--require=setup/register');
+      expect(process.title).toBe('x -r y');
       expect(process.env.BLOOD_NODE_OPTIONS).toBe(undefined);
     });`);
   assert.equal(run([], 0, join(dir, 'preload')).stats.expected, 1);

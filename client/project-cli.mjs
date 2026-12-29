@@ -7,6 +7,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { isCommonJS } from './module-transform.mjs';
 import { withoutPreloads } from './preloads.mjs';
 import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
@@ -167,6 +168,8 @@ Playwright projects
     console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(configFile)) await import('./test.js');
     const config = await load(configFile);
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
