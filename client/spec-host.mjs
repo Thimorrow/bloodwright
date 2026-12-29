@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
-import { Module, createRequire, registerHooks } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
 import { attemptDirectory } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
@@ -40,7 +40,8 @@ import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { runPreloads } from './preloads.mjs';
+import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const engines = { chromium, firefox, webkit, blood, selectors, request: lazyRequest, errors: clientErrors, devices: clientDevices };
 
@@ -135,6 +136,11 @@ if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && specURL.endsWith('/.referenc
 const project = process.env.BLOOD_TEST_PROJECT ? JSON.parse(readFileSync(process.env.BLOOD_TEST_PROJECT, 'utf8')) : undefined;
 delete process.env.BLOOD_TEST_PROJECT;
 if (project) process.chdir(project.cwd);
+if (process.env.BLOOD_NODE_OPTIONS) {
+  process.env.NODE_OPTIONS = process.env.BLOOD_NODE_OPTIONS;
+  delete process.env.BLOOD_NODE_OPTIONS;
+  if (project) await runPreloads(process.env.NODE_OPTIONS, project.cwd);
+}
 const projectUse = inline?.use ?? project?.use;
 if (inline || project) installHooks();
 const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : undefined;
@@ -155,16 +161,17 @@ function failures(errors) {
   }))];
 }
 
-const origResolveFilename = Module._resolveFilename;
-const clientTestPath = fileURLToPath(new URL('./test.js', import.meta.url));
-const clientIndexPath = fileURLToPath(new URL('./index.js', import.meta.url));
-const commonDepsPath = fileURLToPath(new URL('../tools/reference-only-changed.mjs', import.meta.url));
-Module._resolveFilename = function(request, parent, isMain, options) {
-  if (request === '@playwright/test' || request === 'playwright/test') return clientTestPath;
-  if (request === 'playwright' || request === 'playwright-core') return clientIndexPath;
-  if (request === 'playwright/lib/common') return commonDepsPath;
-  return origResolveFilename.call(this, request, parent, isMain, options);
-};
+const clientTest = new URL('./test.js', import.meta.url).href;
+const clientIndex = new URL('./index.js', import.meta.url).href;
+const commonDeps = new URL('../tools/reference-only-changed.mjs', import.meta.url).href;
+hookRequire((name, context, next) => {
+  if (name === '@playwright/test' || name === 'playwright/test') return {url:clientTest};
+  if (name === 'playwright' || name === 'playwright-core') return {url:clientIndex};
+  if (name === 'playwright/lib/common') return {url:commonDeps};
+  // The upstream catalog has its own resolver, see below.
+  if (action === 'list' && process.permission && process.env.BLOOD_UPSTREAM_REFERENCE === '1') return next(name);
+  return resolveProject(name, context, next);
+});
 
 registerHooks({
   resolve(specifier, context, next) {
