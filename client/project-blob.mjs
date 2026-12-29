@@ -124,7 +124,8 @@ export async function writeBlob(file, report, local, run) {
         timeout:projects.find(p => p.id === test.projectId).timeout}, result:{id, status, duration, errors, annotations:result.annotations}});
     }
   }
-  for (const error of report.errors) emit('onError', {error});
+  for (const {worker, ...error} of report.errors)
+    emit('onError', {error, workerInfo:worker && {workerIndex:worker.workerIndex, parallelIndex:worker.parallelIndex, projectName:worker.project.name}});
   emit('onEnd', {result:{startTime:Date.parse(report.stats.startTime), duration:report.stats.duration,
     status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'}});
   zip.addBuffer(Buffer.from(messages.join('\n') + '\n'), 'report.jsonl');
@@ -317,11 +318,13 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       } else if (method === 'onBegin' && !begun) begun = true;
       else if (method === 'onError') {
         const err = patchError(p.error, foreign, sourceRoot, override);
+        const project = p.workerInfo && projects.find(project => project.name === p.workerInfo.projectName);
+        const worker = project && {worker:{workerIndex:p.workerInfo.workerIndex, parallelIndex:p.workerInfo.parallelIndex, project}};
         errors.push(errorPrefix ? {
-          ...err,
+          ...err, ...worker,
           ...(err.message !== undefined && {message:errorPrefix + err.message}),
           ...(err.stack !== undefined && {stack:errorPrefix + err.stack}),
-        } : err);
+        } : {...err, ...worker});
       } else if (method === 'onStdIO' && !p.testId && !p.resultId && ['stdout','stderr'].includes(p.type)) {
         streams[p.type].push(p.isBase64 ? {buffer:p.data} : {text:p.data});
       } else if (method === 'onTestBegin' && begun) {

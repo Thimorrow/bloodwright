@@ -842,6 +842,8 @@ class WorkerSession {
     if (inline) {
       const rel = info.project?.testDir ? relative(info.project.testDir, specFile) : '';
       if (rel && info.titlePath[0] !== rel) info.titlePath.unshift(rel);
+    }
+    if (inline || project) {
       if (!info._reportStep) {
         // Lightweight non-emitted step tree so step.titlePath sees enclosing
         // expect() and test.step() titles even without a custom reporter.

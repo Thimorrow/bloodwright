@@ -175,7 +175,7 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
   }
   function onError(error, worker) {
     error = describeError(error, config.rootDir);
-    errors.push(error);
+    errors.push(worker ? {...error, worker} : error);
     call('onError', error, worker);
   }
   function output(stream, chunk, test, result) {

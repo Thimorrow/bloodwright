@@ -134,7 +134,7 @@ export function jsonView(data) {
     })),
     suites:suites?.length ? suites.map(suite) : undefined});
   const {config, suites, errors, stats} = data;
-  return {config, suites:suites.map(suite), errors, stats};
+  return {config, suites:suites.map(suite), errors:errors.map(({worker, ...error}) => error), stats};
 }
 
 // Rebuild the observable tree of a merged report.

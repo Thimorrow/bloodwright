@@ -43,14 +43,17 @@ async function main() {
   const configFile = values.config && resolve(values.config);
   const config = await settings(configFile);
   const configDir = configFile ? dirname(configFile) : process.cwd();
-  const reporter = reporterEntries(values.reporter || (config.reporter ?? 'list'));
+  const extra = process.env.PW_TEST_REPORTER;
+  const reporter = [...reporterEntries(values.reporter || (config.reporter ?? 'list')), ...extra ? [[extra]] : []];
   if (reporter.some(([name]) => name === 'blob')) throw Error('Unsupported merge reporter: blob');
   const targets = reporter.map(([name, options]) => reportTarget(name, options, configDir)).filter(Boolean);
   const conflict = targets.find((path, index) => files.includes(path) || targets.indexOf(path) !== index);
   if (conflict) throw Error('Conflicting report destination: ' + conflict);
   const settled = {configFile, quiet:config.quiet ?? false, reporter,
     reportSlowTests:config.reportSlowTests === undefined ? {max:5, threshold:300_000} : config.reportSlowTests};
-  const report = await createReport(reporter, 'merge', {configDir});
+  const hooks = registerHooks({load:loadProjectModule, resolve:projectResolver()});
+  let report;
+  try { report = await createReport(reporter, 'merge', {configDir}); } finally { hooks.deregister(); }
   const status = message => { if (!report.prints) console.log(message); };
   status('merging reports from ' + directory);
   if (!files.length) throw Error('No report files found in ' + directory);
@@ -61,7 +64,7 @@ async function main() {
   report.begin(root);
   for (const stream of ['stdout','stderr']) for (const chunk of data[stream]) report.output(stream, report.chunk(chunk));
   for (const {test, result} of timeline) report.replay(test, {...result, expectedStatus:test.expectedStatus});
-  for (const error of data.errors) report.onError(error);
+  for (const {worker, ...error} of data.errors) report.onError(error, worker);
   // Failed tests are no failure of the merge. Only a broken reporter is.
   const failed = data.errors.length || data.stats.unexpected;
   await report.end(failed ? 'failed' : 'passed', {startTime:new Date(data.stats.startTime), duration:data.stats.duration});
