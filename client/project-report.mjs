@@ -1,6 +1,6 @@
 // Connect the native runner to reporters. The host journals every attempt while
 // it runs. Attempts it could not record come from the final native report.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
@@ -23,7 +23,17 @@ const statuses = ['passed','failed','timedout','interrupted'];
 // Default folders belong to the package, configured ones to the config.
 const outputFolder = (name, dir, configured) => configured ? resolve(dir, configured) : resolve(packageRoot(dir) ?? process.cwd(), name);
 
-function blobPath(dir, options = {}, shard) {
+// Runs which select different tests get different file names. JSON.stringify leaves out what was not given.
+function selectionName(values, tags) {
+  const sha1 = value => createHash('sha1').update(value).digest('hex');
+  const list = path => path && sha1(readFileSync(resolve(path)));
+  const command = JSON.stringify({locations:values.locations?.length ? values.locations : undefined, grep:values.grep, grepInvert:values['grep-invert'],
+    onlyChanged:values['only-changed'], filter:values.filter, tags:tags?.length ? tags.join(' ') : undefined,
+    testList:list(values['test-list']), testListInvert:list(values['test-list-invert'])});
+  return [...values.project ?? [], ...command === '{}' ? [] : [sha1(command).slice(0, 7)]].join('-');
+}
+
+function blobPath(dir, options = {}, shard, selection) {
   for (const key of Object.keys(options))
     if (!['outputDir','outputFile','fileName'].includes(key)) throw Error('Unsupported blob reporter option: ' + key);
   const env = process.env;
@@ -31,8 +41,9 @@ function blobPath(dir, options = {}, shard) {
   if (options.outputFile) return resolve(dir, options.outputFile);
   const folder = env.PLAYWRIGHT_BLOB_OUTPUT_DIR ? resolve(env.PLAYWRIGHT_BLOB_OUTPUT_DIR) :
     outputFolder('blob-report', dir, options.outputDir);
+  const name = selection ? '-' + selection.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-') : '';
   const suffix = shard ? '-' + String(shard.current).padStart(String(shard.total).length, '0') : '';
-  return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + suffix + '.zip'));
+  return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + name + suffix + '.zip'));
 }
 
 // The environment wins over the config, and only its paths start in the working directory.
@@ -54,10 +65,11 @@ function junitEnvironment() {
 export function reportTarget(name, options = {}, dir) {
   if (name === 'json' || name === 'junit') return outputPath(name, options, dir);
   if (name === 'html') return outputFolder('playwright-report', dir, options.outputFolder);
+  if (name === 'blob') return blobPath(dir, options);
 }
 
 // Reports which are written once, from the finished data.
-function fileReporter(name, options = {}, {dir, mode, data}) {
+function fileReporter(name, options = {}, {dir, mode, data, selection}) {
   const path = name === 'json' || name === 'junit' ? outputPath(name, options, dir) : undefined;
   return {
     version:() => 'v2',
@@ -65,7 +77,7 @@ function fileReporter(name, options = {}, {dir, mode, data}) {
     onConfigure(config) { this.config = config; },
     async onEnd(result) {
       let report = data(result);
-      if (name === 'blob') return (await import('./project-blob.mjs')).writeBlob(blobPath(dir, options, this.config.shard), report, path => resolve(path));
+      if (name === 'blob') return (await import('./project-blob.mjs')).writeBlob(blobPath(dir, options, this.config.shard, selection), report, path => resolve(path));
       if (name === 'perfetto') return writePerfetto(perfettoPath(process.env, dir, options.outputFile, process.cwd()), report);
       const filtered = onlyFailures(name, options, process.env, mode === 'list');
       if (filtered) report = failureReport(report);
@@ -136,21 +148,19 @@ export function reporterEntries(setting) {
 }
 
 // A running report. It owns the tree of tests and calls every reporter in order.
-export async function createReport(setting, mode, {configDir:dir, silent, lastRun}) {
+export async function createReport(setting, mode, {configDir:dir, silent, lastRun, selection}) {
   const startTime = new Date(), start = performance.now();
   const errors = [];
   let config, data, root, tests = new Map(), broken = false, finished;
-  const context = {dir, mode, data:result => finished ??= data ?? reportData(config, root, errors, startTime, result.duration)};
+  const context = {dir, mode, selection, data:result => finished ??= data ?? reportData(config, root, errors, startTime, result.duration)};
   const reporters = [];
-  let steps = false;
+  const steps = setting.some(([name]) => name !== 'null' && name !== 'junit');
   for (const [name, options] of setting) {
     if (name === 'null') reporters.push({printsToStdio:() => false});
     else if (Object.hasOwn(terminals, name)) reporters.push(mode === 'list' ? new ListingReporter() : new terminals[name](options));
     else if (name === 'github') reporters.push(new GitHubReporter(options));
-    else if (files.includes(name)) {
-      reporters.push(fileReporter(name, options, context));
-      steps ||= name !== 'junit' && name !== 'json';
-    } else {
+    else if (files.includes(name)) reporters.push(fileReporter(name, options, context));
+    else {
       if (name === 'coverage') throw Error('Unsupported built-in reporter: ' + name);
       const local = resolve(dir, name);
       const path = statSync(local, {throwIfNoEntry:false})?.isFile() ? local : createRequire(resolve(dir, 'noop.js')).resolve(name[0] === '.' ? local : name);
@@ -158,7 +168,6 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
       while (Reporter && typeof Reporter === 'object' && 'default' in Reporter) Reporter = Reporter.default;
       if (typeof Reporter !== 'function') throw Error('Reporter "' + name + '" must export a class');
       reporters.push(modern(new Reporter({configDir:dir, _mode:mode, ...options})));
-      steps = true;
     }
   }
   const prints = reporters.some(reporter => reporter.printsToStdio?.() ?? true);
@@ -365,7 +374,7 @@ export async function reporters(setting, config, values) {
   if (values.list && !values.json && !entries.some(([name]) => Object.hasOwn(terminals, name))) entries.unshift(['list']);
   // With --json the terminal belongs to the report on stdout.
   const report = await createReport(entries.filter(([name]) => !values.json || !Object.hasOwn(terminals, name) && name !== 'github'),
-    values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json, lastRun:values.lastRun});
+    values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json, lastRun:values.lastRun, selection:selectionName(values, config.tags)});
   report.configure(config);
   const attempts = new Map();
   const key = (id, retry) => id + ':' + retry;

@@ -151,9 +151,13 @@ PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=2/2
 ./pw merge-reports --reporter=json "$reports" > combined.json
 ```
 
+Läufe mit `--project`, `--grep`, Pfaden, Tags oder Testlisten bekommen eigene
+Dateinamen, etwa `report-desktop-1b98925.zip`. Anders als Playwright löscht der
+Runner alte Dateien im Zielordner nicht.
+
 Der Paketbefehl lautet `bloodwright merge-reports`. Ohne Reporter wird eine
 Liste ausgegeben. Unterstützt sind auch `line`, `dot`, `failures`, `json`,
-`junit`, `html` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
+`junit`, `html`, `blob` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
 mit `reporter`. Die HTML-Ausgabe bleibt offline. Bei mehreren Ausgabeformaten
 sollten JSON und JUnit jeweils eine eigene `outputFile` erhalten.
 Das Zusammenführen startet keine Testfälle. Der Exitcode beschreibt den

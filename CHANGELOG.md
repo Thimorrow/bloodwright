@@ -9,6 +9,7 @@
 - Added `--test-list`, `--test-list-invert`, `--only-changed`, `--shuffle` and `--update-source-method`, ARIA snapshot updates in test files, and `preprocess` for reporters.
 - Traces of a test contain the steps, hooks and fixtures of the runner, and all contexts in one `trace.zip`.
 - A failed test ends its serial group, and a broken `beforeAll` its own group. Before, the next tests ran anyway.
+- The reporters `line`, `list`, `dot`, `github` and `json` show the steps of a test. `merge-reports` can write a `blob`, and blob files are named after the selected projects and tests.
 - Ctrl+C lets hooks, fixtures and global teardowns finish. A second Ctrl+C stops waiting.
 - Pending timers of a finished test no longer delay the run. Output of child processes with inherited stdio belongs to the test and no longer fails the run.
 

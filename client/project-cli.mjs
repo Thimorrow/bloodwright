@@ -262,7 +262,7 @@ Playwright projects
     const state = values['last-failed-file'] ?? process.env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE ?? process.env.BLOOD_LAST_FAILED_FILE;
     const lastRun = state ? resolve(cwd, state) : full.filteredProjects.length && join(full.filteredProjects[0].outputDir, '.last-run.json');
     const failedBefore = values['last-failed'] && lastRun ? readFailures(lastRun) : undefined;
-    output = await reporters(setting, full, {...values, lastRun});
+    output = await reporters(setting, full, {...values, lastRun, locations:positionals});
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));

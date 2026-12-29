@@ -92,3 +92,33 @@ test('invalid inputs and unsupported reporters fail without replacing an earlier
   assert.equal(readFileSync(join(dir,'result.json'),'utf8'),'previous');
   assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Cannot find module 'unknown'/);
 });
+
+test('a merge writes one blob again and never over its inputs', t => {
+  const {dir,run} = project(t);
+  // Runs which select other tests get other file names.
+  run([pw,'test','--reporter=blob','--project=desktop','a.spec']);
+  run([pw,'test','--reporter=blob','--project=desktop','b.spec'],1);
+  const files = readdirSync(join(dir,'blob-report')).sort();
+  assert.equal(files.length,2);
+  for (const file of files) assert.match(file,/^report-desktop-[0-9a-f]{7}\.zip$/);
+  const read = folder => JSON.parse(run([pw,'merge-reports','--reporter=json',folder]).stdout);
+  run([pw,'merge-reports','--reporter=blob','blob-report'],0,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'});
+  assert.deepEqual(readdirSync(join(dir,'merged')),['report.zip']);
+  assert.deepEqual(signature(read('merged')),signature(read('blob-report')));
+  assert.equal([...cases(read('merged'))].find(r=>r.spec.title==='works').test.results[0].attachments[0].body,'AQID');
+  const before = readFileSync(join(dir,'merged/report.zip'));
+  assert.match(run([pw,'merge-reports','--reporter=blob','merged'],1,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'}).stderr,/Conflicting report destination/);
+  assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
+});
+
+test('built-in reporters show the steps of a test', t => {
+  const {write,run} = project(t);
+  write('c.spec.js', `
+    const {test}=require('@playwright/test');
+    test('nested',()=>test.step('outer',()=>test.step('inner',()=>{throw Error('no')})));
+  `);
+  const args = [pw,'test','c.spec','--retries=0'];
+  for (const reporter of ['line','list','dot']) assert.match(run([...args,'--reporter='+reporter],1).stdout,/nested › outer › inner ─/);
+  const [{test:{results:[{steps}]}}] = cases(JSON.parse(run([...args,'--reporter=json'],1).stdout));
+  assert.deepEqual([steps[0].title,steps[0].steps[0].title],['outer','inner']);
+});

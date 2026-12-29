@@ -33,7 +33,7 @@ async function main() {
     config:{type:'string',short:'c'}, reporter:{type:'string'}, help:{type:'boolean',short:'h'},
   }});
   if (values.help) {
-    console.log('Usage: merge-reports [-c CONFIG] [--reporter NAMES] [DIR]\nReporters: list, line, dot, failures, github, json, junit, html, perfetto, null or the path of a custom reporter');
+    console.log('Usage: merge-reports [-c CONFIG] [--reporter NAMES] [DIR]\nReporters: list, line, dot, failures, github, json, junit, html, blob, perfetto, null or the path of a custom reporter');
     return;
   }
   if (positionals.length > 1) throw Error('Expected one directory containing blob reports');
@@ -45,7 +45,6 @@ async function main() {
   const configDir = configFile ? dirname(configFile) : process.cwd();
   const extra = process.env.PW_TEST_REPORTER;
   const reporter = [...reporterEntries(values.reporter || (config.reporter ?? 'list')), ...extra ? [[extra]] : []];
-  if (reporter.some(([name]) => name === 'blob')) throw Error('Unsupported merge reporter: blob');
   const targets = reporter.map(([name, options]) => reportTarget(name, options, configDir)).filter(Boolean);
   const conflict = targets.find((path, index) => files.includes(path) || targets.indexOf(path) !== index);
   if (conflict) throw Error('Conflicting report destination: ' + conflict);
