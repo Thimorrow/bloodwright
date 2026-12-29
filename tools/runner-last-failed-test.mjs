@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // The tests below use the default path in a private temporary directory.
@@ -129,4 +130,92 @@ try {
   console.log('Runner last-failed checks passed')
 } finally {
   await rm(dir, { recursive: true, force: true })
+}
+
+// The project command follows Playwright's own options, messages and records.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'blood project command '));
+  const {BLOOD_LAST_FAILED_FILE:_, ...env} = process.env;
+  function project(name, files) {
+    const root = join(dir, name);
+    for (const [file, source] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, file)), {recursive:true});
+      writeFileSync(join(root, file), source);
+    }
+    return (args = [], status = 0) => {
+      const result = spawnSync(process.execPath, ['client/project-cli.mjs', root, '--reporter=line', ...args], {encoding:'utf8', timeout:30000, env});
+      assert.ifError(result.error);
+      const output = result.stdout + result.stderr;
+      assert.equal(result.status, status, output);
+      return {output, root, ran:[...output.matchAll(/^%%(.+)$/gm)].map(match => match[1])};
+    };
+  }
+  const load = "import { test, expect } from '@playwright/test';\n";
+  const say = name => `test('${name}', ({}, info) => console.log('\\n%%' + info.project.name + ' ${name}'));\n`;
+  try {
+    // One .only decides for every file and project.
+    const focus = project('focus', {
+      'playwright.config.mjs':"export default {workers:1, projects:[{name:'one'}, {name:'two', testMatch:/b\\.spec/}]};",
+      'a.spec.ts':load + say('plain') + say('chosen').replace('test(', 'test.only('), 'b.spec.ts':load + say('other'),
+    });
+    assert.deepEqual(focus().ran, ['one chosen']);
+    assert.match(focus(['--forbid-only'], 1).output, /item focused with '\.only' is not allowed due to the '--forbid-only' CLI flag/);
+
+    const lists = project('lists', {
+      'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + say('fourth'),
+      'some.txt':'# comment\na.spec.ts › second\nb.spec.ts\n',
+    });
+    const listed = ['--workers=1', '--test-list=' + join(dir, 'lists/some.txt')];
+    assert.deepEqual(lists(listed).ran, [' second', ' third', ' fourth']);
+    assert.deepEqual(lists(['--workers=1', '--test-list-invert=' + join(dir, 'lists/some.txt')]).ran, [' first']);
+    const shuffled = lists(['--workers=1', '--shuffle=seed']).ran;
+    assert.deepEqual([...shuffled].sort(), [' first', ' fourth', ' second', ' third']);
+    assert.deepEqual(lists(['--workers=1', '--shuffle=seed']).ran, shuffled);
+
+    // Mistakes in a config name the option and end with 1.
+    for (const [index, [source, message]] of [
+      ["{retries:-1}", /config\.retries must be a non-negative number/],
+      ["{projects:[{name:'a', dependencies:['b']}]}", /Project 'a' depends on unknown project 'b'/],
+      ["{testDir:5}", /config\.testDir must be a string/],
+    ].entries()) assert.match(project('wrong' + index, {'playwright.config.mjs':'export default ' + source, 'a.spec.ts':load + say('never')})([], 1).output, message);
+
+    // The record has Playwright's format and place.
+    const failing = project('failing', {'a.spec.ts':load + say('fine') + "test('broken', () => { expect(1).toBe(2); });\n"});
+    const {root} = failing(['--workers=1'], 1);
+    const record = JSON.parse(readFileSync(join(root, 'test-results/.last-run.json'), 'utf8'));
+    assert.equal(record.status, 'failed');
+    assert.equal(record.failedTests.length, 1);
+    assert.deepEqual(failing(['--workers=1', '--last-failed'], 1).ran, []);
+
+    // A file which cannot load does not hide the reason, and other errors do not end the worker silently.
+    const loading = project('loading', {'a.spec.ts':load + say('fine'), 'b.spec.ts':"throw new Error('cannot load');"});
+    assert.match(loading([], 1).output, /Error: cannot load[\s\S]*b\.spec\.ts:1/);
+    const late = project('late', {'a.spec.ts':load + "test('late', async () => { setTimeout(() => { throw new Error('too late'); }, 5); await new Promise(f => setTimeout(f, 200)); });"});
+    assert.match(late([], 1).output, /too late/);
+
+    // Retries of a describe block may exceed those of the project.
+    const retries = project('retries', {'a.spec.ts':load + `test.describe('more', () => { test.describe.configure({retries:2});
+      test('third time', ({}, info) => { console.log('\\n%%' + info.retry); expect(info.retry).toBe(2); }); });`});
+    assert.deepEqual(retries().ran, ['0', '1', '2']);
+
+    // A reporter can change the plan before the first test.
+    const plan = project('plan', {
+      'playwright.config.mjs':"export default {workers:1, reporter:'./reporter.mjs'};",
+      'reporter.mjs':`export default class {
+        async preprocess({suite, testRun}) { for (const test of suite.allTests()) if (test.title === 'left out') testRun.exclude(test); }
+        onTestEnd(test) { console.log('%%' + test.title); } };`,
+      'a.spec.ts':load + say('kept') + say('left out'),
+    });
+    const planned = spawnSync(process.execPath, ['client/project-cli.mjs', join(dir, 'plan')], {encoding:'utf8', timeout:30000, env});
+    assert.equal(planned.status, 0, planned.stdout + planned.stderr);
+    assert.deepEqual(planned.stdout.match(/^%%.+$/gm), ['%%kept']);
+
+    if (process.env.CHROMIUM) {
+      // The baseline of an ARIA snapshot goes into the source of the test.
+      const aria = project('aria', {'a.spec.ts':load + "test('aria', async ({page}) => {\n  await page.setContent('<h1>hello</h1>');\n  await expect(page.locator('body')).toMatchAriaSnapshot(`- heading \"bye\"`);\n});\n"});
+      aria(['--update-snapshots=all', '--update-source-method=overwrite']);
+      assert.match(readFileSync(join(dir, 'aria/a.spec.ts'), 'utf8'), /- heading "hello" \[level=1\]/);
+    }
+    console.log('Project command checks passed');
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 }
