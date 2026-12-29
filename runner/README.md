@@ -257,7 +257,16 @@ Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1
 
 Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen mit einem einzelnen Erwartungswert und einem Timeout von mindestens 2500 ms oder ohne Zeitlimit (0) beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
 
-`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Für Benchmarks ausdrücklich `BLOOD_FAST_FRAMES=0` setzen, da `BLOOD_FAST_FRAMES=1` adaptive Klicks ausschaltet. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+
+Für einen Vergleich im Projektverzeichnis übernimmt der Agent-Benchmark `BLOOD_ADAPTIVE_CLICKS` und setzt `BLOOD_FAST_FRAMES=0`. Beide Läufe messen den gesamten Ablauf aus Ausfüllen, Klicken und Textprüfung.
+
+```sh
+BLOOD_ADAPTIVE_CLICKS=0 ./pw bench agent --browser chromium --rounds 3
+BLOOD_ADAPTIVE_CLICKS=1 ./pw bench agent --browser chromium --rounds 3
+```
+
+Zwei andere Benchmarks eignen sich dafür nicht. `./pw bench suite` entfernt alle geerbten `BLOOD_`-Variablen. `./run.sh series` erzwingt `BLOOD_FAST_FRAMES=1` und deaktiviert damit adaptive Klicks.
 
 `BLOOD_CLICK_ACK=1` aktiviert für den Node-Client eine experimentelle Klickbestätigung. Der Treiber registriert beim ersten geeigneten Klick einer Seite eine CDP-Bindung mit zufälligem Namen. Der Browser räumt bei einem erfolgreichen einfachen Klick ohne Navigationsentscheidung den Ereignislistener auf und bestätigt den aktuellen Versuch. Fehlt die passende Bestätigung, fragt der Treiber wie bisher nach. Dadurch entfallen einzelne Protokollaufrufe, es entstehen aber auch neue Befehle und Ereignisse. Die Option ist standardmäßig ausgeschaltet.
 
