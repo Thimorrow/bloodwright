@@ -707,24 +707,40 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
     // every small group. Only split a module when workers would sit idle.
     let target = std.num.min(workers, jobs.len())
     if groups.len() >= target { return move groups }
-    let lanes: Vec<Lane> = []
-    let spare = target - groups.len()
-    let capacity = jobs.len() - groups.len()
+    // Only boundaries between independent units can use spare workers.
+    // Count those cuts before distributing slots across files.
+    let boundaries: Vec<Vec<u64>> = []
+    let capacity: u64 = 0
     for group in groups {
-        let room = group.count - 1
+        let ends: Vec<u64> = []
+        let end = group.first + group.count
+        for at in (group.first + 1)..end {
+            if !same_unit(jobs[at - 1], jobs[at]) { ends.push(at) }
+        }
+        capacity += ends.len()
+        ends.push(end)
+        boundaries.push(move ends)
+    }
+
+    let lanes: Vec<Lane> = []
+    let spare = std.num.min(target - groups.len(), capacity)
+    let first: u64 = 0
+    for ends in move boundaries {
+        let room = ends.len() - 1
         let extra = if capacity == 0 { 0 } else { (spare * room + capacity / 2) / capacity }
         spare -= extra
         capacity -= room
         let parts = extra + 1
-        let first = group.first
-        let remaining = group.count
+        let next: u64 = 0
         for part in 0..parts {
-            if remaining == 0 { break }
-            let count = (remaining + (parts - part) - 1) / (parts - part)
-            while count < remaining && same_unit(jobs[first + count - 1], jobs[first + count]) { count += 1 }
-            lanes.push(Lane { first, count })
-            first += count
-            remaining -= count
+            let left = parts - part
+            let remaining = ends[room] - first
+            let goal = first + (remaining + left - 1) / left
+            // Round forward unless that would leave a later lane empty.
+            while next < ends.len() - left && ends[next] < goal { next += 1 }
+            lanes.push(Lane { first, count: ends[next] - first })
+            first = ends[next]
+            next += 1
         }
     }
     lanes

@@ -133,6 +133,22 @@ try {
   assert.equal(divided.stats.expected, 13);
   const slowPid = divided.specs.find(s => s.title === 'slow').attempts[0].stdout;
   assert.equal(divided.specs.filter(s => s.attempts[0].stdout === slowPid).length, 1);
+  // The cut must move before a trailing serial group. Check actual processes
+  // and ordering without assuming anything about how fast each worker starts.
+  write('tail/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  write('tail/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('independent', () => console.log(process.pid));
+    test.describe.serial('tail', () => {
+      let seen = 0;
+      for (let i = 0; i < 4; ++i) test('step ' + i, () => {
+        expect(seen++).toBe(i);
+        console.log(process.pid);
+      });
+    });`);
+  const tail = run(['-c', 'tail']);
+  assert.equal(tail.stats.expected, 5);
+  assert.equal(pids(tail), 2);
+
   write('hooks/playwright.config.mjs', 'export default { fullyParallel:true, workers:1 };');
   write('hooks/a.spec.mjs', `import { test, expect } from '@playwright/test';
     let setups = 0;
