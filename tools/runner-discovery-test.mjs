@@ -118,6 +118,99 @@ try {
   write('titles/playwright.config.mjs', 'export default { workers:2 };');
   assert.equal(run(['-c', 'titles', '--isolate-tests']).stats.expected, 2);
 
+  // Idle workers take over single tests of a fully parallel file. A serial
+  // group stays together and in order.
+  const signals = `
+    import { existsSync, writeFileSync } from 'node:fs';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const signal = name => writeFileSync(new URL(name, import.meta.url), 'done');
+    async function waitFor(name) {
+      const end = Date.now() + 10000;
+      while (!existsSync(new URL(name, import.meta.url))) {
+        if (Date.now() >= end) throw Error('Missing signal: ' + name);
+        await delay(10);
+      }
+    }`;
+  write('share/a.spec.mjs', signals + `import { test, expect } from '@playwright/test';
+    test('slow', async () => {
+      console.log(process.pid);
+      await Promise.all(Array.from({length:12}, (_, i) => waitFor('done-' + i)));
+    });
+    const done = i => { console.log(process.pid); signal('done-' + i); };
+    for (let i = 0; i < 4; ++i) test('before ' + i, () => done(i));
+    let seen = 0;
+    test.describe.serial('group', () => {
+      for (let i = 0; i < 4; ++i) test('step ' + i, () => { expect(seen++).toBe(i); done(i + 4); });
+    });
+    for (let i = 0; i < 4; ++i) test('after ' + i, () => done(i + 8));`);
+  write('share/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  const divided = run(['-c', 'share']);
+  assert.equal(divided.stats.expected, 13);
+  const slowPid = divided.specs.find(s => s.title === 'slow').attempts[0].stdout;
+  assert.equal(divided.specs.filter(s => s.attempts[0].stdout === slowPid).length, 1);
+  // The cut must move before a trailing serial group. Check actual processes
+  // and ordering without assuming anything about how fast each worker starts.
+  write('tail/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  write('tail/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('independent', () => console.log(process.pid));
+    test.describe.serial('tail', () => {
+      let seen = 0;
+      for (let i = 0; i < 4; ++i) test('step ' + i, () => {
+        expect(seen++).toBe(i);
+        console.log(process.pid);
+      });
+    });`);
+  const tail = run(['-c', 'tail']);
+  assert.equal(tail.stats.expected, 5);
+  assert.equal(pids(tail), 2);
+
+  // The second worker finishes H3/H4 while H1 is active. The nested serial
+  // test must not make H2 available for stealing from H1's hook block.
+  write('span/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  write('span/a.spec.mjs', signals + `import { test, expect } from '@playwright/test';
+    test.describe('X', () => {
+      let started = false;
+      test.beforeAll(() => { started = false; });
+      test('H1', async () => { started = true; await waitFor('ready'); });
+      test.describe.serial('nested', () => test('T', () => {}));
+      test('H2', () => expect(started).toBe(true));
+    });
+    test.describe('Y', () => {
+      test.beforeAll(() => {});
+      test('H3', () => {});
+      test('H4', () => signal('ready'));
+    });`);
+  assert.equal(run(['-c', 'span']).stats.expected, 5);
+
+  // Three groups, two workers. The other pool cannot finish until A has
+  // started. Only then can C start and expose more work to A's worker.
+  write('late/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  write('late/a.spec.mjs', signals + `import { test, expect } from '@playwright/test';
+    const other = test.extend({ marker: [async ({}, use) => use(1), {scope:'worker'}] });
+    let setups = 0;
+    test.beforeAll(() => { ++setups; });
+    test.describe.serial('first', () => test('A', async () => { signal('a'); await waitFor('c'); }));
+    other('B', async ({marker}) => { await waitFor('a'); });
+    test.describe.serial('third', () => test('C', async () => { signal('c'); await waitFor('e'); }));
+    test.describe.serial('fourth', () => test('D', () => {}));
+    test.describe.serial('last', () => test('E', () => { signal('e'); expect(setups).toBe(1); }));`);
+  assert.equal(run(['-c', 'late']).stats.expected, 5);
+
+  write('hooks/playwright.config.mjs', 'export default { fullyParallel:true, workers:1 };');
+  write('hooks/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    let setups = 0;
+    test.beforeAll(() => { ++setups; });
+    test('before', () => expect(setups).toBe(1));
+    test.describe.serial('series', () => test('middle', () => expect(setups).toBe(1)));
+    test('after', () => expect(setups).toBe(1));`);
+  assert.equal(run(['-c', 'hooks']).stats.expected, 3);
+
+  write('override/playwright.config.mjs', 'export default { fullyParallel:true, workers:1, projects:[{workers:4}] };');
+  write('override/a.spec.mjs', `import { test } from '@playwright/test';
+    test.beforeAll(() => {});
+    for (let i = 0; i < 4; ++i) test('case ' + i, () => console.log(process.pid));`);
+  const override = run(['-c', 'override']);
+  assert.equal(pids(override), 4);
   // Without "type": "module" sources compile to require() calls, which need
   // the same extensions, aliases and built-in test module as imports.
   write('commonjs/package.json', '{}');

@@ -36,6 +36,7 @@ struct WarmAttempt {
 }
 
 struct WarmCase {
+    keep_scopes: bool
     path: str
     title: str
     attempts: Vec<WarmAttempt>
@@ -643,12 +644,19 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
         defer child.abort()
         loop {
             let retry = cases[at].attempts.len()
+            // Reserve the following unit before the host decides which shared
+            // scopes to close. Independent tests stay available to idle workers.
+            if cases[at].keep_scopes && at + 1 == cases.len() {
+                for item in move more() { cases.push(move item) }
+            }
             let next = if at + 1 < cases.len() && cases[at + 1].path == cases[at].path {
                 cases[at + 1].title.clone()
             } else { "" }
             let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
             let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
-            if result.ok && at + 1 == cases.len() && !max_failures_reached(failures, max_failures) {
+            // A shared scope already looked ahead. If it announced no next
+            // test, let the outer loop collect late work on a fresh host.
+            if result.ok && !cases[at].keep_scopes && at + 1 == cases.len() && !max_failures_reached(failures, max_failures) {
                 for item in move more() { cases.push(move item) }
             }
             let last = at + 1 == cases.len()
@@ -687,8 +695,9 @@ priv struct FinishedFiles {
     results: Vec<Spec>
 }
 
-// Each group keeps its planned files. Once every group has started, a worker
-// without work takes the last untouched file from the longest compatible one.
+// Each group keeps its planned files, cut into units when the project is fully
+// parallel. Once every group has started, a worker without work takes the last
+// half of the untouched pieces from the longest compatible one.
 priv struct FileQueue {
     pending: Vec<Vec<Vec<u64>>>
     pools: Vec<str>
@@ -700,11 +709,13 @@ priv fn file_queue(jobs: Vec<Job>, groups: Vec<Vec<u64>>) -> FileQueue {
     for group in groups {
         let files: Vec<Vec<u64>> = []
         let current = ""
+        let current_unit = ""
         let pool = ""
         for index in group {
-            if jobs[index] is .Run { path, browser, repeat, worker, .. } {
-                if files.is_empty() || path != current { files.push([]) }
+            if jobs[index] is .Run { path, browser, repeat, worker, unit, .. } {
+                if files.is_empty() || path != current || unit != current_unit { files.push([]) }
                 current = path.clone()
+                current_unit = unit.clone()
                 // Programs and discovery errors never share a worker.
                 pool = if browser.is_empty() { "" } else { "$browser/$repeat/$worker" }
             } else { files.push([]) }
@@ -732,7 +743,33 @@ priv fn next_file(mut queue: FileQueue, group: u64) -> Vec<u64> {
         for file in queue.pending[i] { count += file.len() }
         if count > most { victim = i; most = count }
     }
-    queue.pending[victim].pop() ?? []
+    let kept = queue.pending[victim].len() / 2
+    let taken: Vec<Vec<u64>> = []
+    while queue.pending[victim].len() > kept { taken.push(queue.pending[victim].remove(kept) ?? []) }
+    if taken.is_empty() { return [] }
+    let first = taken.remove(0) ?? []
+    queue.pending[group] = move taken
+    first
+}
+
+test "idle workers take half of the remaining units of a parallel file" {
+    let jobs: Vec<Job> = []
+    for unit in ["1", "2", "s", "s", "3", "4", "5"] {
+        jobs.push(.Run {path:"a.ts", title:"t${jobs.len()}", browser:"chromium", locks:[], unit:unit.clone()})
+    }
+    // A planned cut never separates a serial group.
+    let lanes = plan_lanes(jobs, 2)
+    assert lanes.len() == 2 && lanes[0].count == 4 && lanes[1].first == 4
+    let queue = file_queue(jobs, [[0, 1, 2, 3, 4, 5, 6], []])
+    assert first_file(mut queue, 0) == [0]
+    queue.pools[1] = queue.pools[0].clone()
+    queue.started = 2
+    assert next_file(mut queue, 1) == [4]
+    assert next_file(mut queue, 0) == [1]
+    assert next_file(mut queue, 1) == [5]
+    assert next_file(mut queue, 0) == [2, 3]
+    assert next_file(mut queue, 0) == [6]
+    assert next_file(mut queue, 0).is_empty() && next_file(mut queue, 1).is_empty()
 }
 
 test "idle workers take whole untouched files, but only from started compatible groups" {
