@@ -2,20 +2,31 @@
 
 ## Unreleased
 
-- Isolated runs now list each file independently. Reused workers keep incompatible fixtures apart and report failed discovery without retrying the import. Chromium keeps its default network service isolation on Linux.
-- The TypeScript loader handles auto-accessors, type-only exports and CommonJS imports with URL suffixes. Interactive locator generation supports Python, Java and C# with the smaller DOM helper.
+## 0.1.4
 
-- Browser and API HAR recordings now use a valid `Max-Age` to determine cookie expiry even when `Expires` comes later in the same header.
-- Traces of failed tests can be diagnosed offline. Test steps and browser actions share one time axis, `goto` lasts until its load state and records its error, and failed assertions show their message and source line. `trace open` reports incomplete traces and leaves nothing behind when an archive is broken.
-- Firefox traces contain console messages and page errors. Firefox and WebKit traces contain response bodies. DOM snapshots remain limited to Chromium.
-- `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
-- Reduced runner startup and per-test overhead across Blood Browser and Chromium: native Node TypeScript loading without eager `typescript.js`, in-process npm CLI wrapper (`tools/npm/bin.mjs`), lazy client/reporter/server imports, batched CDP page setup with pre-applied default viewport and combined `newContextAndPage`, `reuseContext` single-page resets, split core/lazy `DOM_SCRIPT` probe (−53% wire size on hot paths), zero-polling channel multiplexing in the Blood driver, fast-path `PageTask` completion, pipelined Chromium press/release clicks, workers which boot during discovery or discover their own file, dynamic worker file stealing, and Blood Browser spare layout/utility-world pre-warming.
-- Fixed JSON line framing in `client/driver.js` so raw U+2028/U+2029 characters inside JSON payloads no longer split replies, restricted the 16 ms click stability span to `BLOOD_FAST_FRAMES=1` to avoid extra animation frames at 60 Hz, fixed clicks on pages that close during `mousedown`, and fixed a WebKit `setOffline` race when popups close mid-update.
-- With `fullyParallel`, idle workers take over single tests of a busy file instead of waiting for it. Serial groups stay together, which a split across workers could break before.
-- Fixed `Cannot find module` errors in projects without `"type": "module"` when TypeScript configs or specs import local files without an extension, through `tsconfig` paths or from `@playwright/test`.
-- `--require` and `--import` in `NODE_OPTIONS` resolve from the project folder and run there, for example `--require tsconfig-paths/register` or `--require dotenv/config`.
-- Imports without an extension prefer `.js` over `.ts` when both files exist, as in Playwright.
-- TypeScript files keep Playwright's semantics when Node loads them without the compiler: imports which only types mention are dropped, and sources with `require()`, angle-bracket assertions or an older class field target are compiled. Test files no longer share module state from discovery with the first test, a reused worker never runs tests of another browser, and dependent projects see test files which their dependencies generate or remove.
+### Test runner
+
+- With `fullyParallel`, idle workers can take over individual tests from a busy file. Serial groups and shared hooks stay together. The runner respects each project's worker limit.
+- Isolated runs list each file independently. Discovery failures include the failed import or process error. The runner no longer retries a failed import or shares discovery state with the first test.
+- Reused workers keep incompatible fixtures and different browsers apart. Dependent projects see files created or removed by their dependencies.
+- TypeScript configs and specs in CommonJS projects can resolve extensionless imports, `tsconfig` paths and `@playwright/test`. When both files exist, extensionless imports prefer `.js` over `.ts`, as in Playwright.
+- The loader handles auto-accessors, type-only exports, static JSON imports and CommonJS imports with URL suffixes. It uses Node's native TypeScript loader where possible and compiles files that need a transform.
+- Preloads in `NODE_OPTIONS`, including `--require` and `--import`, resolve and run from the project directory.
+
+### Traces and recordings
+
+- Failed assertions in offline traces show the message and source line. Steps and browser actions share a timeline. Navigation spans include the wait for the requested load state and any error.
+- Firefox traces include console messages and page errors. Firefox and WebKit traces include response bodies. DOM snapshots remain limited to Chromium.
+- `trace open` reports incomplete traces and cleans up after a broken archive.
+- Browser and API HAR recordings use a valid cookie `Max-Age` even when `Expires` comes later in the header.
+
+### Browsers and CLI
+
+- `bloodwright install blood` verifies the checksum of Blood Browser 0.1.12. The npm package now supports `bloodwright agent blood` and `bloodwright mcp blood`. Blood Browser is experimental and has no sandbox. Use it only for trusted pages.
+- Interactive locator generation supports Python, Java and C#.
+- The CLI loads fewer modules at startup. Chromium batches page setup, and reused contexts can reset a single page. Chromium keeps its default network service isolation on Linux.
+- Fixed clicks that close the page during `mousedown` and a WebKit race when a popup closes during an offline update. The 16 ms click stability check now requires `BLOOD_FAST_FRAMES=1`.
+- Unicode line and paragraph separators in JSON payloads no longer split driver replies.
 
 ## 0.1.3
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.

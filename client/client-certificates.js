@@ -107,8 +107,9 @@ async function answerWithError(client, error, early) {
     session.on('stream', stream => {
       stream.on('error', ignore);
       stream.respond({':status':503, 'content-type':type, 'cache-control':'no-store'});
+      // An early GOAWAY makes Linux WebKit discard the 503 as HTTP/2 NO_ERROR.
+      stream.once('close', () => session.close());
       stream.end(body);
-      session.close();
     });
     return;
   }

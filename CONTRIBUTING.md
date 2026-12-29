@@ -45,6 +45,8 @@ sh -ec '. ./tools/engines.sh && : "${CHROMIUM:?Chromium missing}" "${FIREFOX:?Fi
 
 Reproduce the problem with a small local fixture. Check the resulting state and an appropriate failure case. Keep upstream tests and assertions unchanged. Only run trusted specs, as discovery imports their code.
 
+On minimal Ubuntu images, install `fonts-dejavu-core` before running WebKit. Without a usable default font, text links can have zero height and clicks time out even in upstream Playwright.
+
 For the full suite, run `./pw install`, `./pw build` and `./pw verify`. For driver changes, also run `./pw conformance`. See [the command reference](README.md#check-the-implementation) for details. If an engine or tool is unavailable, include the gap in your PR.
 
 ## Open a pull request against main
