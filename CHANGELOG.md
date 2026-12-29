@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Traces of failed tests can be diagnosed offline. Test steps and browser actions share one time axis, `goto` lasts until its load state and records its error, and failed assertions show their message and source line. `trace open` reports incomplete traces and leaves nothing behind when an archive is broken.
+- Firefox traces contain console messages and page errors. Firefox and WebKit traces contain response bodies. DOM snapshots remain limited to Chromium.
 - `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
 
 ## 0.1.3
