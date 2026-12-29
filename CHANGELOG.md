@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The runner for Playwright projects behaves much more like Playwright. Folders without a config run as a project, reporters receive events live, and configs are validated with Playwright's messages.
+- Changed: errors in a config or on the command line end with exit code 1. Tags must start with `@`. Screenshots of a project without a config no longer have a browser suffix.
+- Changed: `--last-failed` reads and writes Playwright's `.last-run.json`, one file for all projects. Records in the old format of configured projects are ignored.
+- Changed: `--shard` divides the tests of all projects together instead of each project alone. `PWTEST_SHARD_WEIGHTS` is supported.
+- Added `--test-list`, `--test-list-invert`, `--only-changed`, `--shuffle` and `--update-source-method`, ARIA snapshot updates in test files, and `preprocess` for reporters.
+- Traces of a test contain the steps, hooks and fixtures of the runner, and all contexts in one `trace.zip`.
+- A failed test ends its serial group, and a broken `beforeAll` its own group. Before, the next tests ran anyway.
+- Ctrl+C lets hooks, fixtures and global teardowns finish. A second Ctrl+C stops waiting.
+- Pending timers of a finished test no longer delay the run. Output of child processes with inherited stdio belongs to the test and no longer fails the run.
+
 - `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
 
 ## 0.1.3

@@ -80,6 +80,17 @@ nächsten Callback erst weiterlaufen, wenn der erwartete Text vorliegt.
 Die Ausgabe- und Filterkontrollen für die öffentliche CLI laufen mit
 `node --test tools/only-failures-test.mjs`.
 
+## Öffentliche CLI mit den Runner-Specs prüfen
+
+`tools/public_runner.py` führt unveränderte Dateien aus `tests/playwright-test` aus. Das offizielle Playwright steuert den Lauf. Jeder innere Testlauf startet dagegen unsere öffentliche CLI statt des Inline-Adapters. Der Modulordner ist derselbe wie bei den Reportern.
+
+```sh
+python3 tools/public_runner.py --deps "$REPORT_DEPS" --workers 3 --out "$run/shard.json" shard web-server
+python3 tools/public_runner.py --deps "$REPORT_DEPS" --cli reference --out "$run/check.json" shard
+```
+
+`--cli reference` prüft die Testumgebung mit dem offiziellen CLI. Schlägt ein Fall auch dort fehl, liegt es an der Umgebung. `--grep` wählt Titel aus und `--keep` behält das Arbeitsverzeichnis mit den Ausgaben. Die JSON-Datei enthält je Fall Ergebnis, Dauer und Fehler. Offene Fälle bleiben als fehlgeschlagen sichtbar.
+
 ## Offene Dateien prüfen
 
 Nach `./pw install --reference` zeigt `./pw probe` die offenen Kandidaten mit bekannten Imports und Fixtures aus Library, MCP und Playwright Test. Die Auswahl ist eine statische Heuristik. Nur vertrauenswürdige Specs mit `--run` ausführen. Der Befehl überprüft die gewählten Dateien gegen den Referenzcommit, baut einmal und startet je Datei und Browser einen eigenen Runner mit einem Worker.

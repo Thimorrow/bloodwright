@@ -676,6 +676,11 @@ export interface PlaywrightTestConfig<Options = {}, WorkerOptions = {}> extends 
   globalTimeout?: number;
   /** When to write baselines. The default writes missing files and fails the test. */
   updateSnapshots?: 'all' | 'changed' | 'missing' | 'none' | 'default';
+  /** How new ARIA snapshots reach the test files. The default writes a patch file. */
+  updateSourceMethod?: 'patch' | 'overwrite' | '3way';
+  preserveOutput?: 'always' | 'never' | 'failures-only';
+  /** Files which take longer than threshold milliseconds. Null turns the list off. */
+  reportSlowTests?: {max: number; threshold: number} | null;
   quiet?: boolean;
   shard?: {current: number; total: number};
   reporter?: string | ([string] | [string, unknown])[];

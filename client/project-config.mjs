@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { isRegExp } from 'node:util/types';
+import { sourceMethods } from './snapshot-source.js';
 
 const count = value => typeof value === 'number' && value >= 0;
 const text = value => typeof value === 'string';
@@ -44,7 +45,7 @@ export function validateConfig(file, config) {
   for (const name of ['globalSetup','globalTeardown']) check(config, 'config', name, text, 'a string', true);
   for (const name of ['globalTimeout','maxFailures']) check(config, 'config', name, count, 'a non-negative number');
   for (const name of ['grep','grepInvert']) if (config[name] !== null) check(config, 'config', name, isRegExp, 'a RegExp', true);
-  for (const [name, allowed] of [['preserveOutput', output], ['updateSnapshots', modes], ['retryStrategy', strategies]])
+  for (const [name, allowed] of [['preserveOutput', output], ['updateSnapshots', modes], ['retryStrategy', strategies], ['updateSourceMethod', sourceMethods]])
     check(config, 'config', name, value => allowed.includes(value),
       'one of ' + allowed.slice(0, -1).map(value => '"' + value + '"').join(', ') + ' or "' + allowed.at(-1) + '"');
   if (config.projects !== undefined) {
