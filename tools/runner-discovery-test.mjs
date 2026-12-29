@@ -140,5 +140,30 @@ try {
   assert.match(crashError, /uncaught-discovery-sentinel/);
   assert.ok(!crashError.includes('\uFFFD'), 'truncated stderr must not split a UTF-8 codepoint');
   assert.ok(Buffer.byteLength(crashError, 'utf8') < 70000, `expected capped stderr, got ${Buffer.byteLength(crashError, 'utf8')} bytes`);
+
+  // Catalog completion must not overtake crash exit while buffered stderr is flushing.
+  write('crash-race/playwright.config.mjs', 'export default { testDir: "." };');
+  write('crash-race/race.spec.mjs', `
+    import { test } from '@playwright/test';
+    test('registered before crash', () => {});
+    process.stderr.write('x'.repeat(65536));
+    await new Promise(resolve => setImmediate(() => {
+      resolve();
+      throw new Error('crash-race-sentinel');
+    }));
+  `);
+  const race = run(['-c', 'crash-race', '--list'], 1);
+  assert.match(race.specs[0]?.error ?? '', /crash-race-sentinel/);
+
+  // Detached rejected promises created during module load must fail discovery instead
+  // of being suppressed by process.exit(0).
+  write('reject/playwright.config.mjs', 'export default { testDir: "." };');
+  write('reject/unhandled.spec.mjs', `
+    import { test } from '@playwright/test';
+    test('registered before rejection', () => {});
+    Promise.reject(new Error('detached-rejection-sentinel'));
+  `);
+  const rejected = run(['-c', 'reject', '--list'], 1);
+  assert.match(rejected.specs[0]?.error ?? '', /detached-rejection-sentinel/);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

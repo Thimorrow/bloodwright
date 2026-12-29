@@ -1509,18 +1509,22 @@ async function listProject() {
     };
   }
   let exitingOnCrash = false;
-  process.once('uncaughtException', error => {
+  const handleCrash = error => {
     if (exitingOnCrash) return;
     exitingOnCrash = true;
+    process.exitCode = 1;
     process.stderr.write = writeErr;
     const crashLine = Buffer.from(inspect(error, { depth: 4 }) + '\n', 'utf8');
     const payload = bufferedStderr.length ? Buffer.concat([...bufferedStderr, crashLine]) : crashLine;
-    const finish = () => process.exit(1);
-    setTimeout(finish, 5000).unref();
-    writeErr(payload, finish);
-  });
+    const exitNow = () => process.exit(1);
+    setTimeout(exitNow, 5000).unref();
+    writeErr(payload, exitNow);
+  };
+  process.once('uncaughtException', handleCrash);
+  process.once('unhandledRejection', handleCrash);
   const results = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
+    if (exitingOnCrash) return;
     resetRegistry();
     inline?.selectFile(path);
     specFile = path;
@@ -1528,6 +1532,7 @@ async function listProject() {
       loadingTestFile = path;
       try { await loadSpec(); }
       finally { loadingTestFile = undefined; }
+      if (exitingOnCrash) return;
       if (inline) {
         results.push({path, titles:inline.titles(registry), error:''});
       } else {
@@ -1540,14 +1545,20 @@ async function listProject() {
         results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
       }
     } catch (error) {
+      if (exitingOnCrash) return;
       if (inline?.recordLoadError(error, registry))
         results.push({path, titles:inline.titles(registry), error:''});
       else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
   }
+  // Allow already-pending unhandledRejection notifications to fire before
+  // committing the catalog, without letting beforeExit runners abort discovery.
+  await new Promise(resolve => setImmediate(resolve));
+  if (exitingOnCrash) return;
   await new Promise(resolve => write(JSON.stringify(results), resolve));
+  if (exitingOnCrash) return;
   // Exit cleanly once the JSON catalog is flushed so files that import
-  // side-effecting frameworks (e.g. `node:test`) cannot run during discovery.
+  // side-effecting frameworks (e.g. `node:test`) cannot fail discovery at beforeExit.
   process.exit(0);
 }
 
