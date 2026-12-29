@@ -307,6 +307,8 @@ await context.close();
 await page.routeFromHAR('shop.har', { url: '**/api/**', notFound: 'fallback' });
 ```
 
+Für das Ablaufdatum eines Cookies in einer vollständigen HAR-Aufzeichnung hat ein gültiges `Max-Age` Vorrang vor `Expires`, unabhängig von der Reihenfolge im Header.
+
 `recordHar` schreibt die Datei bei `context.close()`. `browser.close()` allein speichert sie nicht. `content` legt fest, ob Inhalte eingebettet (`embed`), als eigene Dateien abgelegt (`attach`) oder ausgelassen werden (`omit`). Bei `.zip` ist `attach` voreingestellt. `mode: 'minimal'` beschränkt die Aufzeichnung auf die Angaben für die Wiedergabe. Mit `routeFromHAR(har, { update: true })` nimmt die Seite oder der Kontext die Datei neu auf.
 
 Die Wiedergabe vergleicht Methode, URL und bei `POST` den Inhalt. Unter mehreren Treffern gewinnt der Eintrag mit den meisten gleichen Headern. Weiterleitungen werden aufgelöst, bei Navigationen erhält das Dokument die Zieladresse. Ohne Treffer bricht `notFound: 'abort'` die Anfrage ab, `'fallback'` gibt sie an die nächste Route oder den Server weiter. Eine Anfrage, die ohne Antwort aufgezeichnet wurde, bleibt offen. Beschädigte Einträge gelten als nicht gefunden und lösen eine Warnung aus.

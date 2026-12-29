@@ -26,7 +26,8 @@ async function setup(t, engine) {
     '/moved':res => res.writeHead(302, {location:'/target?q=1'}).end(),
     '/target?q=1':res => res.writeHead(200, html).end('<title>Target</title>target'),
     '/data-moved':res => res.writeHead(301, {location:'/data'}).end(),
-    '/data':res => res.writeHead(200, {'content-type':'application/json'}).end('{"live":true}'),
+    '/data':res => res.writeHead(200, {'content-type':'application/json',
+      'set-cookie':'expired=1; Max-Age=0; Expires=Sat, 01 Jan 2000 00:00:00 GMT'}).end('{"live":true}'),
     '/frame':res => res.writeHead(200, html).end('<iframe src="/moved"></iframe>'),
   };
   const server = createServer(async (req, res) => {
@@ -70,6 +71,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     await page.goto(origin + '/');
     assert.equal(await post(page, '/echo', 'one'), 'echo one');
     assert.equal(await post(page, '/echo', 'two'), 'echo two');
+    const beforeFetch = Date.now();
     assert.equal(await get(page, '/data-moved'), '{"live":true}');
     await page.goto(origin + '/moved');
     await context.close();
@@ -83,6 +85,8 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     assert.equal(pages[0].title, 'Target');
     assert.ok(pages[0].pageTimings.onLoad > 0);
     const find = url => entries.find(e => e.request.url === origin + url);
+    const expiry = Date.parse(find('/data').response.cookies[0].expires);
+    assert.ok(expiry >= beforeFetch && expiry <= Date.now());
     const main = find('/');
     assert.equal(main.pageref, pages[0].id);
     assert.equal(main._resourceType, 'document');
