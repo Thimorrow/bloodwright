@@ -277,6 +277,10 @@ pub struct Page {
     priv is_blood: bool = false
     priv probe_ahead: bool = false
     priv fast_frames: bool = false
+    priv quick: bool = false
+    priv ack_name: str = ""
+    priv ack_expected: str = ""
+    priv ack_seen: bool = false
     priv headed: bool = false
     priv pending: std.bytes.Bytes
     priv pending_pos: u64 = 0
@@ -388,6 +392,8 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
         warm_from_first, is_blood, fast_frames, headed,
+        quick: backend == "chromium" && !fast_frames && std.sys.Env.var("BLOOD_ADAPTIVE_CLICKS") == .Some("1"),
+        ack_name: if backend == "chromium" { std.sys.Env.var("BLOOD_CLICK_BINDING") ?? "" } else { "" },
         page_tasks: Map.new<u64, PageTask>(),
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),
@@ -704,6 +710,15 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
             std.json.encode(params.field("targetInfo")?.field("type")?.as_str()?)
         } else { "null" }
         std.sys.Stdio.write_out("{\"event\":\"cdpTarget\",\"session\":$session,\"parent\":${std.json.encode(source)},\"kind\":$kind}\n")?
+    }
+    if !p.ack_name.is_empty() && method == "Runtime.bindingCalled" {
+        let args = msg.field("params")?
+        if args.str_or("name", "")? == p.ack_name {
+            if source == p.session && !p.ack_expected.is_empty() && args.str_or("payload", "")? == p.ack_expected {
+                p.ack_seen = true
+            }
+            return
+        }
     }
     if p.observe_inspector(source, method, msg)? { return }
     if p.video_message(source, msg)? { return }

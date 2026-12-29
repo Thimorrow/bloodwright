@@ -331,7 +331,10 @@ export async function pollAssertion(actual, spec, signal, failure, state = {}) {
     const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
     const final = timeout && (left <= 80 || timeout <= 100);
     const slice = {...spec, timeout: left, totalTimeout: timeout};
-    if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
+    const watch = !final && singleProbe && !signal && attempt < 2 &&
+      !owner._locatorHandlers?.size && spec.expression === 'to.have.text' && !spec.isNot;
+    if (watch) slice.sliceMs = backoff[attempt + 1];
+    else if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
     else if (!final) slice.sliceMs = 80;
     try {
       await actual._assert(slice);
@@ -355,6 +358,7 @@ export async function pollAssertion(actual, spec, signal, failure, state = {}) {
       }
       if (failure && message.length > RETRY_PREFIX.length) last = observe(message.slice(RETRY_PREFIX.length));
       const delay = backoff[Math.min(attempt++, backoff.length - 1)];
+      if (watch) continue;
       if (!signal?.aborted && delay) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
     }
   }

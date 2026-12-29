@@ -281,6 +281,21 @@ test "paused timer only fires after the requested clock boundary" {
     }
 }
 
+test "failed page preparation disposes only unclaimed contexts" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        for claimed in [false, true] {
+            let context = p.new_context()?
+            p.spare = Spare { context: context.clone(), claimed: claimed }
+            p.advance_spare(std.json.Cursor.new(r#"{"error":{}}"#))?
+            assert p.spare.context.is_empty()
+            assert p.call("Target.getBrowserContexts", "{}")?.contains(context) == claimed
+            if claimed { p.close_context(context)? }
+        }
+    }
+}
+
 test "a context cannot access another context's tab or one that was closed" {
     provide { std.sys.Host } {
         let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?

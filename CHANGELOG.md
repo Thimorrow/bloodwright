@@ -8,6 +8,9 @@
 
 ### Performance
 
+- The runner can prepare the first private Chromium context during startup. Positive text assertions with a single expected value now observe DOM changes during the first two retry intervals when the timeout is at least 2500 ms or unlimited (0) and no abort signal or locator handler is present.
+- Added experimental Chromium options `BLOOD_ADAPTIVE_CLICKS=1` for stationary targets and `BLOOD_CLICK_ACK=1` for browser-side click confirmation. Both are off by default. `BLOOD_PREBUILT=1 ./pw test` skips the build check for prebuilt benchmark runs.
+
 - Clicks in Chromium wait for one animation frame instead of two. The target must keep its position for at least 17 ms. A target whose animation has just started still needs a second frame, except for transitions of colors, opacity and shadows, which move nothing. Hover, trial clicks, Firefox and WebKit keep the previous check.
 - Blood Browser applies the same rule without the minimum time. A click there waits for a real animation frame while the document is new or something is animated, and continues at once when the page is idle. It no longer prepares a spare page, which cost more time and memory than it saved.
 - Chromium and Blood Browser receive the DOM helper while a new document still loads, as long as tests query their documents.

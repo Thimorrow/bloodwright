@@ -162,6 +162,9 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     }
     if msg.opt_field("error")?.is_some() {
         // Fall back to an ordinary page. A claimed context itself is still valid.
+        if !p.spare.claimed && !p.spare.context.is_empty() {
+            p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(p.spare.context)}}")?
+        }
         p.spare = Spare {}
         return
     }
@@ -204,6 +207,20 @@ priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     while p.spare.waiting != 0 {
         let raw = p.receive(deadline)?
         p.observe(std.json.Cursor.new(raw))?
+    }
+}
+
+fn Page.start_first_context(mut p: Page) needs { std.sys.Clock } fails { std.sys.IoError, BrowserError } {
+    if !p.warm_from_first || !p.interactive || p.engine != "chromium" || p.is_blood ||
+        p.attachment.shared || p.attachment.connected || p.attachment.multi || p.headed ||
+        p.attachment.extension || p.attachment.persistent || p.created != 0 ||
+        p.spare.waiting != 0 || !p.contexts.is_empty() || !p.spare.context.is_empty() { return }
+    try {
+        p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
+        p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
+        e => fail e,
     }
 }
 
@@ -294,6 +311,9 @@ struct PageInit {
 // Apply the context's settings to the selected Chromium page. Page is enabled.
 fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.quick {
+        p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(WATCH_RAF, false))?
+    }
     if p.page_has_touch(session) {
         p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
@@ -402,6 +422,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.dismissals.remove(session)
     let _ = p.selector_settings.remove(session)
     let _ = p.bound.remove(session)
+    let _ = p.bound.remove("ack $session")
     p.forget_worlds(session)
     if p.session == session {
         p.session = ""

@@ -205,10 +205,15 @@ Playwright projects
       setting = [...current, ...values['add-reporter'].map(name => [name])];
     }
     const needsReport = Boolean(setting || values.json || values.list);
-    if (full.projects.length > 1) ({ fileHash } = await import('./test-artifacts.js'));
-    if (needsReport || plan.some(entry => entry.exportEnv)) ({ collectResults } = await import('./project-results.mjs'));
-    const output = needsReport
-      ? await (await import('./project-report.mjs')).reporters(setting, full, values)
+    const [artifacts, results, reporting] = await Promise.all([
+      full.projects.length > 1 && import('./test-artifacts.js'),
+      (needsReport || plan.some(entry => entry.exportEnv)) && import('./project-results.mjs'),
+      needsReport && import('./project-report.mjs'),
+    ]);
+    if (artifacts) fileHash = artifacts.fileHash;
+    if (results) collectResults = results.collectResults;
+    const output = reporting
+      ? await reporting.reporters(setting, full, values)
       : { live: false, reportsErrors: false, needsCatalog: false, progress() {}, finish() {} };
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};

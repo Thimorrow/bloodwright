@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -37,9 +37,10 @@ function runHost(specFile, action, { title = '', engine = 'chromium', retry = '0
   });
 }
 
-function runServe(specFile, requests, { engine = 'chromium', env = {} } = {}) {
+function runServe(specFile, requests, { engine = 'chromium', cwd, env = {} } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [specHostPath, specFile, 'serve', '', engine, '0'], {
+      cwd,
       env: {
         ...process.env,
         BLOOD_DRIVER: mockDriverPath,
@@ -793,4 +794,19 @@ test('the precreated page fixture waits for binding setup', async () => {
   const context = {_precreatedPage:page};
   const fixture = createBaseFixturePool().get('page');
   await assert.rejects(fixture.fn({context}, () => assert.fail('test ran before binding setup')), /binding failed/);
+});
+
+test('standby launch resolves a relative Chromium path again after chdir', async t => {
+  const first = withTempDir(t), second = realpathSync(withTempDir(t));
+  // The mock driver reports the selected path without launching the executable.
+  for (const dir of [first, second]) writeFileSync(join(dir, 'browser'), '', {mode:0o755});
+  const file = writeSpec(second, 'cwd.spec.mts', `
+    import { test, expect } from '@playwright/test';
+    process.chdir(${JSON.stringify(second)});
+    test('cwd', async ({page}) => expect(await page.title()).toBe(${JSON.stringify(join(second, 'browser'))}));
+  `);
+  const result = await runServe('', [{file, title:'cwd', retry:0}], {
+    cwd:first, env:{BLOOD_PRELAUNCH:'1', CHROMIUM:'./browser'},
+  });
+  assert.equal(result.lines[0]?.ok, true, JSON.stringify(result));
 });
