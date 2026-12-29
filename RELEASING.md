@@ -9,7 +9,7 @@ The [Bloodwright CLI](https://www.npmjs.com/package/bloodwright) is available on
 
 ## Build the npm CLI
 
-First copy the Windows build from the same revision into `artifacts/native/win32-x64` as described below. Use Apple Silicon macOS with Blood 0.0.24, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
+First copy the Windows build from the same revision into `artifacts/native/win32-x64` as described below. Use Apple Silicon macOS with Blood 0.0.26, Node 25.9.0, Rosetta and Docker with amd64 emulation. The build reads tracked runtime files from disk, including uncommitted changes. Use a clean checkout for distribution.
 
 ```sh
 for arch in arm64 amd64; do
@@ -27,7 +27,7 @@ The archive contains executables for macOS and glibc Linux on arm64 and x64. The
 
 ## Windows x64
 
-Use x64 Node 25.9.0, Git for Windows, Blood 0.0.24, LLVM Clang 19 with lld-link, the Visual Studio 2022 C++ tools and the Windows SDK. Set `BLOOD_HOME` to the extracted compiler directory containing the license files. In an x64 developer prompt with Blood and LLVM on PATH, run the following from the repository root.
+Use x64 Node 25.9.0, Git for Windows, Blood 0.0.26, LLVM Clang 19 with lld-link, the Visual Studio 2022 C++ tools and the Windows SDK. Set `BLOOD_HOME` to the extracted compiler directory containing the license files. In an x64 developer prompt with Blood and LLVM on PATH, run the following from the repository root.
 
 ```bat
 node tools\npm\build-windows.mjs

@@ -100,7 +100,7 @@ case "${1:-help}" in
     check)
         if [ "$#" -ne 1 ]; then echo "Usage: ./pw check" >&2; exit 2; fi
         if ! command -v blood >/dev/null 2>&1; then
-            echo "Install Blood 0.0.24 and add it to PATH. See CONTRIBUTING.md." >&2
+            echo "Install Blood 0.0.26 and add it to PATH. See CONTRIBUTING.md." >&2
             exit 1
         fi
         for package in . runner api; do

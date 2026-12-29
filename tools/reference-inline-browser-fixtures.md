@@ -1,7 +1,7 @@
 # HTML reporter and test-server conformance
 
 These fixtures run trusted, offline Playwright projects through Blood. They
-require Node 25.9.0, Blood 0.0.24, the benchmark dependencies and a built
+require Node 25.9.0, Blood 0.0.26, the benchmark dependencies and a built
 runner. For upstream checks use the revision in [PORT.md](../PORT.md) under
 `.reference/playwright` and the sandboxed Chromium Headless Shell from
 `./pw install`. Never run unreviewed tests, configs or server commands.

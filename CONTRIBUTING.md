@@ -6,16 +6,16 @@ Fork the repository, clone your fork and create a branch from current upstream `
 
 ## First check without browsers
 
-Use Blood 0.0.24. On Linux x86-64, the installer checks the downloaded archive and needs a new destination directory. Run the first two lines once, then export the path in each new shell.
+Use Blood 0.0.26. On Linux x86-64, the installer checks the downloaded archive and needs a new destination directory. Run the first two lines once, then export the path in each new shell.
 
 ```sh
 mkdir -p "$HOME/.local/opt"
-tools/install-blood-linux.sh "$HOME/.local/opt/blood-0.0.24"
-export PATH="$HOME/.local/opt/blood-0.0.24:$PATH"
+tools/install-blood-linux.sh "$HOME/.local/opt/blood-0.0.26"
+export PATH="$HOME/.local/opt/blood-0.0.26:$PATH"
 ./pw check
 ```
 
-On macOS, install the matching [Blood release](https://github.com/anomalyco/blood/releases/tag/v0.0.24), put its directory on your PATH and run `./pw check`. This checks and lints the driver, runner and HTTP client. It runs no tests.
+On macOS, install the matching [Blood release](https://github.com/anomalyco/blood/releases/tag/v0.0.26), put its directory on your PATH and run `./pw check`. This checks and lints the driver, runner and HTTP client. It runs no tests.
 
 ## Pick a test for your change
 

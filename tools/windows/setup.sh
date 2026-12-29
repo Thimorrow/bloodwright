@@ -6,7 +6,7 @@ fetch() {
   curl -q --proto '=https' -fsSL --retry 2 --max-time 180 "$1" -o "$2"
   echo "$3  $2" | sha256sum --check -
 }
-fetch https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-windows-x86_64.zip blood.zip 4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2
+fetch https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip blood.zip 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
 unzip -q blood.zip -d blood
 fetch https://nodejs.org/dist/v25.9.0/node-v25.9.0-win-x64.zip node.zip 929552b8305effac843ba7b4270c437aefb702fc3fbd73fcd1bffd35d4ac284e
 unzip -q node.zip
