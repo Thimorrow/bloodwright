@@ -77,6 +77,7 @@ struct ProjectTitle {
     title: str
     locks: Vec<str>
     worker: str
+    unit: str = ""
 }
 
 @derive(std.Json)
@@ -133,7 +134,8 @@ fn append_project_jobs(options: Options, move files: Vec<ProjectFile>, mut jobs:
                 for title in file.titles {
                     if selected(options, file.path, title.title) {
                         jobs.push(.Run {repeat, path:file.path.clone(), browser:engine.clone(),
-                            title:title.title.clone(), locks:title.locks.clone(), worker:title.worker.clone()})
+                            title:title.title.clone(), locks:title.locks.clone(), worker:title.worker.clone(),
+                            unit:if options.file_workers { "" } else { title.unit.clone() }})
                     }
                 }
             }

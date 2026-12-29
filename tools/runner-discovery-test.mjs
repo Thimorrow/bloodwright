@@ -117,5 +117,21 @@ try {
       test('title ' + next(), () => {});`);
   write('titles/playwright.config.mjs', 'export default { workers:2 };');
   assert.equal(run(['-c', 'titles', '--isolate-tests']).stats.expected, 2);
+
+  // Idle workers take over single tests of a fully parallel file. A serial
+  // group stays together and in order.
+  write('share/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('slow', async () => { console.log(process.pid); await new Promise(done => setTimeout(done, 1500)); });
+    for (let i = 0; i < 4; ++i) test('before ' + i, () => { console.log(process.pid); });
+    let seen = 0;
+    test.describe.serial('group', () => {
+      for (let i = 0; i < 4; ++i) test('step ' + i, () => { console.log(process.pid); expect(seen++).toBe(i); });
+    });
+    for (let i = 0; i < 4; ++i) test('after ' + i, () => { console.log(process.pid); });`);
+  write('share/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
+  const divided = run(['-c', 'share']);
+  assert.equal(divided.stats.expected, 13);
+  const slowPid = divided.specs.find(s => s.title === 'slow').attempts[0].stdout;
+  assert.equal(divided.specs.filter(s => s.attempts[0].stdout === slowPid).length, 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

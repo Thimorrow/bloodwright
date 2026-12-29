@@ -50,7 +50,7 @@ priv struct Options {
 }
 
 priv enum Job {
-    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", repeat: u64 = 0 },
+    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", unit: str = "", repeat: u64 = 0 },
     DiscoveryError { path: str, error: str },
 }
 
@@ -714,13 +714,21 @@ priv fn plan_lanes(jobs: Vec<Job>, workers: u64) -> Vec<Lane> {
         let first = group.first
         let remaining = group.count
         for part in 0..parts {
+            if remaining == 0 { break }
             let count = (remaining + (parts - part) - 1) / (parts - part)
+            while count < remaining && same_unit(jobs[first + count - 1], jobs[first + count]) { count += 1 }
             lanes.push(Lane { first, count })
             first += count
             remaining -= count
         }
     }
     lanes
+}
+
+// Tests of one unit depend on their order or share hooks. The host names the
+// units of fully parallel projects and leaves them empty for unknown files.
+fn same_unit(one: Job, other: Job) -> bool {
+    if one is .Run { unit, .. } && other is .Run { unit: next, .. } { !unit.is_empty() && unit == next } else { false }
 }
 
 priv fn lane_indices(lane: Lane) -> Vec<u64> {

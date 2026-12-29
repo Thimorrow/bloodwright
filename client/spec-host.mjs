@@ -430,6 +430,23 @@ registerHooks({
   },
 });
 
+// Name the tests that a fully parallel run must keep together, as Playwright
+// does: a serial or default suite is one unit, tests with beforeAll or afterAll
+// hooks share as few workers as possible and any other test is independent.
+function parallelUnits(entries) {
+  const kind = entry => {
+    const suite = entry.scopes.find(scope => scope.mode === 'serial' || scope.mode === 'default');
+    if (suite) return 'suite ' + suite.id;
+    return entry.scopes.some(scope => scope.beforeAll.length || scope.afterAll.length) ? 'hooks' : 'test';
+  };
+  const size = Math.ceil(entries.filter(entry => kind(entry) === 'hooks').length / (project?.config?.workers || 1));
+  let tests = 0, hooks = 0;
+  return entry => {
+    const unit = kind(entry);
+    return unit === 'test' ? 'test ' + tests++ : unit === 'hooks' ? 'hooks ' + Math.floor(hooks++ / size) : unit;
+  };
+}
+
 function projectTitles(titles) {
   const matchers = Object.fromEntries(Object.entries(project.filters).map(([key, patterns]) =>
     [key, patterns.map(([source, flags]) => new RegExp(source, flags))]));
@@ -1486,9 +1503,10 @@ async function serve() {
             } else {
               if (!project.noResults) writeCatalog(project.resultsDir, path, registry);
               const all = listTitles();
-              const titles = projectTitles(all).map(title => {
+              const selected = projectTitles(all), units = parallelUnits(selected.map(title => registry.get(title)));
+              const titles = selected.map(title => {
                 const entry = registry.get(title);
-                return { title, locks: declaredLocks(entry), worker: getEffectivePool(entry, projectUse).workerSignature() };
+                return { title, locks: declaredLocks(entry), worker: getEffectivePool(entry, projectUse).workerSignature(), unit: units(entry) };
               });
               files.push({ path, titles, error: all.length ? '' : 'No test titles returned' });
             }
@@ -1599,9 +1617,10 @@ async function listProject() {
       } else {
         if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
         const all = listTitles();
-        const titles = projectTitles(all).map(title => {
+        const selected = projectTitles(all), units = parallelUnits(selected.map(title => registry.get(title)));
+        const titles = selected.map(title => {
           const entry = registry.get(title);
-          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
+          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature(), unit:units(entry)};
         });
         results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
       }
