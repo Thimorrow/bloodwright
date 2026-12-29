@@ -175,8 +175,8 @@ export function transformModule(ts, url, source, context) {
 const regexPrefix = /(?:^|[^\w$)\]}!]|\b(?:return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield|instanceof))\s*$/;
 
 // The code without comments and without the text of strings, templates and
-// regular expressions. Returns undefined if a slash could be read two ways.
-function codeOnly(source) {
+// regular expressions. Return undefined when the compiler must handle the source.
+function codeOnly(source, commonjs) {
   const token = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^'\\\n]|\\[\s\S])*'|"(?:[^"\\\n]|\\[\s\S])*"|[`{}/]/g;
   const literal = /(?:[^`\\$]|\\[\s\S]|\$(?!\{))*(`|\$\{|$)/y;
   const pattern = /\/(?:[^/\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\/\w*/y;
@@ -193,6 +193,9 @@ function codeOnly(source) {
     output += source.slice(at, match.index);
     at = token.lastIndex;
     const text = match[0];
+    // CommonJS lowers static JSON imports and re-exports to require().
+    // Node's native ESM loader would demand a JSON import attribute instead.
+    if (commonjs && /\.json['"]$/i.test(text) && /\b(?:from|import)\s*$/.test(output)) return;
     if (text[0] === "'" || text[0] === '"') output += text[0] + ' ' + text[0];
     else if (text === '`') { output += '`'; template(); }
     else if (text === '{') { braces.push(false); output += text; }
@@ -264,12 +267,13 @@ function hasParameterProperty(code) {
 // undefined if only the compiler gives the same result. It errs towards the
 // compiler, which is slower but always correct.
 export function nativeFormat(fileName, source, required = false) {
-  const code = codeOnly(source);
+  const commonjs = isCommonJS(fileName);
+  const code = codeOnly(source, commonjs);
   // None of these operators can start an assertion.
   const plain = code?.replace(/\+\+|--|<</g, ' ');
   if (code === undefined || generated.some(syntax => syntax.test(plain)) || hasParameterProperty(code)) return;
   const esm = /(?:^|[\n;}])[ \t]*(?:import|export)\b/.test(code);
-  if (isCommonJS(fileName)) {
+  if (commonjs) {
     const cjs = /\b(?:require|exports|__dirname|__filename)\b|\bmodule\s*\./.test(code);
     if (!esm && (cjs || extname(fileName) === '.cts')) return 'commonjs-typescript';
     if (extname(fileName) === '.cts' || cjs || required) return;

@@ -141,6 +141,16 @@ try {
     });`);
   assert.equal(run([], 0, join(dir, 'commonjs')).stats.expected, 1);
 
+  // CommonJS projects can import JSON without ESM import attributes.
+  write('json/package.json', '{}');
+  write('json/playwright.config.ts', 'export default {};');
+  write('json/data.json', '{"answer":42}');
+  write('json/helper.ts', "import data from './data.json'; export const value = data;");
+  write('json/a.spec.ts', `import { test, expect } from '@playwright/test';
+    import { value } from './helper';
+    test('json', () => expect(value.answer).toBe(42));`);
+  assert.equal(run([], 0, join(dir, 'json')).stats.expected, 1);
+
   // Preloads from NODE_OPTIONS run in the project, not in the package folder.
   write('preload/package.json', '{"type":"module"}');
   write('preload/node_modules/setup/package.json', '{"exports":{"./register":"./register.cjs"}}');

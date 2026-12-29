@@ -107,6 +107,21 @@ test('quoted require calls keep a source with imports in CommonJS', async t => {
   assert.equal(format(join(root, 'module.ts')), 'module-typescript');
 });
 
+test('only static JSON dependencies need CommonJS lowering', async t => {
+  const root = fixture(t, {
+    'package.json': {},
+    'data.json': { n:3 },
+    'export.ts': "export { default as data } from /* fixture */ './data.json';",
+    'side.ts': "import './data.json'; export const ok = true;",
+    'text.ts': "export const file = './data.json';",
+  });
+  await withHooks(async load => {
+    assert.deepEqual((await load(join(root, 'export.ts'))).default.data, { n:3 });
+    assert.equal((await load(join(root, 'side.ts'))).default.ok, true);
+  });
+  assert.equal(format(join(root, 'text.ts')), 'module-typescript');
+});
+
 test('syntax which needs generated code falls back to the compiler', async t => {
   const root = fixture(t, {
     'package.json': { type:'module' },
