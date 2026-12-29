@@ -33,7 +33,8 @@ import {
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
 import { testId, writeAttempt } from './project-results.mjs';
-import { allTags, errorContext, excluded, matchesFilters, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalog } from './attempt-report.mjs';
+import { trackImports } from './project-select.mjs';
+import { allTags, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
@@ -481,11 +482,12 @@ registerHooks({
   },
 });
 
-function projectTitles(titles) {
-  const matches = matchesFilters(project, specFile);
-  if (project.forbidOnly && [...registry.values()].some(entry => entry.only || entry.scopes.some(scope => scope.only))) return [];
-  return titles.filter(title => matches(registry.get(title)) && !excluded(project, specFile, title));
+// A forbidden .only stops the whole run. The command line explains it.
+function selectProject(modules) {
+  const files = writeCatalogs(project, modules);
+  return project.forbidOnly && files.some(file => file.focused) ? files.map(({path}) => ({path, titles:[]})) : files;
 }
+const projectTitles = () => selectProject([{path:specFile, entries:registry}])[0].titles;
 
 // Point at the second test and name the place of the first one.
 function explainDuplicates(error) {
@@ -494,6 +496,8 @@ function explainDuplicates(error) {
   error.stack = error.duplicates.map(({title, first}) => 'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line).join('\n') +
     '\n    at ' + specFile + ':' + error.duplicates[0].second.line + ':' + error.duplicates[0].second.column;
 }
+
+if (project?.changed) trackImports();
 
 async function loadSpec() {
   resolveProject.validate(specFile);
@@ -1463,8 +1467,7 @@ async function serve() {
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {
-          writeCatalog(project, specFile, registry);
-          titles = projectTitles(titles);
+          titles = projectTitles();
         }
         const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
         write(JSON.stringify({ ok: true, filtered: Boolean((project || beforeFilter) && !items.length), titles: items }) + '\n');
@@ -1559,7 +1562,7 @@ async function listProject() {
       return true;
     };
   }
-  const results = [];
+  const results = [], modules = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
     resetRegistry();
     inline?.selectFile(path);
@@ -1568,23 +1571,21 @@ async function listProject() {
       loadingTestFile = path;
       try { await loadSpec(); }
       finally { loadingTestFile = undefined; }
-      if (inline) {
-        results.push({path, titles:inline.titles(registry), error:''});
-      } else {
-        writeCatalog(project, specFile, registry);
-        const all = listTitles();
-        const titles = projectTitles(all).map(title => {
-          const entry = registry.get(title);
-          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
-        });
-        results.push({path, titles, error:''});
-      }
+      if (project) modules.push({path, entries:new Map(registry)});
+      results.push({path, titles:inline ? inline.titles(registry) : [], error:''});
     } catch (error) {
       if (project) explainDuplicates(error);
       if (inline?.recordLoadError(error, registry))
         results.push({path, titles:inline.titles(registry), error:''});
       else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
+  }
+  const files = project ? selectProject(modules) : [];
+  for (const [i, {path, titles}] of files.entries()) {
+    results.find(result => result.path === path).titles = titles.map(title => {
+      const entry = modules[i].entries.get(title);
+      return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
+    });
   }
   write(JSON.stringify(results));
 }
@@ -1606,8 +1607,7 @@ async function listBatch() {
       let titles = listTitles();
       const beforeFilter = titles.length;
       if (project) {
-        writeCatalog(project, specFile, registry);
-        titles = projectTitles(titles);
+        titles = projectTitles();
       }
       const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
       results.push({ path, titles: items, filtered: Boolean(beforeFilter && !items.length), error: '' });
@@ -1631,8 +1631,7 @@ if (action === 'project-list' && (inline || project)) {
     let titles = inline ? inline.titles(registry) : listTitles();
     const beforeFilter = titles.length;
     if (project) {
-      writeCatalog(project, specFile, registry);
-      titles = projectTitles(titles);
+      titles = projectTitles();
     }
     if (!inline && process.argv[7] === 'catalog' && titles.some(title => {
       const entry = registry.get(title);

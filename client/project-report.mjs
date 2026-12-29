@@ -281,6 +281,13 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
   };
 }
 
+// A stuck or crashed worker cannot describe its own end.
+function hostError({status, error, timeout}) {
+  if (status === 'timedOut') return ['Test timeout of ' + timeout + 'ms exceeded.'];
+  const [, exit] = /^Test host disconnected: (worker process exited unexpectedly.*)/.exec(error) ?? [];
+  if (exit) return ['Error: ' + exit];
+}
+
 const native = {expectedFailure:'failed', unexpectedPass:'passed'};
 
 // Build the observable tree from the metadata which discovery left behind.
@@ -383,7 +390,7 @@ export async function reporters(setting, config, values) {
       for (const test of root.allTests()) changes.get(test._spec.projectId)[test._spec.path][test._spec.title] = test._planned;
       announce(root);
       return {changes, customShards:run.customShards};
-    }, onError:report.onError,
+    }, onError:report.onError, onOutput:report.output,
     get begun() { return report.begun; },
     get found() { return Boolean(report.root?.allTests().length); },
     // The first attempt starts after discovery, whose metadata then is complete.
@@ -406,7 +413,7 @@ export async function reporters(setting, config, values) {
         for (const item of spec.attempts ?? []) {
           const attempt = attempts.get(key(spec.id, item.retry));
           if (attempt?.done) continue;
-          const failure = item.errors?.length ? item.errors : item.error ? [item.stderr || item.error] : [];
+          const failure = item.errors?.length ? item.errors : hostError(item) ?? (item.error ? [item.stderr || item.error] : []);
           const text = value => value ? [{text:value}] : [];
           const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
             annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,

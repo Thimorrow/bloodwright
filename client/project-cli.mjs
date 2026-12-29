@@ -14,13 +14,15 @@ import { collectResults, discoveredSpecs, focusedItems } from './project-results
 import { PLAYWRIGHT_VERSION } from './version.js';
 import { fileHash } from './test-artifacts.js';
 import { projectFiles } from './project-files.mjs';
+import { changedFiles, listedFile, parseLocation, testList, toRegExp } from './project-select.mjs';
 
 const [caller, ...argv] = process.argv.slice(2);
-// The mode after -u is optional, which parseArgs cannot express.
-const args = [];
+// parseArgs cannot express that the value of an option is optional.
+const args = [], optional = {'--only-changed':() => 'HEAD', '--shuffle':() => String(Math.floor(Math.random() * 1e9))};
 for (let i = 0; i < argv.length; ++i) {
   const update = argv[i] === '-u' || argv[i] === '--update-snapshots';
-  if (update) args.push('--update-snapshots=' + (updateModes.includes(argv[i + 1]) ? argv[++i] : 'changed'));
+  if (Object.hasOwn(optional, argv[i])) args.push(argv[i] + '=' + (/^[^-]/.test(argv[i + 1] ?? '') ? argv[++i] : optional[argv[i]]()));
+  else if (update) args.push('--update-snapshots=' + (updateModes.includes(argv[i + 1]) ? argv[++i] : 'changed'));
   else args.push(argv[i]);
 }
 const cwd = realpathSync(caller);
@@ -114,10 +116,10 @@ async function main() {
     config: { type: 'string', short: 'c' }, tsconfig: { type: 'string' },
     'add-reporter':{type:'string',multiple:true}, 'no-deps': {type:'boolean'}, grep:{type:'string',short:'g'}, reporter:{type:'string'},
     project: { type: 'string', multiple: true }, browser: { type: 'string' }, ...snapshotOptions,
-    workers: { type: 'string', short: 'j' }, 'fail-fast': { type: 'boolean', short: 'x' },
-    ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','grep-invert','shard']
+    workers: { type: 'string', short: 'j' }, 'grep-invert': { type: 'string', short: 'G' }, 'fail-fast': { type: 'boolean', short: 'x' },
+    ...Object.fromEntries(['last-failed-file','trace','output','global-timeout','filter','timeout','retries','repeat-each','max-failures','shard','test-list','test-list-invert','only-changed','shuffle']
       .map(key => [key, {type:'string'}])),
-    ...Object.fromEntries(['last-failed','fully-parallel','isolate-tests','quiet','list','json','reuse-browser','forbid-only','pass-with-no-tests','fail-on-flaky-tests']
+    ...Object.fromEntries(['last-failed','fully-parallel','isolate-tests','quiet','list','json','reuse-browser','forbid-only','pass-with-no-tests','fail-on-flaky-tests','headed']
       .map(key => [key, {type:'boolean'}])),
   };
   // Only positional directories can trigger config execution. A filter
@@ -132,8 +134,14 @@ Playwright projects
   --tsconfig PATH          Resolve TypeScript imports with this config
   --project NAME           Configured project name or wildcard
   --no-deps                Omit automatic dependencies and teardown projects
-  -g, --grep PATTERN       Match titles, tags, project and file
-  --grep-invert PATTERN    Exclude matches
+  -g, --grep PATTERN       Match titles, tags, project and file. /pattern/ respects case
+  -G, --grep-invert PATTERN
+                           Exclude matches
+  --test-list FILE         Run the listed tests, one per line: [project] > file > group > test
+  --test-list-invert FILE  Skip the listed tests
+  --only-changed [REF]     Run test files affected by uncommitted changes, or by changes since REF
+  --shuffle [SEED]         Run files, and parallel tests within them, in a random order
+  --headed                 Show the browser windows
   --reporter NAMES         Comma-separated built-ins or a custom reporter path
   --add-reporter NAME      Append a reporter to the configured set
   --output DIR             Base directory for test artifacts
@@ -186,6 +194,8 @@ Playwright projects
     const config = configFile ? await load(configFile) : {};
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
+    if (values.browser && config.projects)
+      throw Error('Cannot use --browser option when configuration file defines projects. Specify browserName in the projects instead.');
     const {plan, projects} = projectPlan(config, dir, values);
     for (const entry of plan) {
       for (const dep of [...entry.deps, ...entry.owners]) dep.exportEnv = true;
@@ -198,7 +208,7 @@ Playwright projects
       ...reporterDefaults, ...config, argv, version:PLAYWRIGHT_VERSION, tags:[config.tag ?? []].flat(),
       forbidOnly:values['forbid-only'] ?? config.forbidOnly ?? false, fullyParallel:values['fully-parallel'] ?? config.fullyParallel ?? false,
       failOnFlakyTests:values['fail-on-flaky-tests'] ?? config.failOnFlakyTests ?? false, quiet:values.quiet ?? config.quiet ?? false,
-      shard:shardOf(values.shard) ?? config.shard ?? null, metadata:config.metadata ?? {},
+      shard:shardOf(values.shard) ?? config.shard ?? null, metadata:{...config.metadata, ...values.shuffle && {shuffleSeed:values.shuffle}},
       webServer:Array.isArray(config.webServer) ? null : config.webServer ?? null,
       updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
       projects, globalTimeout, maxFailures, configFile, configDir:dir, rootDir:resolve(dir, config.testDir ?? '.'),
@@ -226,17 +236,22 @@ Playwright projects
     try {
       await using resources = new AsyncDisposableStack();
       if (!values.list) for (const {project} of plan) clearOutput(project, dir);
-      if (!values.list) await setup(full, config.webServer, plan, resources, controller.signal);
+      if (!values.list) await setup(full, config.webServer, plan, resources, controller.signal,
+        values.json ? (_, text) => process.stderr.write(text) : output.onOutput);
       phase = 'test suite';
+      const lists = {include:values['test-list'] && testList(resolve(cwd, values['test-list'])),
+        exclude:values['test-list-invert'] && testList(resolve(cwd, values['test-list-invert']))};
+      const changed = values['only-changed'] && changedFiles(values['only-changed'], dir);
       const paths = positionals.map(fileFilter);
       let sharded = !output.preprocesses;
-      const prepare = (entry, list) => invocation(entry, {list, sharded, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
+      const prepare = (entry, list) => invocation(entry, {list, sharded, lists, changed, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       let selected = await selectProjects(plan, async entry => {
         const job = prepare(entry, true);
         if (!job) return false;
         // File selection alone needs no additional spec import.
         if (!values['last-failed'] && !paths.some(p => p.line) && !values.grep && !values['grep-invert'] && !values.filter && !values.shard && !full.shard &&
+            !lists.include && !lists.exclude && !changed &&
             !entry.options.grep && !entry.options.grepInvert) return true;
         entry.listed = await execute(job.argv, job.manifest, controller.signal, true);
         return entry.listed.status !== 0 || entry.listed.specs.length > 0;
@@ -245,7 +260,7 @@ Playwright projects
       // announces its tests on its own, which saves loading each file twice.
       const alone = output.live && !output.preprocesses && selected.length === 1 && !full.shard && !values['last-failed'] && !values.filter;
       if (!alone) {
-        const catalog = [];
+        let catalog = [];
         for (const entry of selected) {
           const job = prepare(entry, true);
           if (!job) continue;
@@ -254,6 +269,17 @@ Playwright projects
           const specs = entry.listed.specs.map(spec => ({...spec, project:entry.project.name, projectId:entry.project.id}));
           collectResults(entry.resultsDir, specs, entry);
           catalog.push(...specs);
+        }
+        // A focused test leaves out every other file and project.
+        const focused = new Map(selected.filter(entry => !entry.dependency)
+          .map(entry => [entry, new Set(focusedItems(entry.resultsDir, prepare(entry, true)?.files ?? []).map(item => item.path))]).filter(([, files]) => files.size));
+        if (focused.size && !full.forbidOnly) {
+          for (const [entry, files] of focused) {
+            entry.focused = true;
+            entry.listed.specs = entry.listed.specs.filter(spec => files.has(spec.path));
+          }
+          selected = closure(selected, [...focused.keys()]);
+          catalog = catalog.filter(spec => selected.some(entry => entry.project.id === spec.projectId && (entry.dependency || focused.get(entry).has(spec.path))));
         }
         const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
         if (!output.preprocesses) output.begin(catalog, dependencies);
@@ -317,7 +343,7 @@ Playwright projects
       if (values.json) console.error(report.errors.map(error => error.message).join('\n'));
       status = Math.max(status, 1);
     } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
-    if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
+    if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !['only-changed','test-list','test-list-invert'].some(name => values[name]) && !values.shard && !full.shard) {
       if (!report.specs.length) report.errors = [{message:'No tests found'}];
       output.onError({message:'Error: No tests found' + (positionals.length ? '.\nMake sure that arguments are regular expressions matching test files.\n' +
         'You may need to escape symbols like "$" or "*" and quote the arguments.' : '')});
@@ -353,37 +379,40 @@ function nativeOnly({values, positionals}) {
 // Exact paths (including spaces and regular-expression characters) take
 // priority. Otherwise Playwright treats positional arguments as regexps.
 function fileFilter(arg) {
-  const match = /^(.*?):(\d+)(?::(\d+))?$/.exec(arg);
-  const target = match ? match[1] : arg;
+  const {file:target, line, column} = parseLocation(arg);
   const path = resolve(cwd, target);
   const canonical = exists(path) && realpathSync(path);
-  const pattern = canonical ? undefined : new RegExp(target, 'i');
+  const pattern = canonical ? undefined : toRegExp(target);
   return {
-    accepts:file => canonical ? file === canonical || file.startsWith(canonical + sep) : pattern.test(file),
-    line:Number(match?.[2] ?? 0), column:Number(match?.[3] ?? 0),
+    accepts:file => canonical ? file === canonical || file.startsWith(canonical + sep) : (pattern.lastIndex = 0, pattern.test(file)),
+    line, column,
   };
 }
 
-function invocation(entry, {list, sharded, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, sharded, lists, changed, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
-  const files = projectFiles({...options, testDir:project.testDir,
+  let files = projectFiles({...options, testDir:project.testDir,
     respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined},
     (_, file) => {
-      if (dependency || !paths.length) return true;
+      if (dependency) return true;
+      if (lists.include && !listedFile(lists.include, full.rootDir, file)) return false;
       const matches = paths.filter(p => p.accepts(file));
+      if (!paths.length) return true;
       if (!matches.length) return false;
       if (matches.every(p => p.line)) locations[file] = matches.map(({line,column}) => ({line,column}));
       return true;
     });
   if (!files.length) return;
+  if (values.shuffle) files = files.map(file => [fileHash(values.shuffle + '\x1e' + file), file]).sort(([a], [b]) => a < b ? -1 : 1).map(([, file]) => file);
   entry.resultsDir ??= mkdtempSync(join(runtime, 'project-'));
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
     ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    dependency, focused:entry.focused, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
@@ -402,8 +431,10 @@ function invocation(entry, {list, sharded, steps, liveFile, configFile, full, pa
   const flags = {
     'last-failed':!dependency && values['last-failed'],
     'last-failed-file':lastRun + suffix,
-    browser:values.browser ?? project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
-    workers:project.workers, retries:project.retries, timeout:project.timeout,
+    browser:project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
+    workers:project.workers, retries:project.retries,
+    // A shared host sends its own deadline with each test. Until then it may still be loading.
+    timeout:project.timeout && !values['isolate-tests'] ? Math.max(project.timeout, 20000) : project.timeout,
     'repeat-each':dependency ? project.repeatEach : values['repeat-each'] ?? project.repeatEach,
     'max-failures':remaining,
     'fail-on-flaky-tests':values['fail-on-flaky-tests'] ?? full.failOnFlakyTests,
@@ -426,8 +457,8 @@ function filters(options, values) {
   });
   return {
     include:patterns(options.grep), exclude:patterns(options.grepInvert),
-    cli:patterns(values.grep === undefined ? null : new RegExp(values.grep, 'i')),
-    invert:patterns(values['grep-invert'] === undefined ? null : new RegExp(values['grep-invert'], 'i')),
+    cli:patterns(values.grep === undefined ? null : toRegExp(values.grep)),
+    invert:patterns(values['grep-invert'] === undefined ? null : toRegExp(values['grep-invert'])),
   };
 }
 
@@ -444,7 +475,7 @@ async function abortable(callback, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-async function setup(config, webServer, plan, resources, signal) {
+async function setup(config, webServer, plan, resources, signal, print) {
   const dir = config.configDir;
   async function hook(name) {
     const local = resolve(dir, name);
@@ -453,7 +484,7 @@ async function setup(config, webServer, plan, resources, signal) {
     return fn(config);
   }
   if (webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + webServer.port;
-  for (const server of [webServer ?? []].flat()) await startServer(server, dir, resources, signal);
+  for (const server of [webServer ?? []].flat()) await startServer(server, dir, resources, signal, print);
   for (const name of [config.globalTeardown ?? []].flat().reverse()) resources.defer(() => hook(name));
   for (const name of [config.globalSetup ?? []].flat()) {
     signal.throwIfAborted();
@@ -461,7 +492,7 @@ async function setup(config, webServer, plan, resources, signal) {
     if (typeof cleanup === 'function') resources.defer(cleanup);
   }
   for (const {project} of plan)
-    for (const server of project.webServer) await startServer(server, dir, resources, signal);
+    for (const server of project.webServer) await startServer(server, dir, resources, signal, print, 'projects[' + project.name + '].webServer');
 }
 
 try { process.exitCode = await main(); }

@@ -193,7 +193,7 @@ try {
     assert.equal(await (await fetch(url)).text(), 'external');
   } finally { external.close(); }
   config(`webServer:[${JSON.stringify(server)}, {command:'exit 9', wait:{stdout:/ready/}}]`);
-  assert.match((await run([], 1)).errors[0].message, /exited early/);
+  assert.match((await run([], 1)).errors[0].message, /was not able to start/);
   await free(port);
   config(`webServer:{...${JSON.stringify(server)}, url:'${url}/missing', timeout:450}`);
   assert.match((await run([], 1)).errors[0].message, /Timed out/);

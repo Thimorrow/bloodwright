@@ -7,6 +7,10 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 
+// DEBUG=pw:webserver explains what the start waits for, and shows the complete output.
+const debugging = (process.env.DEBUG ?? '').split(/[\s,]+/).some(name => ['*','pw:*','pw:webserver'].includes(name));
+const debug = text => { if (debugging) console.error('pw:webserver ' + text); };
+
 function listening(host, port, signal) {
   return new Promise(done => {
     const socket = connect({host, port, signal});
@@ -19,11 +23,13 @@ function listening(host, port, signal) {
 function probe(url, ignoreHTTPSErrors, signal) {
   return new Promise(done => {
     const get = url.protocol === 'https:' ? httpsGet : httpGet;
-    const request = get(url, { signal, agent:false, rejectUnauthorized:!ignoreHTTPSErrors }, response => {
+    debug('HTTP GET: ' + url);
+    const request = get(url, { signal, agent:false, headers:{accept:'*/*'}, rejectUnauthorized:!ignoreHTTPSErrors }, response => {
       response.destroy();
+      debug('HTTP Status: ' + response.statusCode);
       done(response.statusCode);
     });
-    request.once('error', () => done(0));
+    request.once('error', error => { debug('Error while checking if ' + url + ' is available: ' + error.message); done(0); });
     request.setTimeout(1000, () => request.destroy());
   });
 }
@@ -119,29 +125,30 @@ async function stop(child, closed, graceful) {
   await closed;
 }
 
-export async function startServer(server, dir, resources, signal) {
+export async function startServer(server, dir, resources, signal, print, label = 'config.webServer') {
   const { port, url, command, wait, gracefulShutdown, name = 'WebServer' } = server;
-  if (port !== undefined && url !== undefined) throw Error('webServer requires either port or url');
+  if (port !== undefined && url !== undefined) throw Error("Either 'port' or 'url' should be specified in " + label + '.');
   if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535))
     throw Error('Invalid webServer port');
   if (url !== undefined && !['http:', 'https:'].includes(new URL(url).protocol)) throw Error('Invalid webServer URL');
   if (gracefulShutdown && !['SIGINT','SIGTERM'].includes(gracefulShutdown.signal))
     throw Error('Invalid webServer gracefulShutdown signal');
-  if (!command?.trim()) throw Error('webServer.command cannot be empty');
   for (const stream of ['stdout', 'stderr'])
     if (wait?.[stream] !== undefined && !(wait[stream] instanceof RegExp)) throw Error('Expected webServer.wait RegExp');
   const timeout = server.timeout || 60000;
   const deadline = performance.now() + timeout;
   const controller = new AbortController();
   const startup = AbortSignal.any([signal, controller.signal]);
-  const timer = setTimeout(() => controller.abort(Error('Timed out waiting ' + timeout + 'ms for webServer ' + name)), timeout);
+  const timer = setTimeout(() => controller.abort(Error('Timed out waiting ' + timeout + 'ms from ' + label + '.')), timeout);
   try {
     const reused = await available(server, startup);
     startup.throwIfAborted();
     if (reused) {
       if (server.reuseExistingServer) return;
-      throw Error('webServer ' + (url ?? port) + ' is already used');
+      throw Error((url ?? 'http://localhost:' + port) + ' is already used, make sure that nothing is running on the port/url or set reuseExistingServer:true in ' + label + '.');
     }
+    if (!command?.trim()) throw Error(label + '.command cannot be empty');
+    debug('Starting WebServer process ' + command + '...');
     const child = spawn(command, {
       cwd: resolve(dir, server.cwd ?? '.'), shell:true, detached:process.platform !== 'win32', windowsHide:true, stdio:['ignore','pipe','pipe'],
       env:{ BROWSER:'none', FORCE_COLOR:'1', DEBUG_COLORS:'1', ...process.env, ...server.env },
@@ -149,14 +156,14 @@ export async function startServer(server, dir, resources, signal) {
     const closed = new Promise(done => child.once('close', done));
     resources.defer(() => stop(child, closed, gracefulShutdown));
     child.once('error', error => controller.abort(error));
-    child.once('exit', code => controller.abort(Error('webServer exited early with code ' + code)));
+    child.once('exit', code => controller.abort(Error('Process from ' + label + (code ? ' was not able to start. Exit code: ' + code : ' exited early.'))));
     let ready = false;
     for (const stream of ['stdout','stderr']) {
       const pattern = wait?.[stream];
-      const pipe = (server[stream] ?? (stream === 'stderr' ? 'pipe' : 'ignore')) === 'pipe';
+      const pipe = debugging || (server[stream] ?? (stream === 'stderr' ? 'pipe' : 'ignore')) === 'pipe';
       let buffer = '';
       child[stream].setEncoding('utf8').on('data', data => {
-        if (pipe) process.stderr.write('[' + name + '] ' + data);
+        if (pipe) print(stream, data.replace(/^(?!$)/gm, '[' + name + '] '));
         if (!pattern || startup.aborted || ready) return;
         buffer = (buffer + stripVTControlCharacters(data)).slice(-65536);
         pattern.lastIndex = 0;
@@ -168,6 +175,7 @@ export async function startServer(server, dir, resources, signal) {
       });
     }
     await new Promise((ok, fail) => child.once('spawn', ok).once('error', fail));
+    debug('Process started');
     if (!port && !url && !wait?.stdout && !wait?.stderr) return;
     while (!ready) {
       startup.throwIfAborted();
@@ -175,6 +183,7 @@ export async function startServer(server, dir, resources, signal) {
       if (!ready) await delay(Math.min(100, Math.max(1, deadline - performance.now())), null, {signal:startup});
     }
     startup.throwIfAborted();
+    debug('WebServer available');
   } catch (error) {
     throw startup.reason ?? error;
   } finally {

@@ -11,6 +11,7 @@ export function workers(value = '50%') {
   return count;
 }
 
+const browsers = ['chromium', 'firefox', 'webkit'];
 export const updateModes = ['all', 'changed', 'missing', 'none', 'default'];
 
 export function snapshotSettings(options, dir, values) {
@@ -33,10 +34,15 @@ export function projectPlan(config, dir, values) {
       throw Error('Invalid shard: expected 1 <= current <= total');
   }
   const ids = new Set();
-  const projects = (config.projects ?? [{}]).map(override => {
+  const browser = values.browser?.toLowerCase();
+  if (browser && !['all', ...browsers].includes(browser))
+    throw Error('Unsupported browser "' + values.browser + '", must be one of "all", "chromium", "firefox" or "webkit"');
+  const engines = browser && (browser === 'all' ? browsers : [browser]).map(name => ({name, use:{browserName:name}}));
+  const projects = (engines ?? config.projects ?? [{}]).map(override => {
     const options = {...config, ...override};
     const use = {...config.use, ...override.use};
     if (values.trace) use.trace = typeof use.trace === 'object' ? {...use.trace, mode:values.trace} : values.trace;
+    if (values.headed) use.headless = false;
     const server = override.webServer;
     const name = options.name ?? '';
     let id = name;
