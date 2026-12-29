@@ -506,9 +506,10 @@ function checkFixtures() {
   const problems = new Set();
   for (const entry of registry.values()) {
     for (const problem of fixtureProblems(getEffectivePool(entry, projectUse), entry, specFile, projectUse)) problems.add(problem);
-    // A project cannot switch workers inside a suite.
+    // A project cannot switch workers inside a suite. Built-in options start a new browser instead.
     for (const scope of entry.scopes.slice(1)) for (const options of scope.useOverrides) for (const name of Object.keys(options)) {
-      if (entry.pool.get(name)?.scope === 'worker')
+      const fixture = entry.pool.get(name);
+      if (fixture?.scope === 'worker' && fixture.location)
         problems.add('Cannot use({ ' + name + ' }) in a describe group, because it forces a new worker.\n' +
           'Make it top-level in the test file or put in the configuration file.\n' + inspect(options));
     }
@@ -1452,9 +1453,11 @@ async function serve() {
       return true;
     };
   }
+  let loadError;
   try { await loadSpec(); }
   catch (error) {
-    throw project ? explainLoadError(error) : error;
+    if (!project) throw error;
+    loadError = {error:explainLoadError(error)};
   }
   // A grouped worker may visit multiple files with compatible fixtures.
   // Cache their registries separately, just like their Node module instances.
@@ -1474,7 +1477,7 @@ async function serve() {
   session = new WorkerSession(engine);
   let closing = false;
   const workerErrors = [];
-  const stopCapture = inline && captureWorkerErrors(workerErrors);
+  const stopCapture = (inline || project) && captureWorkerErrors(workerErrors);
   if (inline) session.progress = ms => { if (!closing) write('!' + Math.min(ms, 20000) + '\n'); };
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1483,6 +1486,7 @@ async function serve() {
     for await (const line of inputs) {
       const request = JSON.parse(line);
       if (request.discover) {
+        if (loadError) throw loadError.error;
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {
@@ -1496,6 +1500,8 @@ async function serve() {
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {
+        // A file can load during discovery and still fail in a worker.
+        if (loadError) throw loadError.error;
         await switchModule(file);
         // A late callback from a previous test must not extend the next attempt.
         if (project) session.progress = ms => {
@@ -1524,6 +1530,8 @@ async function serve() {
       } catch (err) {
         output.ok = false;
         output.stderr += inspect(err, { depth: 4 }).slice(0, 65536);
+        if (project) writeFileSync(recordPath(project.resultsDir, resolvePath(file ?? specFile), engine, testTitle, repeat ?? 0, testRetry),
+          JSON.stringify({errors:[plainTimeout(serialize(err))]}), {mode:0o600});
       }
       if (!inline) activeOutput = undefined;
       activeOutput = undefined;
@@ -1551,6 +1559,11 @@ async function serve() {
       await new Promise(resolve => write('', resolve));
       await new Promise(resolve => signalExit('!', resolve));
       process.exit(shutdownErrors.length ? EXIT_WORKER_ERROR : process.exitCode ?? 0);
+    }
+    if (project) {
+      await new Promise(resolve => setImmediate(resolve));
+      stopCapture();
+      shutdownErrors.push(...workerErrors);
     }
     if (shutdownErrors.length > 0 && project?.liveFile) {
       const {workerIndex, parallelIndex} = session.lastInfo ?? {};
@@ -1660,6 +1673,8 @@ if (action === 'project-list' && (inline || project)) {
   } else {
     const session = new WorkerSession(engine);
     let result;
+    const workerErrors = [];
+    if (project) captureWorkerErrors(workerErrors);
     try {
       result = await session.invoke(title, retry, { singleRun: true, repeat:Number(process.argv[7] ?? 0) });
     } catch (error) {
@@ -1667,6 +1682,10 @@ if (action === 'project-list' && (inline || project)) {
       const allErrors = [error, ...shutdownErrors];
       process.stderr.write(formatErrors(allErrors) + '\n');
       process.exit(1);
+    }
+    if (workerErrors.length) {
+      result.ok = false;
+      result.errors.push(...workerErrors);
     }
     if (result.errors.length > 0) {
       process.stderr.write(formatErrors(result.errors) + '\n');
