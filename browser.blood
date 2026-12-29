@@ -139,13 +139,13 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         if n == 0 || n > 65535 { fail std.sys.io(.Invalid, "Invalid local reference proxy port") }
         reference_proxy = "$n"
     }
-    let setup = read_browser_setup()?
+    let setup = read_browser_setup(backend)?
     if !reference_proxy.is_empty() && setup.args.contains("--no-proxy-server") {
         fail std.sys.io(.Invalid, "Cannot disable the reference proxy")
     }
-    if backend == "blood" && (setup.headed || setup.persistent || setup.connects() || !setup.args.is_empty() ||
+    if backend == "blood" && (setup.headed || setup.persistent || setup.connects() ||
         setup.ignore_all_default_args || !setup.ignore_default_args.is_empty() || setup.show_scrollbars) {
-        fail std.sys.io(.Invalid, "Blood Browser requires a headless pipe launch with default arguments")
+        fail std.sys.io(.Invalid, "Blood Browser requires a headless pipe launch")
     }
     let dir = std.r#test.TempDir.with_prefix("blood-browser")?
     // Chromium's debugging pipe reads fd 3 and writes fd 4. No listening port.
@@ -200,7 +200,7 @@ pub fn launch(executable: str) -> Page needs { std.sys.Process, std.sys.Env, std
         cmd.args.push("--disable-frame-rate-limit")
         cmd.args.push("--run-all-compositor-stages-before-draw")
     }
-    let attachment = try { setup.apply(engine, dir.path(), mut cmd)? } catch {
+    let attachment = try { setup.apply(engine, dir.path(), mut cmd, backend)? } catch {
         e => {
             dir.close_quiet()
             fail e
