@@ -7,20 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { request } from '../api.js';
+import { close, listen } from './loopback.js';
 
 function openssl(args, cwd) {
   return execFileSync('openssl', args, { cwd, stdio: 'pipe' });
-}
-
-function listen(server) {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
-  });
-}
-
-function close(server) {
-  return new Promise(resolve => server.close(() => resolve()));
 }
 
 let dir;

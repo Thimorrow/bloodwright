@@ -453,7 +453,7 @@ test('serve mode preserves protocol, worker fixtures, scope hooks, isolated cont
 
   // Auto fixtures (worker and test) run eagerly before beforeAll / beforeEach.
   const autoSpec = writeSpec(dir, 'auto-fixtures.spec.mjs', `
-    import { test, expect } from '@playwright/test';
+    import { test } from '@playwright/test';
     const order = [];
     const fx = test.extend({
       wAuto: [async ({}, use) => {
@@ -475,7 +475,6 @@ test('serve mode preserves protocol, worker fixtures, scope hooks, isolated cont
       console.log('AUTO=' + order.join(','));
     });
     fx('body', () => order.push('body'));
-    fx('verify', () => { expect(true).toBe(true); });
   `);
   const autoRun = runHost(autoSpec, 'run', { title: 'body' });
   assert.equal(autoRun.status, 0, autoRun.stderr);

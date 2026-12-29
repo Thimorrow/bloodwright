@@ -52,34 +52,6 @@ const browserReuse = new WeakMap();
 const contextReuse = new WeakMap();
 const instrumentedPages = new WeakSet();
 
-export function createInstrumentation() {
-  const listeners = [];
-  return new Proxy({}, {
-    get(obj, prop) {
-      if (typeof prop !== 'string') return obj[prop];
-      if (prop === 'addListener') return listener => { listeners.push(listener); };
-      if (prop === 'removeListener') return listener => {
-        const index = listeners.indexOf(listener);
-        if (index !== -1) listeners.splice(index, 1);
-      };
-      if (prop === 'removeAllListeners') return () => { listeners.length = 0; };
-      if (prop.startsWith('run')) {
-        return async (...params) => {
-          for (const listener of [...listeners])
-            await listener[prop]?.(...params);
-        };
-      }
-      if (prop.startsWith('on')) {
-        return (...params) => {
-          for (const listener of [...listeners])
-            listener[prop]?.(...params);
-        };
-      }
-      return obj[prop];
-    },
-  });
-}
-
 function stableJSON(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(stableJSON);

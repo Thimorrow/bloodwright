@@ -10,7 +10,6 @@ import https from 'node:https';
 import { join, relative, resolve, sep } from 'node:path';
 import { test as base, expect as baseExpect } from '../client/test.js';
 import { Videos } from '../client/video.js';
-import { matches } from '../client/expect.js';
 import { chromium } from '../client/index.js';
 import { ignoredDefaults } from '../client/attachment.js';
 import { checkEndpoint, versionURL } from '../client/cdp-endpoint.js';
