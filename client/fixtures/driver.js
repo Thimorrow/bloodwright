@@ -38,6 +38,7 @@ function onLine(line) {
       reply.error = 'Runtime.callFunction: Failed to find execution context with id = id-2';
       break;
     case 'newContext': reply.value = 'c' + ++contexts; break;
+    case 'newContextAndPage': reply.value = JSON.stringify({ context: 'c' + ++contexts, page: 'p' + ++pages }); break;
     case 'newPage': reply.value = 'p' + ++pages; break;
     case 'goto': {
       reply.value = value + '/final';

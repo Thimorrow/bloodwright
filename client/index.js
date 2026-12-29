@@ -525,13 +525,8 @@ class Browser {
       } catch (error) { await context.close().catch(() => {}); throw error; }
     })();
     return this._driver.run(async () => {
-      const context = await this.#createContext(true, options, undefined, true);
+      const context = await this.#createContext(true, options);
       try {
-        if (context._precreatedPage) {
-          const page = context._precreatedPage;
-          context._precreatedPage = undefined;
-          return page;
-        }
         if (context._parentBrowser) return await context._driver.run(() => context._createPage());
         return await context._createPage();
       } catch (error) {
