@@ -146,6 +146,20 @@ test('FixturePool dependency ordering, diamond reuse, overrides (super), and rev
   ]);
 });
 
+test('FixturePool finds a context behind other fixtures, but not behind the page', () => {
+  const pool = FixturePool.createBase({
+    context: { fn: async ({}, use) => use() },
+    page: { fn: async ({ context }, use) => use(context) },
+  }).extend({
+    setup: async ({ context }, use) => use(context),
+    helper: async ({ setup }, use) => use(setup),
+    model: async ({ page }, use) => use(page),
+  }).extend({ helper: async ({ helper }, use) => use(helper) });
+  assert.equal(pool.reaches(['helper', 'page'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['context'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['model', 'page'], 'context', 'page'), false);
+});
+
 test('FixturePool detects cycles, missing super, scope mismatches, and worker->test deps', async () => {
   const pool = FixturePool.createBase().extend({
     a: async ({ b }, use) => use(b),

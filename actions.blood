@@ -319,7 +319,13 @@ const PROBE: str = r#"({
             const submitted = e => { activations[Math.max(0, activations.length - 1)] = e }
             // Failed validation cancels a submission without a submit event.
             // One which follows after all replaces this entry again.
-            const rejected = e => { if (e.isTrusted) submitted({defaultPrevented:true}) }
+            // The page may check other forms, or this one while it handles the
+            // submit event. Form-associated custom elements have no form property.
+            const rejected = e => {
+                if (!e.isTrusted || !control.form || activations.at(-1)?.type === 'submit') return
+                const own = Reflect.get(win.HTMLFormElement.prototype, 'elements', control.form)
+                if (Array.prototype.includes.call(own, e.target)) submitted({defaultPrevented:true})
+            }
             const submits = navigable && control.tagName !== 'A'
             probe.release()
             win.addEventListener('submit', submitted, true)
@@ -650,7 +656,7 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
         BrowserError { message } => {
             if message.starts_with("$action $selector: ") && message.ends_with(" after $timeout ms") { return message }
             if context_gone(message) {
-                let _ = p.helpers.remove(p.session)
+                p.retire_helper(p.session)
                 return "Document changed before $action"
             }
             fail BrowserError { message }
@@ -730,7 +736,7 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
     ""
 }
 
-priv fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let button = std.json.Cursor.new(point).str_or("button", "left")?
     for count in 1..=times {
@@ -745,9 +751,14 @@ priv fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) ne
                 // acknowledges the final release. Earlier failures still fail.
                 if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" &&
                     !p.press_rejected(ahead)? { return }
+                // Closing the page does not forget a press, see press_mouse().
+                let _ = p.page_tasks.remove(ahead)
                 fail BrowserError { message }
             },
-            _ => ?
+            e => {
+                let _ = p.page_tasks.remove(ahead)
+                fail e
+            }
         }
         p.finish_press(ahead)?
     }

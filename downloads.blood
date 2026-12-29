@@ -81,7 +81,8 @@ fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) nee
     let accept = options.bool_or("acceptDownloads", true)?
     let flat = options.bool_or("downloadsFlat", false)?
     let root = options.str_or("downloadsPath", p.profile.path())?
-    let resolved = if p.downloads.resolved_roots.get_cloned(root) is .Some(cached) {
+    // The caller may have deleted the directory since the last context.
+    let resolved = if p.downloads.resolved_roots.get_cloned(root) is .Some(cached) && std.sys.Fs.exists(cached)? {
         cached
     } else {
         std.sys.Fs.make_dir_all(root)?

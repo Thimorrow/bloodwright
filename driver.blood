@@ -527,7 +527,7 @@ priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str need
         return try { p.read_element(c.selector, c.method)? } catch {
             BrowserError { message } => {
                 if context_gone(message) || message.contains("Inspected target navigated or closed") {
-                    let _ = p.helpers.remove(p.session)
+                    p.retire_helper(p.session)
                     if c.method == "count" { return "0" }
                     if c.method == "isVisible" { return "false" }
                 }

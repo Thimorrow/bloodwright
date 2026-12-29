@@ -360,7 +360,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
         let key = "$source ${msg.field("params")?.str_or("frameId", "")?}"
         let _ = p.utility_worlds.remove(key)
         let _ = p.worlds.remove(key)
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
         return
     }
     if method != "Runtime.executionContextCreated" { return }
@@ -394,7 +394,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
         return
     }
     p.worlds.insert(key.clone(), world)
-    let _ = p.helpers.remove(key)
+    p.retire_helper(key)
 }
 
 priv const OWNER: str = r#"function(path) {

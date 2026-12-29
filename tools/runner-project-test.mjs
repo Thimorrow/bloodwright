@@ -65,6 +65,17 @@ try {
     assert.deepEqual(report.specs.map(entry => entry.attempts[0].stdout.trim()), ['standalone', ...browsers])
   }
 
+  // One worker boots for discovery. A shard of another engine must not take it.
+  const single = join(dir, 'single.spec.mts')
+  await writeFile(single, `import { test } from '@playwright/test'
+    test('engine', async ({ browser, browserName }) => console.log(browser.browserType().name() + ' ' + browserName))
+  `)
+  for (const [index, name] of browsers.entries()) {
+    if (!process.env[name.toUpperCase()]) continue
+    const { stdout } = run(['--json', '--reuse-browser', '--browser', 'all', '--workers', '1', '--shard', `${index + 1}/3`, single], 0)
+    assert.deepEqual(JSON.parse(stdout).specs.map(s => [s.browser, s.attempts[0].stdout.trim()]), [[name, `${name} ${name}`]])
+  }
+
   const invalid = run(['--list', '--pass-with-no-tests', '--project=firefox', '--project', 'mobile', spec], 2)
   assert.match(invalid.stderr, /Unknown project 'mobile'.*Available projects: chromium, firefox, webkit/)
   assert.equal(invalid.stdout, '')

@@ -771,7 +771,7 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     }
     if method == "Page.frameNavigated" {
         let frame = msg.field("params")?.field("frame")?
-        if frame.opt_str("parentId")?.is_none() { let _ = p.helpers.remove(source) }
+        if frame.opt_str("parentId")?.is_none() { p.retire_helper(source) }
     }
     if source != p.session { return }
     if method == "Emulation.virtualTimeBudgetExpired" { p.tick_done = true }

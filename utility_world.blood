@@ -21,7 +21,7 @@ fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
     }
     for key in stale {
         let _ = p.worlds.remove(key)
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
     }
     stale = []
     for key in p.utility_worlds.keys_view() {
@@ -31,7 +31,7 @@ fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
     }
     for key in stale {
         let _ = p.utility_worlds.remove(key)
-        let _ = p.helpers.remove("$source utility")
+        p.retire_helper("$source utility")
     }
 }
 

@@ -171,3 +171,109 @@ export function transformModule(ts, url, source, context) {
   }
   return { format: 'commonjs', source: output, shortCircuit: true };
 }
+
+const regexPrefix = /(?:^|[^\w$)\]}!]|\b(?:return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield|instanceof))\s*$/;
+
+// The code without comments and without the text of strings, templates and
+// regular expressions. Returns undefined if a slash could be read two ways.
+function codeOnly(source) {
+  const token = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^'\\\n]|\\[\s\S])*'|"(?:[^"\\\n]|\\[\s\S])*"|[`{}/]/g;
+  const literal = /(?:[^`\\$]|\\[\s\S]|\$(?!\{))*(`|\$\{|$)/y;
+  const pattern = /\/(?:[^/\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\/\w*/y;
+  // Open braces. True marks one which belongs to a template literal.
+  const braces = [];
+  let output = '', at = 0;
+  const template = () => {
+    literal.lastIndex = at;
+    const [text, end] = literal.exec(source);
+    at += text.length;
+    if (end === '${') { braces.push(true); output += '${'; } else output += '`';
+  };
+  for (let match; (token.lastIndex = at, match = token.exec(source));) {
+    output += source.slice(at, match.index);
+    at = token.lastIndex;
+    const text = match[0];
+    if (text[0] === "'" || text[0] === '"') output += text[0] + ' ' + text[0];
+    else if (text === '`') { output += '`'; template(); }
+    else if (text === '{') { braces.push(false); output += text; }
+    else if (text === '}') { output += text; if (braces.pop()) template(); }
+    else if (text !== '/') output += text.includes('\n') ? '\n' : ' ';
+    else {
+      pattern.lastIndex = match.index;
+      const regex = pattern.exec(source);
+      const before = output.slice(-32);
+      if (regex && regexPrefix.test(before) && !/(?:\+\+|--)\s*$/.test(before)) { output += '/ /'; at = pattern.lastIndex; }
+      else if (regex && !/[\w$\]]\s*$/.test(before)) return;
+      else output += '/';
+    }
+  }
+  return output + source.slice(at);
+}
+
+// Local names which an import statement declares without the "type" modifier.
+function runtimeImports(code) {
+  const names = [];
+  const rest = code.replace(/\bimport\b(?!\s*[.(])([^'"]*?)\bfrom\s*(['"]) \2/g, (_, clause) => {
+    if (/^\s*type\b(?!\s*(?:,|$))/.test(clause)) return '';
+    const named = /\{([^}]*)\}/.exec(clause);
+    for (const part of [...clause.replace(/\{[^}]*\}/, '').split(','), ...(named?.[1].split(',') ?? [])]) {
+      const text = part.trim();
+      if (text && !/^type\s+(?!as\b)/.test(text)) names.push(text.split(/\s+/).at(-1));
+    }
+    return '';
+  });
+  return { names, rest };
+}
+
+// Uses which cannot be part of a type. TypeScript drops an import which only
+// types mention, but Node keeps it and then fails to link the module.
+function usedAsValue(name, code) {
+  const id = '(?<![\\w$.])' + name.replaceAll('$', '\\$') + '(?![\\w$])';
+  return new RegExp([
+    // Calls through a member, such as test.describe() and test.extend<T>().
+    id + '(?:\\s*\\.\\s*[\\w$]+)+(?:<(?:[^<>()=;]|<[^<>()=;]*>)*>)?[ \\t]*[(`]',
+    // Calls. Exclude everything that could declare a method of that name.
+    id + '[ \\t]*\\(\\s*(?:[\'"`\\d]|[\\w$]+\\s*(?:[.([]|[=!]==|&&|\\|\\||instanceof\\b)|(?:await|new)\\s)',
+    '(?:[=(![?&|+\\-:]|=>|\\.\\.\\.)\\s*' + id.replace('.]', ']') + '[ \\t]*\\(',
+    id + '[ \\t]*\\([^()]*\\)\\s*\\.',
+    '\\b(?:await|return|new|throw|yield)[ \\t]+' + id,
+    '\\bclass(?:\\s+[\\w$]+)?\\s+extends\\s+' + id,
+    '\\b(?:const|let|var)\\s+[\\w$]+\\s*=\\s*' + id,
+  ].join('|')).test(code);
+}
+
+// Syntax for which Node has to generate code instead of only removing types.
+const generated = [
+  /@/, /\benum\s+[\w$]/, /\b(?:namespace|module)\s+[\w$.]+\s*\{/, /\bimport\s+(?:type\s+)?[\w$]+\s*=/, /\bexport\s*=/,
+  /\b(?:import|export)\b[^\n;]*?["'][^"'\n]+["'][ \t]*assert[ \t]*\{/,
+  // Angle-bracket assertions. A generic arrow function looks the same here.
+  /(?:^|[^\w$\s)\]>"'`]|=>|\b(?:return|yield|await|case|default|typeof|void|in|of|else|do|throw))\s*<(?![<=])/,
+  /\)\s*<[^<>=;(){}]*>\s*[\w$([{'"`]/,
+];
+
+function hasParameterProperty(code) {
+  for (const { index, 0: head } of code.matchAll(/\bconstructor\s*\(/g)) {
+    let end = index + head.length;
+    for (let depth = 1; depth && end < code.length; end++) depth += code[end] === '(' ? 1 : code[end] === ')' ? -1 : 0;
+    if (/\b(?:public|private|protected|readonly|override)\s+[\w$]/.test(code.slice(index, end))) return true;
+  }
+  return false;
+}
+
+// The format in which Node can run a ".ts" source by removing its types, or
+// undefined if only the compiler gives the same result. It errs towards the
+// compiler, which is slower but always correct.
+export function nativeFormat(fileName, source, required = false) {
+  const code = codeOnly(source);
+  // None of these operators can start an assertion.
+  const plain = code?.replace(/\+\+|--|<</g, ' ');
+  if (code === undefined || generated.some(syntax => syntax.test(plain)) || hasParameterProperty(code)) return;
+  const esm = /(?:^|[\n;}])[ \t]*(?:import|export)\b/.test(code);
+  if (isCommonJS(fileName)) {
+    const cjs = /\b(?:require|exports|__dirname|__filename)\b|\bmodule\s*\./.test(code);
+    if (!esm && (cjs || extname(fileName) === '.cts')) return 'commonjs-typescript';
+    if (extname(fileName) === '.cts' || cjs || required) return;
+  }
+  const { names, rest } = runtimeImports(code);
+  if (names.every(name => usedAsValue(name, rest))) return 'module-typescript';
+}

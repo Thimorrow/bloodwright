@@ -311,7 +311,7 @@ priv fn capture_interrupted(message: str) -> bool {
 }
 
 priv fn Page.forget_capture_world(mut p: Page) {
-    let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+    p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
 }
 
 priv fn Page.request_capture(mut p: Page, params: str) -> u64 fails { std.sys.IoError } {
