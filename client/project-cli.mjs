@@ -1,16 +1,16 @@
 // Adapt trusted Playwright configs to the native scheduler, one invocation per project.
-import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks, createRequire } from 'node:module';
 import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
-import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
+import { closure, projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
 import { plainError, reporterEntries, reporters } from './project-report.mjs';
-import { collectResults, discoveredSpecs } from './project-results.mjs';
+import { collectResults, discoveredSpecs, focusedItems } from './project-results.mjs';
 import { PLAYWRIGHT_VERSION } from './version.js';
 import { fileHash } from './test-artifacts.js';
 import { projectFiles } from './project-files.mjs';
@@ -74,6 +74,14 @@ function withDefaults(argv) {
     ...(has('workers') || has('j') ? [] : ['--workers=' + workers()]),
     ...argv.filter(arg => arg !== '--isolate-tests'),
   ];
+}
+
+// Every run starts with empty artifact folders. The record for --last-failed stays.
+function clearOutput({outputDir, testDir}, dir) {
+  if ([cwd, dir, testDir].some(path => (path + sep).startsWith(outputDir + sep))) return;
+  if (!exists(outputDir)?.isDirectory()) return;
+  for (const name of readdirSync(outputDir))
+    if (!name.startsWith('.blood-last-run.json')) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
 // Keep the event loop free to drain server pipes and handle interruptions.
@@ -209,6 +217,7 @@ Playwright projects
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
     const liveFile = output.live ? join(runtime, 'report-events.jsonl') : undefined;
     let status = 0;
+    let custom = false, stopped = false, focused = false;
     let timedOut = false, phase = 'global setup';
     const timer = globalTimeout && !values.list ? setTimeout(() => {
       timedOut = true;
@@ -216,12 +225,14 @@ Playwright projects
     }, globalTimeout) : undefined;
     try {
       await using resources = new AsyncDisposableStack();
+      if (!values.list) for (const {project} of plan) clearOutput(project, dir);
       if (!values.list) await setup(full, plan, resources, controller.signal);
       phase = 'test suite';
       const paths = positionals.map(fileFilter);
-      const prepare = (entry, list) => invocation(entry, {list, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
+      let sharded = !output.preprocesses;
+      const prepare = (entry, list) => invocation(entry, {list, sharded, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
-      const selected = await selectProjects(plan, async entry => {
+      let selected = await selectProjects(plan, async entry => {
         const job = prepare(entry, true);
         if (!job) return false;
         // File selection alone needs no additional spec import.
@@ -232,7 +243,7 @@ Playwright projects
       });
       // Reporters see every test before the first one runs. A single project
       // announces its tests on its own, which saves loading each file twice.
-      const alone = output.live && selected.length === 1 && !full.shard && !values['last-failed'] && !values.filter;
+      const alone = output.live && !output.preprocesses && selected.length === 1 && !full.shard && !values['last-failed'] && !values.filter;
       if (!alone) {
         const catalog = [];
         for (const entry of selected) {
@@ -244,7 +255,17 @@ Playwright projects
           collectResults(entry.resultsDir, specs, entry);
           catalog.push(...specs);
         }
-        output.begin(catalog);
+        const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
+        if (!output.preprocesses) output.begin(catalog, dependencies);
+        else {
+          const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
+            selected = closure(selected, selected.filter(entry => !entry.dependency && left.has(entry.project.id)));
+            return new Set(selected.map(entry => entry.project.id));
+          });
+          custom = customShards;
+          sharded = !customShards;
+          for (const entry of selected) entry.planned = changes.get(entry.project.id);
+        }
       }
       for (const entry of selected) {
         const {project, deps} = entry;
@@ -271,6 +292,18 @@ Playwright projects
           report.stats[key] = (report.stats[key] ?? 0) + count;
         if (!output.begun) output.begin(specs);
         output.progress(specs);
+        if (full.forbidOnly) for (const {path, titles, location} of focusedItems(entry.resultsDir, job.files)) {
+          focused = true;
+          status = Math.max(status, 1);
+          const source = values['forbid-only'] ? "'--forbid-only' CLI flag" : "'forbidOnly' option in " +
+            (configFile ? "'" + relative(cwd, configFile) + "'" : 'the Playwright configuration file');
+          output.onError({message:"Error: item focused with '.only' is not allowed due to the " + source + ': "' +
+            [relative(project.testDir, path), ...titles].join(' ') + '"', location:{file:path, ...location}});
+        }
+        if (maxFailures && !stopped && report.stats?.unexpected >= maxFailures) {
+          stopped = true;
+          output.onError({message:'Testing stopped early after ' + maxFailures + ' maximum allowed failures.'});
+        }
       }
     } catch (error) {
       const thrown = [];
@@ -284,9 +317,10 @@ Playwright projects
       if (values.json) console.error(report.errors.map(error => error.message).join('\n'));
       status = Math.max(status, 1);
     } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
-    if (!report.specs.length && !status && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
-      report.errors = [{message:'No tests found'}];
-      output.onError(report.errors[0]);
+    if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
+      if (!report.specs.length) report.errors = [{message:'No tests found'}];
+      output.onError({message:'Error: No tests found' + (positionals.length ? '.\nMake sure that arguments are regular expressions matching test files.\n' +
+        'You may need to escape symbols like "$" or "*" and quote the arguments.' : '')});
       if (values.json) console.error('No tests found');
       status = 1;
     }
@@ -329,7 +363,7 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, sharded, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
@@ -347,7 +381,8 @@ function invocation(entry, {list, steps, liveFile, configFile, full, paths, tsco
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
+    preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     config:{configFile, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
@@ -369,12 +404,11 @@ function invocation(entry, {list, steps, liveFile, configFile, full, paths, tsco
     browser:values.browser ?? project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
     workers:project.workers, retries:project.retries, timeout:project.timeout,
     'repeat-each':dependency ? project.repeatEach : values['repeat-each'] ?? project.repeatEach,
-    'forbid-only':values['forbid-only'] ?? full.forbidOnly,
     'max-failures':remaining,
     'fail-on-flaky-tests':values['fail-on-flaky-tests'] ?? full.failOnFlakyTests,
     'reuse-browser':!values['isolate-tests'],
     'file-workers':!values['isolate-tests'] && !values['fully-parallel'] && !options.fullyParallel,
-    filter:dependency ? undefined : values.filter, shard:dependency ? undefined : values.shard ?? (full.shard && full.shard.current + '/' + full.shard.total),
+    filter:dependency ? undefined : values.filter, shard:dependency || !sharded ? undefined : values.shard ?? (full.shard && full.shard.current + '/' + full.shard.total),
     list,
   };
   const argv = [];

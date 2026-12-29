@@ -1,5 +1,5 @@
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { join, matchesGlob, relative, sep } from 'node:path';
+import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, matchesGlob, relative, resolve, sep } from 'node:path';
 
 function filePatterns(patterns, fallback, root) {
   if (patterns === undefined) return fallback;
@@ -64,4 +64,12 @@ export function projectFiles(project, accept = () => true) {
   }
   if (lstatSync(testDir, {throwIfNoEntry:false})?.isDirectory()) visit(testDir, []);
   return paths.sort();
+}
+
+// The folder of the closest package.json.
+export function packageRoot(dir) {
+  for (let folder = resolve(dir);; folder = dirname(folder)) {
+    if (statSync(join(folder, 'package.json'), {throwIfNoEntry:false})?.isFile()) return folder;
+    if (dirname(folder) === folder) return;
+  }
 }

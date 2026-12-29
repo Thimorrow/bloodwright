@@ -43,6 +43,14 @@ export function discoveredSpecs(dir, files, entry, repeats) {
   return specs;
 }
 
+// Everything which carries .only, once per place in the source.
+export function focusedItems(dir, files) {
+  const items = new Map();
+  for (const path of files) for (const entry of Object.values(readRecord(recordPath(dir, path)) ?? {}))
+    for (const {titles, location} of entry.only) items.set(JSON.stringify([path, location, titles]), {path, titles, location});
+  return [...items.values()];
+}
+
 export function collectResults(dir, specs, entry) {
   const catalogs = new Map();
   for (const spec of specs) {

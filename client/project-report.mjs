@@ -5,17 +5,22 @@ import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { packageRoot } from './project-files.mjs';
 import { followEvents } from './report-live.mjs';
 import { failureReport, htmlArchive, onlyFailures } from './report-filter.mjs';
 import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
 import { junit } from './report-junit.mjs';
 import { htmlReport } from './project-output.mjs';
+import { keepProjects, testRun } from './report-plan.mjs';
 import { declaredStatus, describeError, jsonView, makeSuite, makeTest, reportData } from './report-model.mjs';
 import { DotReporter, FailuresReporter, GitHubReporter, LineReporter, ListReporter, ListingReporter } from './report-terminal.mjs';
 
 const terminals = {list:ListReporter, line:LineReporter, dot:DotReporter, failures:FailuresReporter};
 const files = ['json','junit','html','blob','perfetto'];
 const statuses = ['passed','failed','timedout','interrupted'];
+
+// Default folders belong to the package, configured ones to the config.
+const outputFolder = (name, dir, configured) => configured ? resolve(dir, configured) : resolve(packageRoot(dir) ?? process.cwd(), name);
 
 function blobPath(dir, options = {}, shard) {
   for (const key of Object.keys(options))
@@ -24,7 +29,7 @@ function blobPath(dir, options = {}, shard) {
   if (env.PLAYWRIGHT_BLOB_OUTPUT_FILE) return resolve(env.PLAYWRIGHT_BLOB_OUTPUT_FILE);
   if (options.outputFile) return resolve(dir, options.outputFile);
   const folder = env.PLAYWRIGHT_BLOB_OUTPUT_DIR ? resolve(env.PLAYWRIGHT_BLOB_OUTPUT_DIR) :
-    resolve(dir, options.outputDir ?? 'blob-report');
+    outputFolder('blob-report', dir, options.outputDir);
   const suffix = shard ? '-' + String(shard.current).padStart(String(shard.total).length, '0') : '';
   return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + suffix + '.zip'));
 }
@@ -47,7 +52,7 @@ function junitEnvironment() {
 // Where a reporter writes its file, to notice two of them with the same target.
 export function reportTarget(name, options = {}, dir) {
   if (name === 'json' || name === 'junit') return outputPath(name, options, dir);
-  if (name === 'html') return resolve(dir, options.outputFolder ?? 'playwright-report');
+  if (name === 'html') return outputFolder('playwright-report', dir, options.outputFolder);
 }
 
 // Reports which are written once, from the finished data.
@@ -63,7 +68,7 @@ function fileReporter(name, options = {}, {dir, mode, data}) {
       if (name === 'perfetto') return writePerfetto(perfettoPath(process.env, dir, options.outputFile, process.cwd()), report);
       const filtered = onlyFailures(name, options, process.env, mode === 'list');
       if (filtered) report = failureReport(report);
-      if (name === 'html') return htmlReport(report, resolve(dir, options.outputFolder ?? 'playwright-report'), await htmlArchive(report));
+      if (name === 'html') return htmlReport(report, outputFolder('playwright-report', dir, options.outputFolder), await htmlArchive(report));
       const text = name === 'json' ? JSON.stringify(jsonView(report), null, 2) + '\n' :
         junit(report, {options, onlyFailures:filtered, env:junitEnvironment(), configDir:dir, cwd:process.cwd(), path}, path => path);
       if (!path) return void process.stdout.write(text);
@@ -90,6 +95,7 @@ function modern(reporter) {
   return {
     onConfigure(value) { config = value; },
     printsToStdio:() => reporter.printsToStdio?.() ?? true,
+    ...(reporter.preprocess && {preprocess:params => reporter.preprocess(params)}),
     onBegin(suite) {
       const pending = early;
       early = undefined;
@@ -163,6 +169,9 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
     root = suite;
     for (const test of root.allTests()) tests.set(test.id, test);
     call('onBegin', root);
+  }
+  async function preprocess(suite, run) {
+    for (const reporter of reporters) await reporter.preprocess?.({config, suite, testRun:run});
   }
   function onError(error, worker) {
     error = describeError(error, config.rootDir);
@@ -251,7 +260,7 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
     endAttempt(attempt, data);
   }
   return {
-    steps, prints, configure, begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
+    steps, prints, configure, preprocess, preprocesses:reporters.some(reporter => reporter.preprocess), begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
     test:id => tests.get(id), get begun() { return Boolean(root); }, get root() { return root; }, get broken() { return broken; },
     async end(status, timing = {startTime, duration:performance.now() - start}) {
       if (!root) begin(makeSuite('root', ''));
@@ -275,26 +284,36 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
 const native = {expectedFailure:'failed', unexpectedPass:'passed'};
 
 // Build the observable tree from the metadata which discovery left behind.
-function modelFromSpecs(config, specs) {
+// Dependencies come first, the latest addition in front.
+function modelFromSpecs(config, specs, dependencies = new Set()) {
   const root = makeSuite('root', ''), suites = new Map();
-  const suite = (key, create) => suites.get(key) ?? suites.set(key, create()).get(key);
+  const suite = (key, create, mode) => {
+    if (!suites.has(key)) {
+      suites.set(key, create());
+      Object.defineProperty(suites.get(key), '_mode', {value:mode});
+    }
+    return suites.get(key);
+  };
   // Discovery order is by project. Reporters see projects in the order of the config.
-  for (const project of config.projects) for (const spec of specs) {
+  const order = [...config.projects.filter(({id}) => dependencies.has(id)).reverse(), ...config.projects.filter(({id}) => !dependencies.has(id))];
+  for (const project of order) for (const spec of specs) {
     if (spec.projectId !== project.id || !spec.definition) continue;
-    const {groups, title, annotations, parallel} = spec.definition, repeat = spec.repeat ?? 0;
-    let parent = suite(project.id, () => makeSuite('project', project.name, root, undefined, project)), key = project.id;
+    const {groups, title, annotations, parallel, mode} = spec.definition, repeat = spec.repeat ?? 0;
+    let parent = suite(project.id, () => makeSuite('project', project.name, root, undefined, project), project.fullyParallel ? 'parallel' : undefined), key = project.id;
     const place = site => ({file:site?.file ?? spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
     key = JSON.stringify([key, spec.path, repeat]);
     const file = parent;
-    parent = suite(key, () => makeSuite('file', relative(project.testDir, spec.path), file, {file:spec.path, line:0, column:0}, project));
+    parent = suite(key, () => makeSuite('file', relative(project.testDir, spec.path), file, {file:spec.path, line:0, column:0}, project), mode);
     for (const group of groups) {
       const outer = parent;
       key = JSON.stringify([key, group.title, group.location]);
-      parent = suite(key, () => makeSuite('describe', group.title, outer, place(group.location), project));
+      parent = suite(key, () => makeSuite('describe', group.title, outer, place(group.location), project), group.mode);
     }
-    const test = makeTest(parent, {title, location:place(spec.location), id:spec.id, tags:spec.tags ?? [], annotations, timeout:project.timeout,
+    const test = makeTest(parent, {title, location:place(spec.location), id:spec.id, tags:spec.tags ?? [], annotations:[...annotations], timeout:project.timeout,
       expectedStatus:declaredStatus(annotations), retries:project.retries, repeatEachIndex:repeat});
     Object.defineProperty(test, '_parallel', {value:Boolean(parallel)});
+    Object.defineProperty(test, '_planned', {value:[]});
+    Object.defineProperty(test, '_spec', {value:spec});
   }
   return root;
 }
@@ -315,12 +334,16 @@ export async function reporters(setting, config, values) {
   report.configure(config);
   const attempts = new Map();
   const key = (id, retry) => id + ':' + retry;
-  function begin(specs) {
-    const root = modelFromSpecs(config, specs);
+  function begin(specs, dependencies) { announce(modelFromSpecs(config, specs, dependencies)); }
+  function announce(root) {
     config.metadata = {...config.metadata, actualWorkers:usefulWorkers(config, root)};
     report.begin(root);
   }
   function onEvent(event) {
+    if (event.type === 'error') {
+      const {workerIndex, parallelIndex, error} = event;
+      return report.onError(error, {workerIndex, parallelIndex, project:config.projects.find(({id}) => id === event.project)});
+    }
     const id = key(event.testId, event.retry);
     if (event.type === 'begin') {
       const test = report.test(event.testId);
@@ -340,8 +363,26 @@ export async function reporters(setting, config, values) {
   }
   return {
     live:!values['isolate-tests'] && !values.list,
-    steps:report.steps, begin, onError:report.onError,
+    steps:report.steps, begin,
+    preprocesses:report.preprocesses && !values.list,
+    // Reporters may still change the plan. The answer tells which tests of a file are left and what was declared on them.
+    async preprocess(specs, dependencies, keep) {
+      const root = modelFromSpecs(config, specs, dependencies), run = testRun(root, dependencies);
+      try { await report.preprocess(root, run.api); } finally { run.close(); }
+      keepProjects(root, keep(new Set(root.allTests().map(test => test.parent.project().id))));
+      const changes = new Map();
+      const left = new Set(root.allTests().map(test => test._spec));
+      for (const spec of specs) {
+        const files = changes.get(spec.projectId) ?? changes.set(spec.projectId, {}).get(spec.projectId);
+        const titles = files[spec.path] ??= Object.create(null);
+        if (left.has(spec)) titles[spec.title] ??= [];
+      }
+      for (const test of root.allTests()) changes.get(test._spec.projectId)[test._spec.path][test._spec.title] = test._planned;
+      announce(root);
+      return {changes, customShards:run.customShards};
+    }, onError:report.onError,
     get begun() { return report.begun; },
+    get found() { return Boolean(report.root?.allTests().length); },
     // The first attempt starts after discovery, whose metadata then is complete.
     follow(file, discovered) {
       writeFileSync(file, '', {mode:0o600});

@@ -1,8 +1,8 @@
 // Record what a test attempt did: its steps, their source and their attachments.
 // Used by configured projects and by the upstream conformance adapter.
-import { getCallSites } from 'node:util';
+import { getCallSites, stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { writeFileSync } from 'node:fs';
+import { realpathSync, writeFileSync } from 'node:fs';
 import { relative } from 'node:path';
 import { recordPath } from './project-results.mjs';
 import { declaredAnnotations, getActiveTestContext, listTitles, runWithTestContext } from './test.js';
@@ -97,17 +97,43 @@ export function matchesFilters(project, path) {
   };
 }
 
+// The suites and the test which carry .only, with their full title.
+function focus(entry) {
+  const path = [...entry.scopes, entry], title = end => path.slice(0, end).map(item => item.title).filter(Boolean);
+  return path.flatMap((item, index) => item.only ? [{titles:title(index + 1), location:item.location}] : []);
+}
+
+// A reporter can leave a test out before the run.
+export const excluded = (project, path, title) => Boolean(project.planned) && !Object.hasOwn(project.planned[path] ?? {}, title);
+
 export function writeCatalog(project, path, registry) {
   const matches = matchesFilters(project, path), focused = new Set(listTitles());
   const catalog = Object.create(null);
   for (const [title, entry] of registry) {
     catalog[title] = {
       title:entry.title, location:entry.location,
-      groups:entry.scopes.filter(s => s.title).map(s => ({title:s.title, location:s.location})),
+      groups:entry.scopes.filter(s => s.title).map(s => ({title:s.title, location:s.location, mode:s.mode ?? undefined})),
+      mode:entry.scopes.find(s => !s.title)?.mode ?? undefined, only:focus(entry),
       tags:allTags(entry, project.config?.tags), annotations:declaredAnnotations(entry, path),
       parallel:entry.scopes.findLast(s => s.mode)?.mode === 'parallel',
-      selected:focused.has(title) && matches(entry),
+      selected:focused.has(title) && matches(entry) && !excluded(project, path, title),
     };
   }
   writeFileSync(recordPath(project.resultsDir, path), JSON.stringify(catalog));
+}
+
+// The failure summary Playwright leaves in the attempt's output directory.
+export function errorContext(info, location, diagnostic) {
+  const real = p => { try { return realpathSync(p); } catch { return p; } };
+  return ['# Instructions', '', 'A Playwright test failed.', 'Explain the cause briefly and suggest a fix with a code example if possible.', '', '# Test info', '', '- Name: ' + info.titlePath.join(' >> '),
+    '- Location: ' + relative(real(process.cwd()), real(info.file)) + (location ? ':' + location.line + ':' + location.column : ''),
+    '', '# Error details', '', '```', stripVTControlCharacters(diagnostic), '```', '',
+    ...(info._failureSnapshot ? ['# Page snapshot', '', '```yaml', info._failureSnapshot, '```', ''] : [])].join('\n');
+}
+
+// Playwright reports its own deadlines without an error class.
+export function plainTimeout(data) {
+  const prefix = /^Error: (?=Test timeout of |"[\w.]+" (?:hook|modifier) timeout of |Fixture ".+" timeout of |Tearing down ")/;
+  return {...data, ...(data.message && {message:data.message.replace(prefix, '')}),
+    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1')})};
 }

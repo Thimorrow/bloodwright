@@ -1,6 +1,6 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -33,7 +33,7 @@ import {
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
 import { testId, writeAttempt } from './project-results.mjs';
-import { allTags, matchesFilters, reportSteps, trackAttachments, userFrames, writeCatalog } from './attempt-report.mjs';
+import { allTags, errorContext, excluded, matchesFilters, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalog } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
@@ -146,13 +146,18 @@ delete process.env.BLOOD_TEST_TSCONFIG;
 // comparison keeps the complete inspected error for its triage.
 const sources = new Map();
 const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
-const { serialize, box } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const { serialize:serializeError, flatten, box } = diagnostics(sources, frame => /^\s*at /.test(frame) && !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const serialize = error => plainTimeout(serializeError(error));
 const user = userFrames(path => path.startsWith(sep) !== (process.platform === 'win32') && !path.startsWith(import.meta.dirname + sep) &&
   !path.includes(sep + 'node_modules' + sep));
 
 // Reporters follow a configured project through this journal.
+let pendingStep;
 function journal(event) {
-  if (project?.liveFile) appendFileSync(project.liveFile, JSON.stringify(event) + '\n');
+  if (!project?.liveFile) return;
+  const step = pendingStep?.();
+  pendingStep = undefined;
+  appendFileSync(project.liveFile, (step ? JSON.stringify(step) + '\n' : '') + (event ? JSON.stringify(event) + '\n' : ''));
 }
 
 function reportAttempt(info) {
@@ -166,15 +171,28 @@ function reportAttempt(info) {
   info._boxError = box;
   Object.defineProperty(info, '_stepBoundary', {value(step, phase, parent) {
     if (phase === 'begin') {
-      const {title, subtitle, params, category, location, startTime} = step;
       records.set(step, ++count);
-      journal({type:'step', testId, retry, id:count, parent:records.get(parent), title, subtitle, params, category, location, startTime});
+      const id = count;
+      if (pendingStep) journal();
+      // The caller still completes the new step, for example with its target.
+      const flush = pendingStep = () => {
+        const {title, subtitle, params, category, location, startTime} = step;
+        return {type:'step', testId, retry, id, parent:records.get(parent), title, subtitle, params, category, location, startTime};
+      };
+      queueMicrotask(() => { if (pendingStep === flush) journal(); });
     } else {
       const {title, location, duration, error, annotations} = step;
       journal({type:'stepEnd', testId, retry, id:records.get(step), title, location, duration, error, annotations});
     }
   }});
   if (project.reportSteps) reportSteps(info, user, serialize);
+  Object.defineProperty(info, '_attachErrorContext', {value(errors) {
+    const details = flatten(failures(errors)).map(plainTimeout);
+    info._captures.collect({ok:false});
+    const path = info.outputPath('error-context.md');
+    writeFileSync(path, errorContext(info, info.location ?? details[0]?.location, details.map(error => diagnosticText(error)).join('\n')));
+    info.attachments.push({name:'error-context', contentType:'text/markdown', path});
+  }});
   trackAttachments(info, (items, step) =>
     journal({type:'attach', testId, retry, step:records.get(step), attachments:items.map(attachment)}));
   journal({type:'begin', testId, retry, workerIndex, parallelIndex, startTime:new Date(info._startedAt)});
@@ -465,7 +483,16 @@ registerHooks({
 
 function projectTitles(titles) {
   const matches = matchesFilters(project, specFile);
-  return titles.filter(title => matches(registry.get(title)));
+  if (project.forbidOnly && [...registry.values()].some(entry => entry.only || entry.scopes.some(scope => scope.only))) return [];
+  return titles.filter(title => matches(registry.get(title)) && !excluded(project, specFile, title));
+}
+
+// Point at the second test and name the place of the first one.
+function explainDuplicates(error) {
+  if (!error?.duplicates) return;
+  const name = relative(project.rootDir, specFile);
+  error.stack = error.duplicates.map(({title, first}) => 'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line).join('\n') +
+    '\n    at ' + specFile + ':' + error.duplicates[0].second.line + ':' + error.duplicates[0].second.column;
 }
 
 async function loadSpec() {
@@ -739,11 +766,13 @@ class WorkerSession {
       if (project) {
         const info = this.lastInfo;
         info._captures.finish(result);
-        const errors = failures(result.errors).map(error => serialize(error));
+        const errors = flatten(failures(result.errors)).map(plainTimeout);
         writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
         const {testId, retry, duration, status, expectedStatus, annotations, timeout, attachments} = info;
         journal({testId, retry, finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
           attachments:attachments.map(({body, ...item}) => ({...item, body:body?.toString('base64')}))});
+        const kept = project.preserveOutput !== 'never' && (project.preserveOutput !== 'failures-only' || !result.ok);
+        if (!kept && info._ownOutput) rmSync(info._ownOutput, {recursive:true, force:true});
       }
       return result;
     });
@@ -768,6 +797,7 @@ class WorkerSession {
     }
     if (selectorRegistration)
       this.fixtureRunner.setExternal('playwright', upstreamPlaywright((await import('../tools/reference-playwright.mjs')).playwright, this.engineName));
+    if (project?.planned) entry.planned = project.planned[specFile]?.[testTitle] ?? [];
     const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,
@@ -859,19 +889,14 @@ class WorkerSession {
             mkdirSync(output, {recursive:true});
           }
         } else {
-          const root = project?.outputDir ?? resolvePath('test-results');
-          mkdirSync(root, {recursive:true});
-          // Private installation packages use Playwright's public artifact layout.
-          // Reserve the directory atomically so concurrent attempts never share it.
-          if (project && process.env.BLOOD_INSTALL_WORKSPACE && root.startsWith(process.env.BLOOD_INSTALL_WORKSPACE + sep)) {
-            const target = attemptDirectory(info, project, specFile);
-            if (dirname(target) === root) {
-              try { mkdirSync(target); output = target; }
-              catch (error) { if (error.code !== 'EEXIST') throw error; }
-            }
+          if (project) {
+            output = info._ownOutput = attemptDirectory(info, project, specFile);
+            mkdirSync(output, {recursive:true});
+          } else {
+            const root = resolvePath('test-results'), label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
+            mkdirSync(root, {recursive:true});
+            output = mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
           }
-          const label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
-          output ??= mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
         }
       }
       const file = resolvePath(output, ...segments);
@@ -1230,7 +1255,7 @@ class WorkerSession {
 
       // Capture the last live page of a failed inline fixture before teardown.
       // An unavailable or already closed page must not mask the original failure.
-      if (inline && bodyError && info.expectedStatus !== 'failed' && this.browser?.isConnected()) {
+      if ((inline || project) && bodyError && info.expectedStatus !== 'failed' && this.browser?.isConnected()) {
         const page = this.browser.contexts().flatMap(context => context.pages()).findLast(page => !page.isClosed());
         if (page) {
           try { info._failureSnapshot = await page._failureAriaSnapshot({timeout:1000, signal:AbortSignal.timeout(1000)}); }
@@ -1262,6 +1287,8 @@ class WorkerSession {
       }
       info._captures?.finishAllRequests?.();
 
+      const failing = () => setupErrors.length || teardownErrors.length || info.status === 'timedOut' ||
+        Boolean(bodyError) !== (info.expectedStatus === 'failed' && !skipped);
       // In single-run mode, tear down afterAll hooks, worker fixtures, and browser now
       // so teardown failures affect the single-run exit code.
       if (singleRun) {
@@ -1269,15 +1296,25 @@ class WorkerSession {
       } else if (nextTitle !== undefined) {
         // With a known group boundary, attach afterAll errors to the last
         // test of this suite rather than to the following unrelated test.
-        const retiring = setupErrors.length || teardownErrors.length || info._clock?.retire || info.status === 'timedOut' ||
-          Boolean(bodyError) !== (info.expectedStatus === 'failed');
+        const retiring = failing() || info._clock?.retire;
         const nextScopes = retiring ? [] : registry.get(nextTitle)?.scopes ?? [];
         let keep = 0;
         while (keep < this.activeScopes.length && this.activeScopes[keep] === nextScopes[keep]) ++keep;
         await this.closeActiveScopes(keep, info, teardownErrors);
       }
+      // The worker ends after a failure. Its cleanup is part of the attempt.
+      const retired = project && !singleRun && failing();
+      if (retired) await this.closeActiveScopes(0, info, teardownErrors);
       after?.end(teardownErrors[0]);
       if (after) info._phase = undefined;
+      if (retired) {
+        const cleanup = info._reportStep?.('hook', 'Worker Cleanup', undefined, null);
+        if (cleanup) info._phase = cleanup.record;
+        const errors = await this.shutdown(info);
+        teardownErrors.push(...errors);
+        cleanup?.end(errors[0]);
+        if (cleanup) info._phase = undefined;
+      }
     }
 
     info.duration = info._clock?.duration ?? Date.now() - info._startedAt;
@@ -1389,7 +1426,11 @@ async function serve() {
       return true;
     };
   }
-  await loadSpec();
+  try { await loadSpec(); }
+  catch (error) {
+    if (project) explainDuplicates(error);
+    throw error;
+  }
   // A grouped worker may visit multiple files with compatible fixtures.
   // Cache their registries separately, just like their Node module instances.
   const modules = new Map();
@@ -1424,7 +1465,7 @@ async function serve() {
           titles = projectTitles(titles);
         }
         const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
-        write(JSON.stringify({ ok: true, filtered: Boolean(beforeFilter && !items.length), titles: items }) + '\n');
+        write(JSON.stringify({ ok: true, filtered: Boolean((project || beforeFilter) && !items.length), titles: items }) + '\n');
         continue;
       }
       const { title: testTitle, retry: testRetry, file, next, repeat } = request;
@@ -1486,7 +1527,12 @@ async function serve() {
       await new Promise(resolve => signalExit('!', resolve));
       process.exit(shutdownErrors.length ? EXIT_WORKER_ERROR : process.exitCode ?? 0);
     }
-    if (shutdownErrors.length > 0) {
+    if (shutdownErrors.length > 0 && project?.liveFile) {
+      const {workerIndex, parallelIndex} = session.lastInfo ?? {};
+      for (const error of flatten(failures(shutdownErrors)).map(plainTimeout))
+        journal({type:'error', error, workerIndex, parallelIndex, project:project.id});
+      process.exitCode = 1;
+    } else if (shutdownErrors.length > 0) {
       process.stderr.write(formatErrors(shutdownErrors) + '\n');
       process.exitCode = 1;
     }
@@ -1529,9 +1575,10 @@ async function listProject() {
           const entry = registry.get(title);
           return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature()};
         });
-        results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
+        results.push({path, titles, error:''});
       }
     } catch (error) {
+      if (project) explainDuplicates(error);
       if (inline?.recordLoadError(error, registry))
         results.push({path, titles:inline.titles(registry), error:''});
       else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});

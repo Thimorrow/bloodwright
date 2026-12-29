@@ -1,6 +1,7 @@
 import { availableParallelism } from 'node:os';
 import { validateCaptures } from './project-artifacts.mjs';
 import { resolve } from 'node:path';
+import { packageRoot } from './project-files.mjs';
 
 export function workers(value = '50%') {
   if (typeof value === 'string' && /^\d+%$/.test(value))
@@ -44,9 +45,10 @@ export function projectPlan(config, dir, values) {
     if (server?.port && use.baseURL === undefined) use.baseURL = 'http://localhost:' + server.port;
     const project = {
       name, id, ...snapshotSettings(options, dir, values), testDir:resolve(dir, options.testDir ?? '.'),
-      outputDir:values.output ? resolve(process.cwd(), values.output) : resolve(dir, options.outputDir ?? 'test-results'),
+      outputDir:values.output ? resolve(process.cwd(), values.output) : options.outputDir ? resolve(dir, options.outputDir) : resolve(packageRoot(dir) ?? dir, 'test-results'),
       dependencies:override.dependencies ?? [], teardown:override.teardown,
       webServer:server ? [server].flat() : [], use, metadata:options.metadata ?? {},
+      fullyParallel:values['fully-parallel'] ?? options.fullyParallel ?? false,
       timeout:Number(values.timeout ?? options.timeout ?? 30000),
       retries:Number(values.retries ?? options.retries ?? 0),
       repeatEach:options.repeatEach ?? 1, workers:workers(values.workers ?? options.workers),
@@ -124,6 +126,12 @@ export function projectPlan(config, dir, values) {
 // mistyped file or title cannot run setup tests and turn an empty run green.
 export async function selectProjects(plan, matches) {
   if (!plan.some(entry => entry.dependency)) return plan;
+  const roots = [];
+  for (const entry of plan) if (entry.selected && await matches(entry)) roots.push(entry);
+  return closure(plan, roots);
+}
+
+export function closure(plan, roots) {
   const needed = new Set();
   for (const entry of plan) entry.dependency = false;
   function add(entry, dependency) {
@@ -133,7 +141,6 @@ export async function selectProjects(plan, matches) {
     for (const dep of entry.deps) add(dep, true);
     if (entry.teardown) add(entry.teardown, true);
   }
-  for (const entry of plan)
-    if (entry.selected && await matches(entry)) add(entry, false);
+  for (const entry of roots) add(entry, false);
   return plan.filter(entry => needed.has(entry));
 }

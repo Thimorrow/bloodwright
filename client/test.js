@@ -1399,6 +1399,8 @@ export function getScopePool(hookPool, scopesUpTo, options) {
 }
 
 export function getDeclaredSkip(entry) {
+  const planned = entry.planned?.find(({type}) => type === 'skip' || type === 'fixme');
+  if (planned) return {kind:planned.type, description:planned.description};
   for (const scope of entry.scopes) {
     if (scope.skip) return { kind: 'skip', description: undefined };
     if (scope.fixme) return { kind: 'fixme', description: undefined };
@@ -1416,7 +1418,7 @@ export function getDeclaredSkip(entry) {
 }
 
 export function getDeclaredFail(entry) {
-  return entry.fail || entry.scopes.some(scope => scope.fail ||
+  return entry.fail || entry.planned?.some(({type}) => type === 'fail') || entry.scopes.some(scope => scope.fail ||
     scope.modifiers.some(mod => mod.type === 'fail' && mod.condition === true));
 }
 
@@ -1435,7 +1437,8 @@ export function declaredAnnotations(entry, file) {
       if (mod.condition === true) annotations.push(modifierAnnotation(mod.type, mod.description, mod.location));
     }
   }
-  return annotations;
+  // Added by Reporter.preprocess().
+  return entry.planned ? [...annotations, ...entry.planned] : annotations;
 }
 
 export function getScopeTimeout(entry) {

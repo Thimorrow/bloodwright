@@ -1,11 +1,11 @@
 import { uiCapture, installUIWorker } from './reference-ui-live.mjs';
-import { coverageReport, errorContext, forceTrace, ignoredFixtureVariable, mergeTraces, writeLastRun } from './reference-artifacts.mjs';
+import { coverageReport, forceTrace, ignoredFixtureVariable, mergeTraces, writeLastRun } from './reference-artifacts.mjs';
 import { beginWebServers } from './reference-web-server.mjs';
 import { affected, changedFiles, gitFixture } from './reference-only-changed.mjs';
 // Trusted, audited local tests/playwright-test fixtures only. Like a
 // normal spec, a config or helper is executable Node code. This is not a sandbox.
 import { followAttempts } from '../client/report-live.mjs';
-import { allTags as tagsOf, reportSteps, trackAttachments, userFrames } from '../client/attempt-report.mjs';
+import { allTags as tagsOf, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames } from '../client/attempt-report.mjs';
 import { interactive, interactiveProcess } from './reference-live.mjs';
 import { initialWatchOptions, runWatchLoop } from './reference-watch.mjs';
 import { failureOutput, failureReport, flag, onlyFailures } from '../client/report-filter.mjs';
@@ -310,13 +310,6 @@ export function expectTestHelper({ report }) {
 }
 
 const chromiumDiagnostic = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING|INFO):[^\]\n]+\] [^\n]*\n?$/;
-
-// Playwright reports its own deadlines without an error class.
-function plainTimeout(data) {
-  const prefix = /^Error: (?=Test timeout of |"[\w.]+" (?:hook|modifier) timeout of |Fixture ".+" timeout of |Tearing down ")/;
-  return {...data, ...(data.message && {message:data.message.replace(prefix, '')}),
-    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1')})};
-}
 
 function modulePath(path) {
   return [path, ...extensions.map(ext => path + ext)].find(file => lstatSync(file, { throwIfNoEntry: false })?.isFile());
