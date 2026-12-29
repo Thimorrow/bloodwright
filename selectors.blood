@@ -373,10 +373,17 @@ fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> ne
     // It was created for a page whose scripts are enabled.
     let usable = !p.scripts_disabled()
     let active = p.session.clone()
-    let deadline = std.sys.Clock.now() + 30000000000
-    while usable && !p.has_crashed(active) && p.helpers.get_cloned(key) == .Some(marker.clone()) && std.sys.Clock.now() < deadline {
+    let limit = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 30000000000 }
+    let deadline = std.sys.Clock.now() + limit
+    while usable && !p.has_crashed(active) && p.helpers.get_cloned(key) == .Some(marker.clone()) {
         let .Some(task) = p.page_tasks.get_view(id) else { break }
         if !task.reply.is_empty() { break }
+        if std.sys.Clock.now() >= deadline {
+            // Another evaluation would get the same budget again. Keep the task,
+            // a later query can still collect its reply.
+            if p.call_timeout_ms > 0 { fail BrowserError { message: "Timeout ${p.call_timeout_ms}ms exceeded" } }
+            break
+        }
         let _ = p.pump()?
     }
     // A navigation while waiting has retired the document of this result.
