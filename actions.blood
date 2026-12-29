@@ -360,8 +360,8 @@ const PROBE: str = r#"({
         let frame, timer, tick
         // Without a frame rate limit two frames can be less than a millisecond
         // apart, so a target moved by a timer looks still in both of them. Make
-        // the samples span a 60 Hz frame. Virtual time does not advance here.
-        const span = probe.browserName === 'chromium' && !frozen ? 16 : 0
+        // the samples span a 60 Hz frame only when fast frames are enabled.
+        const span = probe.fastFrames && !frozen ? 16 : 0
         const sampleFrames = duration => new Promise((resolve, reject) => {
             let samples = 0, first
             // Background tabs can suspend animation frames indefinitely.

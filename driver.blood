@@ -121,6 +121,18 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method == "recorder.ariaTemplate" { return aria_template(c.value)? }
     if c.method.starts_with("browser.") { return p.browser_command(c.method, c.value)? }
     if c.method == "newContext" { return p.create_driver_context(c.value)? }
+    if c.method == "newContextAndPage" {
+        let context = p.create_driver_context(c.value)?
+        let page = try { p.new_page(context, false)? } catch {
+            e => {
+                try { p.close_context(context)?; p.downloads.close_context(context)? } catch {
+                    _ => { std.sys.Stdio.eprintln("Failed to close a context after page creation failed") }
+                }
+                fail e
+            }
+        }
+        return "{\"context\":${std.json.encode(context)},\"page\":${std.json.encode(page)}}"
+    }
     if c.method == "cdp.attachBrowser" { return p.attach_inspector("", "", "")? }
     if c.method == "cdp.attach" {
         if c.page.is_empty() { fail BrowserError { message: "Unknown or closed page" } }

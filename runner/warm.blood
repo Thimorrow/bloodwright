@@ -299,6 +299,18 @@ priv struct WarmDiscoverReply {
     titles: Vec<CatalogItem> = []
 }
 
+@derive(std.Json)
+priv struct WarmFilesReply {
+    ok: bool
+    entries: Vec<BatchCatalogEntry> = []
+}
+
+@derive(std.Json)
+priv struct WarmProjectReply {
+    ok: bool
+    files: Vec<ProjectFile> = []
+}
+
 enum WarmDiscoveryOutcome {
     Titles { items: Vec<CatalogItem>, filtered: bool },
     Error { message: str },
@@ -500,6 +512,148 @@ fn start_standby(paths: Vec<str>, engine: str, count: u64, browsers: bool) -> Ve
 // All of them shut down at once, the caller can reap them later.
 fn release_hosts(mut hosts: Vec<StandbyHost>) needs { std.sys.Process } {
     for host in mut hosts { host.child.close_stdin() }
+}
+
+priv fn read_standby_line(mut child: std.sys.IoChild, budget: u64) -> Option<str>
+    needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let bytes = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    loop {
+        let spent = std.sys.Clock.now() - start
+        if spent >= budget { return .None }
+        let count = try { child.read_stdout_within(mut bytes, std.num.min(budget - spent, 250000000))? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                drain_stderr(mut child, mut stderr_buf, 262144)
+                continue
+            }
+            std.sys.IoError { .. } => return .None,
+        }
+        if count == 0 || bytes.len() > 16777216 { return .None }
+        if !bytes.is_empty() && bytes.view_of()[bytes.len() - 1] == 10 { break }
+    }
+    try { Option.Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+// Discover files in parallel across already-booting standby workers so no
+// separate Node discovery process is needed and modules stay cached for tests.
+fn discover_files_on_standby(move hosts: Vec<StandbyHost>, paths: Vec<str>) -> (Vec<StandbyHost>, Option<Vec<BatchCatalogEntry>>)
+    needs { std.sys.Process, std.sys.Clock } {
+    let n = hosts.len()
+    if n == 0 || paths.is_empty() { return (move hosts, .None) }
+    let slices: Vec<Vec<str>> = []
+    let indices: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        slices.push([])
+        indices.push([])
+    }
+    for i in 0..paths.len() {
+        let bucket = i % n
+        slices[bucket].push(paths[i].clone())
+        indices[bucket].push(i)
+    }
+    let items = move hosts
+    let sent: Vec<bool> = []
+    for i in 0..n {
+        if slices[i].is_empty() {
+            sent.push(true)
+            continue
+        }
+        let req = "{\"discoverFiles\":${std.json.encode(slices[i])}}\n"
+        let ok = try { items[i].child.write_all(req)?; true } catch { std.sys.IoError { .. } => false }
+        sent.push(ok)
+    }
+    let ordered: Vec<Option<BatchCatalogEntry>> = []
+    for _ in 0..paths.len() { ordered.push(.None) }
+    let kept: Vec<StandbyHost> = []
+    let all_ok = true
+    let i: u64 = 0
+    for host in move items {
+        if slices[i].is_empty() {
+            kept.push(move host)
+            i += 1
+            continue
+        }
+        if !sent[i] {
+            host.child.abort()
+            all_ok = false
+            i += 1
+            continue
+        }
+        let budget: u64 = 30000000000 * slices[i].len()
+        let line = read_standby_line(mut host.child, budget)
+        let parsed: Option<WarmFilesReply> = match line {
+            .Some(raw) => try { Option.Some(std.json.decode<WarmFilesReply>(raw)?) } catch { std.json.Bad { .. } => .None },
+            .None => .None,
+        }
+        match move parsed {
+            .Some(reply) => {
+                if reply.ok && reply.entries.len() == slices[i].len() {
+                    let j: u64 = 0
+                    for entry in move reply.entries {
+                        if !entry.error.is_empty() { entry.error = "Discovery failed: ${entry.error}" }
+                        ordered[indices[i][j]] = .Some(move entry)
+                        j += 1
+                    }
+                    kept.push(move host)
+                } else {
+                    host.child.abort()
+                    all_ok = false
+                }
+            }
+            .None => {
+                host.child.abort()
+                all_ok = false
+            }
+        }
+        i += 1
+    }
+    if !all_ok { return (move kept, .None) }
+    let out: Vec<BatchCatalogEntry> = []
+    for entry in move ordered {
+        match move entry {
+            .Some(item) => out.push(move item),
+            .None => return (move kept, .None),
+        }
+    }
+    (move kept, .Some(move out))
+}
+
+// Discover a configured project on the first standby worker so fixture IDs stay
+// in one process while the other standby workers boot and prelaunch browsers.
+fn discover_project_on_standby(move hosts: Vec<StandbyHost>, paths: Vec<str>) -> (Vec<StandbyHost>, Option<Vec<ProjectFile>>)
+    needs { std.sys.Process, std.sys.Clock } {
+    let items = move hosts
+    if items.is_empty() || paths.is_empty() { return (move items, .None) }
+    let Some(first) = items.try_remove(0) else { return (move items, .None) }
+    let req = "{\"discoverProject\":${std.json.encode(paths)}}\n"
+    let wrote = try { first.child.write_all(req)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        first.child.abort()
+        return (move items, .None)
+    }
+    let budget: u64 = 30000000000 * paths.len()
+    let line = read_standby_line(mut first.child, budget)
+    let parsed: Option<WarmProjectReply> = match line {
+        .Some(raw) => try { Option.Some(std.json.decode<WarmProjectReply>(raw)?) } catch { std.json.Bad { .. } => .None },
+        .None => .None,
+    }
+    match move parsed {
+        .Some(reply) => {
+            if reply.ok && valid_project_files(paths, reply.files) {
+                let kept: Vec<StandbyHost> = [move first]
+                for host in move items { kept.push(move host) }
+                (move kept, .Some(move reply.files))
+            } else {
+                first.child.abort()
+                (move items, .None)
+            }
+        }
+        .None => {
+            first.child.abort()
+            (move items, .None)
+        }
+    }
 }
 
 // Only hosts with a loaded file can fail here because of user code.

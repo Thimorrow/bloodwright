@@ -815,7 +815,8 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
           }
           return;
         }
-        const context = await fixtureOperation('context', 'Create context', () => browser.newContext(_combinedContextOptions, recording?.options));
+        const withPage = Boolean(info?._pageOnly && !recording && trace === 'off' && screenshot === 'off' && !info?._reportStep && !process.env.BLOOD_UPSTREAM_REFERENCE);
+        const context = await fixtureOperation('context', 'Create context', () => browser.newContext(_combinedContextOptions, recording?.options, withPage));
         if (info?.project && !browser._tracesDir)
           Object.defineProperty(context, '_tracesDir', {get:() => info.project.outputDir && joinPath(info.project.outputDir, '.playwright-artifacts-' + info.workerIndex, 'traces')});
         if (info?._reportStep) _instrumentContext(context, info);
@@ -840,8 +841,9 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
     page: {
       scope: 'test',
       fn: async ({ context }, use) => {
-        // A reused context already has its page.
-        const [existing] = context._reused ? context.pages() : [];
+        // A reused or precreated context already has its page.
+        const existing = context._reused ? context.pages()[0] : context._precreatedPage;
+        if (context._precreatedPage) context._precreatedPage = undefined;
         const page = await fixtureOperation('page', existing ? undefined : 'Create page', () => existing ?? context.newPage());
         const info = activeRun.getStore()?.info;
         if (info?._reportStep) _instrumentPage(page, info, { ownsContext: false });

@@ -449,7 +449,7 @@ struct CatalogItem {
 }
 
 @derive(std.Json)
-priv struct BatchCatalogEntry {
+struct BatchCatalogEntry {
     path: str
     titles: Vec<CatalogItem> = []
     filtered: bool = false
@@ -633,9 +633,11 @@ priv fn collect_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<
         }
         (Option.Some(move entries), move ready)
     } else if count > workers && engines.len() == 1 {
-        // One worker cannot list several files, so a separate process does.
+        // Partition discovery across the standby workers while their browsers launch.
         let ready = start_standby(plan.js, engines[0], workers, true)
-        (discover_js_batch(plan.js), move ready)
+        let (kept, entries) = discover_files_on_standby(move ready, plan.js)
+        let resolved = if entries is .Some(found) { Option.Some(move found) } else { discover_js_batch(plan.js) }
+        (move resolved, move kept)
     } else {
         (discover_js_batch(plan.js), Vec.new<StandbyHost>())
     }
@@ -646,14 +648,31 @@ priv fn collect_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<
 }
 
 // Fixture pools can only be compared within one process, so a configured
-// project lists all files in a separate one while its workers boot and
-// prelaunch default headless Chromium/Blood browsers.
+// project lists all files on the first standby worker while the others boot
+// and prelaunch default headless Chromium/Blood browsers in parallel.
 priv fn project_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<Job>, u64, Vec<StandbyHost>)
-    needs { std.sys.Process, std.sys.Fs } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let engines = project_browsers(options)
     let count = if engines.len() == 1 { std.num.min(options.workers.to_u64(), options.specs.len()) } else { 0 }
     let hosts = start_standby(options.specs, engines[0], count, true)
-    let raw = project_jobs(options)
+    let raw: Vec<Job> = []
+    let paths = project_paths(options, mut raw)
+    if !paths.is_empty() {
+        let (kept, discovered) = discover_project_on_standby(move hosts, paths)
+        hosts = move kept
+        match move discovered {
+            .Some(files) => append_project_jobs(options, move files, mut raw),
+            .None => {
+                let files = try { file_catalog(paths)? } catch {
+                    std.sys.IoError { kind, path } => {
+                        raw.push(.DiscoveryError { path: paths[0].clone(), error: if path.is_empty() { kind.message() } else { path.clone() } })
+                        Vec.new<ProjectFile>()
+                    }
+                }
+                append_project_jobs(options, move files, mut raw)
+            }
+        }
+    }
     let (jobs, total) = apply_shard(move raw, shard)
     (move jobs, total, move hosts)
 }

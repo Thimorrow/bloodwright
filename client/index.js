@@ -344,7 +344,7 @@ class Browser {
 
   #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
 
-  async #createContext(owned, options = {}, reused) {
+  async #createContext(owned, options = {}, reused, withPage = false) {
     const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
@@ -381,19 +381,32 @@ class Browser {
     const certificates = options.clientCertificates !== undefined
       ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
       : undefined;
-    try { return await this.#openContext(owned, options, defaults, certificates, reused); }
+    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage); }
     catch (error) {
       certificates?.close();
       throw error;
     }
   }
 
-  async #openContext(owned, options, defaults, certificates, reused) {
+  async #openContext(owned, options, defaults, certificates, reused, withPage = false) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
-    const id = reused?.id ?? await this._driver.send('newContext', {value});
+    const canCombine = withPage && !reused && !credentials && !headers?.length &&
+      options.storageState === undefined && options.permissions === undefined &&
+      options.geolocation === undefined && options.javaScriptEnabled !== false &&
+      options.bypassCSP === undefined && !options.offline && options.serviceWorkers !== 'block' &&
+      process.env.PWDEBUG !== 'console' && process.env.BLOOD_UPSTREAM_REFERENCE !== '1' &&
+      !options.recordVideo && !certificates && !options.proxy && !this._proxy && !this._shared && !this._remote;
+    let id, initialPageId;
+    if (canCombine) {
+      const created = JSON.parse(await this._driver.send('newContextAndPage', {value}));
+      id = created.context;
+      initialPageId = created.page;
+    } else {
+      if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
+      id = reused?.id ?? await this._driver.send('newContext', {value});
+    }
     const context = apply(new BrowserContext(this, id, owned));
     try {
       if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
@@ -415,6 +428,11 @@ class Browser {
       });
       if (process.env.PWDEBUG === 'console') await context.addInitScript(await consoleHelpers(this._driver));
       this._emit('context', context);
+      if (initialPageId) {
+        const page = context._addPage(initialPageId, null, false);
+        await context._preparePage(page);
+        context._precreatedPage = page;
+      }
       return context;
     } catch (error) {
       this._contexts.delete(context);
@@ -466,9 +484,9 @@ class Browser {
   }
 
   // Only the context fixture of the test runner passes recordVideo separately.
-  async newContext(options, recordVideo) {
+  async newContext(options, recordVideo, withPage = false) {
     const defaults = this.#defaults();
-    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options));
+    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options, undefined, withPage));
     if (this._shared) await this._shared.shareContext(context, {...defaults?.options, ...options});
     if (this._remote) await this._driver._doSlowMo();
     // The test fixture manages its own capture. Extra contexts created by
@@ -507,8 +525,13 @@ class Browser {
       } catch (error) { await context.close().catch(() => {}); throw error; }
     })();
     return this._driver.run(async () => {
-      const context = await this.#createContext(true, options);
+      const context = await this.#createContext(true, options, undefined, true);
       try {
+        if (context._precreatedPage) {
+          const page = context._precreatedPage;
+          context._precreatedPage = undefined;
+          return page;
+        }
         if (context._parentBrowser) return await context._driver.run(() => context._createPage());
         return await context._createPage();
       } catch (error) {

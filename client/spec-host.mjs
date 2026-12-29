@@ -1109,6 +1109,16 @@ class WorkerSession {
               }
 
               if (setupErrors.length) return;
+              // When only the built-in page fixture needs context, create both in one driver round trip.
+              info._pageOnly = Boolean(
+                entry.deps.includes('page') &&
+                !entry.deps.includes('context') &&
+                entry.scopes.every(s => s.beforeEach.length === 0) &&
+                !pool.get('context')?.superReg &&
+                !pool.get('page')?.superReg &&
+                pool.autoFixtures('test').every(r => !r.deps.includes('context')) &&
+                entry.deps.every(d => d === 'page' || !(pool.get(d)?.deps?.includes('context')))
+              );
               let testArgs;
               try {
                 testArgs = (await this.fixtureRunner.resolveArguments(pool, entry.deps, {
@@ -1426,6 +1436,69 @@ async function serve() {
         }
         const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
         write(JSON.stringify({ ok: true, filtered: Boolean(beforeFilter && !items.length), titles: items }) + '\n');
+        continue;
+      }
+      if (request.discoverFiles) {
+        const entries = [];
+        for (const path of request.discoverFiles) {
+          resetRegistry();
+          specFile = resolvePath(path);
+          selectSpec(specFile);
+          if (process.env.BLOOD_UPSTREAM_REFERENCE === '1') {
+            globalThis.__filename = specFile;
+            globalThis.__dirname = specFile.endsWith('/.reference/playwright/tests/library/playwright-client.spec.ts')
+              ? fileURLToPath(new URL('../tools/installation/tests/library/', import.meta.url))
+              : dirname(specFile);
+            if (!specURL.includes('/tests/extension/')) globalThis.require = createRequire(specFile);
+          }
+          try {
+            await loadSpec();
+            modules.set(specFile, new Map(registry));
+            let titles = listTitles();
+            const beforeFilter = titles.length;
+            if (project) {
+              if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
+              titles = projectTitles(titles);
+            }
+            const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
+            entries.push({ path, titles: items, filtered: Boolean(beforeFilter && !items.length), error: '' });
+          } catch (error) {
+            entries.push({ path, titles: [], filtered: false, error: inspect(error, { depth: 4 }).slice(0, 65536) });
+          }
+        }
+        write(JSON.stringify({ ok: true, entries }) + '\n');
+        continue;
+      }
+      if (request.discoverProject) {
+        const files = [];
+        for (const path of request.discoverProject) {
+          resetRegistry();
+          inline?.selectFile(path);
+          specFile = resolvePath(path);
+          selectSpec(specFile);
+          try {
+            loadingTestFile = path;
+            try { await loadSpec(); }
+            finally { loadingTestFile = undefined; }
+            modules.set(specFile, new Map(registry));
+            if (inline) {
+              files.push({ path, titles: inline.titles(registry), error: '' });
+            } else {
+              if (!project.noResults) writeCatalog(project.resultsDir, path, registry);
+              const all = listTitles();
+              const titles = projectTitles(all).map(title => {
+                const entry = registry.get(title);
+                return { title, locks: declaredLocks(entry), worker: getEffectivePool(entry, projectUse).workerSignature() };
+              });
+              files.push({ path, titles, error: all.length ? '' : 'No test titles returned' });
+            }
+          } catch (error) {
+            if (inline?.recordLoadError(error, registry))
+              files.push({ path, titles: inline.titles(registry), error: '' });
+            else files.push({ path, titles: [], error: inspect(error, { depth: 4 }).slice(0, 65536) });
+          }
+        }
+        write(JSON.stringify({ ok: true, files }) + '\n');
         continue;
       }
       const { title: testTitle, retry: testRetry, file, next, repeat } = request;

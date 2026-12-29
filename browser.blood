@@ -275,6 +275,8 @@ pub struct Page {
     priv tick_done: bool = false
     priv warm_from_first: bool = false
     priv is_blood: bool = false
+    priv fast_frames: bool = false
+    priv headed: bool = false
     priv pending: std.bytes.Bytes
     priv pending_pos: u64 = 0
     priv profile: std.r#test.TempDir
@@ -360,7 +362,8 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
     let proxies_loopback = (std.sys.Env.var("PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK") ?? "").is_empty()
     for arg in proxy_arguments(engine, setup.proxy, proxies_loopback) { cmd.args.push(arg.clone()) }
     // Opt in for functional tests only. Animation timing and CPU use can change.
-    if backend == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1") {
+    let fast_frames = backend == "chromium" && std.sys.Env.var("BLOOD_FAST_FRAMES") == .Some("1")
+    if fast_frames {
         cmd.args.push("--disable-frame-rate-limit")
         cmd.args.push("--run-all-compositor-stages-before-draw")
     }
@@ -386,10 +389,11 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
     }
     let warm_from_first = std.sys.Env.var("TEST_WORKER_INDEX").is_some()
     let is_blood = backend == "blood"
+    let headed = setup.headed
     Page {
         proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
-        warm_from_first, is_blood,
+        warm_from_first, is_blood, fast_frames, headed,
         page_tasks: Map.new<u64, PageTask>(),
         utility_worlds: Map.new<str, str>(),
         workers: Map.new<str, WorkerTarget>(),

@@ -210,8 +210,20 @@ fn window_query(target: str) -> CdpStep {
 
 fn window_id(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("windowId")?.as_u64()? }
 
-priv fn window_bounds(window: u64, viewport: ViewportSize) -> CdpStep {
+// Default desktop Playwright viewport pre-applied to prepared spare pages.
+const DEFAULT_VIEWPORT_METRICS: str = r#"{"width":1280,"height":720,"deviceScaleFactor":1,"mobile":false,"screenWidth":1280,"screenHeight":720,"screenOrientation":{"angle":0,"type":"landscapePrimary"}}"#
+
+fn window_bounds(window: u64, viewport: ViewportSize) -> CdpStep {
     CdpStep { method: "Browser.setWindowBounds", params: "{\"windowId\":$window,\"bounds\":{${size_fields(viewport)}}}" }
+}
+
+priv fn Page.has_default_viewport(p: Page, context: str, session: str) -> bool {
+    if p.page_sizes.contains(session) { return false }
+    let .Some(options) = p.context_emulation.get_view(context) else { return false }
+    let .Some(viewport) = options.viewport else { return false }
+    if viewport.width != 1280 || viewport.height != 720 || options.scale != 1.0 || options.mobile { return false }
+    if options.screen is .Some(screen) && (screen.width != 1280 || screen.height != 720) { return false }
+    true
 }
 
 priv fn Page.page_window(mut p: Page) -> u64 needs { std.sys.Clock, std.sys.Stdio }
@@ -338,19 +350,28 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
 
 // Apply the context's settings to a Chromium page along with the final step of
 // its setup. All of them take one round trip once the window is known.
-fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpStep)
+fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpStep, default_viewport: bool = false)
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
-    let metrics = p.page_metrics(session)
+    let reused_viewport = default_viewport && p.has_default_viewport(context, session)
     let settings = p.page_emulation(session)
+    if reused_viewport && settings.is_empty() && last.method == "Page.bringToFront" {
+        p.send_quietly(session, "Page.bringToFront", "{}")?
+        return
+    }
+    let metrics = if reused_viewport { Vec.new<WebKitCommand>() } else { p.page_metrics(session) }
     let emulated = !metrics.is_empty() || !settings.is_empty()
     try {
         let steps: Vec<CdpStep> = []
-        if !p.is_blood && p.page_size(session) is .Some(size) {
-            // The window has to fit the page before the viewport override.
-            let known = if window == 0 { p.page_window()? } else { window }
-            steps.push(window_bounds(known, size.viewport))
+        if !reused_viewport {
+            if !p.is_blood && p.page_size(session) is .Some(size) {
+                // The window has to fit the page before the viewport override.
+                let known = if window == 0 { p.page_window()? } else { window }
+                steps.push(window_bounds(known, size.viewport))
+            } else if default_viewport && p.page_size(session).is_none() {
+                steps.push(CdpStep { session: session.clone(), method: "Emulation.clearDeviceMetricsOverride" })
+            }
         }
         for setting in metrics { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }
         for setting in settings { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }

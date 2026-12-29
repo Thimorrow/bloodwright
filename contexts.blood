@@ -135,6 +135,7 @@ const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":tru
 struct Spare {
     context: str = "", target: str = "", session: str = "", window: u64 = 0, waiting: u64 = 0
     claimed: bool = false, prepared: bool = false, measuring: bool = false, reused: bool = false
+    default_viewport: bool = false
 }
 
 priv fn Page.spare_send(mut p: Page, session: str, method: str, params: str) fails { std.sys.IoError } {
@@ -151,6 +152,12 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
         // Without the window's id the new page asks for it again.
         p.spare.measuring = false
         if msg.opt_field("result")? is .Some(result) { p.spare.window = result.u64_or("windowId", 0)? }
+        if !p.headed && !p.spare.reused && p.spare.prepared && p.spare.window != 0 && !p.spare.session.is_empty() {
+            let bounds = window_bounds(p.spare.window, ViewportSize { width: 1280, height: 720 })
+            p.send_quietly("", bounds.method, bounds.params)?
+            p.send_quietly(p.spare.session, "Emulation.setDeviceMetricsOverride", DEFAULT_VIEWPORT_METRICS)?
+            p.spare.default_viewport = true
+        }
         return
     }
     if msg.opt_field("error")?.is_some() {
@@ -183,6 +190,10 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
         let query = window_query(p.spare.target)
         p.spare_send("", query.method, query.params)?
     } else if p.spare.prepared {
+        if !p.headed && !p.spare.reused {
+            p.send_quietly(p.spare.session, "Emulation.setDeviceMetricsOverride", DEFAULT_VIEWPORT_METRICS)?
+            p.spare.default_viewport = true
+        }
         p.warm_spare_probe()?
     }
 }
@@ -262,7 +273,7 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     } else if !ready.prepared && !background {
         p.send_quietly(session, "Page.bringToFront", "{}")?
     }
-    p.initialize_page(context, session, ready.prepared, window)?
+    p.initialize_page(context, session, PageInit { prepared: ready.prepared, default_viewport: ready.default_viewport }, window)?
     p.created += 1
     // Other clients of a shared browser would see the prepared page. A reused
     // context has prepared its own, and may never need a second context.
@@ -273,14 +284,20 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     p.session.clone()
 }
 
+@derive(Copy)
+struct PageInit {
+    prepared: bool = false
+    default_viewport: bool = false
+}
+
 // Apply the context's settings to the selected Chromium page. Page is enabled.
-fn Page.initialize_page(mut p: Page, context: str, session: str, prepared: bool = false, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.page_has_touch(session) {
         p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
     if p.interactive {
-        if !prepared {
+        if !init.prepared {
             p.send_quietly(session, "Runtime.enable", "{}")?
             p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
             p.send_quietly(session, "Network.enable", "{}")?
@@ -292,10 +309,10 @@ fn Page.initialize_page(mut p: Page, context: str, session: str, prepared: bool 
         if p.created == 0 { p.detect_worker_readiness()? }
         p.watch_page_targets(session)?
     }
-    if p.mcp_console && !prepared { p.mcp_capture_enable(true)? }
+    if p.mcp_console && !init.prepared { p.mcp_capture_enable(true)? }
     // The reply to the last command also confirms the quiet ones before it.
-    p.finish_chromium_page(context, window, if prepared { CdpStep { session: session.clone(), method: "Page.bringToFront" } }
-        else { CdpStep { session: session.clone(), method: "Page.setLifecycleEventsEnabled", params: r#"{"enabled":true}"# } })?
+    p.finish_chromium_page(context, window, if init.prepared { CdpStep { session: session.clone(), method: "Page.bringToFront" } }
+        else { CdpStep { session: session.clone(), method: "Page.setLifecycleEventsEnabled", params: r#"{"enabled":true}"# } }, init.default_viewport)?
     p.start_video(session)?
     p.apply_initial_offline(context, session)?
     p.apply_http_auth(context, session, false)?

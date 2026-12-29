@@ -2,7 +2,7 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false) => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false, fastFrames = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
 "#
@@ -19,6 +19,7 @@ const SELECT_TAIL: str = r#"
     probe.interactive = isInteractive
     probe.dom = dom
     probe.browserName = browserName
+    probe.fastFrames = fastFrames
     // The private handle serializer also uses Map after evaluating page code.
     // Give the bundled runtime the original constructor without restoring globals.
     const compile = probe.compile
@@ -315,7 +316,7 @@ priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabl
     // An agent asks for locators in other languages without naming a script to
     // load. Its few pages get the entire library, those of a test suite do not.
     let extension = if p.interactive { "null" } else { dom_extension() }
-    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout)"
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames})"
     let encoded_tail = std.json.encode(tail)
     "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
 }
