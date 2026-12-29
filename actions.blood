@@ -378,13 +378,14 @@ const PROBE: str = r#"({
         const single = probe.browserName === 'chromium' && action === 'click' && !trial && !prepare && !span && !frozen
         const started = clock.performance.now()
         // A transition which has just started has not moved yet, and none moves
-        // without a frame. Transitions of colors, e.g. on hover, move nothing.
+        // without a frame. Transitions of colors, e.g. on hover, move nothing,
+        // but a page can use its own --color for a position.
         // Each shadow tree and frame around the target lists only its own.
         const animated = framed => {
             try {
                 for (let node = target; node;) {
                     const scope = node.getRootNode()
-                    if (scope.getAnimations().some(a => !/color$|^opacity$|shadow$/.test(a.transitionProperty) &&
+                    if (scope.getAnimations().some(a => !/^(opacity|(?!--).*(color|shadow))$/.test(a.transitionProperty) &&
                         (a.pending || !a.currentTime || !framed && a.playState === 'running'))) return true
                     node = scope.host ?? scope.defaultView?.frameElement
                 }

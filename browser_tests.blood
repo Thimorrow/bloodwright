@@ -512,3 +512,24 @@ test "waiting for a helper sent ahead respects the timeout of the call" {
         p.call_timeout_ms = 0
     }
 }
+
+test "a transition of a custom property which moves the target delays the click" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        page.goto(fixture_url(r#"<style>
+              @property --shadow { syntax:'<length>'; inherits:false; initial-value:0px }
+              button { position:absolute; top:50px; left:var(--shadow); width:60px; transition: --shadow .15s }
+            </style><button>go</button><output></output><script>
+              const button = document.querySelector('button')
+              button.addEventListener('mousedown', () => {
+                document.querySelector('output').textContent += button.getAnimations().length ? 'moving ' : 'still '
+              })
+            </script>"#))?
+        for left in ["200px", "0px", "200px", "0px"] {
+            let _ = page.eval_string("button.style.setProperty('--shadow', '$left'); ''")?
+            page.click("button")?
+        }
+        page.expect_text("output", "still still still still ")?
+    }
+}
