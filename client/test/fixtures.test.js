@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -798,7 +798,8 @@ test('the precreated page fixture waits for binding setup', async () => {
 
 test('standby launch resolves a relative Chromium path again after chdir', async t => {
   const first = withTempDir(t), second = realpathSync(withTempDir(t));
-  for (const dir of [first, second]) symlinkSync(process.execPath, join(dir, 'browser'));
+  // The mock driver reports the selected path without launching the executable.
+  for (const dir of [first, second]) writeFileSync(join(dir, 'browser'), '', {mode:0o755});
   const file = writeSpec(second, 'cwd.spec.mts', `
     import { test, expect } from '@playwright/test';
     process.chdir(${JSON.stringify(second)});
