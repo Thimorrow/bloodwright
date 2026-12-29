@@ -148,5 +148,60 @@ try {
     for (let i = 0; i < 4; ++i) test('case ' + i, () => console.log(process.pid));`);
   const override = run(['-c', 'override']);
   assert.equal(pids(override), 4);
+  // Without "type": "module" sources compile to require() calls, which need
+  // the same extensions, aliases and built-in test module as imports.
+  write('commonjs/package.json', '{}');
+  write('commonjs/tsconfig.json', '{"compilerOptions":{"target":"es5","baseUrl":".","paths":{"@lib/*":["./lib/*"]}}}');
+  write('commonjs/playwright.config.ts', `import { defineConfig } from '@playwright/test';
+    import { testDir } from './settings';
+    export default defineConfig({ testDir });`);
+  write('commonjs/settings.ts', "export const testDir: string = './checks';");
+  write('commonjs/lib/value.ts', "import { join } from 'path'; import { one } from './nested'; export const value: string = join('a', one);");
+  write('commonjs/lib/nested/index.ts', "export const one: string = 'b';");
+  write('commonjs/checks/constants.ts', 'export const count: number = 1;');
+  write('commonjs/checks/built.ts', "throw Error('source')");
+  write('commonjs/checks/built.js', 'exports.built = true;');
+  write('commonjs/checks/a.spec.ts', `import { test, expect } from '@playwright/test';
+    import { count } from './constants';
+    import { built } from './built';
+    import { value } from '@lib/value';
+    test('commonjs', () => {
+      expect([built, count, value]).toEqual([true, 1, require('path').join('a', 'b')]);
+      expect(require.resolve('./constants')).toBe(require('path').join(__dirname, 'constants.ts'));
+    });`);
+  assert.equal(run([], 0, join(dir, 'commonjs')).stats.expected, 1);
+
+  // Preloads from NODE_OPTIONS run in the project, not in the package folder.
+  write('preload/package.json', '{"type":"module"}');
+  write('preload/node_modules/setup/package.json', '{"exports":{"./register":"./register.cjs"}}');
+  write('preload/node_modules/setup/register.cjs', 'globalThis.required = process.cwd();');
+  write('preload/with space.mjs', 'globalThis.imported = globalThis.required;');
+  write('preload/playwright.config.mjs', `process.env.NODE_OPTIONS = '--import "./with space.mjs" "--require=setup/register" --title="x -r y" --no-warnings';
+    export default {};`);
+  write('preload/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('preload', () => {
+      expect([globalThis.required, globalThis.imported]).toEqual([process.cwd(), process.cwd()]);
+      expect(process.env.NODE_OPTIONS).toContain('--require=setup/register');
+      expect(process.title).toBe('x -r y');
+      expect(process.env.BLOOD_NODE_OPTIONS).toBe(undefined);
+    });`);
+  assert.equal(run([], 0, join(dir, 'preload')).stats.expected, 1);
+  write('frozen/playwright.config.mjs', `process.env.NODE_OPTIONS = '--require ./patch.cjs --import ./setup.mjs --frozen-intrinsics --no-warnings';
+    export default {};`);
+  write('frozen/setup.mjs', 'globalThis.imported = true;');
+  write('frozen/patch.cjs', `
+    Object.defineProperty(Array.prototype, 'reviewPatch', {value:123});
+    if (!process.env.PRELOAD_CHILD) {
+      globalThis.childSetup = require('node:child_process').execFileSync(process.execPath,
+        ['-e', 'console.log([].reviewPatch, globalThis.imported)'],
+        {encoding:'utf8', timeout:5000, env:{...process.env, PRELOAD_CHILD:'1'}}).trim();
+    }`);
+  write('frozen/a.spec.mjs', `import { test, expect } from '@playwright/test';
+    test('preload before freeze', () => {
+      expect(globalThis.childSetup).toBe('123 true');
+      expect([].reviewPatch).toBe(123);
+      expect(Object.isFrozen(Array.prototype)).toBe(true);
+    });`);
+  assert.equal(run([], 0, join(dir, 'frozen')).stats.expected, 1);
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

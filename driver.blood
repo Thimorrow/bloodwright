@@ -245,11 +245,13 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         return ""
     }
     if c.method == "page.navigationSnapshot" {
-        if p.tracing.wants_snapshots(c.context) && p.tabs.get_cloned(c.page) is .Some(tab) {
+        if p.tabs.get_cloned(c.page) is .Some(tab) {
             let call_id = tab.trace_navigation.clone()
             tab.trace_navigation = ""
             p.tabs.insert(c.page.clone(), tab)
-            capture_trace_dom_snapshot(mut p, TraceScreenshot { context: c.context.clone(), call_id, phase: "after", page_id: c.page.clone() })
+            p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: "", error_message: c.value.clone() })
+            p.tracing.flush_action(c.context)?
+            if c.value.is_empty() && p.tracing.wants_snapshots(c.context) { capture_trace_dom_snapshot(mut p, TraceScreenshot { context: c.context.clone(), call_id, phase: "after", page_id: c.page.clone() }) }
         }
         return ""
     }
@@ -325,6 +327,12 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         capture_action_shot(mut p, shot)
     }
     if first && c.method == "click" { p.tracing.record_log(c.context, call_id, "attempting click action") }
+    if navigating && p.tabs.get_cloned(c.page) is .Some(tab) {
+        // The client reports the end of the latest navigation only.
+        p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: tab.trace_navigation.clone(), result_value: "", error_message: "" })
+        tab.trace_navigation = call_id.clone()
+        p.tabs.insert(c.page.clone(), tab)
+    }
     let result = try {
         dispatch_page(mut p, c, call_id)?
     } catch {
@@ -354,6 +362,8 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         }
         return result
     }
+    // The client reports when the navigation has reached its load state.
+    if navigating { return result }
     let output = if c.method == "handle.evaluate" { trace_number(result) } else { "" }
     p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: call_id.clone(), result_value: output, serialized_result: if !call_id.is_empty() && c.method == "handle.evaluate" && p.trace_evaluations { trace_evaluation_result(result) } else { "" }, binary: c.method == "capture.screenshot" || c.method == "screenshot", error_message: "" })
     if !call_id.is_empty() { p.tracing.flush_action(c.context)? }
@@ -366,17 +376,11 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
             return result
         }
     }
-    if navigating && p.tracing.wants_snapshots(c.context) && p.tabs.get_cloned(c.page) is .Some(tab) {
-        tab.trace_navigation = call_id.clone()
-        p.tabs.insert(c.page.clone(), tab)
-    }
-    if !navigating {
-        let shot = TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", selector: target.clone(), page_id: c.page.clone() }
-        // Return a completed click before taking its diagnostic frame. Routers
-        // can commit and replace a URL while the compositor prepares the PNG.
-        if c.method == "click" && result.is_empty() { after_reply = .Some(move shot) }
-        else { capture_action_shot(mut p, shot) }
-    }
+    let shot = TraceScreenshot { context: c.context.clone(), call_id: call_id.clone(), phase: "after", selector: target.clone(), page_id: c.page.clone() }
+    // Return a completed click before taking its diagnostic frame. Routers
+    // can commit and replace a URL while the compositor prepares the PNG.
+    if c.method == "click" && result.is_empty() { after_reply = .Some(move shot) }
+    else { capture_action_shot(mut p, shot) }
     result
 }
 
