@@ -275,6 +275,7 @@ pub struct Page {
     priv tick_done: bool = false
     priv warm_from_first: bool = false
     priv is_blood: bool = false
+    priv probe_ahead: bool = false
     priv fast_frames: bool = false
     priv headed: bool = false
     priv pending: std.bytes.Bytes
@@ -764,7 +765,10 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     }
     if method == "Page.frameNavigated" {
         let frame = msg.field("params")?.field("frame")?
-        if frame.opt_str("parentId")?.is_none() { p.retire_helper(source) }
+        if frame.opt_str("parentId")?.is_none() {
+            p.retire_helper(source)
+            p.warm_document_probe(source)?
+        }
     }
     if source != p.session { return }
     if method == "Emulation.virtualTimeBudgetExpired" { p.tick_done = true }

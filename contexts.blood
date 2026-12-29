@@ -278,7 +278,8 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     // Other clients of a shared browser would see the prepared page. A reused
     // context has prepared its own, and may never need a second context.
     let start_spare = if p.warm_from_first { p.created >= 1 } else { p.created > 1 }
-    if p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
+    // Blood Browser opens a page faster than it can prepare one on the side.
+    if !p.is_blood && p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
         p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
     }
     p.session.clone()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Performance
+
+- Clicks in Chromium wait for one animation frame instead of two. The target must keep its position for at least 17 ms. A target whose animation has just started still needs a second frame. Hover, trial clicks, Firefox and WebKit keep the previous check.
+- Blood Browser applies the same rule with at least 8 ms and a real animation frame. It no longer prepares a spare page, which cost more time and memory than it saved.
+- Chromium and Blood Browser receive the DOM helper while a new document still loads, as long as tests query their documents.
+
 ## 0.1.4
 
 ### Test runner

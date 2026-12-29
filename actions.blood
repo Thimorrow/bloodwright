@@ -368,6 +368,27 @@ const PROBE: str = r#"({
         // apart, so a target moved by a timer looks still in both of them. Make
         // the samples span a 60 Hz frame only when fast frames are enabled.
         const span = probe.fastFrames && !frozen ? 16 : 0
+        // Playwright compares two frames. The box measured above, the next frame
+        // and a last look after a full 60 Hz frame show the same movement
+        // without waiting for another frame to begin. While idle, Blood Browser
+        // runs a callback at once, ahead of the page's own. That is no frame.
+        const single = probe.browserName === 'chromium' && action === 'click' && !trial && !prepare && !span && !frozen
+        const enough = probe.isBlood ? 8 : 17
+        const started = clock.performance.now()
+        // A transition which has just started has not moved yet. Each shadow tree
+        // and frame around the target lists only its own animations.
+        const starting = () => {
+            try {
+                for (let node = target; node;) {
+                    const scope = node.getRootNode()
+                    if (scope.getAnimations().some(a => a.pending || !a.currentTime)) return true
+                    node = scope.host ?? scope.defaultView?.frameElement
+                }
+                return false
+            } catch {
+                return true
+            }
+        }
         const sampleFrames = duration => new Promise((resolve, reject) => {
             let samples = 0, first
             // Background tabs can suspend animation frames indefinitely.
@@ -381,7 +402,17 @@ const PROBE: str = r#"({
                     const reason = check()
                     if (reason === 'resized') samples = 0
                     else if (reason) return resolve(reason)
-                    else if (++samples === 1) first = time
+                    else if (++samples === 1) {
+                        first = time
+                        if (single && size === box && !document.hidden && !starting()) {
+                            const waited = clock.performance.now() - started
+                            if (waited >= enough) return resolve()
+                            if (!probe.isBlood || waited >= 1) {
+                                tick = clock.setTimeout(sample, Math.ceil(enough - waited))
+                                return
+                            }
+                        }
+                    }
                     else if (time - first >= span) return resolve()
                     schedule()
                 } catch (error) {
@@ -505,6 +536,7 @@ fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, 
         }
         if p.collect_warm_probe(key, cached)? is .Some(warm) { return warm }
     }
+    p.probe_ahead = p.interactive && p.engine == "chromium"
     let expr = p.dom_expression_json()
     let handle = p.remote_object_json(expr)?
     p.helpers.insert(key, handle.clone())
@@ -537,7 +569,7 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     }
     if p.scripts_disabled() { sleep_ms(32) }
     p.guard = PressGuard { place: p.place(), probe: id.clone() }
-    // The page now waits for two animation frames. Prepare the next one meanwhile.
+    // The page now waits for animation frames. Prepare the next one meanwhile.
     p.warm_spare_probe()?
     p.invoke(id, "function(){return this.confirm()}")?
 }

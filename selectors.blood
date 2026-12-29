@@ -2,7 +2,7 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false, fastFrames = false) => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false, fastFrames = false, isBlood = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
 "#
@@ -20,6 +20,7 @@ const SELECT_TAIL: str = r#"
     probe.dom = dom
     probe.browserName = browserName
     probe.fastFrames = fastFrames
+    probe.isBlood = isBlood
     // The private handle serializer also uses Map after evaluating page code.
     // Give the bundled runtime the original constructor without restoring globals.
     const compile = probe.compile
@@ -316,7 +317,7 @@ priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabl
     // Interactive sessions load the extension on demand for highlights and
     // locator generation in languages other than JavaScript.
     let extension = if p.interactive { "null" } else { dom_extension() }
-    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames})"
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames},${p.is_blood})"
     let encoded_tail = std.json.encode(tail)
     "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
 }
@@ -337,12 +338,23 @@ fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
     for origin in p.visited.keys_view() { if origin.starts_with(prefix) { return } }
     // The client registers custom engines per page, which needs a new helper.
     if p.selector_settings.get_view(p.session) is .Some(settings) && settings.engines != "[]" { return }
-    let session = p.spare.session.clone()
-    let expression = p.dom_expression_with(SelectorSettings {}, false, false, p.is_blood)
+    p.send_probe(p.spare.session.clone(), p.dom_expression_with(SelectorSettings {}, false, false, p.is_blood))?
+}
+
+// The browser can compile the library while a new document still loads. Stop
+// after a document that nobody queried, and continue with the next query.
+fn Page.warm_document_probe(mut p: Page, session: str) fails { std.sys.IoError } {
+    if !p.probe_ahead || session != p.session || !p.world.is_empty() || p.frozen || p.scripts_disabled() { return }
+    // A custom engine may read what the page's own scripts define.
+    if p.selector_settings.get_view(session) is .Some(settings) && settings.engines != "[]" { return }
+    p.send_probe(session, p.dom_expression_json())?
+}
+
+priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.sys.IoError } {
     let id = p.id + 1
     p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
     p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })
-    p.helpers.insert(session, "$WARMING$id")
+    p.helpers.insert(session.clone(), "$WARMING$id")
 }
 
 // Drop a helper whose document is gone. One which is still marked as sent ahead
@@ -350,6 +362,7 @@ fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
 fn Page.retire_helper(mut p: Page, key: str) {
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
+    p.probe_ahead = false
     if (try std.num.parse_u64(helper[WARMING.len()..helper.len()])).ok() is .Some(id) { let _ = p.page_tasks.remove(id) }
 }
 
@@ -359,8 +372,9 @@ fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> ne
     let .Some(id) = (try std.num.parse_u64(marker[WARMING.len()..marker.len()])).ok() else { return .None }
     // It was created for a page whose scripts are enabled.
     let usable = !p.scripts_disabled()
+    let active = p.session.clone()
     let deadline = std.sys.Clock.now() + 30000000000
-    while usable && p.helpers.get_cloned(key) == .Some(marker.clone()) && std.sys.Clock.now() < deadline {
+    while usable && !p.has_crashed(active) && p.helpers.get_cloned(key) == .Some(marker.clone()) && std.sys.Clock.now() < deadline {
         let .Some(task) = p.page_tasks.get_view(id) else { break }
         if !task.reply.is_empty() { break }
         let _ = p.pump()?
@@ -368,7 +382,10 @@ fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> ne
     // A navigation while waiting has retired the document of this result.
     let current = p.helpers.get_cloned(key) == .Some(marker.clone())
     if current { let _ = p.helpers.remove(key) }
-    let .Some(done) = p.page_tasks.remove(id) else { return .None }
+    let reply = p.page_tasks.remove(id)
+    if p.has_crashed(active) { fail BrowserError { message: "Page crashed" } }
+    if p.session != active { fail BrowserError { message: "Target page, context or browser has been closed" } }
+    let .Some(done) = reply else { return .None }
     if !usable || !current || done.reply.is_empty() { return .None }
     let .Some(result) = std.json.Cursor.new(done.reply).opt_field("result")? else { return .None }
     if result.opt_field("exceptionDetails")?.is_some() { return .None }

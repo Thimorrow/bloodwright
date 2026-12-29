@@ -171,25 +171,66 @@ test "a target replaced between the last check and the press gets no click" {
     }
 }
 
-test "stability waits for two frames even when the pointer is already there" {
+test "stability spans a frame even when the pointer is already there" {
     provide { std.sys.Host } {
         let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
         defer page.close()?
-        page.goto(fixture_url(r#"<button>go</button><output></output>
+        page.goto(fixture_url(r#"<button>go</button><p></p><output></output>
             <script>
               const button = document.querySelector('button')
-              let previous = 0, frames = 0, clicks = 0
-              function tick() { frames++; requestAnimationFrame(tick) }
+              let frames = 0, clicks = 0, before = {frames:0, time:0}
+              function tick() {
+                if (!frames++) document.querySelector('p').textContent = 'ready'
+                requestAnimationFrame(tick)
+              }
               requestAnimationFrame(tick)
               button.onclick = e => {
-                if (e.isTrusted && frames - previous >= 2) clicks++
-                previous = frames
+                const now = {frames, time:performance.now()}
+                if (e.isTrusted && now.frames > before.frames && now.time - before.time >= window.span) clicks++
+                before = now
                 document.querySelector('output').textContent = String(clicks)
               }
             </script>"#))?
-        page.click("button")?
-        page.click("button")?
-        page.expect_text("output", "2")?
+        page.expect_text("p", "ready")?
+        let span: u64 = if page.is_blood { 8 } else { 16 }
+        let _ = page.eval_string("before = {frames, time:performance.now()}; window.span = $span; ''")?
+        for _ in 0..10 { page.click("button")? }
+        page.expect_text("output", "10")?
+    }
+}
+
+test "a click never lands while the target is animated" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        // The page moves the button in its own frames from the start. A click
+        // right after loading must not pass before the first of them has run.
+        let fixture = fixture_url(r#"<button style="position:absolute;left:0;width:60px">go</button><output></output>
+            <script>
+              const button = document.querySelector('button'), start = performance.now()
+              let moving = true
+              function move() {
+                const part = Math.min(1, (performance.now() - start) / 200)
+                button.style.left = 300 * part + 'px'
+                moving = part < 1
+                if (moving) requestAnimationFrame(move)
+              }
+              move()
+              addEventListener('mousedown', e => {
+                const still = e.target === button && !button.getAnimations().length && !moving
+                document.querySelector('output').textContent += still ? 'still ' : 'moving '
+              }, true)
+            </script>"#)
+        for _ in 0..3 {
+            page.goto(fixture)?
+            page.click("button")?
+            page.expect_text("output", "still ")?
+        }
+        for start in ["button.animate({left:['0','300px']}, 200)", "button.style.transition = 'left .2s', button.offsetLeft, button.style.left = '0'"] {
+            let _ = page.eval_string("$start; ''")?
+            page.click("button")?
+        }
+        page.expect_text("output", "still still still ")?
     }
 }
 
@@ -308,5 +349,68 @@ test "a helper sent ahead is dropped with its document, but finished operations 
         p.helpers.insert(tab.clone(), "${WARMING}900003")
         p.close_page(context, tab)?
         assert !p.page_tasks.contains(900003) && p.page_tasks.contains(900001)
+    }
+}
+
+test "the helper of a new document is sent ahead while clients use it" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.interactive = true
+        let tab = p.new_page(p.new_context()?)?
+        p.goto(fixture_url("<p>one</p>"))?
+        assert !p.helpers.contains(tab)
+        p.expect_text("p", "one")?
+        p.goto(fixture_url("<p>two</p>"))?
+        assert (p.helpers.get_cloned(tab) ?? "").starts_with(WARMING)
+        p.expect_text("p", "two")?
+        assert !(p.helpers.get_cloned(tab) ?? "").starts_with(WARMING)
+        // Nobody queried the third document, so stop until the next query.
+        p.goto(fixture_url("<p>three</p>"))?
+        p.goto(fixture_url("<p>four</p>"))?
+        assert !p.helpers.contains(tab)
+        p.expect_text("p", "four")?
+        p.goto(fixture_url("<p>five</p>"))?
+        p.expect_text("p", "five")?
+    }
+}
+
+test "custom engines are not run ahead of the page's own scripts" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.interactive = true
+        let tab = p.new_page(p.new_context()?)?
+        p.set_selector_settings(r#"[{"name":"lib","contentScript":false,"source":"((() => { const tag = window.tag; return {queryAll: root => [...root.querySelectorAll(tag)]} })()\n)"}]"#, "data-testid")?
+        for _ in 0..2 {
+            p.goto(fixture_url("<script>window.tag = 'p'</script><p>one</p>"))?
+            assert !p.helpers.contains(tab)
+            p.expect_text("lib=x", "one")?
+        }
+    }
+}
+
+test "a transition which just started in a shadow tree or frame delays the click" {
+    provide { std.sys.Host } {
+        let page = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer page.close()?
+        for (root, selector) in [("host.attachShadow({mode:'open'})", "button"), ("host.appendChild(document.createElement('iframe')).contentDocument.body", "iframe >> internal:control=enter-frame >> button")] {
+            page.goto(fixture_url(r#"<div id=host></div><output></output><script>
+              let button
+              function setup(root) {
+                root.innerHTML = '<button style="position:absolute;left:0;top:50px;width:60px">go</button>'
+                button = root.querySelector('button')
+                button.addEventListener('mousedown', () => {
+                  document.querySelector('output').textContent += button.getAnimations().length ? 'moving ' : 'still '
+                })
+              }
+            </script>"#))?
+            let _ = page.eval_string("setup($root); ''")?
+            for _ in 0..4 {
+                let _ = page.eval_string("button.animate({left:['0','200px']}, 150); ''")?
+                page.click(selector)?
+            }
+            page.expect_text("output", "still still still still ")?
+        }
     }
 }
