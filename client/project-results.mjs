@@ -56,6 +56,7 @@ export function collectResults(dir, specs, entry) {
   for (const spec of specs) {
     if (!catalogs.has(spec.path)) catalogs.set(spec.path, readRecord(recordPath(dir, spec.path)));
     const catalog = catalogs.get(spec.path);
+    if (!catalog) spec.problems = readRecord(recordPath(dir, spec.path, 'problems'));
     if (catalog && Object.hasOwn(catalog, spec.title)) {
       const item = catalog[spec.title];
       spec.id = testId(entry.project, spec.path, [...item.groups.map(s => s.title), item.title], spec.repeat);

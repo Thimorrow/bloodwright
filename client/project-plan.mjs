@@ -52,7 +52,7 @@ export function projectPlan(config, dir, values) {
       fullyParallel:values['fully-parallel'] ?? options.fullyParallel ?? false,
       timeout:Number(values.timeout ?? options.timeout ?? 30000),
       retries:maxRetries(rules), repeatEach:Number(values['repeat-each'] ?? options.repeatEach ?? 1),
-      workers:values.workers === undefined && override.workers !== undefined ? workers(override.workers) : undefined,
+      workers:override.workers !== undefined ? workers(override.workers) : undefined,
     };
     return {project, options, retryRules:rules, owners:[], enabled:override.default !== false, deps:[], after:new Set()};
   });

@@ -1,7 +1,7 @@
 // Connect the native runner to reporters. The host journals every attempt while
 // it runs. Attempts it could not record come from the final native report.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -110,12 +110,33 @@ function modern(reporter) {
   };
 }
 
+// The record for --last-failed, in Playwright's format.
+function lastRunReporter(path) {
+  let root;
+  const missed = test => test.outcome() === 'skipped' && !test.results.some(({status}) => status === 'interrupted') &&
+    (!test.results.length || test.expectedStatus !== 'skipped');
+  return {
+    printsToStdio:() => false,
+    onBegin(suite) { root = suite; },
+    onEnd({status}) {
+      const failedTests = root?.allTests().filter(test => !test.ok() || missed(test)).map(test => test.id) ?? [];
+      mkdirSync(dirname(path), {recursive:true});
+      writeFileSync(path, JSON.stringify({status, failedTests}, undefined, 2));
+    },
+  };
+}
+
+export function readFailures(path) {
+  try { return new Set(JSON.parse(readFileSync(path, 'utf8')).failedTests); }
+  catch { /* Without a usable record every test runs. */ }
+}
+
 export function reporterEntries(setting) {
   return Array.isArray(setting) ? setting.map(entry => [entry].flat()) : setting.split(',').map(name => [name]);
 }
 
 // A running report. It owns the tree of tests and calls every reporter in order.
-export async function createReport(setting, mode, {configDir:dir, silent}) {
+export async function createReport(setting, mode, {configDir:dir, silent, lastRun}) {
   const startTime = new Date(), start = performance.now();
   const errors = [];
   let config, data, root, tests = new Map(), broken = false, finished;
@@ -144,6 +165,8 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
   // Someone who only writes files or posts annotations still wants to see progress.
   if (reporters.length && !prints && !silent && !setting.some(([name]) => name === 'null') && mode !== 'merge')
     reporters.unshift(mode === 'list' ? new ListingReporter() : process.env.CI ? new DotReporter() : new LineReporter());
+
+  if (lastRun && mode === 'test') reporters.push(lastRunReporter(lastRun));
 
   function fail(error) {
     broken = true;
@@ -282,6 +305,10 @@ export async function createReport(setting, mode, {configDir:dir, silent}) {
   };
 }
 
+// The way to a file which cannot be loaded leads through this runner and Node.js.
+const userFrames = error => typeof error !== 'string' ? error :
+  error.replace(/^ +at .*\n?/gm, line => /[( ]node:/.test(line) || line.includes(import.meta.dirname + '/') ? '' : line).trimEnd();
+
 // A stuck or crashed worker cannot describe its own end.
 function hostError({status, error, timeout}) {
   if (status === 'timedOut') return ['Test timeout of ' + timeout + 'ms exceeded.'];
@@ -338,7 +365,7 @@ export async function reporters(setting, config, values) {
   if (values.list && !values.json && !entries.some(([name]) => Object.hasOwn(terminals, name))) entries.unshift(['list']);
   // With --json the terminal belongs to the report on stdout.
   const report = await createReport(entries.filter(([name]) => !values.json || !Object.hasOwn(terminals, name) && name !== 'github'),
-    values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json});
+    values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json, lastRun:values.lastRun});
   report.configure(config);
   const attempts = new Map();
   const key = (id, retry) => id + ':' + retry;
@@ -407,7 +434,7 @@ export async function reporters(setting, config, values) {
         const test = report.test(spec.id);
         if (!test) {
           // The file could not be loaded.
-          const failed = spec.attempts?.map(attempt => attempt.errors?.[0] ?? (attempt.stderr || attempt.error)) ?? [];
+          const failed = (spec.problems ?? spec.attempts?.map(attempt => attempt.errors?.[0] ?? (attempt.stderr || attempt.error)) ?? []).map(userFrames);
           for (const error of failed.length ? failed : [spec.error]) if (error) report.onError(error);
           continue;
         }
@@ -427,6 +454,14 @@ export async function reporters(setting, config, values) {
         }
       }
     },
-    finish:status => report.end(status),
+    finish(status) {
+      // A stopped run leaves attempts open.
+      if (status === 'interrupted' || status === 'timedout') for (const attempt of attempts.values()) if (!attempt.done) {
+        attempt.done = true;
+        report.endAttempt(attempt, {status:'interrupted', expectedStatus:attempt.test.expectedStatus, annotations:attempt.test.annotations,
+          duration:Date.now() - attempt.result.startTime});
+      }
+      return report.end(status);
+    },
   };
 }

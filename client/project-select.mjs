@@ -119,7 +119,7 @@ export function selectTests(project, modules) {
   const nodes = entry => [...entry.scopes, entry];
   const holders = new Set();
   let focused = Boolean(project.focused);
-  if (!project.dependency) for (const {entries} of left) for (const [, entry] of entries) {
+  if (!project.dependency && !project.listAll) for (const {entries} of left) for (const [, entry] of entries) {
     const path = nodes(entry), last = path.findLastIndex(node => node.only);
     if (last >= 0) focused = true;
     for (const node of path.slice(0, Math.max(0, last))) holders.add(node);

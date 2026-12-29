@@ -32,13 +32,14 @@ import {
   traceLiveRequests,
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
-import { testId, writeAttempt } from './project-results.mjs';
+import { recordPath, testId, writeAttempt } from './project-results.mjs';
 import { retryLimit } from './project-config.mjs';
 import { trackImports } from './project-select.mjs';
 import { allTags, entryRetries, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
+import { fixtureProblems } from './fixture-validation.js';
 import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from './test-clock.js';
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
@@ -491,11 +492,28 @@ function selectProject(modules) {
 const projectTitles = () => selectProject([{path:specFile, entries:registry}])[0].titles;
 
 // Point at the second test and name the place of the first one.
-function explainDuplicates(error) {
-  if (!error?.duplicates) return;
+// One error per wrong declaration, each with its own place in the source.
+function explainLoadError(error) {
   const name = relative(project.rootDir, specFile);
-  error.stack = error.duplicates.map(({title, first}) => 'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line).join('\n') +
-    '\n    at ' + specFile + ':' + error.duplicates[0].second.line + ':' + error.duplicates[0].second.column;
+  const problems = error?.problems ?? error?.duplicates?.map(({title, first, second}) =>
+    'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line + '\n    at ' + specFile + ':' + second.line + ':' + second.column);
+  if (!problems) return error;
+  writeFileSync(recordPath(project.resultsDir, specFile, 'problems'), JSON.stringify(problems));
+  return Object.assign(Error(), {name:'', stack:problems.join('\n')});
+}
+
+function checkFixtures() {
+  const problems = new Set();
+  for (const entry of registry.values()) {
+    for (const problem of fixtureProblems(getEffectivePool(entry, projectUse), entry, specFile, projectUse)) problems.add(problem);
+    // A project cannot switch workers inside a suite.
+    for (const scope of entry.scopes.slice(1)) for (const options of scope.useOverrides) for (const name of Object.keys(options)) {
+      if (entry.pool.get(name)?.scope === 'worker')
+        problems.add('Cannot use({ ' + name + ' }) in a describe group, because it forces a new worker.\n' +
+          'Make it top-level in the test file or put in the configuration file.\n' + inspect(options));
+    }
+  }
+  if (problems.size) throw Object.assign(Error([...problems].join('\n')), {problems:[...problems]});
 }
 
 if (project?.changed) trackImports();
@@ -515,6 +533,7 @@ async function loadSpec() {
     }
   } else await import(pathToFileURL(specFile).href);
   await finishDiscovery();
+  if (project) checkFixtures();
 }
 
 function formatErrors(errors) {
@@ -1435,8 +1454,7 @@ async function serve() {
   }
   try { await loadSpec(); }
   catch (error) {
-    if (project) explainDuplicates(error);
-    throw error;
+    throw project ? explainLoadError(error) : error;
   }
   // A grouped worker may visit multiple files with compatible fixtures.
   // Cache their registries separately, just like their Node module instances.
@@ -1576,10 +1594,9 @@ async function listProject() {
       if (project) modules.push({path, entries:new Map(registry)});
       results.push({path, titles:inline ? inline.titles(registry) : [], error:''});
     } catch (error) {
-      if (project) explainDuplicates(error);
       if (inline?.recordLoadError(error, registry))
         results.push({path, titles:inline.titles(registry), error:''});
-      else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
+      else results.push({path, titles:[], error:inspect(project ? explainLoadError(error) : error, {depth:4}).slice(0, 65536)});
     }
   }
   const files = project ? selectProject(modules) : [];

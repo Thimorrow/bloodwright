@@ -3,7 +3,7 @@ import { getCallSites } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors } from './fixtures.js';
+import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors, registrationDependencies } from './fixtures.js';
 import { chromium, firefox, webkit, blood, driverScope, request as apiRequest } from './browser-types.js';
 import { selectors } from './locators.js';
 import { errors } from './errors.js';
@@ -139,6 +139,7 @@ function normalizeTag(tag) {
   const list = Array.isArray(tag) ? tag : [tag];
   for (const item of list) {
     if (typeof item !== 'string') throw new TypeError('Test tag must be a string');
+    if (projectMode && !item.startsWith('@')) throw Error("Tag must start with '@'");
   }
   return [...list];
 }
@@ -992,9 +993,14 @@ function modifierLocation() {
   return {file, line:site.lineNumber, column:site.columnNumber};
 }
 
-function registrationSite() {
+function declarationSite() {
   const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
-  return site && { line: site.lineNumber, column: site.columnNumber };
+  return site && { file: site.scriptName.startsWith('file:') ? fileURLToPath(site.scriptName) : site.scriptName, line: site.lineNumber, column: site.columnNumber };
+}
+
+function registrationSite() {
+  const {line, column} = declarationSite() ?? {};
+  return line && {line, column};
 }
 
 const extensions = new WeakMap();
@@ -1024,13 +1030,7 @@ function createTestType(pool, groups = []) {
       duplicates.push({title:fullTitle, first:registry.get(fullTitle).location, second:registrationSite()});
       return;
     }
-    let deps;
-    try { deps = parseFixtureDependencies(parsed.callback, { allowPlaceholder: true }); }
-    catch (error) {
-      try { checkRegistrationErrors(); }
-      catch (fixtures) { throw new Error(error.stack + '\n' + fixtures.message); }
-      throw error;
-    }
+    const deps = registrationDependencies(parsed.callback, projectMode && declarationSite(), { allowPlaceholder: true });
     const entry = {
       title: parsed.title,
       fullTitle,

@@ -9,8 +9,9 @@ import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { closure, projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { maxRetries, retryRules, validateConfig, validateOptions } from './project-config.mjs';
+import { excluded } from './attempt-report.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
-import { plainError, reporterEntries, reporters } from './project-report.mjs';
+import { plainError, readFailures, reporterEntries, reporters } from './project-report.mjs';
 import { collectResults, discoveredSpecs, focusedItems } from './project-results.mjs';
 import { PLAYWRIGHT_VERSION } from './version.js';
 import { fileHash } from './test-artifacts.js';
@@ -84,12 +85,11 @@ function withDefaults(argv) {
   ];
 }
 
-// Every run starts with empty artifact folders. The record for --last-failed stays.
+// Every run starts with empty artifact folders.
 function clearOutput({outputDir, testDir}, dir) {
   if ([cwd, dir, testDir].some(path => (path + sep).startsWith(outputDir + sep))) return;
   if (!exists(outputDir)?.isDirectory()) return;
-  for (const name of readdirSync(outputDir))
-    if (!name.startsWith('.blood-last-run.json')) rmSync(join(outputDir, name), {recursive:true, force:true});
+  for (const name of readdirSync(outputDir)) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
 // Keep the event loop free to drain server pipes and handle interruptions.
@@ -185,7 +185,12 @@ Playwright projects
   });
   const log = console.log;
   const controller = new AbortController();
-  const interrupt = () => controller.abort(Error('Test run interrupted'));
+  const interruption = Error('Test run interrupted');
+  const interrupt = () => {
+    // Package managers send the signal twice. A later one stops a cleanup which hangs.
+    if (!controller.signal.aborted) setTimeout(() => process.once('SIGINT', () => process.exit(130)), 1000).unref();
+    controller.abort(interruption);
+  };
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
@@ -222,7 +227,10 @@ Playwright projects
     if (extra.length) {
       setting = [...setting ? reporterEntries(setting) : values.json ? [] : [[process.env.CI ? 'dot' : 'list']], ...extra.map(name => [name])];
     }
-    const output = await reporters(setting, full, values);
+    const state = values['last-failed-file'] ?? process.env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE ?? process.env.BLOOD_LAST_FAILED_FILE;
+    const lastRun = state ? resolve(cwd, state) : full.filteredProjects.length && join(full.filteredProjects[0].outputDir, '.last-run.json');
+    const failedBefore = values['last-failed'] && lastRun ? readFailures(lastRun) : undefined;
+    const output = await reporters(setting, full, {...values, lastRun});
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
@@ -257,7 +265,7 @@ Playwright projects
       let selected = await selectProjects(plan, async entry => {
         if (!prepare(entry, true)) return false;
         // File selection alone needs no additional spec import.
-        if (!values['last-failed'] && !paths.some(p => p.line) && !values.grep && !values['grep-invert'] && !values.filter && !values.shard && !full.shard &&
+        if (!paths.some(p => p.line) && !values.grep && !values['grep-invert'] && !values.filter && !values.shard && !full.shard &&
             !lists.include && !lists.exclude && !changed &&
             !entry.options.grep && !entry.options.grepInvert) return true;
         await listProject(entry);
@@ -265,15 +273,24 @@ Playwright projects
       });
       // Reporters see every test before the first one runs. A single project
       // announces its tests on its own, which saves loading each file twice.
-      const alone = output.live && !output.preprocesses && selected.length === 1 && !full.shard && !values['last-failed'] && !values.filter;
+      const alone = output.live && !output.preprocesses && selected.length === 1 && !full.shard && !failedBefore && !values.filter;
       if (!alone) {
         for (const entry of selected) await listProject(entry);
         // A focused test leaves out every other file and project.
         const focused = selected.filter(entry => entry.selected && focusedItems(entry.resultsDir, prepare(entry, true)?.files ?? []).length);
-        if (focused.length && !full.forbidOnly) {
+        if (focused.length && !full.forbidOnly && !values.list) {
           for (const entry of focused) entry.focused = true;
           selected = closure(selected, focused);
         }
+        // Shards stay the same, whatever failed in them.
+        if (failedBefore) for (const entry of selected.filter(entry => !entry.dependency)) {
+          const specs = (await listProject(entry))?.specs ?? [];
+          collectResults(entry.resultsDir, specs, entry);
+          entry.planned = {};
+          for (const spec of specs) if (failedBefore.has(spec.id)) (entry.planned[spec.path] ??= {})[spec.title] = [];
+          if (entry.listed) entry.listed.specs = specs.filter(spec => !excluded(entry, spec.path, spec.title));
+        }
+        if (failedBefore) selected = closure(selected, selected.filter(entry => !entry.dependency && Object.keys(entry.planned).length));
         const catalog = [];
         for (const entry of selected) {
           const listed = await listProject(entry);
@@ -283,6 +300,7 @@ Playwright projects
           catalog.push(...specs);
         }
         const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
+        if (failedBefore) sharded = false;
         if (!output.preprocesses) output.begin(catalog, dependencies);
         else {
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
@@ -290,7 +308,7 @@ Playwright projects
             return new Set(selected.map(entry => entry.project.id));
           });
           custom = customShards;
-          sharded = !customShards;
+          sharded = !customShards && !failedBefore;
           for (const entry of selected) entry.planned = changes.get(entry.project.id);
         }
       }
@@ -346,7 +364,7 @@ Playwright projects
       }
       thrown.push(error);
       report.errors = thrown.map(error => ({message:error?.message ?? String(error)}));
-      for (const error of thrown) output.onError(error === controller.signal.reason ? {message:error.message} : plainError(error));
+      for (const error of thrown) if (error !== interruption) output.onError(error === controller.signal.reason ? {message:error.message} : plainError(error));
       if (values.json) console.error(report.errors.map(error => error.message).join('\n'));
       status = Math.max(status, 1);
     } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
@@ -378,7 +396,7 @@ Playwright projects
 
 // Programs, files outside the folder and the options of the native runner have no project equivalent.
 function nativeOnly({values, positionals}) {
-  return Boolean(values.junit || values.project || values['last-failed-file']) ||
+  return Boolean(values.junit || values.project) ||
     positionals.some(arg => exists(resolve(cwd, arg))?.isFile() &&
       (!/\.[cm]?[jt]sx?$/.test(arg) || !realpathSync(resolve(cwd, arg)).startsWith(cwd + sep)));
 }
@@ -420,7 +438,7 @@ function invocation(entry, {list, sharded, lists, changed, steps, liveFile, conf
   writeFileSync(manifest, JSON.stringify({
     ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
-    retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, shuffle:values.shuffle, ...!dependency && {lists, changed},
+    retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
@@ -431,17 +449,12 @@ function invocation(entry, {list, sharded, lists, changed, steps, liveFile, conf
     if (typeof value === 'function' || value instanceof RegExp) throw Error('Project fixture values must be JSON data');
     return value;
   }));
-  // Two projects can run the exact same test in the same browser with
-  // different settings. Keep the native last-run records separate.
-  const state = values['last-failed-file'] ?? process.env.BLOOD_LAST_FAILED_FILE;
-  const lastRun = state ? resolve(cwd, state) : join(project.outputDir, '.blood-last-run.json');
-  const suffix = full.projects.length > 1 ? '.' + fileHash((configFile ?? dir) + '\0' + project.id).slice(0,16) : '';
   const flags = {
-    'last-failed':!dependency && values['last-failed'],
-    'last-failed-file':lastRun + suffix,
+    // The reporters keep the record of the whole run, see lastRunReporter.
+    'last-failed-file':join(entry.resultsDir, 'native-last-run.json'),
     browser:project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
     // shortcut: 16 workers at most, raise it together with the native runner.
-    workers:Math.min(16, project.workers ?? full.workers), retries:entry.retries ?? project.retries,
+    workers:Math.min(16, project.workers ?? 16, full.workers), retries:entry.retries ?? project.retries,
     // A shared host sends its own deadline with each test. Until then it may still be loading.
     timeout:project.timeout && !values['isolate-tests'] ? Math.max(project.timeout, 20000) : project.timeout,
     'repeat-each':repeats,
@@ -499,7 +512,7 @@ async function setup(config, webServer, plan, resources, signal, print) {
   async function hook(name) {
     const local = resolve(dir, name);
     const fn = await load(exists(local)?.isFile() ? local : createRequire(join(dir, 'noop.js')).resolve(name));
-    if (typeof fn !== 'function') throw Error('Expected a default function in ' + name);
+    if (typeof fn !== 'function') throw Error(relative(cwd, exists(local) ? local : name) + ': file must export a single function.');
     return fn(config);
   }
   if (webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + webServer.port;
