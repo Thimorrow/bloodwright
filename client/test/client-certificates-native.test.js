@@ -15,6 +15,7 @@ import * as engines from '../index.js';
 import { offeredProtocols, openCertificateProxy } from '../client-certificates.js';
 import { createLocalCertificate } from '../local-certificate.js';
 import { bypassesProxy, connectThrough, environmentProxy, take } from '../proxy-connect.js';
+import { listenWithCleanup as listen } from './loopback.js';
 
 // Every certificate is made for this run and deleted afterwards. All servers
 // listen on loopback addresses.
@@ -40,19 +41,6 @@ after(() => {
   rmSync(dir, {recursive:true, force:true});
   for (const name of names) if (environment[name] !== undefined) process.env[name] = environment[name];
 });
-
-async function listen(t, server) {
-  const sockets = new Set();
-  server.on('connection', socket => {
-    sockets.add(socket);
-    socket.on('error', () => {});
-    socket.once('close', () => sockets.delete(socket));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
-  return server.address().port;
-}
 
 // Shows the name in the client certificate as the page title.
 async function site(t, handler, create = createHTTPS) {

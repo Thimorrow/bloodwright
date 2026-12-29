@@ -5,7 +5,6 @@ import { mkdirSync, readdirSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { request, root, sessionFiles, version } from '../client/cli/registry.js';
 
 const [command, arg, value] = process.argv.slice(2);

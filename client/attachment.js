@@ -1,16 +1,14 @@
 // Browsers with a default context: persistent profiles and CDP connections.
 // Launch options shared with ordinary and server launches are checked here.
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createServer } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
-import { arch, release, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLAYWRIGHT_VERSION } from './api.js';
+import { computeUserAgent } from './api.js';
 import { channelExecutable } from './channels.js';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, isLoopback, versionURL } from './cdp-endpoint.js';
@@ -440,22 +438,7 @@ async function discover(endpoint, headers, timeout) {
 
 let ownUserAgent;
 export function defaultUserAgent() {
-  if (ownUserAgent) return ownUserAgent;
-  let system = 'unknown unknown';
-  try {
-    if (process.platform === 'linux') {
-      const fields = Object.fromEntries(readFileSync('/etc/os-release', 'utf8').split('\n')
-        .map(line => line.match(/^(\w+)="?(.*?)"?$/)?.slice(1)).filter(Boolean));
-      system = `${fields.ID || 'linux'} ${fields.VERSION_ID || 'unknown'}`;
-    } else if (process.platform === 'darwin') {
-      const version = execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' });
-      system = `macOS ${version.trim().split('.').slice(0, 2).join('.')}`;
-    } else if (process.platform === 'win32') {
-      system = `windows ${release().split('.').slice(0, 2).join('.')}`;
-    }
-  } catch {}
-  const node = process.versions.node.split('.').slice(0, 2).join('.');
-  return ownUserAgent = `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
+  return ownUserAgent ??= computeUserAgent();
 }
 
 // Only the Android bridge supplies launch-time settings for its own default context.

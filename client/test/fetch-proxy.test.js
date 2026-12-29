@@ -8,17 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { request } from '../api.js';
-
-function listen(server) {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
-  });
-}
-
-function close(server) {
-  return new Promise(resolve => server.close(() => resolve()));
-}
+import { close, listen } from './loopback.js';
 
 let dir;
 let cert;
