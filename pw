@@ -140,6 +140,7 @@ case "${1:-help}" in
         node tools/runner-lifecycle-test.mjs
         node tools/runner-report-test.mjs
         node tools/runner-artifacts-test.mjs
+        node tools/runner-trace-test.mjs
         node tools/runner-last-failed-test.mjs
         node tools/reference-terminal-test.mjs
         node tools/reference-github-test.mjs

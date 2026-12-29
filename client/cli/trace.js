@@ -291,10 +291,11 @@ function resolveResourceRelPath(entry) {
 
 function parseJsonl(text) {
   const items = [];
+  items.unreadable = 0;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    try { items.push(JSON.parse(line)); } catch {}
+    try { items.push(JSON.parse(line)); } catch { items.unreadable++; }
   }
   return items;
 }
@@ -337,7 +338,12 @@ export async function openTrace(traceFile, cwd = process.cwd()) {
   const dir = traceDirPath(cwd);
   await mkdir(dir, { recursive: true });
   if (filePath.endsWith('.zip')) {
-    await extractTraceZip(filePath, dir);
+    try {
+      await extractTraceZip(filePath, dir);
+    } catch (error) {
+      await closeTrace(cwd);
+      throw error;
+    }
   } else {
     await writeFile(join(dir, '.link'), filePath, 'utf8');
   }
@@ -391,6 +397,26 @@ function parseStacksFile(text) {
     return map;
   } catch {
     return new Map();
+  }
+}
+
+// Traces of one archive can use different monotonic clocks. Returns what to
+// add to the times of a trace so that they match those of the first one.
+function clockShift(header, reference) {
+  if (typeof header?.monotonicTime !== 'number' || typeof reference?.monotonicTime !== 'number' ||
+      !header.wallTime || !reference.wallTime) return 0;
+  const shift = header.wallTime - header.monotonicTime - (reference.wallTime - reference.monotonicTime);
+  // The wall clock has millisecond precision. Leave traces of one clock alone.
+  return Math.abs(shift) < 1000 ? 0 : shift;
+}
+
+function shiftTimes(event, shift) {
+  if (!shift || !event || typeof event !== 'object') return;
+  for (const target of [event, event.snapshot]) {
+    for (const key of ['monotonicTime', 'startTime', 'endTime', 'time', 'timestamp', '_monotonicTime']) {
+      // The time of a network entry is its duration.
+      if (typeof target?.[key] === 'number' && !(target === event.snapshot && key === 'time') && target[key] !== -1) target[key] += shift;
+    }
   }
 }
 
@@ -450,10 +476,13 @@ export async function loadTrace(cwd = process.cwd()) {
   let startTime = Infinity;
   let endTime = -Infinity;
   let hasStepData = false;
+  let reference;
+  let unreadableLines = 0;
 
   const actionsMap = new Map();
   const actionsList = [];
   const events = [];
+  const errors = [];
   const stdio = [];
   const resources = [];
   const snapshots = [];
@@ -473,8 +502,13 @@ export async function loadTrace(cwd = process.cwd()) {
       ? parseStacksFile(await readFile(join(traceUri, group.stacksFile), 'utf8'))
       : new Map();
     const traceEvents = parseJsonl(await readFile(join(traceUri, group.traceFile), 'utf8'));
+    unreadableLines += traceEvents.unreadable;
+    const header = traceEvents.find(event => event?.type === 'context-options');
+    reference ??= header && { wallTime: header.wallTime, monotonicTime: header.monotonicTime };
+    const shift = clockShift(header, reference);
 
     for (const event of traceEvents) {
+      shiftTimes(event, shift);
       if (!event || typeof event !== 'object') continue;
       if (event.type === 'context-options') {
         if (!browserName && event.browserName) browserName = event.browserName;
@@ -486,7 +520,7 @@ export async function loadTrace(cwd = process.cwd()) {
         if (event.origin === 'testRunner') hasStepData = true;
         if (typeof event.monotonicTime === 'number') noteTime(event.monotonicTime);
       } else if (event.type === 'before') {
-        const stack = event.stack ?? (event.stackId !== undefined ? stacks.get(event.stackId) : undefined);
+        const stack = event.stack ?? stacks.get(event.stackId ?? event.callId);
         const action = {
           callId: event.callId,
           parentId: event.parentId,
@@ -532,6 +566,8 @@ export async function loadTrace(cwd = process.cwd()) {
           if (event.title && !action.title) action.title = event.title;
         }
         if (typeof event.endTime === 'number') noteTime(event.endTime);
+      } else if (event.type === 'error') {
+        errors.push(event);
       } else if (event.type === 'console') {
         events.push(event);
         noteTime(event.time);
@@ -577,7 +613,9 @@ export async function loadTrace(cwd = process.cwd()) {
 
     if (group.networkFile) {
       const networkEvents = parseJsonl(await readFile(join(traceUri, group.networkFile), 'utf8'));
+      unreadableLines += networkEvents.unreadable;
       for (const event of networkEvents) {
+        shiftTimes(event, shift);
         if (event?.type === 'resource-snapshot' && event.snapshot) {
           resources.push(event.snapshot);
           if (event.snapshot.pageref) pages.add(event.snapshot.pageref);
@@ -650,7 +688,9 @@ export async function loadTrace(cwd = process.cwd()) {
   const attachments = actionsList.flatMap(action =>
     (action.attachments || []).map(att => ({ ...att, callId: action.callId, traceUri })));
 
-  const errorDescriptors = actionsList
+  // The test runner reports complete messages, a browser action only its outcome.
+  const reported = errors.filter(error => error.message);
+  const errorDescriptors = hasStepData && reported.length ? reported.map(({message, stack}) => ({message, stack})) : actionsList
     .filter(action => !!action.error)
     .map(action => ({
       action,
@@ -671,6 +711,7 @@ export async function loadTrace(cwd = process.cwd()) {
     startTime,
     endTime,
     hasStepData,
+    unreadableLines,
     actions: actionsList,
     events,
     stdio,
@@ -1259,6 +1300,7 @@ async function cmdOpen(args, cwd) {
   console.log(`  Errors:       ${info.errors}`);
   console.log(`  Attachments:  ${info.attachments}`);
   console.log(`  Console:      ${info.consoleMessages} messages`);
+  if (m.unreadableLines) console.log(`  Warning:      the trace is incomplete, ${m.unreadableLines} unreadable ${m.unreadableLines === 1 ? 'line was' : 'lines were'} skipped`);
   console.log('');
 }
 
