@@ -134,7 +134,7 @@ Bei hoher paralleler Last auf dem Mac liefen einzelne Firefox-Fälle in ein Zeit
 
 Bei WebKit setzt der Treiber das Farbschema beim Zurücksetzen auf hell, wie im Referenztest `EM-004` erwartet. Microsoft Playwright 1.66.1 wechselte auf diesem Mac bei `colorScheme: null` zurück zum dunklen Systemdesign.
 
-Der Test für ein beim Hover ersetztes Element fiel im optionalen Schnellmodus (`BLOOD_FAST_FRAMES=1`) unter Last einmal aus. In über 140 Wiederholungen trat das nicht erneut auf. Die Ursache ist ungeklärt.
+Der Test für ein beim Hover ersetztes Element fiel im optionalen Schnellmodus (`BLOOD_FAST_FRAMES=1`) unter Last einmal aus. In über 140 Wiederholungen trat das nicht erneut auf. Die Ursache ist ungeklärt. Der Modus bleibt bewusst Opt-in, weil ungedrosselte Frames die CPU bei parallelen Workern stark belasten und durch Timer bewegte Elemente weiterhin zu früh treffen können.
 
 Zwei Hover-Tests fielen in einem früheren schnellen Durchlauf aus. Die aktuelle Version prüft vor dem Drücken auch die tatsächlich eingetroffene Mausbewegung oder den Hover-Zustand. In einem weiteren Versuch lieferte WebKit bei einem symbolischen Link auf die HTML-Datei einen falsch dekodierten Titel. Das Beispiel enthält nun eine reguläre Datei. Die letzten Prüfläufe waren grün. Daraus folgt keine Garantie gegen sporadische Fehler.
 

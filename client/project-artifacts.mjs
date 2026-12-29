@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { crc32, inflateRawSync } from 'node:zlib';
 
@@ -333,7 +334,10 @@ function buildTestRunnerTrace(info, result, effective, existingNames, clockOffse
   for (const error of rawErrors) {
     const message = formatErrorMessage(error);
     if (!message || formattedErrors.includes(message)) continue;
-    const site = info.file && String(error?.stack ?? '').split(info.file + ':')[1]?.match(/^(\d+):(\d+)/);
+    // Native TypeScript frames use file URLs, transformed frames use paths.
+    const stack = String(error?.stack ?? '');
+    const site = info.file && [info.file, pathToFileURL(info.file).href]
+      .map(file => stack.split(file + ':')[1]?.match(/^(\d+):(\d+)/)).find(Boolean);
     if (site) sites.set(message, [{file:info.file, line:Number(site[1]), column:Number(site[2])}]);
     // Skip unprefixed duplicate of an Error whose "<Name>: <message>" is already emitted.
     if (formattedErrors.some(prev => prev.endsWith(': ' + message))) continue;

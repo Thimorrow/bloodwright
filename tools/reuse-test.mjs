@@ -53,6 +53,88 @@ try {
   assert.equal(new Set(pids.slice(0, 4)).size, 1)
   assert.equal(new Set(pids.slice(4)).size, 1)
   assert.notEqual(pids[0], pids[4])
+  // Three files with two workers should reuse the two warm hosts across files.
+  const third = join(dir, 'third.spec.mts')
+  await writeFile(third, `import { test } from '@playwright/test'
+    for (let n=0; n<2; n++) test('third ' + n, () => console.log(process.pid + ':' + n))
+  `)
+  const packed = run(0, '--workers', '2', second, third)
+  assert.equal(packed.stats.expected, 10)
+  const packedPids = new Set(packed.specs.map(s => s.attempts[0].stdout.trim().split(':')[0]))
+  assert.equal(packedPids.size, 2)
+  // Duplicate test titles across two files sharing one worker must execute each file's own test.
+  const dupA = join(dir, 'dup-a.spec.mts')
+  const dupB = join(dir, 'dup-b.spec.mts')
+  await writeFile(dupA, `import { test } from '@playwright/test'\n test('same title', () => console.log('from-a'))\n`)
+  await writeFile(dupB, `import { test } from '@playwright/test'\n test('same title', () => { throw Error('from-b') })\n`)
+  const dup = spawnSync('./runner/runner', ['--json', '--reuse-browser', '--workers', '1', dupA, dupB], {
+    encoding: 'utf8', env: { ...process.env, TMPDIR: dir }, timeout: 45000
+  })
+  assert.equal(dup.status, 1, dup.stderr)
+  const dupReport = JSON.parse(dup.stdout)
+  assert.equal(dupReport.specs[0].outcome, 'expected')
+  assert.match(dupReport.specs[0].attempts[0].stdout, /from-a/)
+  assert.equal(dupReport.specs[1].outcome, 'unexpected')
+  assert.match(dupReport.specs[1].attempts[0].stderr, /from-b/)
+  // Importing a later file must not change what the first test sees.
+  await writeFile(join(dir, 'count.mts'), 'let n = 0; export const next = () => ++n; export const current = () => n;')
+  const counted = []
+  for (const name of ['a', 'b', 'c']) {
+    counted.push(join(dir, `count-${name}.spec.mts`))
+    await writeFile(counted.at(-1), `import { test, expect } from '@playwright/test'
+      import { next, current } from './count.mts'
+      const own = next()
+      test('own state ${name}', () => expect(current()).toBe(own))
+    `)
+  }
+  function direct(code, ...args) {
+    const child = spawnSync('./runner/runner', ['--json', '--reuse-browser', ...args], {
+      encoding: 'utf8', env: { ...process.env, TMPDIR: dir }, timeout: 45000
+    })
+    assert.equal(child.status, code, child.stdout + child.stderr)
+    return JSON.parse(child.stdout)
+  }
+  for (const workers of ['1', '2'])
+    assert.equal(direct(0, '--workers', workers, ...counted).stats.expected, 3)
+  // A file without selected tests still reports that its host failed.
+  const failing = join(dir, 'failing.spec.mts')
+  await writeFile(failing, `import { test } from '@playwright/test'
+    process.exitCode = 17
+    test('unselected', () => {})
+  `)
+  for (const files of [[counted[0], failing], [counted[0], failing, counted[1]]]) {
+    const report = direct(1, '--workers', '2', '--filter', 'own state a', ...files)
+    assert.deepEqual(report.stats, { expected: 1, unexpected: 1, flaky: 0 })
+    const broken = report.specs.find(s => s.path === failing)
+    assert.match(JSON.stringify(broken), /Discovery failed/)
+  }
+  const stopped = direct(1, '--workers', '2', '-x', '--filter', 'own state a', counted[0], failing)
+  assert.equal(stopped.stats.expected, 0)
+  assert.equal(stopped.stats.unexpected, 1)
+
+  const pools = ['a', 'b'].map(name => join(dir, name + '-worker.spec.mts'))
+  for (const [i, file] of pools.entries())
+    await writeFile(file, `import { test as base, expect } from '@playwright/test'
+      const test = base.extend({ worker: [async ({}, use) => {
+        expect(globalThis.firstWorker).toBe(undefined)
+        globalThis.firstWorker = ${i}
+        await use(${i})
+      }, { scope: 'worker' }] })
+      test('pool ${i}', ({worker}) => expect(worker).toBe(${i}))
+    `)
+  assert.equal(direct(0, '--workers', '1', ...pools).stats.expected, 2)
+  // A context fixture behind another one runs before the page exists.
+  await writeFile(spec, `import { test as base, expect } from '@playwright/test'
+    const test = base.extend({
+      setup: async ({ context }, use) => use(context.pages().length),
+      helper: async ({ setup }, use) => use(setup),
+    })
+    test('pages', async ({ helper, page }) => {
+      expect(helper).toBe(0)
+      expect(page.context().pages()).toEqual([page])
+    })
+  `)
+  run(0)
   await writeFile(spec, `import { test, expect } from '@playwright/test'
     test('retry in a clean process', async (_, info) => {
       console.log(process.pid)

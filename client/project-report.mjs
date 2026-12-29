@@ -1,12 +1,9 @@
 import { followAttempts } from './report-live.mjs';
 import { failureOutput, failureReport, flag, htmlArchive, onlyFailures } from './report-filter.mjs';
-import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
-import { junit } from './report-junit.mjs';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { htmlReport, junitReport } from './project-output.mjs';
 
 const builtins = new Set(['blob','perfetto','list','line','dot','json','null','junit','html','github','failures']);
 const stream = text => text ? [{text}] : [];
@@ -286,6 +283,7 @@ export async function reporters(setting, config, values) {
           continue;
         }
         if (name === 'perfetto') {
+          const { perfettoPath, writePerfetto } = await import('./report-perfetto.mjs');
           writePerfetto(perfettoPath(process.env, dir, options?.outputFile, process.cwd()), data);
           continue;
         }
@@ -293,13 +291,15 @@ export async function reporters(setting, config, values) {
         const filtered = onlyFailures(name, options, process.env, values.list);
         const view = filtered ? failureReport(data) : data;
         if (name === 'html') {
+          const { htmlReport } = await import('./project-output.mjs');
           htmlReport(view, resolve(dir, options?.outputFolder ?? 'playwright-report'), await htmlArchive(view));
           continue;
         }
         const outputFile = options?.outputFile ?? process.env['PLAYWRIGHT_' + name.toUpperCase() + '_OUTPUT_FILE'];
         const text = name === 'json' ? JSON.stringify(view, null, 2) + '\n' :
-          filtered ? junit(view,{options:options ?? {},onlyFailures:true,env:{},configDir:dir,
-            cwd:process.cwd(),path:outputFile && resolve(dir, outputFile)}, path => path) : junitReport(view, options);
+          filtered ? (await import('./report-junit.mjs')).junit(view,{options:options ?? {},onlyFailures:true,env:{},configDir:dir,
+            cwd:process.cwd(),path:outputFile && resolve(dir, outputFile)}, path => path)
+            : (await import('./project-output.mjs')).junitReport(view, options);
         if (outputFile) {
           const path = resolve(dir, outputFile);
           mkdirSync(dirname(path), {recursive:true});

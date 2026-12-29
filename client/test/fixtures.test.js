@@ -146,6 +146,20 @@ test('FixturePool dependency ordering, diamond reuse, overrides (super), and rev
   ]);
 });
 
+test('FixturePool finds a context behind other fixtures, but not behind the page', () => {
+  const pool = FixturePool.createBase({
+    context: { fn: async ({}, use) => use() },
+    page: { fn: async ({ context }, use) => use(context) },
+  }).extend({
+    setup: async ({ context }, use) => use(context),
+    helper: async ({ setup }, use) => use(setup),
+    model: async ({ page }, use) => use(page),
+  }).extend({ helper: async ({ helper }, use) => use(helper) });
+  assert.equal(pool.reaches(['helper', 'page'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['context'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['model', 'page'], 'context', 'page'), false);
+});
+
 test('FixturePool detects cycles, missing super, scope mismatches, and worker->test deps', async () => {
   const pool = FixturePool.createBase().extend({
     a: async ({ b }, use) => use(b),
@@ -760,4 +774,23 @@ test('async describe registers nested fixtures in the right suite and surfaces d
   const failed = runHost(broken, 'list');
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /async registration failed/);
+});
+
+test('standby launch respects an executable selected by the spec', async t => {
+  const dir = withTempDir(t);
+  const file = writeSpec(dir, 'env.spec.mts', `
+    import { test, expect } from '@playwright/test';
+    process.env.CHROMIUM = 'changed-chromium';
+    test('env', async ({page}) => expect(await page.title()).toBe('changed-chromium'));
+  `);
+  const result = await runServe('', [{file, title:'env', retry:0}], {env:{BLOOD_PRELAUNCH:'1'}});
+  assert.equal(result.lines[0]?.ok, true, JSON.stringify(result));
+});
+
+test('the precreated page fixture waits for binding setup', async () => {
+  const {createBaseFixturePool} = await import('../test.js');
+  const page = {_bindingSetup:Promise.reject(Error('binding failed'))};
+  const context = {_precreatedPage:page};
+  const fixture = createBaseFixturePool().get('page');
+  await assert.rejects(fixture.fn({context}, () => assert.fail('test ran before binding setup')), /binding failed/);
 });

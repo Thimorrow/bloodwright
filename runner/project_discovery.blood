@@ -73,17 +73,26 @@ test "project discovery rejects missing files, switched identities and ambiguous
 // A configured project needs one module cache during discovery. Only then
 // can two files tell a shared fixture from separate factory invocations.
 @derive(std.Json)
-priv struct ProjectTitle {
+struct ProjectTitle {
     title: str
     locks: Vec<str>
     worker: str
 }
 
 @derive(std.Json)
-priv struct ProjectFile {
+struct ProjectFile {
     path: str
     titles: Vec<ProjectTitle>
     error: str
+}
+
+fn valid_project_files(paths: Vec<str>, files: Vec<ProjectFile>) -> bool {
+    if files.len() != paths.len() { return false }
+    for i in 0..paths.len() {
+        let file = files[i]
+        if file.path != paths[i] || (!file.error.is_empty() && !file.titles.is_empty()) { return false }
+    }
+    true
 }
 
 priv fn file_catalog(paths: Vec<str>) -> Vec<ProjectFile>
@@ -93,19 +102,12 @@ priv fn file_catalog(paths: Vec<str>) -> Vec<ProjectFile>
     let output = std.sys.Process.run_status(cmd)?
     if output.status != .Code(0) { fail std.sys.io(.Invalid, "Discovery failed: ${output.stderr}") }
     let files = std.json.decode<Vec<ProjectFile>>(output.stdout) ?? []
-    if files.len() != paths.len() { fail std.sys.io(.Invalid, "Incomplete project catalog") }
-    for i in 0..paths.len() {
-        let file = files[i]
-        if file.path != paths[i] || (!file.error.is_empty() && !file.titles.is_empty()) {
-            fail std.sys.io(.Invalid, "Mismatched project catalog")
-        }
-    }
+    if !valid_project_files(paths, files) { fail std.sys.io(.Invalid, "Mismatched project catalog") }
     files
 }
 
-priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.sys.Fs } {
+fn project_paths(options: Options, mut jobs: Vec<Job>) -> Vec<str> needs { std.sys.Fs } {
     let paths: Vec<str> = []
-    let jobs: Vec<Job> = []
     for path in options.specs {
         if options.forbid_only {
             let text = std.sys.Fs.read_text(path) ?? ""
@@ -116,13 +118,10 @@ priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.
         }
         paths.push(path.clone())
     }
-    if paths.is_empty() { return move jobs }
-    let files = try { file_catalog(paths)? } catch {
-        std.sys.IoError {kind, path} => {
-            jobs.push(.DiscoveryError {path:paths[0].clone(), error:if path.is_empty() { kind.message() } else { path.clone() }})
-            return move jobs
-        }
-    }
+    paths
+}
+
+fn append_project_jobs(options: Options, move files: Vec<ProjectFile>, mut jobs: Vec<Job>) {
     let engines = project_browsers(options)
     for file in move files {
         if !file.error.is_empty() {
@@ -140,5 +139,18 @@ priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.
             }
         }
     }
+}
+
+priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.sys.Fs } {
+    let jobs: Vec<Job> = []
+    let paths = project_paths(options, mut jobs)
+    if paths.is_empty() { return move jobs }
+    let files = try { file_catalog(paths)? } catch {
+        std.sys.IoError {kind, path} => {
+            jobs.push(.DiscoveryError {path:paths[0].clone(), error:if path.is_empty() { kind.message() } else { path.clone() }})
+            return move jobs
+        }
+    }
+    append_project_jobs(options, move files, mut jobs)
     jobs
 }

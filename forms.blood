@@ -132,7 +132,7 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
             if !action.starts_with("ariaSnapshot") || !(context_gone(message) || message.contains("Inspected target navigated or closed")) {
                 fail BrowserError { message }
             }
-            let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+            p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
             return "~document changed during ARIA snapshot"
         },
         _ => ?
@@ -162,6 +162,9 @@ fn Page.set_highlights(mut p: Page, frame: str, items: str) needs { std.sys.Cloc
     defer { p.session = home; p.world = ""; p.scope = "" }
     if !frame.is_empty() { p.enter_handle_frame(frame)? }
     let id = p.probe()?
-    let body = "function(){const items=JSON.parse(${std.json.encode(items)});this.dom.setHighlights(items.map(([text,cssStyle])=>({selector:this.dom.parseSelector(text),cssStyle})));return ''}"
-    let _ = p.invoke(id, body)?
+    let show = "const items=JSON.parse(${std.json.encode(items)});if(!this.dom.setHighlights)return items.length?'extend':'';this.dom.setHighlights(items.map(([text,cssStyle])=>({selector:this.dom.parseSelector(text),cssStyle})));return ''"
+    // The first highlight in a document has to bring the code that draws it.
+    if p.invoke(id, "function(){$show}")? == "extend" {
+        let _ = p.invoke(id, "function(){this.extend(${dom_extension()});$show}")?
+    }
 }

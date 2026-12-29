@@ -4,8 +4,10 @@ import { TimeoutError, throwIfAborted } from './errors.js';
 const CLOSED = 'Target page, context or browser has been closed';
 
 // A reply or event can arrive while no other command reads the browser pipe.
-// One loop serves every session, and stops once nobody is waiting.
+// One loop serves every session, and stops once nobody is waiting. A driver
+// that pushes events delivers both on its own, polling would only delay them.
 async function pump(driver) {
+  if (driver.pushEvents) return;
   const active = () => [...driver.sessions.values()].some(session => session._active());
   if (driver.sessionPump || !active()) return;
   driver.sessionPump = true;

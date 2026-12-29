@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin, Module } from 'node:module';
 import { basename, dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isCommonJS, transformModule } from './module-transform.mjs';
+import { isCommonJS, nativeFormat, transformModule } from './module-transform.mjs';
 
 const require = createRequire(new URL('../bench/package.json', import.meta.url));
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -51,11 +51,57 @@ function candidate(path, mapped = false) {
 const dependencies = new Map(['typescript/lib/typescript.js', 'json5'].map(name => [name, require.resolve(name)]));
 const dependency = name => require(dependencies.get(name));
 
+const styleExtensions = new Set(['.css', '.less', '.scss']);
+const tsconfigTransformCache = new Map();
+const nearestTsconfigCache = new Map();
+
+function findNearestTsconfig(dir) {
+  if (!nearestTsconfigCache.has(dir)) {
+    const found = ['tsconfig.json', 'jsconfig.json'].map(name => join(dir, name)).find(file);
+    nearestTsconfigCache.set(dir, found ?? (dir === dirname(dir) ? undefined : findNearestTsconfig(dirname(dir))));
+  }
+  return nearestTsconfigCache.get(dir);
+}
+
+function tsconfigNeedsTransform(fileName) {
+  const config = findNearestTsconfig(dirname(fileName));
+  if (!config) return false;
+  if (!tsconfigTransformCache.has(config)) {
+    // Only invoke the TypeScript compiler when tsconfig may change class-field
+    // lowering or inherits settings we cannot inspect without parsing.
+    let needs = true;
+    try {
+      const raw = readFileSync(config, 'utf8');
+      let settings;
+      try { settings = JSON.parse(raw); } catch { settings = dependency('json5').parse(raw); }
+      const { useDefineForClassFields, target } = settings?.compilerOptions ?? {};
+      needs = settings?.extends !== undefined || settings?.references !== undefined || useDefineForClassFields !== undefined ||
+        (target !== undefined && !/^(?:es202[2-9]|es20[3-9]\d|esnext)$/i.test(target));
+    } catch {}
+    tsconfigTransformCache.set(config, needs);
+  }
+  return tsconfigTransformCache.get(config);
+}
+
+export function fastResolve(next) {
+  return (specifier, context) => {
+    if (typeof specifier === 'string' && specifier.startsWith('file:') && !specifier.includes('/node_modules/') &&
+        /\.ts$/.test(specifier) && !/[?#]/.test(specifier) && !context.conditions?.includes?.('require') && !context.conditions?.has?.('require')) {
+      const target = fileURLToPath(specifier);
+      // Node identifies a module by its real path. Leave symlinks and other
+      // spellings of the URL to it, so that each file loads only once.
+      if (file(target) && realpathSync(target) === target && specifier === pathToFileURL(target).href)
+        return { url: specifier, format: 'module-typescript', shortCircuit: true };
+    }
+    return next(specifier, context);
+  };
+}
+
 export function loadProjectModule(url, context, next) {
   if (!url.startsWith('file:') || url.includes('/node_modules/') || !/\.(?:[cm]?ts|tsx|jsx?|css|less|scss)$/.test(url))
     return next(url, context);
+  const filePath = fileURLToPath(url);
   if (process.env.BLOOD_BUILD_EXTERNAL) {
-    const filePath = fileURLToPath(url);
     const patterns = JSON.parse(process.env.BLOOD_BUILD_EXTERNAL);
     if (patterns.some(p => matchesGlob(filePath, p) || (!p.includes('/') && !p.includes(sep) && matchesGlob(basename(filePath), p)))) {
       if (/\.(?:[cm]?ts|tsx)$/.test(filePath) && isCommonJS(filePath))
@@ -63,8 +109,26 @@ export function loadProjectModule(url, context, next) {
       return next(url, context);
     }
   }
-  return transformModule(dependency('typescript/lib/typescript.js'), url,
-    readFileSync(new URL(url), 'utf8'), context) ?? next(url, context);
+  const ext = extname(filePath);
+  if (styleExtensions.has(ext)) return { format: 'commonjs', source: '', shortCircuit: true };
+  if (ext === '.mjs' || ext === '.cjs') return next(url, context);
+  const commonjs = isCommonJS(filePath);
+  if (ext === '.js') {
+    if (!commonjs) return next(url, context);
+    const source = readFileSync(new URL(url), 'utf8');
+    if (!/\b(?:import|export)\b/.test(source)) return next(url, context);
+    return transformModule(dependency('typescript/lib/typescript.js'), url, source, context) ?? next(url, context);
+  }
+  const source = readFileSync(new URL(url), 'utf8');
+  // Use Node's native TypeScript stripping for ordinary TS modules so
+  // configured projects do not pay the full TypeScript compiler startup cost.
+  if ((ext === '.ts' || ext === '.mts' || ext === '.cts') && !process.env.BLOOD_INLINE_PROJECT &&
+      !tsconfigNeedsTransform(filePath)) {
+    const required = context?.conditions?.includes?.('require') || context?.conditions?.has?.('require');
+    const format = nativeFormat(filePath, source, required);
+    if (format) return { format, source, shortCircuit: true };
+  }
+  return transformModule(dependency('typescript/lib/typescript.js'), url, source, context) ?? next(url, context);
 }
 
 function readOptions(path, references = true) {
@@ -134,7 +198,9 @@ export function projectResolver(tsconfig, configFile) {
   function validate(entry) {
     const initial = tsconfig ?? nearest(dirname(entry));
     if (!initial) return;
-    try { dependency('json5').parse(readFileSync(initial, 'utf8')); }
+    const raw = readFileSync(initial, 'utf8');
+    try { JSON.parse(raw); return; } catch {}
+    try { dependency('json5').parse(raw); }
     catch (error) { throw Error('Failed to load tsconfig file at ' + initial + ': ' + error.message); }
   }
   function resolveModule(name, context, next) {
