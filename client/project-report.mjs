@@ -414,10 +414,12 @@ export async function reporters(setting, config, values) {
     steps:report.steps, begin,
     preprocesses:report.preprocesses && !values.list,
     // Reporters may still change the plan. The answer tells which tests of a file are left and what was declared on them.
-    async preprocess(specs, dependencies, keep, divide) {
+    async preprocess(specs, dependencies, keep, divide, failedBefore) {
       const root = modelFromSpecs(config, specs, dependencies), run = testRun(root, dependencies);
       try { await report.preprocess(root, run.api); } finally { run.close(); }
       if (divide && !run.customShards) keepTests(root, divide(root.allTests().map(test => Object.assign(test._spec, {annotated:test._planned}))), dependencies);
+      // Shards stay the same, whatever failed in them.
+      if (failedBefore) keepTests(root, new Set(root.allTests().map(test => test._spec).filter(spec => failedBefore.has(spec.id))), dependencies);
       keepProjects(root, keep(new Set(root.allTests().map(test => test.parent.project().id))));
       const changes = new Map();
       const left = new Set(root.allTests().map(test => test._spec));
@@ -456,7 +458,7 @@ export async function reporters(setting, config, values) {
           const text = value => value ? [{text:value}] : [];
           const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
             annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,
-            stdout:text(item.stdout), stderr:item.error ? [] : text(item.stderr)};
+            stdout:text(item.stdout), stderr:item.error && !item.errors?.length ? [] : text(item.stderr)};
           if (attempt) {
             attempt.done = true;
             report.endAttempt(attempt, data);

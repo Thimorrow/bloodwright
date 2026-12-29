@@ -91,7 +91,7 @@ export class CallbackClock {
   // The run was cancelled. Give up on the callback, but let the cleanup finish.
   interrupt() {
     this.interrupted = true;
-    this.running?.expire();
+    this.running?.expire(true);
   }
 
   startCleanup() {
@@ -124,9 +124,9 @@ export class CallbackClock {
     const info = this.info;
     let timer, reject, timedOut = false;
     const expiry = new Promise((_, fail) => { reject = fail; });
-    const expire = () => {
+    const expire = (interrupted = false) => {
       timedOut = true;
-      reject(this.interrupted ? new CallbackTimeout(INTERRUPTED) : timeoutError(kind, slot.timeout, fixture, location));
+      reject(interrupted ? new CallbackTimeout(INTERRUPTED) : timeoutError(kind, slot.timeout, fixture, location));
     };
     const arm = () => {
       clearTimeout(timer);
@@ -135,7 +135,7 @@ export class CallbackClock {
       const left = slot.timeout - slot.elapsed - (performance.now() - running.start);
       this.notify(Math.min(4294967295, Math.max(1, Math.ceil(left))));
       if (left <= 0) expire();
-      else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
+      else timer = setTimeout(() => expire(), Math.min(2147483647, Math.ceil(left)));
     };
     this.running = Object.assign(running, {arm, expire});
     info._startedMono = running.start - slot.elapsed;
@@ -147,7 +147,7 @@ export class CallbackClock {
     };
     try {
       arm();
-      if (this.interrupted && !this.cleanup) expire();
+      if (this.interrupted && !this.cleanup) expire(true);
       if (timedOut) return await expiry;
       const task = Promise.resolve().then(callback);
       task.catch(error => { if (timedOut) this.lateErrors.push(error); });

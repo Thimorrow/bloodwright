@@ -6,6 +6,7 @@ export function shardWeights(value, total) {
   const weights = value.split(':').map(part => parseInt(part, 10));
   if (weights.some(weight => !(weight >= 0))) throw Error('PWTEST_SHARD_WEIGHTS="' + value + '" weights must be non-negative numbers');
   if (weights.length !== total) throw Error('PWTEST_SHARD_WEIGHTS number of weights must match the shard total of ' + total);
+  if (!weights.some(Boolean)) throw Error('PWTEST_SHARD_WEIGHTS="' + value + '" needs at least one positive weight');
   return weights;
 }
 

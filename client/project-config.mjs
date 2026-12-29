@@ -64,8 +64,8 @@ export function validateConfig(file, config) {
   }
   if (shard !== undefined && shard !== null) {
     if (!object(shard)) fail('config.shard must be an object');
-    if (!count(shard.total) || shard.total < 1) fail('config.shard.total must be a positive number');
-    if (!count(shard.current) || shard.current < 1 || shard.current > shard.total)
+    if (!Number.isInteger(shard.total) || shard.total < 1) fail('config.shard.total must be a positive number');
+    if (!Number.isInteger(shard.current) || shard.current < 1 || shard.current > shard.total)
       fail('config.shard.current must be a positive number, not greater than config.shard.total');
   }
   check(config, 'config', 'tsconfig', text, 'a string');

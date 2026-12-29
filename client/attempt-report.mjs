@@ -105,7 +105,7 @@ export const excluded = (project, path, title) => Boolean(project.planned) && !O
 // The nearest describe block decides, otherwise the project.
 export function entryRetries(project, entry) {
   const retries = entry.scopes.findLast(scope => scope.retries !== undefined)?.retries;
-  return retries === undefined ? project.retryRules : retryRules(retries);
+  return retries === undefined ? project.retryRules ?? retryRules(project.retries ?? 0) : retryRules(retries);
 }
 
 const allHooks = scope => Boolean(scope.beforeAll?.length || scope.afterAll?.length);

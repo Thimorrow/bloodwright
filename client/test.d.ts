@@ -573,7 +573,18 @@ export interface FullResult {
   duration: number;
 }
 
+/** Changes the plan before the first test. Setup and teardown projects cannot be changed. */
+export interface TestRun {
+  exclude(test: TestCase | Suite): void;
+  fail(test: TestCase | Suite, reason?: string): void;
+  fixme(test: TestCase | Suite, reason?: string): void;
+  skip(test: TestCase | Suite, reason?: string): void;
+  mode(suite: Suite): 'serial' | 'parallel' | 'default';
+  skipSharding(): void;
+}
+
 export interface Reporter {
+  preprocess?(params: { config: FullConfig; suite: Suite; testRun: TestRun }): Promise<void> | void;
   onBegin?(config: FullConfig, suite: Suite): void;
   onTestBegin?(test: TestCase, result: TestResult): void;
   onStdOut?(chunk: string | Buffer, test?: TestCase, result?: TestResult): void;
@@ -653,7 +664,7 @@ export interface PlaywrightTestProject<Options = {}> {
   /** Skip all snapshot comparisons. */
   ignoreSnapshots?: boolean;
   timeout?: number;
-  retries?: number;
+  retries?: number | { count: number; condition?: RegExp }[];
   repeatEach?: number;
   workers?: number | `${number}%`;
   webServer?: TestConfigWebServer | TestConfigWebServer[];

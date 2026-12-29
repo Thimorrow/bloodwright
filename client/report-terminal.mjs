@@ -236,6 +236,8 @@ class TerminalReporter {
     if (!this.failureIndex.has(test)) this.failureIndex.set(test, this.failureIndex.size + 1);
     return this.failureIndex.get(test);
   }
+  // Failures which waited for a retry that never came.
+  neverRetried() { return this.suite?.allTests().filter(test => this.willRetry(test)) ?? []; }
   willRetry(test) { return test.outcome() === 'unexpected' && test.results.length <= test.retries; }
   slowTests() {
     const limit = this.config.reportSlowTests;
@@ -467,6 +469,7 @@ export class LineReporter extends TerminalReporter {
   onEnd(result) {
     if (this.begun) this.erase();
     super.onEnd(result);
+    for (const test of this.neverRetried()) this.write(this.failure(test, ++this.failures) + '\n\n');
     this.epilogue(false);
   }
 }
@@ -564,6 +567,9 @@ export class GitHubReporter extends TerminalReporter {
     if (this.willRetry(test)) return;
     const interrupted = test.results.some(item => item.status === 'interrupted') && test.results.some(item => item.error);
     if (!['unexpected','flaky'].includes(test.outcome()) && !interrupted) return;
+    this.annotate(test);
+  }
+  annotate(test) {
     ++this.count;
     process.stdout.write('\n');
     for (const item of test.results) for (const {message, location} of resultErrors(this.screen, test, item)) {
@@ -576,6 +582,7 @@ export class GitHubReporter extends TerminalReporter {
   onError(error) { this.log('error', formatError(this.screen, error).message); }
   onEnd(result) {
     super.onEnd(result);
+    for (const test of this.neverRetried()) this.annotate(test);
     for (const [name, ms] of this.slowTests()) {
       const file = workspacePath(join(process.cwd(), name));
       this.log('warning', file + ' took ' + duration(ms), {title:'Slow Test', file});

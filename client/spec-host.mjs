@@ -557,7 +557,10 @@ async function loadSpec() {
     }
   } else await import(pathToFileURL(specFile).href);
   await finishDiscovery();
-  if (project) checkFixtures();
+  if (!project) return;
+  checkFixtures();
+  // Checking resolves the options of test.use(), which can reveal wrong declarations.
+  await finishDiscovery();
 }
 
 function formatErrors(errors) {
@@ -828,7 +831,10 @@ class WorkerSession {
         const errors = flatten(failures(result.errors)).map(plainTimeout).filter(error => !interrupted || !error.message?.endsWith(INTERRUPTED));
         writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
         const {testId, retry, duration, status, expectedStatus, annotations, timeout, attachments} = info;
-        journal({testId, retry, finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
+        // The MCP host has no plan and learns the full title from the event.
+        const label = project.testMcp && (project.name ? '[' + project.name + '] › ' : '') +
+          relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
+        journal({testId, retry, ...(label && {key:JSON.stringify([project.id, info.file, label, retry])}), finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
           attachments:attachments.map(({body, ...item}) => ({...item, body:body?.toString('base64')}))});
         const kept = project.preserveOutput !== 'never' && (project.preserveOutput !== 'failures-only' || !result.ok);
         if (!kept && info._ownOutput) rmSync(info._ownOutput, {recursive:true, force:true});
@@ -1479,8 +1485,8 @@ function recordStop(title, {ok, blocked}, repeat) {
   for (const [i, {scope, path}] of stopRecords(registry.get(title), repeat).entries()) {
     const setup = i === blocked - 1;
     if (!ok && (setup || scope.mode === 'serial')) writeFileSync(path, JSON.stringify({title, setup}), {mode:0o600});
-    // A retry which passes frees the rest of a serial group.
-    else if (ok && scope.mode === 'serial' && readRecord(path)?.title === title && !readRecord(path).setup) rmSync(path);
+    // A retry which passes frees the rest of the group.
+    else if (ok && readRecord(path)?.title === title) rmSync(path);
   }
 }
 
@@ -1493,6 +1499,8 @@ async function serve() {
   const write = process.stdout.write.bind(process.stdout);
   const logs = new AsyncLocalStorage();
   let activeOutput, session;
+  // Late output still belongs to the attempt which caused it.
+  const owners = new WeakMap();
   for (const stream of ['stdout', 'stderr']) {
     const original = process[stream].write.bind(process[stream]);
     process[stream].write = (chunk, encoding, callback) => {
@@ -1512,7 +1520,8 @@ async function serve() {
       if (!inline && current && current[stream].length < 262144) {
         const text = String(chunk).slice(0, 262144 - current[stream].length);
         current[stream] += text;
-        if (!project?.liveQuiet) journal({stream, testId:session?.attemptInfo?.testId, retry:session?.attemptInfo?.retry, ...streamData(chunk, encoding)});
+        const owner = owners.get(current) ?? session?.attemptInfo;
+        if (!project?.liveQuiet) journal({stream, testId:owner?.testId, retry:owner?.retry, ...streamData(chunk, encoding)});
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
@@ -1582,6 +1591,7 @@ async function serve() {
           if (activeOutput === output) write('!');
         };
         const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow, repeat}));
+        if (session.attemptInfo) owners.set(output, session.attemptInfo);
         if (result.blocked) output.blocked = result.blocked;
         if (inline) {
           if (session.lastInfo?._clock?.retire) output.retire = true;

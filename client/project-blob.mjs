@@ -301,6 +301,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       }
     }
     let begun = false;
+    const own = [];
     for (const {method, params:p} of events.slice(2, -1)) {
       if (method === 'onProject' && !begun) {
         const {suites, webServer: _webServer, ...project} = p.project;
@@ -314,12 +315,15 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
         if (project.snapshotDir) project.snapshotDir = resolveDir(rootDir, project.snapshotDir);
         project.webServer = [];
         projects.push(project);
+        own.push(project);
         collect(suites, null, project);
       } else if (method === 'onBegin' && !begun) begun = true;
       else if (method === 'onError') {
         const err = patchError(p.error, foreign, sourceRoot, override);
-        const project = p.workerInfo && projects.find(project => project.name === p.workerInfo.projectName);
-        const worker = project && {worker:{workerIndex:p.workerInfo.workerIndex, parallelIndex:p.workerInfo.parallelIndex, project}};
+        const project = p.workerInfo && own.find(project => project.name === p.workerInfo.projectName);
+        const workerIndex = p.workerInfo?.workerIndex >= 0 ? p.workerInfo.workerIndex + firstWorker : p.workerInfo?.workerIndex;
+        if (workerIndex >= 0) workerIndexes = Math.max(workerIndexes, workerIndex + 1);
+        const worker = project && {worker:{workerIndex, parallelIndex:p.workerInfo.parallelIndex, project}};
         errors.push(errorPrefix ? {
           ...err, ...worker,
           ...(err.message !== undefined && {message:errorPrefix + err.message}),

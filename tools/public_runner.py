@@ -130,7 +130,7 @@ def main():
                    f'--global-timeout={args.seconds * 1000}', *('/' + name.replace('.', r'\.') + '$' for name in names)]
         if args.grep:
             command.append('--grep=' + args.grep)
-        subprocess.run(command, cwd=work, env=env, timeout=args.seconds + 60, stdout=subprocess.DEVNULL)
+        code = subprocess.run(command, cwd=work, env=env, timeout=args.seconds + 60, stdout=subprocess.DEVNULL).returncode
         report = json.loads(raw.read_text())
         cases = rows(report)
         args.out.write_text(json.dumps({'cli': args.cli, 'errors': report['errors'], 'cases': cases}, indent=1) + '\n')
@@ -146,7 +146,7 @@ def main():
         print(name, dict(counts))
     total = Counter(case['outcome'] for case in cases.values())
     print(args.out, dict(total), *(error['message'][:300] for error in report['errors']))
-    return int(bool(report['errors'] or not cases or total['unexpected']))
+    return int(bool(code or report['errors'] or not cases or total['unexpected']))
 
 
 if __name__ == '__main__':

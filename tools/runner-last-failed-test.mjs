@@ -205,6 +205,47 @@ try {
     twins([], 1);
     assert.deepEqual(readdirSync(join(dir, 'twins/test-results/a-a-b')).filter(name => name === 'proof'), ['proof']);
 
+    // A reporter which looks at the plan changes neither the shards nor their failures.
+    const observed = project('planned', {'plan.mjs':'export default class { preprocess() {} }', 'a.spec.ts':load + say('good') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n",
+      'playwright.config.mjs':"export default {workers:1, fullyParallel:true, reporter:[['line'], ['./plan.mjs']]};"});
+    observed(['--shard=2/2'], 1);
+    assert.deepEqual(observed(['--shard=2/2', '--last-failed'], 1).ran, ['bad']);
+    assert.match(observed(['--shard=1/2', '--grep=nothing'], 1).output, /No tests found/);
+
+    const weights = project('weights', {'playwright.config.mjs':"process.env.PWTEST_SHARD_WEIGHTS = '0:0'; export default {};", 'a.spec.ts':load + say('first')});
+    assert.match(weights(['--shard=1/2'], 1).output, /needs at least one positive weight/);
+    const fraction = project('fraction', {'playwright.config.mjs':'export default {shard:{current:1.5, total:2}};', 'a.spec.ts':load + say('first')});
+    assert.match(fraction([], 1).output, /config\.shard\.current must be a positive number/);
+
+    // A beforeAll which works in the retry gives the rest of its group back.
+    const recovered = project('recovered', {'a.spec.ts':load + `
+      test.describe('group', () => {
+        test.beforeAll(({}, info) => { if (!info.retry) throw Error('not yet'); });
+        ${say('first')} ${say('second')}
+      });`});
+    assert.deepEqual(recovered(['--retries=1', '--workers=1']).ran, [' first', ' second']);
+
+    const scope = project('scope', {'a.spec.ts':load + `
+      const own = test.extend({shared:[async ({}, use) => use(1), {scope:'worker'}]});
+      own.use({shared:[async ({}, use) => use(2), {scope:'test'}]});
+      own('uses it', ({shared}) => { console.log('%%' + shared); });`});
+    assert.match(scope([], 1).output, /Fixture "shared" has already been registered as a \{ scope: 'worker' \} fixture/);
+
+    // Output of a finished test and of its children stays with that test.
+    const owned = project('owned', {'playwright.config.mjs':"export default {workers:1};",
+      'owner.mjs':"export default class { onStdOut(chunk, test) { for (const [word] of String(chunk).matchAll(/late-\\w+/g)) process.stdout.write('%%' + word + ' ' + test?.title + '\\n'); } }",
+      'a.spec.ts':load + `import { spawn } from 'node:child_process';
+        test('starts', () => {
+          setTimeout(() => console.log('late-timer'), 300);
+          spawn(process.execPath, ['-e', "setTimeout(() => console.log('late-child'), 200)"], {stdio:'inherit'});
+        });
+        test('waits', async () => {
+          const child = spawn(process.execPath, ['-e', "console.log('late-own')"], {stdio:'inherit'});
+          await new Promise(resolve => child.once('exit', resolve));
+          await new Promise(resolve => setTimeout(resolve, 900));
+        });`});
+    assert.deepEqual(owned(['--reporter=./owner.mjs']).ran.sort(), ['late-child starts', 'late-own waits', 'late-timer starts']);
+
     // A failure ends its serial group and a broken beforeAll its own group, although a new worker runs the next tests.
     const fails = (title, body = "throw Error('no');") => "test('" + title + "', ({}, info) => { console.log('%%" + title + "' + info.retry); " + body + ' });\n';
     const groups = project('groups', {'a.spec.ts':load + `

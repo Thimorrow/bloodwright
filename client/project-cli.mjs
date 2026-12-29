@@ -338,14 +338,14 @@ Playwright projects
           selected = closure(selected, own.filter(entry => entry.listed?.specs.length || entry.listed?.status));
         }
         // Shards stay the same, whatever failed in them.
-        if (failedBefore) for (const entry of selected.filter(entry => !entry.dependency)) {
+        if (failedBefore && !output.preprocesses) for (const entry of selected.filter(entry => !entry.dependency)) {
           const specs = (await listProject(entry))?.specs ?? [];
           collectResults(entry.resultsDir, specs, entry);
           entry.planned = {};
           for (const spec of specs) if (failedBefore.has(spec.id)) (entry.planned[spec.path] ??= {})[spec.title] = [];
           if (entry.listed) entry.listed.specs = specs.filter(spec => !excluded(entry, spec.path, spec.title));
         }
-        if (failedBefore) selected = closure(selected, selected.filter(entry => !entry.dependency && Object.keys(entry.planned).length));
+        if (failedBefore && !output.preprocesses) selected = closure(selected, selected.filter(entry => !entry.dependency && Object.keys(entry.planned).length));
         const catalog = [];
         for (const entry of selected) {
           const listed = await listProject(entry);
@@ -357,10 +357,11 @@ Playwright projects
         const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
         if (!output.preprocesses) output.begin(catalog, dependencies);
         else {
+          unmatched = !catalog.some(spec => !dependencies.has(spec.projectId));
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
             selected = closure(selected, selected.filter(entry => !entry.dependency && left.has(entry.project.id)));
             return new Set(selected.map(entry => entry.project.id));
-          }, divide);
+          }, divide, failedBefore);
           custom = customShards;
           for (const entry of selected) entry.planned = changes.get(entry.project.id);
         }
@@ -374,7 +375,8 @@ Playwright projects
         let job = prepare(entry, values.list || blocked);
         if (!job) continue;
         // A describe block can ask for more retries than its project.
-        if (!values.list && !blocked && job.files.some(file => /\bretries\b/.test(readFileSync(file, 'utf8')))) {
+        // shortcut: without a listing only the files themselves are searched, list every file first if imported helpers matter
+        if (!values.list && !blocked && (entry.listed || job.files.some(file => /\bretries\b/.test(readFileSync(file, 'utf8'))))) {
           if (!entry.listed) await execute(job.listing, job.manifest, controller.signal, true);
           entry.retries = Math.max(0, ...discoveredSpecs(entry.resultsDir, job.files, entry, 1).map(spec => maxRetries(spec.definition.retryRules)));
           job = prepare(entry, false);
