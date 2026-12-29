@@ -109,6 +109,10 @@ test('a merge writes one blob again and never over its inputs', t => {
   const before = readFileSync(join(dir,'merged/report.zip'));
   assert.match(run([pw,'merge-reports','--reporter=blob','merged'],1,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'}).stderr,/Conflicting report destination/);
   assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
+  symlinkSync('merged',join(dir,'linked'));
+  for (const target of ['merged/report.zip','linked/report.zip'])
+    assert.match(run([pw,'merge-reports','--reporter=perfetto','merged'],1,{PLAYWRIGHT_PERFETTO_OUTPUT_FILE:target}).stderr,/Conflicting report destination/);
+  assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
 });
 
 test('built-in reporters show the steps of a test', t => {

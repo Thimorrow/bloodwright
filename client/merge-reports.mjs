@@ -1,6 +1,6 @@
 // Merge trusted local v2 reports. Never load a project or run test callbacks
 // implicitly. Only an explicit --config loads user code.
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -45,8 +45,11 @@ async function main() {
   const configDir = configFile ? dirname(configFile) : process.cwd();
   const extra = process.env.PW_TEST_REPORTER;
   const reporter = [...reporterEntries(values.reporter || (config.reporter ?? 'list')), ...extra ? [[extra]] : []];
-  const targets = reporter.map(([name, options]) => reportTarget(name, options, configDir)).filter(Boolean);
-  const conflict = targets.find((path, index) => files.includes(path) || targets.indexOf(path) !== index);
+  // The same file can have several paths through links.
+  const real = path => existsSync(path) ? realpathSync(path) : path;
+  const targets = reporter.map(([name, options]) => reportTarget(name, options, configDir)).filter(Boolean).map(real);
+  const inputs = files.map(real);
+  const conflict = targets.find((path, index) => inputs.includes(path) || targets.indexOf(path) !== index);
   if (conflict) throw Error('Conflicting report destination: ' + conflict);
   const settled = {configFile, quiet:config.quiet ?? false, reporter,
     reportSlowTests:config.reportSlowTests === undefined ? {max:5, threshold:300_000} : config.reportSlowTests};

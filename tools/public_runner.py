@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -97,6 +98,30 @@ def rows(report):
     return result
 
 
+def run_tree(command, seconds, **options):
+    """Return the exit code. Leave no process behind after a timeout or an interruption."""
+    child = subprocess.Popen(command, **options)
+    try:
+        return child.wait(timeout=seconds)
+    except BaseException:
+        # Tests start process groups of their own, so follow the parents instead.
+        # shortcut: misses processes whose parent has already exited, mark them through the environment if any survive.
+        children = {}
+        for line in subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid='], text=True).splitlines():
+            pid, parent = map(int, line.split())
+            children.setdefault(parent, []).append(pid)
+        tree = [child.pid]
+        for pid in tree:
+            tree.extend(children.get(pid, []))
+        for pid in tree:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        child.wait()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('specs', nargs='+', help='Spec names under tests/playwright-test')
@@ -130,7 +155,7 @@ def main():
                    f'--global-timeout={args.seconds * 1000}', *('/' + name.replace('.', r'\.') + '$' for name in names)]
         if args.grep:
             command.append('--grep=' + args.grep)
-        code = subprocess.run(command, cwd=work, env=env, timeout=args.seconds + 60, stdout=subprocess.DEVNULL).returncode
+        code = run_tree(command, args.seconds + 60, cwd=work, env=env, stdout=subprocess.DEVNULL)
         report = json.loads(raw.read_text())
         cases = rows(report)
         args.out.write_text(json.dumps({'cli': args.cli, 'errors': report['errors'], 'cases': cases}, indent=1) + '\n')

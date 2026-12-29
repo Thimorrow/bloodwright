@@ -3,7 +3,7 @@
 // passes the content on as output of the test, also for synchronous calls.
 import { AsyncResource } from 'node:async_hooks';
 import childProcess from 'node:child_process';
-import { closeSync, openSync, readSync, fstatSync, unlinkSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 
@@ -14,6 +14,7 @@ export function captureChildOutput(dir) {
   const captures = new Set();
   let count = 0;
   // Every child has its own files, whose content belongs to the test which started it.
+  // They are open here only while it starts, so many children do not reach the limit of open files.
   function redirect(stdio) {
     const list = typeof stdio === 'string' ? [stdio, stdio, stdio] : stdio;
     if (!Array.isArray(list)) return {stdio};
@@ -21,8 +22,7 @@ export function captureChildOutput(dir) {
     function open(target) {
       if (!files.has(target)) {
         const path = join(dir, '.child-' + process.pid + '-' + count++);
-        files.set(target, {fd:openSync(path, 'a+', 0o600), position:0});
-        unlinkSync(path);
+        files.set(target, {path, fd:openSync(path, 'a', 0o600), position:0});
       }
       return files.get(target).fd;
     }
@@ -37,19 +37,23 @@ export function captureChildOutput(dir) {
   }
   function read({files, write}) {
     for (const [target, file] of files) {
-      const size = fstatSync(file.fd).size - file.position;
+      const size = statSync(file.path).size - file.position;
       if (size <= 0) continue;
-      const data = Buffer.alloc(size);
-      file.position += readSync(file.fd, data, 0, size, file.position);
+      const data = Buffer.alloc(size), fd = openSync(file.path, 'r');
+      try { file.position += readSync(fd, data, 0, size, file.position); }
+      finally { closeSync(fd); }
       write(target, data);
     }
   }
-  // Its own children can write after a process has exited, so files stay open until the test ends.
+  function started(capture) {
+    for (const {fd} of capture?.files.values() ?? []) closeSync(fd);
+  }
+  // Its own children can write after a process has exited, so files stay until the test ends.
   function flush() {
     for (const capture of captures) {
       read(capture);
       if (!capture.exited) continue;
-      for (const {fd} of capture.files.values()) closeSync(fd);
+      for (const {path} of capture.files.values()) unlinkSync(path);
       captures.delete(capture);
     }
   }
@@ -58,9 +62,12 @@ export function captureChildOutput(dir) {
     // Our own driver logs to the host, not to the test.
     const {stdio, capture} = options?.keepStdio ? options : redirect(options?.stdio);
     if (capture) this.once('exit', () => { capture.exited = true; if (captures.has(capture)) read(capture); });
-    const failed = spawn.call(this, {...options, stdio});
-    if (failed && capture) capture.exited = true;
-    return failed;
+    let failed = true;
+    try { return failed = spawn.call(this, {...options, stdio}); }
+    finally {
+      started(capture);
+      if (failed && capture) capture.exited = true;
+    }
   };
   for (const name of ['spawnSync','execSync','execFileSync']) {
     const call = childProcess[name];
@@ -70,7 +77,7 @@ export function captureChildOutput(dir) {
       const {stdio, capture} = redirect(args[at].stdio);
       args[at] = {...args[at], stdio};
       try { return call(...args); }
-      finally { if (capture) { capture.exited = true; read(capture); } }
+      finally { if (capture) { started(capture); capture.exited = true; read(capture); } }
     };
   }
   syncBuiltinESMExports();
