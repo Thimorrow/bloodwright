@@ -242,7 +242,7 @@ fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sy
     let state = try { p.invoke_with_gesture(id, function, false)? } catch {
         BrowserError { message } => {
             if !selector.starts_with("handle:") && context_gone(message) {
-                let _ = p.helpers.remove(p.session)
+                p.retire_helper(p.session)
                 return "document changed before tap"
             }
             fail BrowserError { message }

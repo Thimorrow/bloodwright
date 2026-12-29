@@ -254,6 +254,8 @@ Playwright projects
         const limited = !values.list && maxFailures > 0 && report.stats.unexpected >= maxFailures && !entry.owners.length;
         const blocked = limited || deps.some(dep => dep.failed);
         entry.failed = blocked;
+        // A dependency may have generated or removed test files.
+        if (deps.length && !values.list) entry._cachedFiles = undefined;
         const job = prepare(entry, values.list || blocked);
         if (!job) continue;
         if (!output.live) console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));

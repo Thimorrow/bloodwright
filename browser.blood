@@ -338,13 +338,6 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
     } else if engine == "webkit" {
         cmd.args = ["-c", r#"unset BLOOD_BROWSER_SETUP; exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#, "webkit",
             std.sys.Env.var("WEBKIT") ?? executable.clone(), "--inspector-pipe", "--headless", "--no-startup-window"]
-    } else if !std.os.macos() && !std.os.windows() {
-        for i in 0..cmd.args.len() {
-            if cmd.args[i].starts_with("--enable-features=") {
-                cmd.args[i] = "${cmd.args[i]},NetworkServiceInProcess2"
-                break
-            }
-        }
     }
     if std.os.windows() {
         // Keep the four launch fields before browser flags used by BrowserSetup.apply.
@@ -771,7 +764,7 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     }
     if method == "Page.frameNavigated" {
         let frame = msg.field("params")?.field("frame")?
-        if frame.opt_str("parentId")?.is_none() { let _ = p.helpers.remove(source) }
+        if frame.opt_str("parentId")?.is_none() { p.retire_helper(source) }
     }
     if source != p.session { return }
     if method == "Emulation.virtualTimeBudgetExpired" { p.tick_done = true }

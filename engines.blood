@@ -72,7 +72,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         p.remove_page_workers(key, doc.target)?
         p.forget_execution_worlds(key, "")
         doc.target = args.field("newTargetId")?.as_str()?
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.frameAttached" && doc.frame.is_empty() {
         doc.frame = args.field("frameId")?.as_str()?
@@ -80,17 +80,17 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         // A commit can precede publication of the new main world. Only clear
         // a destroyed context, since document.open() can reuse the old one.
         doc.world = ""
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
     } else if method == "Runtime.executionContextCreated" && p.engine == "firefox" {
         let aux = args.field("auxData")?
         if aux.str_or("frameId", "")? != doc.frame || !aux.str_or("name", "")?.is_empty() { return }
         doc.world = args.field("executionContextId")?.as_str()?
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
     } else if method == "Page.frameNavigated" {
         let frame = args.field("frame")?
         if frame.opt_str("parentId")?.is_some() { return }
         doc.frame = frame.field("id")?.as_str()?
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.navigationAborted" && args.str_or("frameId", "")? == doc.frame {
         doc.failure = args.str_or("errorText", "Navigation failed")?

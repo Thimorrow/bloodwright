@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors } from './fixtures.js';
 import { chromium, firefox, webkit, blood, driverScope, request as apiRequest, _android } from './browser-types.js';
-import { selectors } from './locators.js';
+import { formatSelectOptions, selectors } from './locators.js';
 import { errors } from './errors.js';
 import { devices } from './third_party/device-descriptors.js';
 import { hooks } from './instrumentation.js';
@@ -302,11 +302,6 @@ function formatLocatorSelector(selector) {
   if (selector && typeof selector === 'object' && typeof selector.toString === 'function') return String(selector);
   const text = String(selector);
   return "locator('" + text.replaceAll('\\', '\\\\').replaceAll("'", "\\'") + "')";
-}
-
-function formatSelectOptions(values) {
-  const list = Array.isArray(values) ? values : [values];
-  return list.map(item => typeof item === 'string' ? { valueOrLabel: item } : item);
 }
 
 // Contexts for API requests can be older than the test which uses them.
@@ -843,7 +838,10 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       fn: async ({ context }, use) => {
         // A reused or precreated context already has its page.
         const existing = context._reused ? context.pages()[0] : context._precreatedPage;
-        if (context._precreatedPage) context._precreatedPage = undefined;
+        if (context._precreatedPage) {
+          context._precreatedPage = undefined;
+          await existing._bindingSetup;
+        }
         const page = await fixtureOperation('page', existing ? undefined : 'Create page', () => existing ?? context.newPage());
         const info = activeRun.getStore()?.info;
         if (info?._reportStep) _instrumentPage(page, info, { ownsContext: false });

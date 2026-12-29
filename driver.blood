@@ -527,7 +527,7 @@ priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str need
         return try { p.read_element(c.selector, c.method)? } catch {
             BrowserError { message } => {
                 if context_gone(message) || message.contains("Inspected target navigated or closed") {
-                    let _ = p.helpers.remove(p.session)
+                    p.retire_helper(p.session)
                     if c.method == "count" { return "0" }
                     if c.method == "isVisible" { return "false" }
                 }
@@ -694,7 +694,8 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             idle_us = 0
             continue
         }
-        if browser.has_client_line() { continue }
+        // Polling for a line can also consume the final EOF or read error.
+        if browser.has_client_line() || browser.client_eof() || !browser.process.client_error.is_empty() { continue }
         if shared {
             // A client command, browser output or either one ending wakes this
             // wait at once. An idle driver does not run at all.

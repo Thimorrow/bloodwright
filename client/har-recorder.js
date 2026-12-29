@@ -7,6 +7,7 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { types } from 'node:util';
 import { PLAYWRIGHT_VERSION } from './api.js';
+import { isoDate, nameValue, parseCookie } from './har-cookies.js';
 import { ZipWriter } from './har-zip.js';
 import { compileURLGlob, matchesURL } from './network.js';
 
@@ -91,33 +92,6 @@ class HarOutput {
     if (this.#zip) await this.#zip.addChunks('har.har', parts);
     await replaceFile(this.#path, this.#zip ? this.#zip.output() : parts);
   }
-}
-
-function isoDate(value) {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-
-function nameValue(text) {
-  const at = text.indexOf('=');
-  return at < 0 ? {name:'', value:text.trim()} : {name:text.slice(0, at).trim(), value:text.slice(at + 1).trim()};
-}
-
-function parseCookie(text) {
-  const [pair, ...attributes] = text.split(/; */);
-  const cookie = nameValue(pair);
-  for (const attribute of attributes) {
-    const at = attribute.indexOf('=');
-    const name = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
-    const value = at < 0 ? '' : attribute.slice(at + 1).trim();
-    if (name === 'domain' || name === 'path') cookie[name] = value;
-    else if (name === 'expires') cookie.expires = isoDate(value);
-    else if (name === 'max-age') cookie.expires = isoDate(Date.now() + Number(value) * 1000);
-    else if (name === 'httponly') cookie.httpOnly = true;
-    else if (name === 'secure') cookie.secure = true;
-    else if (name === 'samesite') cookie.sameSite = value;
-  }
-  return cookie;
 }
 
 const headerValue = (headers, name) => headers.find(h => h.name.toLowerCase() === name)?.value;

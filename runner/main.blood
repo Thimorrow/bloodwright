@@ -444,6 +444,7 @@ priv fn project_browsers(options: Options) -> Vec<str> {
 
 @derive(std.Json)
 struct CatalogItem {
+    worker: str = ""
     title: str
     locks: Vec<str>
 }
@@ -467,14 +468,14 @@ priv fn submit_catalog(options: Options, engines: Vec<str>, path: str, titles: V
             for repeat in 0..options.repeat_each.to_u64() {
                 for title in titles {
                     if selected(options, path, title.title) {
-                        submit(.Run { repeat, path: path.clone(), title: title.title.clone(), browser: engine.clone(), locks: title.locks.clone() })
+                        submit(.Run { repeat, path: path.clone(), title: title.title.clone(), browser: engine.clone(), worker: title.worker.clone(), locks: title.locks.clone() })
                     }
                 }
             }
         } else {
             for title in titles {
                 if selected(options, path, title.title) {
-                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, submit)
+                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, title.worker, submit)
                 }
             }
         }
@@ -545,9 +546,9 @@ priv fn discover_js_batch(paths: Vec<str>) -> Option<Vec<BatchCatalogEntry>> nee
     .Some(entries)
 }
 
-priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, submit: (move Job) -> ()) {
+priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, worker: str, submit: (move Job) -> ()) {
     for repeat in 0..repeat_each.to_u64() {
-        submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
+        submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), worker: worker.clone(), locks: locks.clone() })
     }
 }
 
@@ -590,7 +591,7 @@ priv fn submit_specs(options: Options, engines: Vec<str>, plan: SpecPlan, catalo
             continue
         }
         if !is_js_spec(path) {
-            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], submit) }
+            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], "", submit) }
             continue
         }
         if catalog is .Some(entries) {
@@ -609,7 +610,7 @@ priv fn submit_specs(options: Options, engines: Vec<str>, plan: SpecPlan, catalo
 
 priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process, std.sys.Fs } {
     let plan = plan_specs(options)
-    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser || options.list { discover_js_batch(plan.js) } else { .None }
+    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser { discover_js_batch(plan.js) } else { .None }
     submit_specs(options, project_browsers(options), plan, batch, submit)
 }
 
@@ -633,11 +634,10 @@ priv fn collect_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<
         }
         (Option.Some(move entries), move ready)
     } else if count > workers && engines.len() == 1 {
-        // Partition discovery across the standby workers while their browsers launch.
-        let ready = start_standby(plan.js, engines[0], workers, true)
-        let (kept, entries) = discover_files_on_standby(move ready, plan.js)
-        let resolved = if entries is .Some(found) { Option.Some(move found) } else { discover_js_batch(plan.js) }
-        (move resolved, move kept)
+        // A test must not see what importing a later file did to a shared helper.
+        // List all files in a process of their own while the workers boot.
+        let ready = start_standby(engines[0], workers, true)
+        (discover_js_batch(plan.js), move ready)
     } else {
         (discover_js_batch(plan.js), Vec.new<StandbyHost>())
     }
@@ -648,18 +648,23 @@ priv fn collect_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<
 }
 
 // Fixture pools can only be compared within one process, so a configured
-// project lists all files on the first standby worker while the others boot
-// and prelaunch default headless Chromium/Blood browsers in parallel.
+// project lists several files in one while the workers boot and prelaunch
+// default headless Chromium/Blood browsers. A single file is listed by the
+// worker which runs it.
 priv fn project_jobs_with_hosts(options: Options, shard: Option<Shard>) -> (Vec<Job>, u64, Vec<StandbyHost>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let engines = project_browsers(options)
     let count = if engines.len() == 1 { std.num.min(options.workers.to_u64(), options.specs.len()) } else { 0 }
-    let hosts = start_standby(options.specs, engines[0], count, true)
+    let hosts = start_standby(engines[0], count, true)
     let raw: Vec<Job> = []
     let paths = project_paths(options, mut raw)
     if !paths.is_empty() {
-        let (kept, discovered) = discover_project_on_standby(move hosts, paths)
-        hosts = move kept
+        let discovered: Option<Vec<ProjectFile>> = .None
+        if paths.len() == 1 {
+            let (kept, files) = discover_project_on_standby(move hosts, paths[0])
+            hosts = move kept
+            discovered = move files
+        }
         match move discovered {
             .Some(files) => append_project_jobs(options, move files, mut raw),
             .None => {
@@ -875,7 +880,6 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
         }
         stopped = max_failures > 0 && specs.len() < jobs.len() && stats.unexpected >= max_failures
     } else if options.reuse_browser {
-        let failures = std.sync.Atomic.new<u64>(0)
         let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
         let groups = worker_groups(jobs, lanes, options.workers.to_u64())
         // Only groups of tests take a booted host. The rest exit while the
@@ -886,7 +890,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
             if jobs[group[0]] is .Run { browser, .. } && !browser.is_empty() {
                 runnable += 1
                 for index in group {
-                    if jobs[index] is .Run { path, .. } { let _ = loaded.insert(path.clone()) }
+                    if jobs[index] is .Run { path, browser, .. } { let _ = loaded.insert("$browser $path") }
                 }
             }
         }
@@ -894,12 +898,13 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
         let spare: Vec<StandbyHost> = []
         let unselected: Vec<StandbyHost> = []
         for host in move standby {
-            if !host.path.is_empty() && !loaded.contains(host.path) { unselected.push(move host) }
+            if !host.path.is_empty() && !loaded.contains("${host.engine} ${host.path}") { unselected.push(move host) }
             else if hosts.len() < runnable { hosts.push(move host) }
             else { spare.push(move host) }
         }
         release_hosts(mut spare)
         report_failed_hosts(move drop_standby(move unselected), options, mut stats, mut specs)
+        let failures = std.sync.Atomic.new<u64>(stats.unexpected)
         // A booted host owns the slot matching its parallel index.
         let taken_slots = Set.new<u64>()
         let next_index: u64 = 0
@@ -921,9 +926,9 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
             if !testing {
                 FinishedFiles { results: run_lane(jobs, taken, options, failures, next_worker, 0), indices: move taken }
             } else {
-                let path = if jobs[taken[0]] is .Run { path, .. } { path.clone() } else { "" }
+                let (engine, path) = if jobs[taken[0]] is .Run { browser, path, .. } { (browser.clone(), path.clone()) } else { ("", "") }
                 // A slot stays with its lane when a failed host is replaced.
-                let (slot, child) = pool.with { mut free => claim_host(mut free, path) }
+                let (slot, child) = pool.with { mut free => claim_host(mut free, engine, path) }
                 let first = taken.clone()
                 let results = run_files(jobs, first, options, failures, next_worker, slot, move child) {
                     let following = files.with { mut queue => next_file(mut queue, i) }
@@ -935,8 +940,9 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
             }
         }
         let _ = std.sync.Mutex.into_inner(move files)
-        let HostPool { hosts: unused, .. } = move std.sync.Mutex.into_inner(move pool)
+        let HostPool { hosts: unused, retired, .. } = move std.sync.Mutex.into_inner(move pool)
         for host in move unused { spare.push(move host) }
+        for host in move retired { spare.push(move host) }
         report_failed_hosts(move drop_standby(move spare), options, mut stats, mut specs)
         // Fixture groups can span nonadjacent files. Report the original
         // indices, including when a failure limit stopped a group early.

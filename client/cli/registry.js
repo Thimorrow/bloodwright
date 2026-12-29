@@ -130,7 +130,6 @@ export async function listServers() {
   }
   return servers;
 }
-export const pruneServerRegistry = async () => { await listServers(); };
 
 export async function findServer(title) {
   const server = (await listServers()).find(item => item.title === title);

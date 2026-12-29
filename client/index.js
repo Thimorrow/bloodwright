@@ -435,9 +435,13 @@ class Browser {
       }
       return context;
     } catch (error) {
-      this._contexts.delete(context);
-      if (context._video) this._driver.videos.release(context._video);
+      for (const page of context._pages) page._beginClose();
       await this._driver.send('closeContext', { context: id }).catch(() => {});
+      // An announced context can already have a page, listeners and routes.
+      if (!context.isClosed()) {
+        context._discarded = true;
+        context._didClose();
+      } else if (context._video) this._driver.videos.release(context._video);
       throw error;
     }
   }

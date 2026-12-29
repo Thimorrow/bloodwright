@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin, Module } from 'node:module';
 import { basename, dirname, extname, join, matchesGlob, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isCommonJS, transformModule } from './module-transform.mjs';
+import { isCommonJS, nativeFormat, transformModule } from './module-transform.mjs';
 
 const require = createRequire(new URL('../bench/package.json', import.meta.url));
 const file = path => statSync(path, { throwIfNoEntry: false })?.isFile();
@@ -52,9 +52,6 @@ const dependencies = new Map(['typescript/lib/typescript.js', 'json5'].map(name 
 const dependency = name => require(dependencies.get(name));
 
 const styleExtensions = new Set(['.css', '.less', '.scss']);
-const nativeUnsupportedTs = /(?:^|[\n;{}])[ \t]*@[A-Za-z_$]|\b(?:enum|namespace)\s+[A-Za-z_$]|\bimport\s+[A-Za-z_$][\w$]*\s*=|\bconstructor\s*\([^)]*\b(?:public|private|protected|readonly)\b|\b(?:import|export)\b[^\n;]*?["'][^"'\n]+["'][ \t]*assert[ \t]*\{/;
-const esmStatement = /(?:^|[\n;])[ \t]*(?:import|export)\b/;
-const cjsUsage = /\b(?:require\s*\(|module\.exports|exports\b|__dirname|__filename)\b/;
 const tsconfigTransformCache = new Map();
 const nearestTsconfigCache = new Map();
 
@@ -70,11 +67,17 @@ function tsconfigNeedsTransform(fileName) {
   const config = findNearestTsconfig(dirname(fileName));
   if (!config) return false;
   if (!tsconfigTransformCache.has(config)) {
-    const raw = readFileSync(config, 'utf8');
     // Only invoke the TypeScript compiler when tsconfig may change class-field
     // lowering or inherits settings we cannot inspect without parsing.
-    const needs = /\b(?:useDefineForClassFields|extends|references)\b/.test(raw) ||
-      (/"target"\s*:\s*"([^"]+)"/i.test(raw) && !/"target"\s*:\s*"(?:es202[2-9]|es20[3-9]\d|esnext)"/i.test(raw));
+    let needs = true;
+    try {
+      const raw = readFileSync(config, 'utf8');
+      let settings;
+      try { settings = JSON.parse(raw); } catch { settings = dependency('json5').parse(raw); }
+      const { useDefineForClassFields, target } = settings?.compilerOptions ?? {};
+      needs = settings?.extends !== undefined || settings?.references !== undefined || useDefineForClassFields !== undefined ||
+        (target !== undefined && !/^(?:es202[2-9]|es20[3-9]\d|esnext)$/i.test(target));
+    } catch {}
     tsconfigTransformCache.set(config, needs);
   }
   return tsconfigTransformCache.get(config);
@@ -83,9 +86,12 @@ function tsconfigNeedsTransform(fileName) {
 export function fastResolve(next) {
   return (specifier, context) => {
     if (typeof specifier === 'string' && specifier.startsWith('file:') && !specifier.includes('/node_modules/') &&
-        /\.ts(?:[?#]|$)/.test(specifier) && !context.conditions?.includes?.('require') && !context.conditions?.has?.('require')) {
-      const target = fileURLToPath(specifier.split(/[?#]/)[0]);
-      if (file(target)) return { url: specifier, format: 'module-typescript', shortCircuit: true };
+        /\.ts$/.test(specifier) && !/[?#]/.test(specifier) && !context.conditions?.includes?.('require') && !context.conditions?.has?.('require')) {
+      const target = fileURLToPath(specifier);
+      // Node identifies a module by its real path. Leave symlinks and other
+      // spellings of the URL to it, so that each file loads only once.
+      if (file(target) && realpathSync(target) === target && specifier === pathToFileURL(target).href)
+        return { url: specifier, format: 'module-typescript', shortCircuit: true };
     }
     return next(specifier, context);
   };
@@ -117,13 +123,10 @@ export function loadProjectModule(url, context, next) {
   // Use Node's native TypeScript stripping for ordinary TS modules so
   // configured projects do not pay the full TypeScript compiler startup cost.
   if ((ext === '.ts' || ext === '.mts' || ext === '.cts') && !process.env.BLOOD_INLINE_PROJECT &&
-      !nativeUnsupportedTs.test(source) && !tsconfigNeedsTransform(filePath)) {
-    const isRequire = context?.conditions?.includes?.('require') || context?.conditions?.has?.('require');
-    if (!commonjs) return { format: 'module-typescript', source, shortCircuit: true };
-    const hasEsm = esmStatement.test(source);
-    const hasCjs = cjsUsage.test(source);
-    if (!hasEsm && (ext === '.cts' || hasCjs)) return { format: 'commonjs-typescript', source, shortCircuit: true };
-    if (ext !== '.cts' && !hasCjs && !isRequire) return { format: 'module-typescript', source, shortCircuit: true };
+      !tsconfigNeedsTransform(filePath)) {
+    const required = context?.conditions?.includes?.('require') || context?.conditions?.has?.('require');
+    const format = nativeFormat(filePath, source, required);
+    if (format) return { format, source, shortCircuit: true };
   }
   return transformModule(dependency('typescript/lib/typescript.js'), url, source, context) ?? next(url, context);
 }

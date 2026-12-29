@@ -393,7 +393,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.file_choosers.remove(session)
     let _ = p.tabs.remove(session)
     let _ = p.open_dialogs.remove(session)
-    let _ = p.helpers.remove(session)
+    p.retire_helper(session)
     let _ = p.inputs.remove(session)
     let _ = p.scripts.remove(session)
     let _ = p.chromium_scripts.remove(session)
@@ -424,7 +424,7 @@ priv fn Page.forget_worlds(mut p: Page, session: str) {
         let _ = p.worlds.remove(key)
         let _ = p.utility_worlds.remove(key)
         let _ = p.isolated.remove(key)
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
     }
 }
 

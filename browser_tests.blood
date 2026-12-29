@@ -253,3 +253,60 @@ test "a context cannot access another context's tab or one that was closed" {
         p.close_context(other)?
     }
 }
+
+// The submission goes to a frame, so the document and its guard stay.
+test "only the submitted form can reject its own submission" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        for (own, check, expected) in [("", "other", ""), ("", "sent", ""), ("required", "sent", "default prevented")] {
+            p.goto(fixture_url("<form id=other><input required></form><iframe name=out></iframe>
+                <form id=sent action=about:blank target=out novalidate><input $own name=elements><button>Send</button></form>
+                <script>
+                  sent.noValidate = ${own.is_empty()}
+                  if (sent.noValidate) sent.querySelector('input').required = true
+                  sent.onsubmit = () => { $check.checkValidity() }
+                </script>"))?
+            let point = p.wait_for("button", "click", "", 1000)?
+            let before = p.navigations
+            p.press_button(point, 1, 0)?
+            assert p.release_press(before)? == expected
+        }
+    }
+}
+
+test "a page which closes during repeated clicks leaves no press behind" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let context = p.new_context()?
+        let _ = p.new_page(context)?
+        // A script can close its window only before the first navigation. Slow
+        // releases let the browser close it long before the last click.
+        let _ = p.eval_string("document.body.innerHTML = `<button onmousedown='window.close()' onmouseup='const end = performance.now() + 200; while (performance.now() < end);'>Close</button>`")?
+        let failed = try { p.click_until("button", "left", 50, 3000)?; false } catch {
+            BrowserError { .. } => true,
+            _ => ?
+        }
+        assert failed
+        assert p.page_tasks.is_empty()
+    }
+}
+
+test "a helper sent ahead is dropped with its document, but finished operations stay" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let context = p.new_context()?
+        let tab = p.new_page(context)?
+        p.page_tasks.insert(900001, PageTask { context: context.clone(), page: tab.clone(), kind: "evaluate", reply: "{}" })
+        p.page_tasks.insert(900002, PageTask { context: "", page: tab.clone(), kind: "probe", reply: "{}" })
+        p.helpers.insert(tab.clone(), "${WARMING}900002")
+        p.goto(fixture_url("<p>new</p>"))?
+        assert !p.page_tasks.contains(900002) && p.page_tasks.contains(900001)
+        p.page_tasks.insert(900003, PageTask { context: "", page: tab.clone(), kind: "probe", reply: "{}" })
+        p.helpers.insert(tab.clone(), "${WARMING}900003")
+        p.close_page(context, tab)?
+        assert !p.page_tasks.contains(900003) && p.page_tasks.contains(900001)
+    }
+}

@@ -301,12 +301,6 @@ priv struct WarmDiscoverReply {
 }
 
 @derive(std.Json)
-priv struct WarmFilesReply {
-    ok: bool
-    entries: Vec<BatchCatalogEntry> = []
-}
-
-@derive(std.Json)
 priv struct WarmProjectReply {
     ok: bool
     files: Vec<ProjectFile> = []
@@ -369,7 +363,7 @@ fn discover_on_workers(paths: Vec<str>, engine: str) -> (Vec<StandbyHost>, Vec<W
             .Some(running) => {
                 let (ready, outcome) = read_catalog(move running)
                 if move ready is .Some(host) {
-                    hosts.push(StandbyHost { slot, child: move host, path: paths[slot].clone() })
+                    hosts.push(StandbyHost { slot, engine: engine.clone(), child: move host, path: paths[slot].clone() })
                 }
                 outcomes.push(move outcome)
             }
@@ -451,60 +445,32 @@ priv fn read_catalog(move child: std.sys.IoChild) -> (Option<std.sys.IoChild>, W
 }
 
 // A booted host waiting for its first test. It holds the worker index and
-// parallel index equal to its slot. Without a path it has loaded no user code.
+// parallel index equal to its slot, and its browser fixtures belong to one engine.
+// Without a path it has loaded no user code.
 struct StandbyHost {
     slot: u64
+    engine: str
     child: std.sys.IoChild
     path: str = ""
 }
 
-// Already part of the host's own import graph, so loading it runs nothing new.
-const NEUTRAL_MODULE: str = "client/errors.js"
-
-priv fn nearest_config(path: str) -> str needs { std.sys.Fs } {
-    let dir = std.sys.Fs.resolve(path) ?? ""
-    while !dir.is_empty() {
-        let parent = std.path.parent(dir) ?? ""
-        if parent == dir { break }
-        for name in ["tsconfig.json", "jsconfig.json"] {
-            let file = std.path.join(parent, name)
-            let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))
-            if found is .Ok(info) && info.kind is .File { return file }
-        }
-        dir = move parent
-    }
-    ""
-}
-
-// The host validates the config nearest to its first module. Boot on the
-// neutral module only if discovery is certain to validate that config too.
-priv fn standby_allowed(paths: Vec<str>) -> bool needs { std.sys.Fs } {
-    let config = nearest_config(NEUTRAL_MODULE)
-    if config.is_empty() { return true }
-    for path in paths {
-        if nearest_config(path) == config { return true }
-    }
-    false
-}
-
 // Boot workers while another process lists the files. The first request makes the
 // host switch to its real file, exactly as between two files of one worker.
-fn start_standby(paths: Vec<str>, engine: str, count: u64, browsers: bool) -> Vec<StandbyHost>
-    needs { std.sys.Process, std.sys.Fs } {
+// An empty path keeps the host from loading any module or tsconfig until then.
+fn start_standby(engine: str, count: u64, browsers: bool) -> Vec<StandbyHost> needs { std.sys.Process } {
     let hosts: Vec<StandbyHost> = []
-    if !standby_allowed(paths) { return move hosts }
     let prelaunch = browsers && (engine == "chromium" || engine == "blood")
     for slot in 0..count {
         let cmd = if prelaunch {
-            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "BLOOD_PRELAUNCH=1", "node", "client/spec-host.mjs", NEUTRAL_MODULE, "serve", "", engine.clone(), "0"])
+            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "BLOOD_PRELAUNCH=1", "node", "client/spec-host.mjs", "", "serve", "", engine.clone(), "0"])
         } else {
-            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", NEUTRAL_MODULE, "serve", "", engine.clone(), "0"])
+            host_command([NODE_CACHE, "TEST_WORKER_INDEX=$slot", "TEST_PARALLEL_INDEX=$slot", "node", "client/spec-host.mjs", "", "serve", "", engine.clone(), "0"])
         }
         // A regular launch later reports the same failure for its test.
         let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
             std.sys.IoError { .. } => break,
         }
-        hosts.push(StandbyHost { slot, child: move child })
+        hosts.push(StandbyHost { slot, engine: engine.clone(), child: move child })
     }
     hosts
 }
@@ -536,96 +502,13 @@ priv fn read_standby_line(mut child: std.sys.IoChild, budget: u64) -> Option<str
     try { Option.Some(bytes.to_str()?) } catch { std.Malformed { .. } => .None }
 }
 
-// Discover files in parallel across already-booting standby workers so no
-// separate Node discovery process is needed and modules stay cached for tests.
-fn discover_files_on_standby(move hosts: Vec<StandbyHost>, paths: Vec<str>) -> (Vec<StandbyHost>, Option<Vec<BatchCatalogEntry>>)
-    needs { std.sys.Process, std.sys.Clock } {
-    let n = hosts.len()
-    if n == 0 || paths.is_empty() { return (move hosts, .None) }
-    let slices: Vec<Vec<str>> = []
-    let indices: Vec<Vec<u64>> = []
-    for _ in 0..n {
-        slices.push([])
-        indices.push([])
-    }
-    for i in 0..paths.len() {
-        let bucket = i % n
-        slices[bucket].push(paths[i].clone())
-        indices[bucket].push(i)
-    }
-    let items = move hosts
-    let sent: Vec<bool> = []
-    for i in 0..n {
-        if slices[i].is_empty() {
-            sent.push(true)
-            continue
-        }
-        let req = "{\"discoverFiles\":${std.json.encode(slices[i])}}\n"
-        let ok = try { items[i].child.write_all(req)?; true } catch { std.sys.IoError { .. } => false }
-        sent.push(ok)
-    }
-    let ordered: Vec<Option<BatchCatalogEntry>> = []
-    for _ in 0..paths.len() { ordered.push(.None) }
-    let kept: Vec<StandbyHost> = []
-    let all_ok = true
-    let i: u64 = 0
-    for host in move items {
-        if slices[i].is_empty() {
-            kept.push(move host)
-            i += 1
-            continue
-        }
-        if !sent[i] {
-            host.child.abort()
-            all_ok = false
-            i += 1
-            continue
-        }
-        let budget: u64 = 30000000000 * slices[i].len()
-        let line = read_standby_line(mut host.child, budget)
-        let parsed: Option<WarmFilesReply> = match line {
-            .Some(raw) => try { Option.Some(std.json.decode<WarmFilesReply>(raw)?) } catch { std.json.Bad { .. } => .None },
-            .None => .None,
-        }
-        match move parsed {
-            .Some(reply) => {
-                if reply.ok && reply.entries.len() == slices[i].len() {
-                    let j: u64 = 0
-                    for entry in move reply.entries {
-                        if !entry.error.is_empty() { entry.error = "Discovery failed: ${entry.error}" }
-                        ordered[indices[i][j]] = .Some(move entry)
-                        j += 1
-                    }
-                    kept.push(move host)
-                } else {
-                    host.child.abort()
-                    all_ok = false
-                }
-            }
-            .None => {
-                host.child.abort()
-                all_ok = false
-            }
-        }
-        i += 1
-    }
-    if !all_ok { return (move kept, .None) }
-    let out: Vec<BatchCatalogEntry> = []
-    for entry in move ordered {
-        match move entry {
-            .Some(item) => out.push(move item),
-            .None => return (move kept, .None),
-        }
-    }
-    (move kept, .Some(move out))
-}
-
-// Discover a configured project on the first standby worker so fixture IDs stay
-// in one process while the other standby workers boot and prelaunch browsers.
-fn discover_project_on_standby(move hosts: Vec<StandbyHost>, paths: Vec<str>) -> (Vec<StandbyHost>, Option<Vec<ProjectFile>>)
+// Discover the only file of a configured project on the worker which then runs
+// it. Several files need a process of their own, because importing one of them
+// can change the state of a helper which another one shares.
+fn discover_project_on_standby(move hosts: Vec<StandbyHost>, path: str) -> (Vec<StandbyHost>, Option<Vec<ProjectFile>>)
     needs { std.sys.Process, std.sys.Clock } {
     let items = move hosts
-    if items.is_empty() || paths.is_empty() { return (move items, .None) }
+    let paths: Vec<str> = [path.clone()]
     let Some(first) = items.try_remove(0) else { return (move items, .None) }
     let req = "{\"discoverProject\":${std.json.encode(paths)}}\n"
     let wrote = try { first.child.write_all(req)?; true } catch { std.sys.IoError { .. } => false }
@@ -633,28 +516,25 @@ fn discover_project_on_standby(move hosts: Vec<StandbyHost>, paths: Vec<str>) ->
         first.child.abort()
         return (move items, .None)
     }
-    let budget: u64 = 30000000000 * paths.len()
+    // From now on this host has to report a failing exit.
+    first.path = path.clone()
+    let budget: u64 = 30000000000
     let line = read_standby_line(mut first.child, budget)
     let parsed: Option<WarmProjectReply> = match line {
         .Some(raw) => try { Option.Some(std.json.decode<WarmProjectReply>(raw)?) } catch { std.json.Bad { .. } => .None },
         .None => .None,
     }
-    match move parsed {
-        .Some(reply) => {
-            if reply.ok && valid_project_files(paths, reply.files) {
-                let kept: Vec<StandbyHost> = [move first]
-                for host in move items { kept.push(move host) }
-                (move kept, .Some(move reply.files))
-            } else {
-                first.child.abort()
-                (move items, .None)
-            }
-        }
-        .None => {
-            first.child.abort()
-            (move items, .None)
+    if move parsed is .Some(reply) {
+        if reply.ok && valid_project_files(paths, reply.files) {
+            let kept: Vec<StandbyHost> = [move first]
+            for host in move items { kept.push(move host) }
+            return (move kept, .Some(move reply.files))
         }
     }
+    // The spec may already have run arbitrary setup. Never import it a second
+    // time just because this worker exited or failed to return a catalog.
+    let error = close_warm_child(.Some(move first.child)) ?? "Discovery failed: worker returned no valid project catalog"
+    (move items, .Some([ProjectFile { path: path.clone(), titles: [], error }]))
 }
 
 // Only hosts with a loaded file can fail here because of user code.
@@ -677,27 +557,51 @@ fn drop_standby(move hosts: Vec<StandbyHost>) -> Vec<(str, str)> needs { std.sys
 priv struct HostPool {
     hosts: Vec<StandbyHost>
     slots: Vec<u64>
+    retired: Vec<StandbyHost> = []
 }
+
+@derive(Copy, Eq)
+priv enum HostChoice { Use(u64), Retire(u64), Start }
 
 // Prefer the host which has already loaded this file, then one without any
 // file, then a new process. With no slot left, a loaded host switches files.
-priv fn choose_host(loaded: Vec<str>, path: str, slot_free: bool) -> Option<u64> {
+// A host never changes its engine, so another engine can only take its slot.
+priv fn choose_host(loaded: Vec<(str, str)>, engine: str, path: str, slot_free: bool) -> HostChoice {
     let neutral: Option<u64> = .None
+    let other: Option<u64> = .None
     for i in 0..loaded.len() {
-        if loaded[i] == path { return .Some(i) }
-        if loaded[i].is_empty() && neutral.is_none() { neutral = .Some(i) }
+        let (host_engine, host_path) = loaded[i]
+        if host_engine != engine { continue }
+        if host_path == path { return .Use(i) }
+        if host_path.is_empty() {
+            if neutral.is_none() { neutral = .Some(i) }
+        } else if other.is_none() { other = .Some(i) }
     }
-    if neutral.is_some() || slot_free || loaded.is_empty() { neutral } else { .Some(0) }
+    if neutral is .Some(i) { return .Use(i) }
+    if slot_free || loaded.is_empty() { return .Start }
+    if other is .Some(i) { .Use(i) } else { .Retire(0) }
 }
 
-priv fn claim_host(mut pool: HostPool, path: str) -> (u64, Option<std.sys.IoChild>) {
-    let loaded: Vec<str> = []
-    for host in pool.hosts { loaded.push(host.path.clone()) }
-    if choose_host(loaded, path, !pool.slots.is_empty()) is .Some(index) {
-        if pool.hosts.try_remove(index) is .Some(host) {
-            let StandbyHost { slot, child, .. } = move host
-            return (slot, .Some(move child))
+priv fn claim_host(mut pool: HostPool, engine: str, path: str) -> (u64, Option<std.sys.IoChild>)
+    needs { std.sys.Process } {
+    let loaded: Vec<(str, str)> = []
+    for host in pool.hosts { loaded.push((host.engine.clone(), host.path.clone())) }
+    match choose_host(loaded, engine, path, !pool.slots.is_empty()) {
+        .Use(index) => {
+            if pool.hosts.try_remove(index) is .Some(host) {
+                let StandbyHost { slot, child, .. } = move host
+                return (slot, .Some(move child))
+            }
         }
+        .Retire(index) => {
+            if pool.hosts.try_remove(index) is .Some(host) {
+                let slot = host.slot
+                host.child.close_stdin()
+                pool.retired.push(move host)
+                return (slot, .None)
+            }
+        }
+        .Start => {}
     }
     (pool.slots.pop() ?? 0, .None)
 }
@@ -895,26 +799,23 @@ test "programs and discovery errors keep their own group" {
     for i in 0..3 { assert next_file(mut queue, i).is_empty() }
 }
 
-test "workers boot early only if discovery validates the same config" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/work/client")?
-        std.sys.Fs.make_dir_all("/work/tests/nested")?
-        std.sys.write_text("/work/tests/nested/a.spec.ts", "")?
-        assert nearest_config("/work/tests/nested/a.spec.ts") == ""
-        std.sys.write_text("/work/jsconfig.json", "{")?
-        assert nearest_config("/work/tests/nested/a.spec.ts") == "/work/jsconfig.json"
-        assert nearest_config("/work/client/errors.js") == "/work/jsconfig.json"
-        std.sys.write_text("/work/tests/tsconfig.json", "{}")?
-        assert nearest_config("/work/tests/nested/a.spec.ts") == "/work/tests/tsconfig.json"
-    }
+test "a group takes the host of its file and never runs without a free slot" {
+    let hosts: Vec<(str, str)> = [("chromium", "a"), ("chromium", ""), ("chromium", "b")]
+    assert choose_host(hosts, "chromium", "b", true) == .Use(2)
+    assert choose_host(hosts, "chromium", "c", true) == .Use(1)
+    let full: Vec<(str, str)> = [("chromium", "a"), ("chromium", "b")]
+    assert choose_host(full, "chromium", "c", true) == .Start
+    assert choose_host(full, "chromium", "c", false) == .Use(0)
+    assert choose_host([], "chromium", "c", true) == .Start
 }
 
-test "a group takes the host of its file and never runs without a free slot" {
-    assert choose_host(["a", "", "b"], "b", true) == .Some(2)
-    assert choose_host(["a", "", "b"], "c", true) == .Some(1)
-    assert choose_host(["a", "b"], "c", true) == .None
-    assert choose_host(["a", "b"], "c", false) == .Some(0)
-    assert choose_host([], "c", true) == .None
+test "a group never takes the host of another engine" {
+    assert choose_host([("chromium", "a")], "firefox", "a", true) == .Start
+    assert choose_host([("chromium", "")], "firefox", "a", true) == .Start
+    assert choose_host([("chromium", "a"), ("firefox", "a")], "firefox", "a", true) == .Use(1)
+    assert choose_host([("chromium", "a"), ("firefox", "b")], "firefox", "c", false) == .Use(1)
+    // Its slot is the only one left.
+    assert choose_host([("chromium", "a")], "firefox", "a", false) == .Retire(0)
 }
 
 test "a failed module load starts with its error and keeps the user's source line" {

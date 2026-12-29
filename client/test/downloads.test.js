@@ -46,6 +46,17 @@ async function clickDownload(page, url, target = '') {
 for (const name of ['chromium', 'firefox', 'webkit']) {
   const options = {skip:!process.env[name.toUpperCase()], timeout:45000};
 
+  test(name + ' recreates a download directory which was removed', options, async t => {
+    const {browser, dir, url} = await setup(t, name);
+    try {
+      await (await browser.newContext()).close();
+      await rm(dir, {recursive:true, force:true});
+      const page = await browser.newPage();
+      const download = await clickDownload(page, url + '/first');
+      assert.ok((await readFile(await download.path())).length);
+    } finally { await browser.close(); }
+  });
+
   test(name + ' download events, binary copies, stream and context isolation', options, async t => {
     const {browser, dir, root, url} = await setup(t, name);
     try {

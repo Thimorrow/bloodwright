@@ -132,7 +132,7 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
             if !action.starts_with("ariaSnapshot") || !(context_gone(message) || message.contains("Inspected target navigated or closed")) {
                 fail BrowserError { message }
             }
-            let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+            p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
             return "~document changed during ARIA snapshot"
         },
         _ => ?

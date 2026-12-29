@@ -274,9 +274,9 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
-    let _ = p.helpers.remove("${p.session} utility")
+    p.retire_helper("${p.session} utility")
     if engines != previous.engines {
-        let _ = p.helpers.remove(p.session)
+        p.retire_helper(p.session)
     } else if p.helpers.contains(p.session) {
         let handle = p.probe()?
         let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
@@ -313,8 +313,8 @@ priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabl
         let encoded = std.json.encode(head)
         p.probe_json_prefix = encoded[0..encoded.len() - 1].clone()
     }
-    // An agent asks for locators in other languages without naming a script to
-    // load. Its few pages get the entire library, those of a test suite do not.
+    // Interactive sessions load the extension on demand for highlights and
+    // locator generation in languages other than JavaScript.
     let extension = if p.interactive { "null" } else { dom_extension() }
     let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames})"
     let encoded_tail = std.json.encode(tail)
@@ -343,6 +343,14 @@ fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
     p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
     p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })
     p.helpers.insert(session, "$WARMING$id")
+}
+
+// Drop a helper whose document is gone. One which is still marked as sent ahead
+// has a task nobody else knows, so its reply would stay until the browser exits.
+fn Page.retire_helper(mut p: Page, key: str) {
+    let .Some(helper) = p.helpers.remove(key) else { return }
+    if !helper.starts_with(WARMING) { return }
+    if (try std.num.parse_u64(helper[WARMING.len()..helper.len()])).ok() is .Some(id) { let _ = p.page_tasks.remove(id) }
 }
 
 // Take the helper which was sent ahead. Without one the caller evaluates it.
