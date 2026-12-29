@@ -161,6 +161,8 @@ export class Tracing {
     this.#frames.set(frame, listener);
   };
   _recording = false;
+  // Stays true between chunks, when nothing is being recorded.
+  get _started() { return this.#directory !== undefined; }
 
   #output(payload) {
     const name = payload.name || randomUUID();

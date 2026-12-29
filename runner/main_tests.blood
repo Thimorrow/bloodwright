@@ -771,6 +771,28 @@ test "reused browsers fill free workers without multiplying small files and engi
     }
 }
 
+test "parallel lanes leave a whole unit for each remaining worker" {
+    let jobs: Vec<Job> = []
+    for unit in ["slow", "s", "s", "s", "s"] {
+        jobs.push(.Run { path:"one.ts", browser:"chromium", title:"t${jobs.len()}", locks:[], unit:unit.clone() })
+    }
+    let two = plan_lanes(jobs, 2)
+    assert two.len() == 2
+    assert two[0].count == 1
+    assert two[1].first == 1 && two[1].count == 4
+    // A serial-only file cannot take a spare worker from the next file.
+    let mixed: Vec<Job> = []
+    for i in 0..8 {
+        mixed.push(.Run { path:"serial.ts", browser:"chromium", title:"s$i", locks:[], unit:"serial" })
+    }
+    for job in move jobs { mixed.push(move job) }
+    mixed.push(.Run { path:"one.ts", browser:"chromium", title:"last", locks:[], unit:"last" })
+    let lanes = plan_lanes(mixed, 4)
+    assert lanes.len() == 4
+    assert lanes[0].count == 8 && lanes[1].count == 1
+    assert lanes[2].count == 4 && lanes[3].count == 1
+}
+
 test "split capacity belongs to long suites and never to discovery errors or programs" {
     let jobs: Vec<Job> = [.DiscoveryError {path:"missing.ts",error:"missing"},
         .Run {path:"script",browser:"",title:"", locks: [] }]

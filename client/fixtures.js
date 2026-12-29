@@ -540,6 +540,20 @@ export class FixturePool {
     return result;
   }
 
+  // Whether resolving these fixtures sets up `target` without going through
+  // `through`, which itself depends on it.
+  reaches(names, target, through) {
+    const seen = new Set();
+    const visit = reg => {
+      if (!reg || seen.has(reg) || reg.name === through) return false;
+      if (reg.name === target) return true;
+      seen.add(reg);
+      // An override can depend on the fixture of the same name before it.
+      return reg.deps.some(name => visit(name === reg.name ? reg.superReg : this.get(name)));
+    };
+    return names.some(name => visit(this.get(name)));
+  }
+
   workerSignature() {
     const parts = [];
     for (const name of this._order) {

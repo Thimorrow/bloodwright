@@ -317,12 +317,24 @@ const PROBE: str = r#"({
                 e.stopImmediatePropagation()
             }
             const submitted = e => { activations[Math.max(0, activations.length - 1)] = e }
+            // Failed validation cancels a submission without a submit event.
+            // One which follows after all replaces this entry again.
+            // The page may check other forms, or this one while it handles the
+            // submit event. Form-associated custom elements have no form property.
+            const rejected = e => {
+                if (!e.isTrusted || !control.form || activations.at(-1)?.type === 'submit') return
+                const own = Reflect.get(win.HTMLFormElement.prototype, 'elements', control.form)
+                if (Array.prototype.includes.call(own, e.target)) submitted({defaultPrevented:true})
+            }
+            const submits = navigable && control.tagName !== 'A'
             probe.release()
             win.addEventListener('submit', submitted, true)
+            if (submits) win.addEventListener('invalid', rejected, true)
             for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
             probe.guard = () => {
                 for (const type of types) win.removeEventListener(type, observe, {capture:true})
                 win.removeEventListener('submit', submitted, true)
+                win.removeEventListener('invalid', rejected, true)
                 return miss || (activations.length && activations.every(e => e.defaultPrevented) ? 'default prevented' : '')
             }
         }
@@ -352,19 +364,25 @@ const PROBE: str = r#"({
         // Start observing immediately. Mouse movement happens between these
         // samples and the final synchronous hit test, before the button goes down.
         let frame, timer, tick
+        // Without a frame rate limit two frames can be less than a millisecond
+        // apart, so a target moved by a timer looks still in both of them. Make
+        // the samples span a 60 Hz frame only when fast frames are enabled.
+        const span = probe.fastFrames && !frozen ? 16 : 0
         const sampleFrames = duration => new Promise((resolve, reject) => {
-            let samples = 0
+            let samples = 0, first
             // Background tabs can suspend animation frames indefinitely.
             // Still sample geometry twice and verify the actual hit target.
             function schedule() {
                 if (document.hidden) tick = clock.setTimeout(sample, 16)
                 else frame = clock.requestAnimationFrame(sample)
             }
-            function sample() {
+            function sample(time = clock.performance.now()) {
                 try {
                     const reason = check()
                     if (reason === 'resized') samples = 0
-                    else if (reason || ++samples === 2) return resolve(reason)
+                    else if (reason) return resolve(reason)
+                    else if (++samples === 1) first = time
+                    else if (time - first >= span) return resolve()
                     schedule()
                 } catch (error) {
                     reject(error)
@@ -476,10 +494,17 @@ fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock
     p.remote_object_json(std.json.encode(expression))?
 }
 
-fn Page.probe(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
-    if p.helpers.get_cloned(key) is .Some(cached) { return cached }
+    if p.helpers.get_cloned(key) is .Some(cached) {
+        if !cached.starts_with(WARMING) {
+            // A pointer action has a better moment for this, see probe_action().
+            if !pointer { p.warm_spare_probe()? }
+            return cached
+        }
+        if p.collect_warm_probe(key, cached)? is .Some(warm) { return warm }
+    }
     let expr = p.dom_expression_json()
     let handle = p.remote_object_json(expr)?
     p.helpers.insert(key, handle.clone())
@@ -502,7 +527,7 @@ fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { 
 
 priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = p.probe()?
+    let id = p.probe(true)?
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
     if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
@@ -512,6 +537,8 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     }
     if p.scripts_disabled() { sleep_ms(32) }
     p.guard = PressGuard { place: p.place(), probe: id.clone() }
+    // The page now waits for two animation frames. Prepare the next one meanwhile.
+    p.warm_spare_probe()?
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
@@ -629,7 +656,7 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
         BrowserError { message } => {
             if message.starts_with("$action $selector: ") && message.ends_with(" after $timeout ms") { return message }
             if context_gone(message) {
-                let _ = p.helpers.remove(p.session)
+                p.retire_helper(p.session)
                 return "Document changed before $action"
             }
             fail BrowserError { message }
@@ -701,30 +728,39 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
     if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
         let until = std.sys.Clock.now() + 50000000
         while before == p.navigations && same_document == p.same_document_commits && std.sys.Clock.now() < until {
-            let _ = p.pump()?
+            let now = std.sys.Clock.now()
+            let left = if until > now { until - now } else { 0 }
+            let _ = p.pump_within(if left < 12000000 { left } else { 12000000 })?
         }
     }
     ""
 }
 
-priv fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let button = std.json.Cursor.new(point).str_or("button", "left")?
     for count in 1..=times {
         // A slow renderer can acknowledge the probe after the client's
         // deadline. Never begin a press then, and always finish an active one.
         if deadline > 0 && std.sys.Clock.now() / 1000000 >= deadline { fail BrowserError { message: "Pointer action timed out" } }
-        p.mouse_down(button, count)?
+        let ahead = p.mouse_down_ahead(button, count)?
         let session = p.session.clone()
         try { p.mouse_up(button, count)? } catch {
             BrowserError { message } => {
                 // A click handler can close its own page before the browser
                 // acknowledges the final release. Earlier failures still fail.
-                if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" { return }
+                if count == times && !p.tabs.contains(session) && message == "Target page, context or browser has been closed" &&
+                    !p.press_rejected(ahead)? { return }
+                // Closing the page does not forget a press, see press_mouse().
+                let _ = p.page_tasks.remove(ahead)
                 fail BrowserError { message }
             },
-            _ => ?
+            e => {
+                let _ = p.page_tasks.remove(ahead)
+                fail e
+            }
         }
+        p.finish_press(ahead)?
     }
 }
 

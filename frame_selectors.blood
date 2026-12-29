@@ -52,7 +52,7 @@ fn Page.leave_frames(mut p: Page, depth: u64) {
 }
 
 fn Page.forget_probe(mut p: Page) {
-    let _ = p.helpers.remove(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+    p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
 }
 
 // The client addresses an element handle outside the main document by the

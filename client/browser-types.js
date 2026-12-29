@@ -283,3 +283,24 @@ export const request = {
     return (await apiModule).request.newContext(options);
   },
 };
+
+let androidModule;
+let androidTimeout;
+async function loadAndroid() {
+  androidModule ??= import('./android.js').then(({ _android }) => {
+    if (androidTimeout !== undefined) _android.setDefaultTimeout(androidTimeout);
+    return _android;
+  });
+  return androidModule;
+}
+export const _android = {
+  setDefaultTimeout(value) {
+    if (!Number.isInteger(value) || value < 0 || value > 2147483647)
+      throw RangeError('Invalid Android timeout');
+    androidTimeout = value;
+    androidModule?.then(target => target.setDefaultTimeout(value));
+  },
+  async devices(options) { return (await loadAndroid()).devices(options); },
+  async launchServer(options) { return (await loadAndroid()).launchServer(options); },
+  async connect(url, options) { return (await loadAndroid()).connect(url, options); },
+};

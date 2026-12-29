@@ -11,12 +11,13 @@ export const seleniumArguments = [
   '--use-mock-keychain', '--password-store=basic', '--force-color-profile=srgb',
   '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
   '--disable-renderer-backgrounding', '--disable-back-forward-cache', '--disable-field-trial-config',
-  '--disable-component-extensions-with-background-pages', '--disable-component-update', '--disable-default-apps', '--disable-extensions', '--disable-breakpad',
+  '--disable-component-extensions-with-background-pages', '--disable-component-update', '--disable-sync',
+  '--disable-default-apps', '--disable-extensions', '--disable-breakpad', '--disable-search-engine-choice-screen',
   '--disable-dev-shm-usage', '--disable-hang-monitor', '--disable-ipc-flooding-protection',
-  '--disable-popup-blocking', '--disable-prompt-on-repost', '--allow-pre-commit-input',
+  '--disable-popup-blocking', '--disable-prompt-on-repost', '--allow-pre-commit-input', '--no-service-autorun',
   '--metrics-recording-only', '--enable-unsafe-swiftshader', '--disable-infobars',
   '--enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies',
-  '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying',
+  '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,OptimizationHints,NetworkTimeServiceQuerying,WebUIOmniboxPopup,WebUIOmniboxAimPopup,AimEnabled,PreconnectToSearch,TcpPortRandomizationWin',
 ];
 
 export function seleniumURL(options = {}) {

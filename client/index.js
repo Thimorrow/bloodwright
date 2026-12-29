@@ -33,20 +33,16 @@ import { installCloseHook, launchOptions, checkLaunchArgs, checkLaunchOnly, igno
 import { browserExecutablePath, Driver, fixtureBrowsers } from './driver.js';
 import { Clock } from './clock.js';
 import { driverProxy, launchProxy, normalizeProxySettings, proxyLogin } from './proxy.js';
-import { openCertificateProxy } from './client-certificates.js';
 import { Screencast } from './screencast.js';
 import { installScreencastActions } from './screencast-actions.js';
 import { hooks } from './instrumentation.js';
 import { runLocatorHandlers } from './locator-handlers.js';
 import { WebMCP } from './webmcp.js';
 import { logCalls } from './logger.js';
-import { launchSelenium, seleniumURL } from './selenium.js';
 import { channelExecutable } from './channels.js';
-import { bind, connect, launchServer, unbind } from './browser-server.js';
 import { disconnectFromReusedContext, newContextForReuse, rememberReuseShape } from './reuse.js';
-import { chromium, firefox, webkit, blood, _registerBrowserImpl } from './browser-types.js';
-export { chromium, firefox, webkit, blood };
-export { _android } from './android.js';
+import { chromium, firefox, webkit, blood, _android, _registerBrowserImpl } from './browser-types.js';
+export { chromium, firefox, webkit, blood, _android };
 
 function httpCredentials(input) {
   if (input === null) return '[]';
@@ -74,8 +70,8 @@ export function _browserTypeImpl(type, engine) {
         throw Error('userDataDir option is not supported in `browserType.launch`. Use `browserType.launchPersistentContext` instead');
       if (engine === 'blood' && options.headless === false)
         throw Error('Blood Browser only supports headless launches');
-      const grid = seleniumURL(options);
-      if (grid) return launchSelenium(Browser, type, grid, options);
+      const grid = (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && options.__testHookSeleniumRemoteURL) || process.env.SELENIUM_REMOTE_URL || '';
+      if (grid) return (await import('./selenium.js')).launchSelenium(Browser, type, grid, options);
       const channel = !options.executablePath && channelExecutable(engine, options.channel);
       if (channel) options = {...options, executablePath:channel};
       const args = checkLaunchArgs(engine, options.args);
@@ -110,8 +106,8 @@ export function _browserTypeImpl(type, engine) {
       return launchPersistent(Browser, type, userDataDir, launchOptions(type, options));
     },
     connectOverCDP: (endpoint, options) => connectCDP(Browser, type, endpoint, options),
-    connect: (endpoint, options) => connect(Browser, type, endpoint, options),
-    launchServer: async options => launchServer(type, launchOptions(type, options)),
+    connect: async (endpoint, options) => (await import('./browser-server.js')).connect(Browser, type, endpoint, options),
+    launchServer: async options => (await import('./browser-server.js')).launchServer(type, launchOptions(type, options)),
   };
 }
 _registerBrowserImpl(_browserTypeImpl);
@@ -348,7 +344,7 @@ class Browser {
 
   #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
 
-  async #createContext(owned, options = {}, reused) {
+  async #createContext(owned, options = {}, reused, withPage = false) {
     const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
@@ -382,20 +378,35 @@ class Browser {
       throw Error('WebKit on macOS can bypass the client certificate proxy. Use Chromium or Firefox.');
     if (options.clientCertificates?.length && (this._remote || this._shared))
       throw Error('Client certificates require a local, unshared browser');
-    const certificates = await openCertificateProxy(options, this._proxy);
-    try { return await this.#openContext(owned, options, defaults, certificates, reused); }
+    const certificates = options.clientCertificates !== undefined
+      ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
+      : undefined;
+    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage); }
     catch (error) {
       certificates?.close();
       throw error;
     }
   }
 
-  async #openContext(owned, options, defaults, certificates, reused) {
+  async #openContext(owned, options, defaults, certificates, reused, withPage = false) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
-    const id = reused?.id ?? await this._driver.send('newContext', {value});
+    const canCombine = withPage && !reused && !credentials && !headers?.length &&
+      options.storageState === undefined && options.permissions === undefined &&
+      options.geolocation === undefined && options.javaScriptEnabled !== false &&
+      options.bypassCSP === undefined && !options.offline && options.serviceWorkers !== 'block' &&
+      process.env.PWDEBUG !== 'console' && process.env.BLOOD_UPSTREAM_REFERENCE !== '1' &&
+      !options.recordVideo && !certificates && !options.proxy && !this._proxy && !this._shared && !this._remote;
+    let id, initialPageId;
+    if (canCombine) {
+      const created = JSON.parse(await this._driver.send('newContextAndPage', {value}));
+      id = created.context;
+      initialPageId = created.page;
+    } else {
+      if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
+      id = reused?.id ?? await this._driver.send('newContext', {value});
+    }
     const context = apply(new BrowserContext(this, id, owned));
     try {
       if (defaults?.actionTimeout !== undefined) context.setDefaultTimeout(defaults.actionTimeout);
@@ -417,11 +428,20 @@ class Browser {
       });
       if (process.env.PWDEBUG === 'console') await context.addInitScript(await consoleHelpers(this._driver));
       this._emit('context', context);
+      if (initialPageId) {
+        const page = context._addPage(initialPageId, null, false);
+        await context._preparePage(page);
+        context._precreatedPage = page;
+      }
       return context;
     } catch (error) {
-      this._contexts.delete(context);
-      if (context._video) this._driver.videos.release(context._video);
+      for (const page of context._pages) page._beginClose();
       await this._driver.send('closeContext', { context: id }).catch(() => {});
+      // An announced context can already have a page, listeners and routes.
+      if (!context.isClosed()) {
+        context._discarded = true;
+        context._didClose();
+      } else if (context._video) this._driver.videos.release(context._video);
       throw error;
     }
   }
@@ -468,9 +488,9 @@ class Browser {
   }
 
   // Only the context fixture of the test runner passes recordVideo separately.
-  async newContext(options, recordVideo) {
+  async newContext(options, recordVideo, withPage = false) {
     const defaults = this.#defaults();
-    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options));
+    const context = await this._driver.run(() => this.#createContext(false, recordVideo ? {recordVideo, ...options} : options, undefined, withPage));
     if (this._shared) await this._shared.shareContext(context, {...defaults?.options, ...options});
     if (this._remote) await this._driver._doSlowMo();
     // The test fixture manages its own capture. Extra contexts created by
@@ -528,8 +548,8 @@ class Browser {
   get _instrumentation() { return this.#type._instrumentation; }
   _newContextForReuse(options = {}) { return newContextForReuse(this, options); }
   _disconnectFromReusedContext(reason) { return disconnectFromReusedContext(this, reason); }
-  bind(title, options) { return bind(this, title, options); }
-  unbind() { return unbind(this); }
+  async bind(title, options) { return (await import('./browser-server.js')).bind(this, title, options); }
+  async unbind() { return (await import('./browser-server.js')).unbind(this); }
   [Symbol.asyncDispose]() { return this.close(); }
   [Symbol.dispose]() { void this.close().catch(() => {}); }
 
@@ -1164,7 +1184,8 @@ class Page extends Queries {
         const result = await this.#finishTask(started, check);
         if (result === 'content') {
           await wait(() => opened || started === 'content');
-          await this._refreshDocument();
+          if (this.frames().length > 1 || this._framesDirty || /<i?frame\b|<frameset\b|createElement/i.test(html))
+            await this._refreshDocument();
           if (this._context._liveSnapshot || this._context.tracing._snapshots)
             await this.#request('page.contentSnapshot', marker);
         }
@@ -1231,6 +1252,8 @@ class Page extends Queries {
   async #navigate(method, value, options) {
     if (method === 'goto' && typeof value === 'string' && /^\s*(?:view-source:)?(?:chrome|edge):/i.test(value))
       await checkWebUI(this, value);
+    const call = {};
+    const traced = () => this._navigationCall === call && (this._context._liveSnapshot || this._context.tracing._recording);
     return this.#withNavigationTimeout(this[method], options, this.#followRedirect(async (wait, check) => {
       let generation, navigations, previous, aborted, previousDownload, committedRequest;
       const started = await this._driver.run(() => {
@@ -1241,10 +1264,14 @@ class Page extends Queries {
         aborted = this._navigationAborted;
         previousDownload = this._downloadRequest;
         const referer = method === 'goto' ? navigationReferer(this, options?.referer) : '';
+        this._navigationCall = call;
         return this.#send(method, referer, value);
       });
       const result = await this.#finishTask(started, check);
-      if (result === 'empty') return null;
+      if (result === 'empty') {
+        if (traced()) await this.#request('page.navigationSnapshot');
+        return null;
+      }
       if (result.startsWith('navigation:')) {
         const loader = result.slice('navigation:'.length);
         let committed = false;
@@ -1297,18 +1324,18 @@ class Page extends Queries {
           // A modal opened by the document can block frame inspection.
           // The commit already supplied the URL. Resolve the tree on demand.
           this._framesDirty = true;
-        } else if ((options?.waitUntil === 'commit' && !this._loadStates.has('load')) || this._dialog) {
-          // A modal opened by the document can block frame inspection.
-          // The commit already supplied the URL. Resolve the tree on demand.
-          this._framesDirty = true;
         } else await this._refreshDocument();
       } else if (this._documentRequest !== previous) {
         // Older line-protocol drivers return a completed URL directly.
         committedRequest = this._documentRequest;
       }
-      if (this._context._liveSnapshot || this._context.tracing._snapshots) await this.#request('page.navigationSnapshot');
+      if (traced()) await this.#request('page.navigationSnapshot');
       return committedRequest?.existingResponse() ?? null;
-    }));
+    })).catch(error => {
+      // A blocked page must not delay the error of the navigation.
+      if (traced() && !this.isClosed()) this.#request('page.navigationSnapshot', '', error.message).catch(() => {});
+      throw error;
+    });
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];

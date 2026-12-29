@@ -24,6 +24,10 @@ Mit der Fixture `browser` erben auch `browser.newContext()` und `browser.newPage
 
 Für lokale Importe haben vorhandene Dateien Vorrang. Bei fehlendem JavaScript sucht der Host passende TypeScript-Quellen, etwa `./fixtures.ts` für `./fixtures.js`, sowie Dateien ohne angegebene Endung und Verzeichnisindizes. Die nächste `tsconfig.json` oder `jsconfig.json` bestimmt `baseUrl` und `paths`. Die Konfigurationsoption `tsconfig` gilt für Tests, `--tsconfig` gilt auch für das Laden der Konfiguration.
 
+### Beim Umstieg von Microsoft Playwright
+
+Bloodwright klickt oft früher als Microsoft Playwright. Serverseitig gerenderte Seiten zeigen einen Button, bevor das Framework seinen Klick-Handler anhängt. Ein so früher Klick geht verloren, vor allem in WebKit. Beide Runner prüfen Sichtbarkeit und Bedienbarkeit gleich, den fehlenden Handler erkennt keiner. Warte im Test auf ein Zeichen, dass die Seite bereit ist, zum Beispiel auf ein Attribut, das die Anwendung nach der Hydration setzt. Zum Eingrenzen hilft `use: { launchOptions: { slowMo: 150 } }`. Verschwindet der Fehler damit, war die Aktion zu früh.
+
 ### Start, Abhängigkeiten und Aufräumen
 
 Der öffentliche Einstieg ist `./pw test`. Das native Programm `runner/runner` behält seine eigenen Optionen. Der Node-Host lädt die Konfiguration, startet deren Server und ruft für jedes ausgewählte Projekt den Blood-Runner auf. Nur vertrauenswürdige Konfigurationen verwenden. `webServer.command` ist ein Shell-Befehl. Mit `--list` laufen weder die Server noch die globalen Hooks oder Testfunktionen.
@@ -42,7 +46,7 @@ Der öffentliche Einstieg ist `./pw test`. Das native Programm `runner/runner` b
 ```
 
 - Vorhandene Datei- und Ordnerpfade haben Vorrang. Andernfalls gilt der Filter als regulärer Ausdruck. Mit `Datei:Zeile` oder `Datei:Zeile:Spalte` lässt sich ein Test oder eine ganze `describe`-Gruppe auswählen. Die Optionen eines inneren `test.use` gelten auch für die Fixtures äußerer `beforeEach`- und `afterEach`-Hooks.
-- Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt.
+- Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker; freie Worker übernehmen noch ungestartete Dateien von ausgelasteten kompatiblen Workern. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt.
 - Projekte laufen nacheinander. Änderungen der Prozessumgebung aus Setup-Tests erreichen ihre abhängigen Projekte und das zugehörige Teardown-Projekt. Die Übergabe erfolgt über das temporäre Laufverzeichnis. Der Reporter erhält diese Daten nicht. Bei mehreren Schreibern zählt die Reihenfolge im Ergebnis.
 - `maxFailures` begrenzt unerwartete Fehler über die Projekte hinweg. Teardown-Projekte bleiben ausführbar. `globalTimeout` oder `--global-timeout` begrenzt den Lauf einschließlich Serverstart und asynchronem Setup. Synchron blockierender Konfigurationscode kann die Ausführung des Timers verhindern. Der native Runner überwacht den Testprozess zusätzlich. Shards werden je Projekt berechnet.
 - `--last-failed` nutzt den letzten Blood-Lauf. Ohne expliziten Pfad liegt die Datei unter `outputDir/.blood-last-run.json`. Bei mehreren Projekten ergänzt der Runner einen stabilen Suffix je Konfiguration und Projekt, auch bei `--last-failed-file`. Das verhindert, dass gleichnamige Tests im selben Browser Ergebnisse anderer Projekte überschreiben. Die Statusdatei von Microsoft Playwright bleibt erhalten.
@@ -67,6 +71,16 @@ export default defineConfig({
 ```
 
 `use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
+
+Ein Trace genügt zur Diagnose. Projekt, Server und Testprozess werden dafür nicht mehr gebraucht. Im npm-Paket heißt der Befehl `npx bloodwright cli trace`:
+
+```sh
+./pw cli trace open test-results/bestellung/trace.zip
+./pw cli trace actions --errors-only
+./pw cli trace errors
+```
+
+`trace action`, `trace snapshot`, `trace requests`, `trace request`, `trace console` und `trace attachments` zeigen die Einzelheiten. Ist ein Trace abgeschnitten, liest die CLI den vorhandenen Teil und weist darauf hin. DOM-Snapshots zeichnet bisher nur Chromium auf. Firefox und WebKit liefern Bildschirmfotos, Netzwerkdaten, Konsole und Quellzeilen. Die [Offline-Prüfung](../tools/runner-trace-test.mjs) läuft in allen drei Browsern.
 
 `use.headless: false` zeigt die Browserfenster, siehe [Client-Dokumentation](../client/README.md). `use.reuseContext: true` verwendet in Chromium denselben Kontext für aufeinanderfolgende Tests. Vor jedem Test schließt der Treiber alle Seiten und löscht Cookies, Berechtigungen und den Speicher aller besuchten Ursprünge. Ändert ein Test eine Option wie `timezoneId`, die sich nachträglich nicht setzen lässt, entsteht ein neuer Kontext. Mit `video` ist die Wiederverwendung ausgeschaltet.
 

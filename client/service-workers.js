@@ -195,7 +195,6 @@ function makeSwRequestOwner(context, serviceWorker, request, onListen) {
     _networkWaits: 0,
     _listen: () => onListen?.(),
     _serviceWorker: serviceWorker,
-    _bodyCommand: (id, requestId) => request('sw.body', id, requestId),
   };
 }
 

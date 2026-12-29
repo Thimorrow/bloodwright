@@ -12,6 +12,26 @@ ensure_driver() {
         fi
     done
 }
+ensure_blood() {
+    need_driver=0
+    for source in ./*.blood; do
+        if [ ! -x ./form-test ] || [ "$source" -nt ./form-test ]; then need_driver=1; break; fi
+    done
+    need_runner=0
+    for source in runner/*.blood; do
+        if [ ! -x ./runner/runner ] || [ "$source" -nt ./runner/runner ]; then need_runner=1; break; fi
+    done
+    need_api=0
+    for source in api/*.blood; do
+        if [ ! -x ./api/api ] || [ "$source" -nt ./api/api ]; then need_api=1; break; fi
+    done
+    runner_build= api_build=
+    if [ "$need_runner" -eq 1 ]; then (cd runner && blood build --release) >&2 & runner_build=$!; fi
+    if [ "$need_api" -eq 1 ]; then (cd api && blood build --release) >&2 & api_build=$!; fi
+    if [ "$need_driver" -eq 1 ]; then blood build --release -o form-test >&2; fi
+    if [ -n "$runner_build" ]; then wait "$runner_build"; fi
+    if [ -n "$api_build" ]; then wait "$api_build"; fi
+}
 build_blood() {
     # The compiler uses one core, so build the three projects side by side.
     (cd runner && blood build --release) >&2 & runner_build=$!
@@ -106,8 +126,8 @@ case "${1:-help}" in
         exec node "$root/client/merge-reports.mjs" "$@" ;;
     test)
         shift
-        build_blood
-        exec node client/project-cli.mjs "$caller" "$@" ;;
+        ensure_blood
+        NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$PWD/.blood/node-cache}" exec node client/project-cli.mjs "$caller" "$@" ;;
     verify)
         : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
         : "${FIREFOX:?Run ./pw install or set FIREFOX}"
@@ -140,6 +160,7 @@ case "${1:-help}" in
         node tools/runner-lifecycle-test.mjs
         node tools/runner-report-test.mjs
         node tools/runner-artifacts-test.mjs
+        node tools/runner-trace-test.mjs
         node tools/runner-last-failed-test.mjs
         node tools/reference-terminal-test.mjs
         node tools/reference-github-test.mjs

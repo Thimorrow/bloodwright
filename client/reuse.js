@@ -52,34 +52,6 @@ const browserReuse = new WeakMap();
 const contextReuse = new WeakMap();
 const instrumentedPages = new WeakSet();
 
-export function createInstrumentation() {
-  const listeners = [];
-  return new Proxy({}, {
-    get(obj, prop) {
-      if (typeof prop !== 'string') return obj[prop];
-      if (prop === 'addListener') return listener => { listeners.push(listener); };
-      if (prop === 'removeListener') return listener => {
-        const index = listeners.indexOf(listener);
-        if (index !== -1) listeners.splice(index, 1);
-      };
-      if (prop === 'removeAllListeners') return () => { listeners.length = 0; };
-      if (prop.startsWith('run')) {
-        return async (...params) => {
-          for (const listener of [...listeners])
-            await listener[prop]?.(...params);
-        };
-      }
-      if (prop.startsWith('on')) {
-        return (...params) => {
-          for (const listener of [...listeners])
-            listener[prop]?.(...params);
-        };
-      }
-      return obj[prop];
-    },
-  });
-}
-
 function stableJSON(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(stableJSON);
@@ -285,11 +257,8 @@ async function clearChromiumBrowserState(context, page, state) {
   if (!session) return;
   try {
     await session.send('Network.clearBrowserCache').catch(() => {});
-    if (state.origins.size > 0) {
-      for (const origin of state.origins) {
-        await session.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }).catch(() => {});
-      }
-    }
+    await Promise.all(Array.from(state.origins, origin =>
+      session.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }).catch(() => {})));
     if (state.userAgentTouched) {
       const ua = context._userAgent ?? state.defaultUserAgent;
       if (typeof ua === 'string')
@@ -342,10 +311,12 @@ async function disposeAllTracked(state) {
   for (const disposable of state.disposables)
     pending.push(Promise.resolve().then(() => disposable.dispose()).catch(() => {}));
   state.disposables.clear();
-  for (const set of state.pageDisposables.values()) {
+  for (const [page, set] of state.pageDisposables) {
     for (const disposable of set)
       pending.push(Promise.resolve().then(() => disposable.dispose()).catch(() => {}));
     set.clear();
+    // Do not retain every page which earlier users of this context closed.
+    if (page.isClosed()) state.pageDisposables.delete(page);
   }
   await Promise.allSettled(pending);
 }
@@ -357,7 +328,7 @@ async function resetForReuse(context, state, options) {
   state.generation++;
 
   // 2. Reset tracing (stops any active trace/chunk without saving).
-  await context.tracing.stop().catch(() => {});
+  if (context.tracing._started) await context.tracing.stop().catch(() => {});
   await context.request?.tracing?.stop?.().catch(() => {});
 
   // 3. Apply reusable context options.
@@ -397,8 +368,9 @@ async function resetForReuse(context, state, options) {
   await resetWebSocketRoutes(context, page);
 
   // 6. Navigate surviving page to about:blank first so no page scripts keep running.
+  let left = true;
   if (page && !page.isClosed())
-    await page.goto('about:blank').catch(() => {});
+    await page.goto('about:blank').catch(() => { left = false; });
 
   // Reset mutable network state before restoring storage for the next user.
   // Page headers take precedence over context headers, even after navigation.
@@ -413,7 +385,10 @@ async function resetForReuse(context, state, options) {
   if (changed.has('setGeolocation')) await context.setGeolocation(options.geolocation ?? null);
   changed.clear();
 
-  // 7. Dispose tracked context and page bindings / init scripts.
+  // 7. Dispose tracked context and page bindings / init scripts. The document
+  //    from step 6 is only clean if none of them, nor a clock, ran in it.
+  const tainted = !left || state.clockUsed || state.userAgentTouched || state.disposables.size > 0 ||
+    [...state.pageDisposables.values()].some(set => set.size > 0);
   await disposeAllTracked(state);
 
   // 8. Reset clock emulation.
@@ -445,7 +420,7 @@ async function resetForReuse(context, state, options) {
   }
 
   // 11. Re-navigate to about:blank once init scripts & clock are gone.
-  if (page && !page.isClosed())
+  if (tainted && page && !page.isClosed())
     await page.goto('about:blank').catch(() => {});
 
   // 12. Reset viewport, media, userAgent, and mouse position on the surviving page.

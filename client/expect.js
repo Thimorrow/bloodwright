@@ -1,15 +1,22 @@
 import { sep } from 'node:path';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { formatErrorStack } from './errors.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
-import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { matchSnapshot } from './snapshot-files.js';
-import { ariaBaseline } from './snapshot-aria.js';
 import { getActiveTestContext, runWithTestContext } from './test.js';
 import { runLocatorHandlers } from './locator-handlers.js';
+
+function resolveURL(url, base) {
+  if (!base) return url;
+  try { return new URL(url, base).href; }
+  catch { return url; }
+}
+
+const lazyRequire = createRequire(import.meta.url);
+let matchSnapshotFn, ariaBaselineFn;
 
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
@@ -181,7 +188,9 @@ async function matchURL(page, predicate, spec, signal, failure) {
         page._loadStates.has('load') && !page._pendingLoad) return;
     if (signal?.aborted || (spec.timeout && performance.now() >= end))
       throw failure({found:true, hasReceived:true, received:href}, signal?.aborted ? abortMessage(signal) : '', !signal?.aborted);
-    await sleep(spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50);
+    const wait = spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50;
+    if (page._driver?.pushEvents) await page._driver.waitEvent(wait).catch(() => {});
+    else await sleep(wait);
   }
 }
 
@@ -225,7 +234,8 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
       throw new Error('"role" argument in toHaveRole must be a string');
     if (name === 'aria') {
       if (typeof expected !== 'string') options = {...options, ...expected};
-      baseline = ariaBaseline(getActiveTestContext()?.info, expected, isNot, callsite);
+      ariaBaselineFn ??= lazyRequire('./snapshot-aria.js').ariaBaseline;
+      baseline = ariaBaselineFn(getActiveTestContext()?.info, expected, isNot, callsite);
       if (!baseline) return;
       spec.expression = 'to.match.aria';
       spec.template = expected = baseline.withChildren(unindent(baseline.template));
@@ -846,7 +856,8 @@ function createExpect(defaults = {}, custom = {}, root = false) {
       }
       if (key === 'toMatchSnapshot') {
         if (args.length > 2) throw TypeError('Expected a snapshot name and optional comparison options');
-        return matchSnapshot(value, args[0], isNot, message, args[1]);
+        matchSnapshotFn ??= lazyRequire('./snapshot-files.js').matchSnapshot;
+        return matchSnapshotFn(value, args[0], isNot, message, args[1]);
       }
       if (key === 'toBeOK') return verifyOK(value, isNot, message);
       if (key === 'toThrow' || key === 'toThrowError') {

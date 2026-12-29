@@ -88,6 +88,7 @@ priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) need
     for session in sessions {
         try { p.apply_page_offline(session, offline)? } catch {
             BrowserError { message } => {
+                if !p.tabs.contains(session) && !p.service_workers.contains(session) { continue }
                 // A popup can close itself before the driver updates its target.
                 if message != "Network.emulateNetworkConditions: Session with given id not found."
                     && message != "Network.emulateNetworkConditionsByRule: Session with given id not found."

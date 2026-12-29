@@ -302,7 +302,7 @@ export class Locator extends Queries {
   }
 }
 
-function formatSelectOptions(values) {
+export function formatSelectOptions(values) {
   const list = Array.isArray(values) ? values : [values];
   return list.map(item => typeof item === 'string' ? { valueOrLabel: item } : item);
 }

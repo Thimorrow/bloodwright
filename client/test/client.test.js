@@ -43,6 +43,20 @@ test('launch uses BLOOD_DRIVER and reports spawn errors', async () => {
   await assert.rejects(chromium.launch({ driverPath: join(driverPath, 'missing') }), /ENOTDIR|ENOENT/);
 });
 
+test('a context which cannot prepare its first page leaves nothing behind', async t => {
+  const { browser, requests } = await setup(t, 'network.ignoreHTTPSErrors');
+  let context;
+  browser.on('context', value => context = value);
+  const page = new Promise(resolve => browser.once('context', value => value.once('page', resolve)));
+  await assert.rejects(browser.newContext({ ignoreHTTPSErrors:true }, undefined, true), /mock error/);
+  assert.equal((await page).isClosed(), true);
+  assert.equal(context.isClosed(), true);
+  assert.deepEqual(browser.contexts(), []);
+  assert.equal(browser._driver.pages.size, 0);
+  assert.equal(browser._driver.contexts.size, 0);
+  assert.equal(requests().filter(([method]) => method === 'closeContext').length, 1);
+});
+
 test('page and locator calls send all six fields and convert string results', async t => {
   const { browser, dir, requests } = await setup(t);
   const page = await browser.newPage();
@@ -441,4 +455,12 @@ test('a child with no current world reads the next browser event before probing 
   assert.equal(child.url(), url);
   assert.equal(probes, 2);
   assert.equal(events, 1);
+});
+
+test('driver line framing preserves raw U+2028 and U+2029 inside JSON payloads', async t => {
+  const { browser } = await setup(t);
+  const page = await browser.newPage();
+  const text = 'line\u2028sep\u2029end';
+  await page.setContent(text);
+  assert.equal(await page.content(), text);
 });

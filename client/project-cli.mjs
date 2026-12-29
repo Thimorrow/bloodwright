@@ -6,13 +6,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
-import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
-import { interruptRunner, startServer } from './project-server.mjs';
-import { reporters } from './project-report.mjs';
-import { collectResults } from './project-results.mjs';
-import { fileHash } from './test-artifacts.js';
-import { projectFiles } from './project-files.mjs';
+import { hostOptions } from './preloads.mjs';
+import { availableParallelism } from 'node:os';
+
+// Already active in this process. Do not let a relative cache path leak to servers.
+delete process.env.NODE_COMPILE_CACHE;
+
+const updateModes = ['all', 'changed', 'missing', 'none', 'default'];
+const defaultWorkers = () => Math.min(16, Math.max(1, Math.floor(availableParallelism() / 2)));
+let projectFiles, fileHash, collectResults;
 
 const [caller, ...argv] = process.argv.slice(2);
 // The mode after -u is optional, which parseArgs cannot express.
@@ -62,7 +64,7 @@ function withDefaults(argv) {
   if (isolated && has('reuse-browser')) throw Error('Conflicting worker options');
   return [
     ...(isolated || has('reuse-browser') ? [] : ['--reuse-browser']),
-    ...(has('workers') || has('j') ? [] : ['--workers=' + workers()]),
+    ...(has('workers') || has('j') ? [] : ['--workers=' + defaultWorkers()]),
     ...argv.filter(arg => arg !== '--isolate-tests'),
   ];
 }
@@ -75,11 +77,15 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
     if (value === null) delete env[key];
     else env[key] = value;
   }
+  if (env.NODE_OPTIONS) {
+    env.BLOOD_NODE_OPTIONS = env.NODE_OPTIONS;
+    env.NODE_OPTIONS = hostOptions(env);
+  }
   const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
     cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'ignore' : 'inherit'],
     env,
   });
-  const interrupt = () => interruptRunner(child);
+  const interrupt = () => { import('./project-server.mjs').then(m => m.interruptRunner(child)).catch(() => {}); };
   signal.addEventListener('abort', interrupt, {once:true});
   try {
     let output = '';
@@ -130,6 +136,18 @@ Playwright projects
   }
   if (!parsed.values.config && !parsed.values.tsconfig && !directory && !configAt(cwd))
     return run(args).status;
+  const [
+    { fastResolve, hookRequire, loadProjectModule, projectResolver },
+    { isCommonJS },
+    { projectPlan, selectProjects, workers },
+    filesMod,
+  ] = await Promise.all([
+    import('./project-resolver.mjs'),
+    import('./module-transform.mjs'),
+    import('./project-plan.mjs'),
+    import('./project-files.mjs'),
+  ]);
+  ({ projectFiles } = filesMod);
   const { values, positionals } = parseArgs({args, options, allowPositionals:true});
   const requested = resolve(cwd, values.config ?? directory ?? '.');
   const selected = exists(requested) ? realpathSync(requested) : requested;
@@ -144,16 +162,15 @@ Playwright projects
   const dir = dirname(configFile);
   const tsconfig = values.tsconfig && resolve(cwd, values.tsconfig);
   const resolveProject = projectResolver(tsconfig);
-  const hooks = registerHooks({
-    load: loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
-      if (name === 'playwright' || name === 'playwright-core')
-        return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
-      return resolveProject(name, context, next);
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
+    if (name === 'playwright' || name === 'playwright-core')
+      return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
+    return resolveProject(name, context, fastResolve(next));
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   const log = console.log;
   const controller = new AbortController();
   const interrupt = () => controller.abort(Error('Test run interrupted'));
@@ -163,6 +180,8 @@ Playwright projects
     console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(configFile)) await import('./test.js');
     const config = await load(configFile);
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
@@ -185,7 +204,12 @@ Playwright projects
       const current = Array.isArray(setting) ? setting : setting?.split(',').map(name => [name]) ?? [];
       setting = [...current, ...values['add-reporter'].map(name => [name])];
     }
-    const output = await reporters(setting, full, values);
+    const needsReport = Boolean(setting || values.json || values.list);
+    if (full.projects.length > 1) ({ fileHash } = await import('./test-artifacts.js'));
+    if (needsReport || plan.some(entry => entry.exportEnv)) ({ collectResults } = await import('./project-results.mjs'));
+    const output = needsReport
+      ? await (await import('./project-report.mjs')).reporters(setting, full, values)
+      : { live: false, reportsErrors: false, needsCatalog: false, progress() {}, finish() {} };
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
@@ -201,6 +225,7 @@ Playwright projects
       if (!values.list) await setup(full, plan, resources, controller.signal);
       const paths = positionals.map(fileFilter);
       const prepare = (entry, list) => invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values,
+        noResults: !(needsReport || entry.exportEnv),
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       const selected = await selectProjects(plan, async entry => {
         const job = prepare(entry, true);
@@ -229,6 +254,8 @@ Playwright projects
         const limited = !values.list && maxFailures > 0 && report.stats.unexpected >= maxFailures && !entry.owners.length;
         const blocked = limited || deps.some(dep => dep.failed);
         entry.failed = blocked;
+        // A dependency may have generated or removed test files.
+        if (deps.length && !values.list) entry._cachedFiles = undefined;
         const job = prepare(entry, values.list || blocked);
         if (!job) continue;
         if (!output.live) console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));
@@ -243,7 +270,7 @@ Playwright projects
           part.stats = {skipped:part.specs.length};
         }
         const specs = part.specs.map(spec => ({...spec, project:project.name, projectId:project.id}));
-        collectResults(entry.resultsDir, specs, entry);
+        if (needsReport || entry.exportEnv) collectResults(entry.resultsDir, specs, entry);
         report.specs.push(...specs);
         if (!values.list) for (const [key, count] of Object.entries(part.stats))
           report.stats[key] = (report.stats[key] ?? 0) + count;
@@ -278,7 +305,7 @@ Playwright projects
     process.off('SIGTERM', interrupt);
     console.log = log;
     process.chdir(root);
-    hooks.deregister();
+    hooks.deregister(); unhookRequire();
   }
 }
 
@@ -296,25 +323,33 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining, noResults}) {
   const dir = dirname(configFile);
   const {project, options, dependency} = entry;
-  const locations = Object.create(null);
-  const files = projectFiles({...options, testDir:project.testDir,
-    respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined},
-    (_, file) => {
-      if (dependency || !paths.length) return true;
-      const matches = paths.filter(p => p.accepts(file));
-      if (!matches.length) return false;
-      if (matches.every(p => p.line)) locations[file] = matches.map(({line,column}) => ({line,column}));
-      return true;
-    });
+  let files = entry._cachedFiles;
+  let locations = entry._cachedLocations;
+  if (!files || dependency) {
+    locations = Object.create(null);
+    files = projectFiles({...options, testDir:project.testDir,
+      respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined},
+      (_, file) => {
+        if (dependency || !paths.length) return true;
+        const matches = paths.filter(p => p.accepts(file));
+        if (!matches.length) return false;
+        if (matches.every(p => p.line)) locations[file] = matches.map(({line,column}) => ({line,column}));
+        return true;
+      });
+    if (!dependency) {
+      entry._cachedFiles = files;
+      entry._cachedLocations = locations;
+    }
+  }
   if (!files.length) return;
   entry.resultsDir ??= mkdtempSync(join(runtime, 'project-'));
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, noResults, exportEnv:entry.exportEnv,
     config:{configFile, rootDir:full.rootDir, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
@@ -384,16 +419,18 @@ async function setup(config, plan, resources, signal) {
     if (typeof fn !== 'function') throw Error('Expected a default function in ' + name);
     return fn(config);
   }
+  const servers = [config.webServer ?? []].flat();
+  const projectServers = plan.flatMap(({project}) => project.webServer);
+  const startServer = (servers.length || projectServers.length) ? (await import('./project-server.mjs')).startServer : undefined;
   if (config.webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + config.webServer.port;
-  for (const server of [config.webServer ?? []].flat()) await startServer(server, dir, resources, signal);
+  for (const server of servers) await startServer(server, dir, resources, signal);
   for (const name of [config.globalTeardown ?? []].flat().reverse()) resources.defer(() => hook(name));
   for (const name of [config.globalSetup ?? []].flat()) {
     signal.throwIfAborted();
     const cleanup = await abortable(() => hook(name), signal);
     if (typeof cleanup === 'function') resources.defer(cleanup);
   }
-  for (const {project} of plan)
-    for (const server of project.webServer) await startServer(server, dir, resources, signal);
+  for (const server of projectServers) await startServer(server, dir, resources, signal);
 }
 
 try { process.exitCode = await main(); }

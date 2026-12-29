@@ -445,7 +445,8 @@ priv fn emit_context_options(mut ctx: ContextTrace) needs { std.sys.Clock } {
     let mono = fmt_ms(now_mono_ms())
     let title_field = if ctx.title.is_empty() { "" } else { ",\"title\":${std.json.encode(ctx.title)}" }
     let opts = if ctx.options_json.is_empty() { "{}" } else { ctx.options_json.clone() }
-    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"linux\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":$opts,\"sdkLanguage\":${std.json.encode(ctx.sdk_language)},\"testIdAttributeName\":\"data-testid\"}"
+    let platform = if std.os.macos() { "darwin" } else if std.os.windows() { "win32" } else { "linux" }
+    let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"$platform\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":$opts,\"sdkLanguage\":${std.json.encode(ctx.sdk_language)},\"testIdAttributeName\":\"data-testid\"}"
     emit_line(mut ctx.trace_buf, line)
 }
 
@@ -1336,7 +1337,7 @@ fn TraceStore.end_action(
         t.contexts.insert(outcome.context.clone(), move ctx)
         return
     }
-    let message = if outcome.error_message.starts_with("__blood_expect_failed__:") { "Expect failed" } else { outcome.error_message.clone() }
+    let message = if outcome.error_message.starts_with("__blood_expect_failed__:") || outcome.error_message.starts_with("__blood_expect_retry__:") { "Expect failed" } else { outcome.error_message.clone() }
     let now = now_mono_ms()
     if ctx.calls.remove(outcome.call_id) is .Some(call) {
         call.end = now
@@ -1763,6 +1764,8 @@ priv fn trace_console_arg(arg: std.json.Cursor) -> str fails { std.json.Bad } {
         return std.text.from_utf8_lossy(value.raw()?)
     }
     if arg.opt_str("unserializableValue")? is .Some(value) { return value }
+    // Firefox describes objects by their type only.
+    if arg.opt_str("objectId")?.is_some() { return arg.str_or("description", "JSHandle@${arg.str_or("subtype", "object")?}")? }
     arg.str_or("description", "undefined")?
 }
 
@@ -1784,13 +1787,22 @@ fn TraceStore.record_console(
         t.contexts.insert(context.clone(), move ctx)
         return
     }
-    if method == "Runtime.exceptionThrown" {
-        let details = params.field("exceptionDetails")?
-        let stack = details.str_or("text", "Uncaught exception")?
+    if method == "Runtime.exceptionThrown" || method == "Page.uncaughtError" {
         let name = "Error"
-        if details.opt_field("exception")? is .Some(error) {
-            name = error.str_or("className", "Error")?
-            stack = error.str_or("description", stack)?
+        let stack = ""
+        if method == "Page.uncaughtError" {
+            // Firefox sends "TypeError: message" and the frames separately.
+            let text = params.str_or("message", "Uncaught exception")?
+            name = text.split(": ").get_cloned(0) ?? name
+            if name == text || name.contains(" ") { name = "Error" }
+            stack = "$text\n${params.str_or("stack", "")?}"
+        } else {
+            let details = params.field("exceptionDetails")?
+            stack = details.str_or("text", "Uncaught exception")?
+            if details.opt_field("exception")? is .Some(error) {
+                name = error.str_or("className", "Error")?
+                stack = error.str_or("description", stack)?
+            }
         }
         let first = stack.split("\n").get_cloned(0) ?? ""
         let message = first.strip_prefix("$name: ") ?? first
@@ -1805,7 +1817,7 @@ fn TraceStore.record_console(
     let url = ""
     let line_num: u64 = 0
     let col_num: u64 = 0
-    if method == "Runtime.consoleAPICalled" {
+    if method == "Runtime.consoleAPICalled" || method == "Runtime.console" {
         let raw_kind = params.str_or("type", "log")?
         kind = if raw_kind == "warn" { "warning" } else { raw_kind }
         let parts: Vec<str> = []
@@ -1821,6 +1833,10 @@ fn TraceStore.record_console(
                 line_num = frame.u64_or("lineNumber", 0)?
                 col_num = frame.u64_or("columnNumber", 0)?
             }
+        } else if params.opt_field("location")? is .Some(location) {
+            url = location.str_or("url", "")?
+            line_num = location.u64_or("lineNumber", 0)?
+            col_num = location.u64_or("columnNumber", 0)?
         }
     } else if method == "Console.messageAdded" {
         if params.opt_field("message")? is .Some(message) {

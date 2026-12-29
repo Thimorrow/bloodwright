@@ -13,6 +13,16 @@ try {
     return result
   }
 
+  const isolated = ['a','b'].map(name => join(dir, name + '.spec.mts'))
+  await writeFile(join(dir, 'counter.mts'), 'let i = 0; export const next = () => ++i')
+  for (const path of isolated)
+    await writeFile(path, `import {test} from '@playwright/test'
+      import {next} from './counter.mts'
+      test('title ' + next(), () => {})
+    `)
+  const list = JSON.parse(run(['--list', '--json', ...isolated], 0).stdout)
+  assert.deepEqual(list.specs.map(s => s.title), ['title 1', 'title 1'])
+
   const marker = join(dir, 'firefox-started')
   const spec = join(dir, 'projects.spec.mts')
   await writeFile(spec, `import { test, expect } from '@playwright/test'
@@ -63,6 +73,17 @@ try {
     assert.deepEqual(report.stats, { expected: 4, unexpected: 0, flaky: 0 })
     assert.deepEqual(report.specs.map(entry => entry.browser), ['', ...browsers])
     assert.deepEqual(report.specs.map(entry => entry.attempts[0].stdout.trim()), ['standalone', ...browsers])
+  }
+
+  // One worker boots for discovery. A shard of another engine must not take it.
+  const single = join(dir, 'single.spec.mts')
+  await writeFile(single, `import { test } from '@playwright/test'
+    test('engine', async ({ browser, browserName }) => console.log(browser.browserType().name() + ' ' + browserName))
+  `)
+  for (const [index, name] of browsers.entries()) {
+    if (!process.env[name.toUpperCase()]) continue
+    const { stdout } = run(['--json', '--reuse-browser', '--browser', 'all', '--workers', '1', '--shard', `${index + 1}/3`, single], 0)
+    assert.deepEqual(JSON.parse(stdout).specs.map(s => [s.browser, s.attempts[0].stdout.trim()]), [[name, `${name} ${name}`]])
   }
 
   const invalid = run(['--list', '--pass-with-no-tests', '--project=firefox', '--project', 'mobile', spec], 2)

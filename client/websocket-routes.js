@@ -269,7 +269,7 @@ export function installWebSocketRoutes(owner) {
   };
   if (!page) return;
 
-  const name = '__blood_websocket_' + randomUUID().replaceAll('-', '');
+  let name;
   const sockets = new Map();
   let enabled = false, script, setup = Promise.resolve(), revision = 0;
   const currentRules = () => [...rules, ...context._webSocketRules];
@@ -305,6 +305,7 @@ export function installWebSocketRoutes(owner) {
     const result = setup.then(async () => {
       if (page.isClosed() || page._closing) return;
       if (!enabled) {
+        name ??= '__blood_websocket_' + randomUUID().replaceAll('-', '');
         await page._addBindingNotification(name, receive);
         enabled = true;
         startListening();
