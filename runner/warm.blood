@@ -654,7 +654,9 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
             } else { "" }
             let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
             let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
-            if result.ok && at + 1 == cases.len() && !max_failures_reached(failures, max_failures) {
+            // A shared scope already looked ahead. If it announced no next
+            // test, let the outer loop collect late work on a fresh host.
+            if result.ok && !cases[at].keep_scopes && at + 1 == cases.len() && !max_failures_reached(failures, max_failures) {
                 for item in move more() { cases.push(move item) }
             }
             let last = at + 1 == cases.len()
