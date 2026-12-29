@@ -1578,7 +1578,7 @@ test "interactive role locators load their language factories" {
         let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
         defer p.close()?
         p.interactive = true
-        p.goto(fixture_url("<button>Save</button>"))?
+        p.goto("data:text/html,<button>Save</button>")?
         let selector = r#"internal:role=button[name="Save"s]"#
         assert p.reference_named("python", selector)?.starts_with("get_by_role(")
         assert p.reference_named("java", selector)?.starts_with("getByRole(")
