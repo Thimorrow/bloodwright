@@ -5,6 +5,7 @@ pub struct ApiError {
     pub message: str,
     pub code: str = "error",
     pub body_preview_base64: str = "",
+    pub response_json: str = "",
 }
 
 priv fn api_code_err(code: str, message: str) -> ApiError {
@@ -166,6 +167,8 @@ priv struct FetchOptionsJson {
     defaultContentType: str = "",
     timeout: Option<u64> = .None,
     maxRedirects: Option<u64> = .None,
+    // HAR records a single hop but follows redirects in the client.
+    followRedirectsInClient: bool = false,
     failOnStatusCode: Option<bool> = .None,
     ignoreHTTPSErrors: Option<bool> = .None,
     maxRetries: u64 = 0,

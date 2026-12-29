@@ -6,8 +6,7 @@ import { arch, release } from 'node:os';
 import { basename, extname } from 'node:path';
 import { createSecureContext } from 'node:tls';
 import { fileURLToPath } from 'node:url';
-import { inspect, promisify } from 'node:util';
-import { brotliDecompress } from 'node:zlib';
+import { inspect } from 'node:util';
 import { APIRequestTracing } from './api-har.js';
 import { hooks } from './instrumentation.js';
 import { BrowserCookies, cookieChanges, CookieJar, loadStorageState } from './api-cookies.js';
@@ -21,8 +20,6 @@ const DEFAULT_MAX_REDIRECTS = 20;
 // The Playwright release this client is compatible with.
 export const PLAYWRIGHT_VERSION = '1.66.1';
 const CLOSED_MESSAGE = 'Target page, context or browser has been closed';
-const MAX_BODY_BYTES = 64 * 1024 * 1024;
-const unbrotli = promisify(brotliDecompress);
 
 function hasHeaderCI(headers, targetName) {
   const needle = targetName.toLowerCase();
@@ -338,18 +335,6 @@ export function computeUserAgent() {
   return `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
 }
 
-// The driver decodes gzip and deflate. Blood has no Brotli decoder.
-async function decodeBrotli(result) {
-  const encoding = result.headers.findLast(h => h.name.toLowerCase() === 'content-encoding')?.value;
-  if (!result.bodyBase64 || encoding?.trim().toLowerCase() !== 'br') return;
-  try {
-    const body = await unbrotli(Buffer.from(result.bodyBase64, 'base64'), { maxOutputLength: MAX_BODY_BYTES });
-    result.bodyBase64 = body.toString('base64');
-  } catch (error) {
-    throw new Error(`fetch: failed to decompress 'br' encoding: ${error.message}`, { cause: error });
-  }
-}
-
 function parseSecurityDetails(tls) {
   if (!tls?.certificates) return null;
   const certificate = new X509Certificate(tls.certificates);
@@ -570,7 +555,7 @@ export class APIRequestContext {
       }) });
       let result, failure;
       try {
-        result = har ? await har.fetch({ worker, context, payload, defaults, lookup, decode: decodeBrotli })
+        result = har ? await har.fetch({ worker, context, payload, defaults, lookup })
           : await worker.send('fetch', { context, payload: JSON.stringify(payload), lookup });
       } catch (error) {
         if (worker.failed) throw error;
@@ -583,7 +568,6 @@ export class APIRequestContext {
       request.check();
       await this.#session.jar.apply(cookieChanges(cookies, after));
       if (failure) throw failure;
-      await decodeBrotli(result);
       this.#assertOpen();
       request.check();
       return new APIResponse(result, this.#responseBodies);

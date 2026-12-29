@@ -1,6 +1,6 @@
 # Installation conformance
 
-Run from the repository root with Node 25.9.0, Blood 0.0.24, npm, Git and tar.
+Run from the repository root with Node 25.9.0, Blood 0.0.26, npm, Git and tar.
 Use only the pinned reference and trusted test fixtures. The commands below
 prepare the development dependencies and browser cache. The full Chromium build
 is needed in addition to the headless shell installed by `./pw install`.

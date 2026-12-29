@@ -417,11 +417,38 @@ priv fn try_decode_chunked(data: [u8]) -> Option<Vec<u8>> fails { ApiError } {
 priv fn maybe_decompress_body(headers: [NameValue], move raw_body: Vec<u8>) -> Vec<u8> fails { ApiError } {
     if raw_body.is_empty() { return raw_body }
     if is_deflate_encoding(headers) { return inflate_body(raw_body.view_of())? }
-    // The JavaScript client decodes Brotli.
     if !is_gzip_encoding(headers) { return raw_body }
     try { std.compress.gzip.decompress(raw_body.view_of(), MAX_RESPONSE_BYTES)? } catch {
         _ => fail api_code_err("bad_response", "failed to decompress 'gzip' encoding")
     }
+}
+
+// Decode only the returned body, after cookies and redirect handling, as the client did.
+priv fn decode_brotli(mut resp: HttpResponse) fails { ApiError } {
+    if resp.body.is_empty() { return }
+    let br = false
+    for h in resp.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-encoding") {
+            br = std.text.eq_ignore_ascii_case(trim_ascii_ws(h.value), "br")
+        }
+    }
+    if br {
+        resp.body = try { brotli.decompress(resp.body.view_of(), MAX_RESPONSE_BYTES)? } catch {
+            _ => fail api_code_err("bad_response", "failed to decompress 'br' encoding")
+        }
+    }
+}
+
+// A failed decoder has no usable body, but the recorder still needs the HTTP metadata.
+priv fn decoded_response(move resp: HttpResponse) -> HttpResponse fails { ApiError } {
+    if (try decode_brotli(mut resp)) is .Err(err) {
+        fail ApiError {
+            code: err.code,
+            message: err.message,
+            response_json: encode_response(move resp, ""),
+        }
+    }
+    resp
 }
 
 priv fn bodyless_status(method: str, status: u16) -> bool {
@@ -1298,6 +1325,7 @@ priv fn execute_fetch(
         if is_redirect_status(resp.status) {
             if find_header(resp.headers.view_of(), "location") is .Some(loc) {
                 if max_redirects == 0 {
+                    if !req.followRedirectsInClient { return decoded_response(move resp)? }
                     return resp
                 }
                 if redirects >= max_redirects {
@@ -1342,16 +1370,17 @@ priv fn execute_fetch(
             }
         }
 
-        if fail_on_status && (resp.status < 200 || resp.status >= 400) {
+        let decoded = decoded_response(move resp)?
+        if fail_on_status && (decoded.status < 200 || decoded.status >= 400) {
             // Send a bounded prefix. The client decodes it and applies the limit in UTF-16 units.
-            let preview_len = std.num.min(resp.body.len(), MAX_STATUS_PREVIEW_BYTES)
+            let preview_len = std.num.min(decoded.body.len(), MAX_STATUS_PREVIEW_BYTES)
             fail ApiError {
                 code: "http_status",
-                message: "${resp.status} ${resp.status_text}",
-                body_preview_base64: std.enc.base64_str(resp.body.view_of()[0..preview_len], .Standard),
+                message: "${decoded.status} ${decoded.status_text}",
+                body_preview_base64: std.enc.base64_str(decoded.body.view_of()[0..preview_len], .Standard),
             }
         }
 
-        return resp
+        return decoded
     }
 }

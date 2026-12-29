@@ -23,7 +23,7 @@ Ersetze `tests` durch deinen Testpfad. Ohne `chromium` installiert der zweite Be
 
 ### Aus dem Quellcode bauen
 
-Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git

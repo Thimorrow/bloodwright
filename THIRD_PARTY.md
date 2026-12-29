@@ -17,4 +17,4 @@ fonts and images from the locked Playwright core package at runtime. Generated
 reports may include these assets. Retain the package license and third-party
 notices when redistributing them.
 
-The source archive excludes the Blood compiler, installed npm packages, browsers and reference checkout. For a binary distribution, review the linked Blood runtime and its [upstream license and notices](https://github.com/anomalyco/blood/tree/v0.0.24) separately. Recheck all dependencies before bundling any additional software.
+The source archive excludes the Blood compiler, installed npm packages, browsers and reference checkout. For a binary distribution, review the linked Blood runtime and its [upstream license and notices](https://github.com/anomalyco/blood/tree/v0.0.26) separately. Recheck all dependencies before bundling any additional software.

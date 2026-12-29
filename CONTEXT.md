@@ -44,7 +44,7 @@ trace fixture opens saved archives in a separate sandboxed window using the
 inline UI renderer. Named trace exports also retain the trace and network
 streams in the supplied traces directory.
 
-Use Node 25.9.0, Blood 0.0.24, the reference checkout at Playwright v1.66.1
+Use Node 25.9.0, Blood 0.0.26, the reference checkout at Playwright v1.66.1
 and its locked Electron 42.11.16 package and matching binary under
 `.reference/playwright/node_modules/electron`. The package needs its installed
 `path.txt` and `dist` directory. Linux requires a display and working Chromium

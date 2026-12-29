@@ -16,7 +16,7 @@ const run = (cmd, args, cwd = stage) => execFileSync(cmd, args, {cwd, stdio:'inh
 try {
   const files = execFileSync('git', ['ls-files', '-z'], {cwd:root, encoding:'utf8'}).split('\0');
   for (const file of files) {
-    if (!/^(?:(?:runner\/|api\/)?[^/]+\.blood|client\/(?!test\/).+\.(?:js|mjs|cjs)|client\/cli\/(?:SKILL\.md|dashboard\.html|annotation\.html)|client\/package\.json|LICENSE|NOTICE|tools\/engines.sh)$/.test(file)) continue;
+    if (file !== 'api/package.lock' && !/^(?:(?:runner\/|api\/)?[^/]+\.blood|client\/(?!test\/).+\.(?:js|mjs|cjs)|client\/cli\/(?:SKILL\.md|dashboard\.html|annotation\.html)|client\/package\.json|LICENSE|NOTICE|tools\/engines.sh)$/.test(file)) continue;
     mkdirSync(dirname(join(stage, file)), {recursive:true});
     copyFileSync(join(root, file), join(stage, file));
   }
