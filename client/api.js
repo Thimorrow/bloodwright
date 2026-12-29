@@ -317,7 +317,10 @@ function normalizeCredentials(input) {
 
 let ownUserAgent;
 function defaultUserAgent() {
-  if (ownUserAgent) return ownUserAgent;
+  return ownUserAgent ??= computeUserAgent();
+}
+
+export function computeUserAgent() {
   let system = 'unknown unknown';
   try {
     if (process.platform === 'linux') {
@@ -332,7 +335,7 @@ function defaultUserAgent() {
     }
   } catch { /* The system name is informational. */ }
   const node = process.versions.node.split('.').slice(0, 2).join('.');
-  return ownUserAgent = `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
+  return `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
 }
 
 // The driver decodes gzip and deflate. Blood has no Brotli decoder.

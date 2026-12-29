@@ -21,7 +21,6 @@ import { browserEnvironment, toolPath } from './reference-browsers.mjs';
 import { dirname, join, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getCallSites, inspect, stripVTControlCharacters as stripAnsi } from 'node:util';
-import { CallbackTimeout } from '../client/test-clock.js';
 import { executePhase, normalizedRetries, retriesFor, shuffleSeed, workerPoolKey } from './reference-inline-run.mjs';
 import { clearCache, takeCacheDir, updateCache } from './reference-cache.mjs';
 import { projectFiles } from '../client/project-files.mjs';

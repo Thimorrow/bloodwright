@@ -1,26 +1,13 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createSocket } from 'node:net';
 import { test } from 'node:test';
 import * as engines from '../index.js';
 import { driverProxy, launchProxy, normalizeProxySettings } from '../proxy.js';
+import { listenWithCleanup as listen } from './loopback.js';
 
 // All servers listen on 127.0.0.1. The .test names never resolve, so a page
 // from such a host can only have come from the proxy.
-async function listen(t, server) {
-  const sockets = new Set();
-  server.on('connection', socket => {
-    sockets.add(socket);
-    socket.on('error', () => {});
-    socket.once('close', () => sockets.delete(socket));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
-  return server.address().port;
-}
-
 async function origin(t) {
   const requests = [];
   const port = await listen(t, createServer((req, res) => {

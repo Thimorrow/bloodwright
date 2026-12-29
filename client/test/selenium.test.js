@@ -5,12 +5,12 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { createServer as createSocketServer } from 'node:net';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { chromium, firefox } from '../index.js';
 import { channelExecutable } from '../channels.js';
 import { hubURL, seleniumArguments, sessionEndpoint, sessionRequest } from '../selenium.js';
+import { freePort } from './loopback.js';
 
 const client = new URL('../index.js', import.meta.url).href;
 const driver = process.env.PWTEST_CHROMEDRIVER, servers = process.env.PWTEST_SELENIUM;
@@ -137,15 +137,6 @@ async function grid(t, args, ready) {
   });
   await eventually(() => result.output.includes(ready), 'the Selenium server');
   return result;
-}
-
-async function freePort() {
-  const server = createSocketServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const {port} = server.address();
-  server.close();
-  await once(server, 'close');
-  return port;
 }
 
 const versions = {

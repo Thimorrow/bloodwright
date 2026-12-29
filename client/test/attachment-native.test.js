@@ -12,21 +12,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium, firefox, webkit } from '../index.js';
 import { checkLaunchArgs } from '../attachment.js';
+import { freePort } from './loopback.js';
 
 const root = mkdtempSync(join(realpathSync(tmpdir()), 'blood-attachment-'));
 process.env.TMPDIR = root;
 if (process.platform === 'win32') process.env.TEMP = process.env.TMP = root;
 test.after(() => rmSync(root, {recursive:true, force:true, maxRetries:5}));
 const native = {skip:!process.env.CHROMIUM, timeout:30000};
-
-async function freePort() {
-  const server = createSocketServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const {port} = server.address();
-  server.close();
-  await once(server, 'close');
-  return port;
-}
 
 async function serve(t, handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
