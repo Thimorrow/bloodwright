@@ -3,4 +3,5 @@ Package {
     version: "0.1.4"
     entry: "api.main"
     toolchain: "0.0.26"
+    deps: [Dep { name: "brotli", source: .Blood }]
 }

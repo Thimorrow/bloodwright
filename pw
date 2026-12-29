@@ -22,7 +22,7 @@ ensure_blood() {
         if [ ! -x ./runner/runner ] || [ "$source" -nt ./runner/runner ]; then need_runner=1; break; fi
     done
     need_api=0
-    for source in api/*.blood; do
+    for source in api/*.blood api/package.lock; do
         if [ ! -x ./api/api ] || [ "$source" -nt ./api/api ]; then need_api=1; break; fi
     done
     runner_build= api_build=

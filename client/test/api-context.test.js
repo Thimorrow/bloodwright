@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
@@ -120,6 +123,26 @@ test('deflate and Brotli bodies, truncated bodies and stray bytes', async t => {
   await assert.rejects(api.get('/cut'), error => error.code === 'ECONNRESET' && /aborted/.test(error.message));
   attempts = 0;
   assert.equal(await (await api.get('/cut', { maxRetries: 1 })).text(), 'whole');
+});
+
+test('Brotli bodies are decoded once for the response and HAR', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bw-br-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'response.har');
+  const body = 'Hello 🌍'.repeat(100);
+  const { url } = await serve(t, (req, res) => {
+    if (req.url === '/redirect')
+      return res.writeHead(302, { location: '/', 'content-encoding': 'br' }).end('ignored');
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'br' });
+    res.end(brotliCompressSync(body));
+  });
+  const api = await context(t);
+  await api.tracing.startHar(path);
+  assert.equal(await (await api.get(url + '/redirect')).text(), body);
+  await api.tracing.stopHar();
+  const [, entry] = JSON.parse(await readFile(path, 'utf8')).log.entries;
+  assert.equal(entry.response.content.text, body);
+  assert.equal(entry.response.content.size, Buffer.byteLength(body));
 });
 
 test('a lookup hook replaces DNS on every hop and its errors reach the caller', async t => {

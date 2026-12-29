@@ -89,6 +89,18 @@ test "chunked decoding handles extensions, trailers, and incomplete input" {
     assert bad.is_err()
 }
 
+test "Brotli response decoding accepts mixed case and rejects truncated streams" {
+    let headers: Vec<NameValue> = [NameValue { name: "Content-Encoding", value: " Br " }]
+    let resp = HttpResponse {
+        url: "http://localhost/", status: 200, status_text: "OK", headers: move headers,
+        body: [11, 2, 128, 104, 101, 108, 108, 111, 3],
+    }
+    decode_brotli(mut resp)?
+    assert resp.body == std.bytes.of_str("hello")
+    resp.body = [11, 2, 128, 104]
+    assert (try decode_brotli(mut resp)).is_err()
+}
+
 test "gzip response decompression works with binary payload" {
     let payload: Vec<u8> = [0, 1, 2, 127, 128, 254, 255, 65, 66, 67]
     let compressed = std.compress.gzip.compress(payload.view_of())

@@ -10,6 +10,11 @@ const targets = [
 
 export function buildLinux(stage, cache) {
   mkdirSync(cache,{recursive:true});
+  // Populate only the locked API dependencies before the offline Docker builds.
+  const packages = join(stage, 'blood-packages');
+  execFileSync('blood', ['pkg', 'fetch'], {
+    cwd: join(stage, 'api'), env: {...process.env, BLOOD_PKG_CACHE: packages}, stdio: 'inherit',
+  });
   for (const [arch, dockerArch, cpu, hash] of targets) {
     const name = 'blood-0.0.26-linux-' + cpu + '.tar.gz';
     const archive = join(cache,name);
@@ -32,11 +37,11 @@ export function buildLinux(stage, cache) {
         cd /build
         cp /src/*.blood .
         cp /src/runner/*.blood runner/
-        cp /src/api/*.blood api/
+        cp /src/api/*.blood /src/api/package.lock api/
         blood --version
         blood build --release -o form-test
         (cd runner && blood build --release)
-        (cd api && blood build --release)
+        (cd api && BLOOD_PKG_CACHE=/src/blood-packages blood build --release --frozen)
         ./runner/runner --help >/dev/null
         cp form-test runner/runner api/api /out/
       `],{stdio:'inherit',timeout:600000});

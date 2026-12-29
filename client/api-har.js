@@ -174,7 +174,7 @@ class Recording {
 
   // Performs one API request in the given driver context, which must have no
   // extra headers of its own, and records every hop.
-  async fetch({worker, context, payload, defaults, lookup, decode}) {
+  async fetch({worker, context, payload, defaults, lookup}) {
     let headers = [];
     for (const {name, value} of [...defaults.extraHTTPHeaders, ...payload.headers]) setHeader(headers, name, value);
     let body = payload.hasBody ? Buffer.from(payload.bodyBase64, 'base64') : undefined;
@@ -192,7 +192,7 @@ class Recording {
       try {
         result = await worker.send('fetch', {context, lookup, payload:JSON.stringify({
           ...payload, url:target, params, method, headers, hasBody:!!body, bodyBase64:body?.toString('base64') ?? '',
-          maxRedirects:0, failOnStatusCode:false,
+          maxRedirects:0, failOnStatusCode:false, followRedirectsInClient:maxRedirects > 0,
           timeout:deadline ? Math.max(1, Math.ceil(deadline - started)) : 0,
         })});
       } catch (error) {
@@ -201,10 +201,7 @@ class Recording {
       }
       const location = [301, 302, 303, 307, 308].includes(result.status) ? find(result.headers, 'location') : undefined;
       const follow = location !== undefined && maxRedirects > 0;
-      // A decoding failure is reported by the caller, which decodes again.
-      const decoded = {...result};
-      if (!follow) await decode(decoded).catch(() => {});
-      const received = follow ? undefined : Buffer.from(decoded.bodyBase64 ?? '', 'base64');
+      const received = follow ? undefined : Buffer.from(result.bodyBase64 ?? '', 'base64');
       const next = follow ? new URL(location, result.url) : undefined;
       if (entry) {
         if (next) entry.response.redirectURL = next.href;

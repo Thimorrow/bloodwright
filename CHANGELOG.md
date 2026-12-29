@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Build
+
+- Updated the driver, runner and API service to Blood 0.0.26. The API service now decodes Brotli responses before sending them to the JavaScript client.
+
 ### Performance
 
 - Clicks in Chromium wait for one animation frame instead of two. The target must keep its position for at least 17 ms. A target whose animation has just started still needs a second frame, except for transitions of colors, opacity and shadows, which move nothing. Hover, trial clicks, Firefox and WebKit keep the previous check.
