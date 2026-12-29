@@ -55,7 +55,7 @@ Installiere `blood-browser` separat im PATH oder setze `BLOOD_BROWSER` auf den P
 ./pw cli open --browser=blood
 ```
 
-In JavaScript kannst du `blood` aus `./client/index.js` importieren und mit `await blood.launch()` starten. Im Runner funktionieren auch `--project blood` und `use.browserName` mit dem Wert `'blood'`. Chromium bleibt Standard. `--browser all` führt weiterhin Chromium, Firefox und WebKit aus. Das Backend ist experimentell und unterstützt weder dauerhafte Profile noch eigene Startargumente. `browser.version()` liefert die CDP-Kompatibilitätsversion. Die installierte Version zeigt `blood-browser version`.
+In JavaScript kannst du `blood` aus `./client/index.js` importieren und mit `await blood.launch()` starten. Im Runner funktionieren auch `--project blood` und `use.browserName` mit dem Wert `'blood'`. Chromium bleibt Standard. `--browser all` führt weiterhin Chromium, Firefox und WebKit aus. Das Backend ist experimentell und unterstützt keine dauerhaften Profile. Eigene Startargumente sind auf die von Blood Browser unterstützten Schalter begrenzt (`--enable-features=WebMCP`, `--disable-features=WebMCP`, `--enable-features=IsolateSandboxedIframes`, `--site-per-process`, `--no-proxy-server`, `--disable-extensions`, `--enable-back-forward-cache`, `--disable-back-forward-cache`, `--window-size=<w>,<h>` im Bereich `1..16384`, `--lang=<code>`, `--user-agent=<druckbares ASCII>`, `--host-resolver-rules=MAP <*.test|*.example> 127.0.0.1` und `--page-memory-mb=<768..1536>`); unbekannte Schalter sowie `--user-data-dir` und `--remote-debugging-pipe` werden abgelehnt. `browser.version()` liefert die CDP-Kompatibilitätsversion. Die installierte Version zeigt `blood-browser version`.
 
 ## Neu einrichten
 

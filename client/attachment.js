@@ -18,7 +18,7 @@ import { openCertificateProxy } from './client-certificates.js';
 
 const allowedSwitches = new Set([
   '--use-mock-keychain', '--password-store=basic',
-  '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--disable-http2', '--site-per-process', '--enable-features=WebMCP',
+  '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--disable-http2', '--site-per-process', '--enable-features=WebMCP', '--disable-features=WebMCP',
   '--enable-features=IsolateSandboxedIframes',
   '--enable-features=AllowDevtoolsConnectedDiscard',
   '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars',
@@ -34,23 +34,41 @@ const allowedSwitches = new Set([
   '--mute-audio', '--no-first-run', '--no-default-browser-check',
   '--hide-scrollbars', '--single-process',
 ]);
+const bloodAllowedSwitches = new Set([
+  '--no-proxy-server', '--site-per-process', '--disable-extensions',
+  '--enable-features=WebMCP', '--disable-features=WebMCP',
+  '--enable-features=IsolateSandboxedIframes',
+  '--enable-back-forward-cache', '--disable-back-forward-cache',
+]);
 const allowedUseGl = new Set(['angle', 'egl', 'swiftshader', 'swiftshader-webgl', 'desktop', 'disabled', 'osmesa', 'vulkan']);
 const allowedUseAngle = new Set(['swiftshader', 'swiftshader-webgl', 'gl', 'gles', 'vulkan', 'd3d11', 'metal', 'default']);
 const allowedColorProfiles = new Set(['srgb', 'scrgb-linear', 'display-p3-d65', 'generic-rgb', 'color-spin-gamma24', 'rec2020']);
 const WINDOW_SIZE = /^--window-size=([1-9]\d{0,4}),([1-9]\d{0,4})$/;
 const LANG_FLAG = /^--lang=[A-Za-z0-9_-]{1,35}$/;
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
+const PAGE_MEMORY_MB = /^--page-memory-mb=(\d{3,4})$/;
 
-function isAllowedFlagValue(arg) {
-  if (arg.startsWith('--use-gl=')) return allowedUseGl.has(arg.slice('--use-gl='.length));
-  if (arg.startsWith('--use-angle=')) return allowedUseAngle.has(arg.slice('--use-angle='.length));
-  if (arg.startsWith('--force-color-profile=')) return allowedColorProfiles.has(arg.slice('--force-color-profile='.length));
+function isAllowedWindowSizeOrLang(arg) {
   const size = WINDOW_SIZE.exec(arg);
   if (size) {
     const w = Number(size[1]), h = Number(size[2]);
     return w >= 1 && w <= 16384 && h >= 1 && h <= 16384;
   }
   return LANG_FLAG.test(arg);
+}
+
+function isAllowedPageMemoryMb(arg) {
+  const match = PAGE_MEMORY_MB.exec(arg);
+  if (!match) return false;
+  const mb = Number(match[1]);
+  return mb >= 768 && mb <= 1536;
+}
+
+function isAllowedFlagValue(arg) {
+  if (arg.startsWith('--use-gl=')) return allowedUseGl.has(arg.slice('--use-gl='.length));
+  if (arg.startsWith('--use-angle=')) return allowedUseAngle.has(arg.slice('--use-angle='.length));
+  if (arg.startsWith('--force-color-profile=')) return allowedColorProfiles.has(arg.slice('--force-color-profile='.length));
+  return isAllowedWindowSizeOrLang(arg);
 }
 
 function localResolverRules(arg) {
@@ -72,7 +90,19 @@ function localResolverRules(arg) {
 export function checkLaunchArgs(engine, args, persistent = false) {
   if (args === undefined || (Array.isArray(args) && !args.length)) return undefined;
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw TypeError('args must be an array of strings');
-  if (engine !== 'chromium') throw Error('Launch args are only supported in Chromium');
+  if (engine !== 'chromium' && engine !== 'blood') throw Error('Launch args are only supported in Chromium');
+  if (engine === 'blood') {
+    for (const arg of args) {
+      if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
+      if (arg.startsWith('--user-data-dir'))
+        throw Error("Pass userDataDir parameter to 'browserType.launchPersistentContext' instead of specifying '--user-data-dir' argument");
+      if (arg.startsWith('--remote-debugging-pipe')) throw Error('Playwright manages remote debugging connection itself.');
+      if (!bloodAllowedSwitches.has(arg) && !isAllowedWindowSizeOrLang(arg) && !localResolverRules(arg) &&
+          !isAllowedPageMemoryMb(arg) && !/^--user-agent=[\x20-\x7e]+$/.test(arg))
+        throw Error('Unsupported browser argument ' + arg);
+    }
+    return [...args];
+  }
   const extensions = new Map();
   for (const arg of args) {
     const match = persistent && /^(--load-extension|--disable-extensions-except)=(.*)$/s.exec(arg);

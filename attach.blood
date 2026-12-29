@@ -82,6 +82,7 @@ priv const USE_ANGLE_FLAG: str = "--use-angle="
 priv const WINDOW_SIZE_FLAG: str = "--window-size="
 priv const LANG_FLAG: str = "--lang="
 priv const COLOR_PROFILE_FLAG: str = "--force-color-profile="
+priv const PAGE_MEMORY_FLAG: str = "--page-memory-mb="
 
 priv fn is_allowed_use_gl(value: str) -> bool {
     value == "angle" || value == "egl" || value == "swiftshader" || value == "swiftshader-webgl"
@@ -127,11 +128,43 @@ priv fn is_valid_lang(value: str) -> bool {
     true
 }
 
+priv fn is_valid_page_memory_mb(value: str) -> bool {
+    if value.len() < 3 || value.len() > 4 { return false }
+    let mb: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 48 || b > 57 { return false }
+        mb = mb * 10 + (b - 48).to_u64()
+    }
+    mb >= 768 && mb <= 1536
+}
+
+priv fn is_valid_user_agent(arg: str) -> bool {
+    if !arg.starts_with("--user-agent=") { return false }
+    let start = "--user-agent=".len()
+    for i in start..arg.len() {
+        if arg.byte(i) < 32 || arg.byte(i) > 126 { return false }
+    }
+    arg.len() > start
+}
+
+// Allowlisted Blood Browser CDP switches (`blood-browser serve --cdp`).
+fn check_blood_browser_argument(arg: str) -> bool {
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--disable-features=WebMCP"
+        || arg == "--enable-features=IsolateSandboxedIframes" || arg == "--no-proxy-server"
+        || arg == "--disable-extensions" || arg == "--enable-back-forward-cache"
+        || arg == "--disable-back-forward-cache" || local_resolver_rules(arg) { return true }
+    if arg.starts_with(WINDOW_SIZE_FLAG) { return is_valid_window_size(arg[WINDOW_SIZE_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(LANG_FLAG) { return is_valid_lang(arg[LANG_FLAG.len()..arg.len()].clone()) }
+    if arg.starts_with(PAGE_MEMORY_FLAG) { return is_valid_page_memory_mb(arg[PAGE_MEMORY_FLAG.len()..arg.len()].clone()) }
+    is_valid_user_agent(arg)
+}
+
 // Allowlisted Chromium switches. The sandbox stays enabled by default; callers
 // may explicitly opt into standard Linux/CI/container flags and --disable-web-security.
 // Everything else is refused, including another debugging address or profile directory.
 fn check_browser_argument(arg: str) -> bool {
-    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
+    if arg == "--site-per-process" || arg == "--enable-features=WebMCP" || arg == "--disable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS || arg == "--disable-web-security" { return true }
     if arg == "--use-mock-keychain" || arg == "--password-store=basic" || arg == "--no-proxy-server"
         || arg == "--test-third-party-cookie-phaseout" || arg == "--disable-http2" || local_resolver_rules(arg) { return true }
     // Explicit container/CI sandbox opt-in (never enabled by default).
@@ -193,7 +226,7 @@ fn check_extension_args(args: Vec<str>, persistent: bool) -> bool {
     true
 }
 
-fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.IoError } {
+fn read_browser_setup(backend: str = "chromium") -> BrowserSetup needs { std.sys.Env } fails { std.sys.IoError } {
     // Only the client sends this value. Agents always start a private browser.
     if std.sys.Env.var("BLOOD_DRIVER_MODE") != .Some("1") { return BrowserSetup { args: [] } }
     let .Some(raw) = std.sys.Env.var("BLOOD_BROWSER_SETUP") else { return BrowserSetup { args: [] } }
@@ -206,7 +239,13 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
             }
         }
         let persistent = options.bool_or("persistent", false)?
-        if !check_extension_args(args, persistent) { fail std.sys.io(.Invalid, "Unsupported browser arguments") }
+        if backend == "blood" {
+            for arg in args {
+                if !check_blood_browser_argument(arg) { fail std.sys.io(.Invalid, "Unsupported browser arguments") }
+            }
+        } else if !check_extension_args(args, persistent) {
+            fail std.sys.io(.Invalid, "Unsupported browser arguments")
+        }
         let ignore_default_args: Vec<str> = []
         if options.opt_field("ignoreDefaultArgs")? is .Some(list) {
             for arg in list.decode<Vec<str>>()? {
@@ -236,9 +275,13 @@ fn read_browser_setup() -> BrowserSetup needs { std.sys.Env } fails { std.sys.Io
 fn BrowserSetup.connects(setup: BrowserSetup) -> bool { !setup.transport.is_empty() }
 
 // Rewrite the ordinary Chromium command for a profile, a port or an endpoint.
-fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mut cmd: std.sys.Command) -> Attachment
+fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mut cmd: std.sys.Command, backend: str = "chromium") -> Attachment
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let attachment = Attachment.new()
+    if backend == "blood" {
+        for arg in setup.args { cmd.args.push(arg.clone()) }
+        return attachment
+    }
     if setup.headed && !setup.connects() {
         let visible: Vec<str> = []
         for arg in cmd.args {
@@ -276,6 +319,8 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         if arg == "--headless=new" || arg == "--headless=old" { custom_headless = true }
         if arg.starts_with(COLOR_PROFILE_FLAG) { custom_color_profile = true }
     }
+    let merged_enable = false
+    let merged_disable = false
     for i in 0..cmd.args.len() {
         let arg = cmd.args[i].clone()
         if i < 4 { args.push(arg); continue }
@@ -289,19 +334,25 @@ fn BrowserSetup.apply(setup: BrowserSetup, engine: str, private_profile: str, mu
         // Chromium only honors the last switch of each kind. Preserve
         // the defaults when enabling or disabling additional features.
         if arg.starts_with("--enable-features=") {
+            merged_enable = true
             let merged = arg.clone()
             if setup.args.contains("--enable-features=AllowDevtoolsConnectedDiscard") { merged.push(",AllowDevtoolsConnectedDiscard") }
             if setup.args.contains("--enable-features=WebMCP") { merged.push(",WebMCP") }
             if setup.args.contains("--enable-features=IsolateSandboxedIframes") { merged.push(",IsolateSandboxedIframes") }
             args.push(merged)
-        } else if arg.starts_with("--disable-features=") && setup.args.contains(CLASSIC_SCROLLBARS) {
-            args.push("$arg,OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars")
+        } else if arg.starts_with("--disable-features=") {
+            merged_disable = true
+            let merged = arg.clone()
+            if setup.args.contains(CLASSIC_SCROLLBARS) { merged.push(",OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars") }
+            if setup.args.contains("--disable-features=WebMCP") { merged.push(",WebMCP") }
+            args.push(merged)
         } else if arg.starts_with("--user-data-dir=") { args.push("--user-data-dir=$profile") }
         else { args.push(arg) }
     }
     for arg in setup.args {
-        if arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes" || arg == CLASSIC_SCROLLBARS
-            || arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
+        if merged_enable && (arg == "--enable-features=WebMCP" || arg == "--enable-features=AllowDevtoolsConnectedDiscard" || arg == "--enable-features=IsolateSandboxedIframes") { continue }
+        if merged_disable && (arg == CLASSIC_SCROLLBARS || arg == "--disable-features=WebMCP") { continue }
+        if arg == "--use-mock-keychain" || arg == "--password-store=basic" { continue }
         if extensions && arg == "--disable-extensions" { continue }
         if !arg.starts_with(PORT_FLAG) && args.contains(arg) {
             // Preserve Chromium's last-switch-wins semantics by dropping earlier duplicates.
