@@ -255,7 +255,7 @@ Der Runner endet mit 0 bei Erfolg, 1 bei einem Fehler oder einer leeren Auswahl 
 
 Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1 ./pw test` verlangt vorhandene ausführbare Programme, ohne ihre Aktualität zu prüfen. Nach Änderungen erneut bauen.
 
-Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
+Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen mit einem einzelnen Erwartungswert und einem Timeout von mindestens 2500 ms oder ohne Zeitlimit (0) beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
 
 `BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
 

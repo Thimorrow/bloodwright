@@ -192,3 +192,15 @@ test('a driver stops with the process group of a killed test worker', {
   for (const end = Date.now() + 2000; alive() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(alive(), false);
 });
+
+test('worker prelaunch reports the browser exit status on startup failure', {
+  skip:!process.env.BLOOD_DRIVER || !existsSync('/bin/false'), timeout:10000,
+}, async t => {
+  const previous = process.env.TEST_WORKER_INDEX;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TEST_WORKER_INDEX;
+    else process.env.TEST_WORKER_INDEX = previous;
+  });
+  process.env.TEST_WORKER_INDEX = '0';
+  await assert.rejects(chromium.launch({executablePath:'/bin/false'}), /Browser closed the debugging pipe \(exit code 1\)/);
+});

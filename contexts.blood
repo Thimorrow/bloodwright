@@ -162,6 +162,9 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     }
     if msg.opt_field("error")?.is_some() {
         // Fall back to an ordinary page. A claimed context itself is still valid.
+        if !p.spare.claimed && !p.spare.context.is_empty() {
+            p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(p.spare.context)}}")?
+        }
         p.spare = Spare {}
         return
     }
@@ -207,13 +210,18 @@ priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
-fn Page.start_first_context(mut p: Page) fails { std.sys.IoError } {
+fn Page.start_first_context(mut p: Page) needs { std.sys.Clock } fails { std.sys.IoError, BrowserError } {
     if !p.warm_from_first || !p.interactive || p.engine != "chromium" || p.is_blood ||
         p.attachment.shared || p.attachment.connected || p.attachment.multi || p.headed ||
         p.attachment.extension || p.attachment.persistent || p.created != 0 ||
         p.spare.waiting != 0 || !p.contexts.is_empty() || !p.spare.context.is_empty() { return }
-    p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
-    p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    try {
+        p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
+        p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
+        e => fail e,
+    }
 }
 
 pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) -> str needs { std.sys.Clock, std.sys.Stdio }

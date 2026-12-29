@@ -532,7 +532,7 @@ const upstreamPlaywright = (playwright, engine) => engine === 'blood' ? {...play
 
 // A spec may change the driver, executable or browser environment at import time.
 function launchEnvironment() {
-  return JSON.stringify(process.env);
+  return JSON.stringify([process.env, process.cwd(), engines[engine].executablePath()]);
 }
 
 // Registration IDs are process-local. Only the built-in worker pool is
