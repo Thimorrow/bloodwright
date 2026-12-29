@@ -81,8 +81,8 @@ function exited(...groups) {
 // Blood puts worker processes in separate POSIX process groups. Freeze the
 // scheduler before enumerating its direct children, so no replacement worker
 // can start during cancellation. Never take a PID from a project or report.
-// The hosts then run their hooks and fixture teardowns, unless force aborts.
-export async function interruptRunner(child, force) {
+// The hosts then run their hooks and fixture teardowns until force aborts. Without it they stop at once.
+export async function interruptRunner(child, force = AbortSignal.abort()) {
   if (process.platform === 'win32') {
     signalGroup(child, 'SIGKILL');
     return;
