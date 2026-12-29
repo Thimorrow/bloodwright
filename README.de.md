@@ -110,3 +110,7 @@ Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeich
 Die ersten beiden Befehle messen den [Formulartest](bench/fixture.html) mit und ohne Navigation. `series` misst je zehn Einträge im selben Tab. Die Messung speichert die Rohdaten neu. [Details zum Versuchsaufbau](bench/README.md).
 
 Der Referenzcode von Microsoft unterliegt der [Apache-Lizenz](tools/PLAYWRIGHT-LICENSE). Die zugehörigen [Hinweise](tools/PLAYWRIGHT-NOTICE) liegen bei. Browser, Microsoft-Checkout, lokale Profile und installierte npm-Pakete gehören nicht zum Quellarchiv.
+
+## Mitmachen
+
+Mit `./pw check` prüfst du alle drei Blood-Pakete inklusive Lint, ohne Browser herunterzuladen. Die [Anleitung für Beiträge](CONTRIBUTING.md) erklärt die Einrichtung, gezielte Tests und die CI für Forks. Melde Sicherheitsprobleme bitte [vertraulich](SECURITY.md).
