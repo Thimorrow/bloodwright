@@ -93,7 +93,8 @@ export function reportData(config, root, errors, startTime, duration) {
         ++stats[entry.outcome()];
       } else {
         const list = to.suites ??= [];
-        let child = list.find(item => same(item, place));
+        // Projects with different test folders name the same file differently.
+        let child = list.find(item => entry.type === 'file' ? item.file === place.file : same(item, place));
         if (!child) list.push(child = {...place, specs:[]});
         collect(entry, child, project);
       }

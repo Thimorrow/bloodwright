@@ -5,6 +5,7 @@ import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { maxRetries } from './project-config.mjs';
 import { packageRoot } from './project-files.mjs';
 import { followEvents } from './report-live.mjs';
 import { failureReport, htmlArchive, onlyFailures } from './report-filter.mjs';
@@ -305,7 +306,7 @@ function modelFromSpecs(config, specs, dependencies = new Set()) {
   const order = [...config.projects.filter(({id}) => dependencies.has(id)).reverse(), ...config.projects.filter(({id}) => !dependencies.has(id))];
   for (const project of order) for (const spec of specs) {
     if (spec.projectId !== project.id || !spec.definition) continue;
-    const {groups, title, annotations, parallel, mode} = spec.definition, repeat = spec.repeat ?? 0;
+    const {groups, title, annotations, parallel, mode, retryRules} = spec.definition, repeat = spec.repeat ?? 0;
     let parent = suite(project.id, () => makeSuite('project', project.name, root, undefined, project), project.fullyParallel ? 'parallel' : undefined), key = project.id;
     const place = site => ({file:site?.file ?? spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
     key = JSON.stringify([key, spec.path, repeat]);
@@ -317,7 +318,7 @@ function modelFromSpecs(config, specs, dependencies = new Set()) {
       parent = suite(key, () => makeSuite('describe', group.title, outer, place(group.location), project), group.mode);
     }
     const test = makeTest(parent, {title, location:place(spec.location), id:spec.id, tags:spec.tags ?? [], annotations:[...annotations], timeout:project.timeout,
-      expectedStatus:declaredStatus(annotations), retries:project.retries, repeatEachIndex:repeat});
+      expectedStatus:declaredStatus(annotations), retries:maxRetries(retryRules), repeatEachIndex:repeat});
     Object.defineProperty(test, '_parallel', {value:Boolean(parallel)});
     Object.defineProperty(test, '_planned', {value:[]});
     Object.defineProperty(test, '_spec', {value:spec});

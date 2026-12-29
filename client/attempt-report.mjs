@@ -4,6 +4,7 @@ import { getCallSites, stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { relative } from 'node:path';
+import { retryRules } from './project-config.mjs';
 import { recordPath } from './project-results.mjs';
 import { selectTests } from './project-select.mjs';
 import { declaredAnnotations, getActiveTestContext, runWithTestContext } from './test.js';
@@ -92,6 +93,12 @@ function focus(entry) {
 // A reporter can leave a test out before the run.
 export const excluded = (project, path, title) => Boolean(project.planned) && !Object.hasOwn(project.planned[path] ?? {}, title);
 
+// The nearest describe block decides, otherwise the project.
+export function entryRetries(project, entry) {
+  const retries = entry.scopes.findLast(scope => scope.retries !== undefined)?.retries;
+  return retries === undefined ? project.retryRules : retryRules(retries);
+}
+
 // Record every registered test and return the titles which run.
 export function writeCatalogs(project, modules) {
   return selectTests(project, modules).map(({path, matched, titles}, i) => {
@@ -105,7 +112,7 @@ export function writeCatalogs(project, modules) {
         mode:entry.scopes.find(s => !s.title)?.mode ?? undefined, only:matched.has(title) ? focus(entry) : [],
         tags:allTags(entry, project.config?.tags), annotations:declaredAnnotations(entry, path),
         parallel:entry.scopes.findLast(s => s.mode)?.mode === 'parallel',
-        selected:order.has(title),
+        selected:order.has(title), retryRules:entryRetries(project, entry),
       };
     }
     writeFileSync(recordPath(project.resultsDir, path), JSON.stringify(catalog));

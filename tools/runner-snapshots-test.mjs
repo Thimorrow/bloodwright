@@ -105,7 +105,7 @@ try {
     }
   }
   const invalid = spawnSync(process.execPath, ['client/project-cli.mjs', configured, '--update-snapshots=some'], {env, encoding:'utf8'})
-  assert.equal(invalid.status, 2)
+  assert.equal(invalid.status, 1)
   assert.match(invalid.stderr, /Invalid snapshot update mode: some/)
   console.log('Runner snapshot checks passed')
 } finally {

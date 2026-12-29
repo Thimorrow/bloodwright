@@ -33,8 +33,9 @@ import {
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
 import { testId, writeAttempt } from './project-results.mjs';
+import { retryLimit } from './project-config.mjs';
 import { trackImports } from './project-select.mjs';
-import { allTags, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
+import { allTags, entryRetries, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
@@ -1493,6 +1494,7 @@ async function serve() {
           output.stderr += inline.record(undefined, result.ok, result.errors, !result.ok || output.retire);
           if (!result.ok) output.retry_limit = inline.retryLimit(result.errors);
         } else if (!result.ok && session.attemptInfo?._hasNonRetriableError) output.retry_limit = 0;
+        else if (!result.ok && project) output.retry_limit = retryLimit(entryRetries(project, registry.get(testTitle)), failures(result.errors));
         if (session.browser && !session.browser.isConnected()) {
           throw new Error('A reused test closed the shared browser');
         }

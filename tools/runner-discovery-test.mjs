@@ -17,7 +17,7 @@ function run(args, status = 0, cwd = dir) {
   });
   assert.ifError(result.error);
   assert.equal(result.status, status, result.stdout + result.stderr);
-  return status === 2 ? result.stderr : JSON.parse(result.stdout);
+  return result.stdout ? JSON.parse(result.stdout) : result.stderr;
 }
 
 try {
@@ -75,7 +75,7 @@ try {
   assert.deepEqual(ids(executed), expected);
   assert.deepEqual(executed.stats, {expected:2, unexpected:0, flaky:0});
   assert.deepEqual(ids(run([dir, '--project=desktop','--list'], 0, resolve('.'))), expected.slice(0,1));
-  assert.match(run(['--project','unknown'], 2), /Unknown project/);
+  assert.match(run(['--project','unknown'], 1), /Project\(s\) "unknown" not found/);
   write('checks/other.test.mts', "import './absent.js';");
   assert.match(run(['--project=other','--list'], 1).specs[0].error, /absent/);
   rmSync(join(dir, 'package.json'));
@@ -102,7 +102,7 @@ try {
   mkdirSync(plain);
   assert.equal(pids(run(['--workers=1', direct], 0, plain)), 1);
   assert.equal(pids(run(['-j', '1', '--isolate-tests', direct], 0, plain)), 2);
-  assert.match(run(['--isolate-tests', '--reuse-browser', direct], 2, plain), /Conflicting worker options/);
+  assert.match(run(['--isolate-tests', '--reuse-browser', direct], 1, plain), /Conflicting worker options/);
   write('shared/playwright.config.mjs', 'export default { fullyParallel:true, workers:2 };');
   const shared = run(['-c', 'shared']);
   assert.equal(shared.stats.expected, 8);

@@ -50,7 +50,7 @@ async function run(args, code = 0, env) {
   write('events', '');
   const result = await launch(args, env).result;
   assert.equal(result.code, code, result.stderr + result.stdout);
-  return code === 2 ? result.stderr : JSON.parse(result.stdout);
+  return result.stdout ? JSON.parse(result.stdout) : result.stderr;
 }
 async function listen(port = 0) {
   const server = createServer((_, res) => res.end('external'));
@@ -174,9 +174,9 @@ try {
   assert.equal(read('events'), 'server teardown stopped ');
   await free(port);
   config("projects:[{name:'a', dependencies:['b']},{name:'b', dependencies:['a']}]");
-  assert.match(await run([], 2), /Circular/);
+  assert.match(await run([], 1), /Circular/);
   config("projects:[{name:'a', dependencies:['absent']}]");
-  assert.match(await run([], 2), /Unknown project/);
+  assert.match(await run([], 1), /unknown project/);
   config("testMatch:'other.spec.ts'");
   symlinkSync(dir, join(dir, 'alias'), 'dir');
   assert.equal((await run(['--list','alias/other.spec.ts'])).specs.length, 1);
