@@ -32,7 +32,7 @@ try {
         if (!this.tests.includes(test) || !test.results.includes(result)) throw Error('identity');
         this.log(test.parent.project().name+' '+test.title+' '+result.retry);
       }
-      onStepEnd(test, result, step) {this.log('step '+step.titlePath().join('/'));}
+      onStepEnd(test, result, step) {if (step.category === 'test.step') this.log('step '+step.titlePath().join('/'));}
       onTestEnd(test,result) {this.log('end '+result.status+' '+(result.attachments[0]?.body?.toString() ?? ''));}
       async onEnd(result) {this.log(result.status);}
       onExit() {this.log('exit');}
@@ -132,6 +132,6 @@ try {
   assert.deepEqual(timed.specs.map(s => s.attempts[0].status), ['passed','timedOut','passed']);
   assert.deepEqual(timed.specs.map(s => s.attempts[0].timeout), [8000,80,1800]);
   write('orders.spec.ts', "import {test} from '@playwright/test'; test('wait',async()=>new Promise(r=>setTimeout(r,15000)));");
-  assert.match(run(['--reporter=null','--global-timeout=1000'],1).errors[0].message,/Global timeout/);
+  assert.match(run(['--reporter=null','--global-timeout=1000'],1).errors[0].message,/Timed out waiting 1s for the test suite to run/);
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

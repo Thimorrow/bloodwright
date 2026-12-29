@@ -226,7 +226,7 @@ Playwright projects
     try {
       await using resources = new AsyncDisposableStack();
       if (!values.list) for (const {project} of plan) clearOutput(project, dir);
-      if (!values.list) await setup(full, plan, resources, controller.signal);
+      if (!values.list) await setup(full, config.webServer, plan, resources, controller.signal);
       phase = 'test suite';
       const paths = positionals.map(fileFilter);
       let sharded = !output.preprocesses;
@@ -343,10 +343,11 @@ Playwright projects
   }
 }
 
-// Programs and the options of the native runner have no project equivalent.
+// Programs, files outside the folder and the options of the native runner have no project equivalent.
 function nativeOnly({values, positionals}) {
   return Boolean(values.junit || values.project || values['last-failed-file']) ||
-    positionals.some(arg => exists(resolve(cwd, arg))?.isFile() && !/\.[cm]?[jt]sx?$/.test(arg));
+    positionals.some(arg => exists(resolve(cwd, arg))?.isFile() &&
+      (!/\.[cm]?[jt]sx?$/.test(arg) || !realpathSync(resolve(cwd, arg)).startsWith(cwd + sep)));
 }
 
 // Exact paths (including spaces and regular-expression characters) take
@@ -443,7 +444,7 @@ async function abortable(callback, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-async function setup(config, plan, resources, signal) {
+async function setup(config, webServer, plan, resources, signal) {
   const dir = config.configDir;
   async function hook(name) {
     const local = resolve(dir, name);
@@ -451,8 +452,8 @@ async function setup(config, plan, resources, signal) {
     if (typeof fn !== 'function') throw Error('Expected a default function in ' + name);
     return fn(config);
   }
-  if (config.webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + config.webServer.port;
-  for (const server of [config.webServer ?? []].flat()) await startServer(server, dir, resources, signal);
+  if (webServer?.port) process.env.PLAYWRIGHT_TEST_BASE_URL = 'http://localhost:' + webServer.port;
+  for (const server of [webServer ?? []].flat()) await startServer(server, dir, resources, signal);
   for (const name of [config.globalTeardown ?? []].flat().reverse()) resources.defer(() => hook(name));
   for (const name of [config.globalSetup ?? []].flat()) {
     signal.throwIfAborted();

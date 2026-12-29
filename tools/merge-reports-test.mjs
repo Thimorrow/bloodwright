@@ -85,10 +85,10 @@ test('merge two real shards from either runner with both CLIs, preserving identi
 test('invalid inputs and unsupported reporters fail without replacing an earlier result', t => {
   const {dir,write,run} = project(t);
   mkdirSync(join(dir,'empty'));
-  assert.match(run([pw,'merge-reports','empty'],1).stderr,/No blob reports/);
+  assert.match(run([pw,'merge-reports','empty'],1).stderr,/No report files found in/);
   write('empty/broken.zip','unfinished');
   write('result.json','previous');
   run([pw,'merge-reports','empty','--reporter=json'],1,{PLAYWRIGHT_JSON_OUTPUT_FILE:'result.json'});
   assert.equal(readFileSync(join(dir,'result.json'),'utf8'),'previous');
-  assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Unsupported merge reporter/);
+  assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Cannot find module 'unknown'/);
 });

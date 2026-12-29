@@ -170,7 +170,7 @@ try {
   await free(port);
   write('slow.cjs', 'module.exports = () => new Promise(resolve => setTimeout(resolve,30000))');
   config(`webServer:${JSON.stringify(server)}, globalTimeout:1200, globalSetup:'slow.cjs', globalTeardown:'teardown.cjs'`);
-  assert.match((await run([], 1)).errors[0].message, /Global timeout/);
+  assert.match((await run([], 1)).errors[0].message, /Timed out waiting 1.2s for the global setup to run/);
   assert.equal(read('events'), 'server teardown stopped ');
   await free(port);
   config("projects:[{name:'a', dependencies:['b']},{name:'b', dependencies:['a']}]");
@@ -308,15 +308,15 @@ try {
     test('crash', () => { process.exit(3); });
   `);
   for (const [reporter, first, all] of [
-    ['list', /✓  1 \[web\] › a\.spec\.ts:4:5 › first \(\d+m?s\)\n/, [/^  -  \d \[web\] › a\.spec\.ts:6:10 › later$/mg, /^  ✘  \d .* › again \(/mg, /^  ✓  \d .* › again \(retry #1\) \(/mg, /^  ✘  \d .* › crash \(\d+ms\)$/mg]],
-    ['line', /^\[1\] \[web\] › a\.spec\.ts:4:5 › first\n/m, [/^\[\d\] .* › later$/mg, /^\[\d\] .* › again$/mg, /^\[\d\] .* › again \(retry #1\)$/mg, /^\[\d\] .* › crash$/mg]],
+    ['list', /✓  1 \[web\] › live\/a\.spec\.ts:4:5 › first \(\d+m?s\)\n/, [/^  -  \d \[web\] › live\/a\.spec\.ts:6:10 › later$/mg, /^  ✘  \d .* › again \(/mg, /^  ✓  \d .* › again \(retry #1\) \(/mg, /^  ✘  \d .* › crash \(\d+ms\)$/mg]],
+    ['line', /^\[1\/5\] \[web\] › live\/a\.spec\.ts:4:5 › first\n/m, [/^\[\d\/5\] .* › later$/mg, /^\[\d\/5\] .* › again$/mg, /^\[\d\/5\] \(retries\) .* › again \(retry #1\)$/mg, /^\[\d\/5\] .* › crash$/mg]],
     ['dot', /hello·/, [/^hello··°×±×F$/mg]],
   ]) {
     rmSync(join(dir, 'seen'), {force:true});
     const child = spawn(process.execPath, ['client/project-cli.mjs', dir, '--reporter=' + reporter],
       {timeout:30000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir, 'last.json')}});
     let output = '';
-    child.stderr.on('data', data => { if (first.test(output += data)) write('seen', ''); });
+    child.stdout.on('data', data => { if (first.test(output += data)) write('seen', ''); });
     const [code] = await once(child, 'close');
     assert.equal(code, 1, output);
     for (const pattern of all) assert.equal(output.match(pattern)?.length, 1, reporter + ' ' + pattern + '\n' + output);

@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { jsonReport } from '../project-report.mjs';
+import { reporters } from '../project-report.mjs';
 
-test('the JSON report keeps an error raised before the first attempt', () => {
-  const config = {rootDir:'/work', projects:[{id:'p', name:'p'}]};
-  const spec = {projectId:'p', path:'/work/a.spec.ts', title:'example', outcome:'unexpected', error:'setup failed', attempts:[]};
-  const report = jsonReport(config, {specs:[spec]}, new Date());
-  assert.equal(report.suites[0].specs[0].ok, false);
-  assert.deepEqual(report.errors.map(error => error.message), ['setup failed']);
+test('the JSON report keeps an error raised before the first attempt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-report-'));
+  try {
+    const outputFile = join(dir, 'results.json');
+    const project = {id:'p', name:'p', testDir:'/work', retries:0, timeout:1000};
+    const config = {rootDir:'/work', configDir:dir, workers:1, projects:[project]};
+    const report = await reporters([['json', {outputFile}]], config, {json:true});
+    report.begin([]);
+    report.progress([{projectId:'p', path:'/work/a.spec.ts', title:'example', outcome:'unexpected', error:'setup failed', attempts:[]}]);
+    await report.finish('failed');
+    assert.deepEqual(JSON.parse(readFileSync(outputFile, 'utf8')).errors.map(error => error.message), ['setup failed']);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 });
 
 test('actions wait for late elements and the test timeout names the waiting line', {

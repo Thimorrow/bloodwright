@@ -345,6 +345,9 @@ export async function reporters(setting, config, values) {
       return report.onError(error, {workerIndex, parallelIndex, project:config.projects.find(({id}) => id === event.project)});
     }
     const id = key(event.testId, event.retry);
+    const previous = attempts.get(key(event.testId, event.retry - 1));
+    // A crashed worker never ends its attempt. The scheduler tells how it went, so the retry waits for that.
+    if (previous && !previous.done) return void (previous.retries ??= []).push(event);
     if (event.type === 'begin') {
       const test = report.test(event.testId);
       if (test) attempts.set(id, report.beginAttempt(test, event));
@@ -411,6 +414,7 @@ export async function reporters(setting, config, values) {
           if (attempt) {
             attempt.done = true;
             report.endAttempt(attempt, data);
+            attempt.retries?.forEach(onEvent);
           } else report.replay(test, data);
         }
       }

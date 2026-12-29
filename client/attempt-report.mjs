@@ -135,5 +135,5 @@ export function errorContext(info, location, diagnostic) {
 export function plainTimeout(data) {
   const prefix = /^Error: (?=Test timeout of |"[\w.]+" (?:hook|modifier) timeout of |Fixture ".+" timeout of |Tearing down ")/;
   return {...data, ...(data.message && {message:data.message.replace(prefix, '')}),
-    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1')})};
+    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1').replace(/^(\s+at )<anonymous> \((.+)\)$/gm, '$1$2')})};
 }
