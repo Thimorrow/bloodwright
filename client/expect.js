@@ -14,6 +14,11 @@ import { runLocatorHandlers } from './locator-handlers.js';
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
+// Reports hold JSON. Playwright leaves out parameters which are none, such as a BigInt or a circular object.
+export function reportedParams(params) {
+  try { return JSON.parse(JSON.stringify(params)); } catch { /* The step is still reported. */ }
+}
+
 // Mark groups created here, so that reports can list the failures themselves.
 export function groupedErrors(errors, message) {
   return Object.defineProperty(new AggregateError(errors, message), '_grouped', {value:true});
@@ -878,7 +883,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
         const locator = ctx?.info?._reportStep && actual?._page?._apiStep && typeof actual._selector === 'string' ? String(actual) : '';
         const step = ctx?.info?._reportStep?.('expect', stepTitle(key, args, opts, isNot, message), ctx.activeStep);
         if (locator && step?.record) Object.assign(step.record, {subtitle:locator, params:{locator}});
-        else if (step?.record?.stepId && args[0]) step.record.params = {expected:args[0]};
+        else if (step?.record?.stepId && args[0]) step.record.params = reportedParams({expected:args[0]});
         // Attachments, API calls and assertions made while this one runs
         // belong to its step.
         const within = callback => step?.record ?

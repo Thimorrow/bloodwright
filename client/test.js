@@ -11,7 +11,7 @@ import { devices } from './third_party/device-descriptors.js';
 import { createRequestContext } from './api.js';
 import { hooks } from './instrumentation.js';
 import { saveAttachment, snapshotFile } from './test-artifacts.js';
-import { expect } from './expect.js';
+import { expect, reportedParams } from './expect.js';
 import { projectMode } from './project-mode.js';
 
 export { chromium, firefox, webkit, blood, selectors, errors, devices };
@@ -423,7 +423,7 @@ function runApiStep(info, title, params, invoke, apiName, suiteContext) {
   const effectiveInfo = ctx?.info ?? info;
   if (!effectiveInfo._reportStep) return invoke();
   const step = effectiveInfo._reportStep('pw:api', title, activeStepParent(ctx));
-  const truncated = _truncateStepParams(params);
+  const truncated = params && _truncateStepParams(reportedParams(params));
   if (truncated !== undefined) step.record.params = truncated;
   const target = params?.locator ?? params?.url;
   if (target && title.endsWith(' ' + target)) {
@@ -1247,7 +1247,7 @@ function createTestType(pool, groups = []) {
     const callerFrame = callStack?.split('\n').find(line =>
       /^\s+at /.test(line) && !line.includes(import.meta.url) && !/\bnode:/.test(line));
     let boxedStack;
-    const record = ctx?.info?._steps ? {title, ...(options.params && {params:options.params}),
+    const record = ctx?.info?._steps ? {title, ...(options.params && {params:reportedParams(options.params)}),
       ...(options.subtitle !== undefined && {subtitle:options.subtitle})} : undefined;
     const trackedRecord = ctx?.info?._stepTracker ? { title, steps: [], _tracked: true } : undefined;
     const activeRecord = record ?? trackedRecord;

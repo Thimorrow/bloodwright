@@ -121,4 +121,13 @@ test('built-in reporters show the steps of a test', t => {
   for (const reporter of ['line','list','dot']) assert.match(run([...args,'--reporter='+reporter],1).stdout,/nested › outer › inner ─/);
   const [{test:{results:[{steps}]}}] = cases(JSON.parse(run([...args,'--reporter=json'],1).stdout));
   assert.deepEqual([steps[0].title,steps[0].steps[0].title],['outer','inner']);
+  // What JSON cannot hold is left out of a step and does not replace the failure.
+  write('c.spec.js', `
+    const {test,expect}=require('@playwright/test');
+    test('big',()=>expect(1n).toBe(2n));
+    test('circular',()=>{const a={}; a.b=a; expect(1).toEqual(a)});
+  `);
+  const {stdout} = run([...args,'--reporter=line'],1);
+  assert.match(stdout,/Expected: 2n/);
+  assert.match(stdout,/Expected: \{"b": \[Circular\]\}/);
 });
