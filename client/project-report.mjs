@@ -458,7 +458,7 @@ export async function reporters(setting, config, values) {
           const text = value => value ? [{text:value}] : [];
           const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
             annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,
-            stdout:text(item.stdout), stderr:item.error && !item.errors?.length ? [] : text(item.stderr)};
+            stdout:text(item.stdout), stderr:item.error ? [] : text(item.stderr)};
           if (attempt) {
             attempt.done = true;
             report.endAttempt(attempt, data);
