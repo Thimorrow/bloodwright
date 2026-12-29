@@ -145,6 +145,17 @@ if (process.env.BLOOD_NODE_OPTIONS) {
   if (project) await runPreloads(process.env.NODE_OPTIONS, project.cwd);
 }
 const projectUse = inline?.use ?? project?.use;
+function plain(engine, opts = {}) {
+  return opts && typeof opts === 'object' && !Array.isArray(opts) && Object.entries(opts).every(([k,v]) =>
+    v === undefined || k === 'headless' && v === true ||
+    k === 'executablePath' && engine === 'chromium' && typeof v === 'string' &&
+    resolvePath(v) === v && v === chromium.executablePath());
+}
+const canStart = process.env.BLOOD_PRELAUNCH === '1' && !inline &&
+  !process.env.BLOOD_UPSTREAM_REFERENCE && !process.env.PW_TEST_CONNECT_WS_ENDPOINT &&
+  (engine === 'chromium' || engine === 'blood') && plain(engine, projectUse?.launchOptions) &&
+  !projectUse?.channel && projectUse?.headless !== false;
+if (canStart && !path && action === 'serve') await import('./index.js').catch(() => {});
 if (inline || project) installHooks();
 const initialEnv = project?.exportEnv && action !== 'list' ? {...process.env} : undefined;
 const resolveProject = projectResolver(inline?.tsconfig ?? project?.tsconfig ?? process.env.BLOOD_TEST_TSCONFIG,
@@ -582,9 +593,7 @@ class WorkerSession {
 
   async ensureBrowser(options, engine = this.engineName) {
     if (this.engineName === 'blood' && process.env.BLOOD_UPSTREAM_URL) engine = 'blood';
-    const defaultLaunch = !options || Object.entries(options).every(([k, v]) =>
-      v === undefined || (k === 'headless' && v === true));
-    if (this.prelaunched && (engine !== this.engineName || !defaultLaunch || this.prelaunched !== launchEnvironment())) {
+    if (this.prelaunched && (engine !== this.engineName || !plain(engine, options) || this.prelaunched !== launchEnvironment())) {
       this.prelaunched = false;
       const pending = this.browserLaunchPromise;
       this.browserLaunchPromise = null;
@@ -1462,12 +1471,8 @@ async function serve() {
     } else await loadSpec();
   }
   const session = new WorkerSession(engine);
-  const prelaunch = process.env.BLOOD_PRELAUNCH === '1' && !inline &&
-    !process.env.BLOOD_UPSTREAM_REFERENCE && !process.env.PW_TEST_CONNECT_WS_ENDPOINT &&
-    (engine === 'chromium' || engine === 'blood') &&
-    !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
   delete process.env.BLOOD_PRELAUNCH;
-  if (prelaunch) {
+  if (canStart) {
     session.prelaunched = launchEnvironment();
     session.ensureBrowser({}).catch(() => {});
   }
@@ -1742,12 +1747,8 @@ if (action === 'project-list' && (inline || project)) {
     process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
-  const prelaunch = process.env.BLOOD_PRELAUNCH === '1' && !inline &&
-    !process.env.BLOOD_UPSTREAM_REFERENCE && !process.env.PW_TEST_CONNECT_WS_ENDPOINT &&
-    (engine === 'chromium' || engine === 'blood') &&
-    !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
   delete process.env.BLOOD_PRELAUNCH;
-  if (prelaunch) {
+  if (canStart) {
     session.prelaunched = launchEnvironment();
     session.ensureBrowser({}).catch(() => {});
   }

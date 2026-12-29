@@ -76,6 +76,7 @@ priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.
         if cursor.opt_str("userAgent")? is .Some(ua) { p.ua_cache = ua }
         cursor.field("version")?.as_str()?
     } else {
+        p.start_first_context()?
         let reply = p.call("Browser.getVersion", "{}")?
         let cursor = std.json.Cursor.new(reply)
         if cursor.opt_str("userAgent")? is .Some(ua) { p.ua_cache = ua }

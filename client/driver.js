@@ -133,6 +133,9 @@ export class Driver {
     this.engine = engine === 'blood' ? 'chromium' : engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
+    delete env.BLOOD_CLICK_BINDING;
+    if (engine === 'chromium' && env.BLOOD_CLICK_ACK === '1')
+      env.BLOOD_CLICK_BINDING = '__bwClick_' + randomUUID().replaceAll('-', '');
     delete env.BLOOD_REFERENCE_PROXY_PORT;
     delete env.BLOOD_FIREFOX_PREFS;
     if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)

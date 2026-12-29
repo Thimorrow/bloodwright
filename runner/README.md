@@ -253,6 +253,14 @@ Der Runner endet mit 0 bei Erfolg, 1 bei einem Fehler oder einer leeren Auswahl 
 
 ## Parallele Ausführung
 
+Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1 ./pw test` verlangt vorhandene ausführbare Programme, ohne ihre Aktualität zu prüfen. Nach Änderungen erneut bauen.
+
+Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
+
+`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+
+`BLOOD_CLICK_ACK=1` aktiviert für den Node-Client eine experimentelle Klickbestätigung. Der Treiber registriert beim ersten geeigneten Klick einer Seite eine CDP-Bindung mit zufälligem Namen. Der Browser räumt bei einem erfolgreichen einfachen Klick ohne Navigationsentscheidung den Ereignislistener auf und bestätigt den aktuellen Versuch. Fehlt die passende Bestätigung, fragt der Treiber wie bisher nach. Dadurch entfallen einzelne Protokollaufrufe, es entstehen aber auch neue Befehle und Ereignisse. Die Option ist standardmäßig ausgeschaltet.
+
 Die Erkennung läuft seriell. Jeder ausgewählte Test belegt pro Browser einen Platz, auch wenn mehrere Tests in derselben Datei stehen. Ein ausführbares Programm belegt unabhängig von `--browser` genau einen Platz. Wiederholungen laufen nacheinander auf demselben Platz. Sobald ein Platz frei wird, kann der nächste Test starten. Die Wartezeit zählt nicht zum Timeout.
 
 Ohne Browserwiederverwendung startet jeder JS/TS-Versuch einen eigenen Browser. Über den Client kann ein Test mehrere Kontexte und Seiten im selben Browser anlegen. Parallel laufende Tests müssen gemeinsam genutzte Ressourcen wie Dateien und Ports selbst koordinieren.

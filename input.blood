@@ -261,7 +261,12 @@ pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.
     p.mouse_move_until(x, y, steps, 0)?
 }
 
-fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.pointer_free(mut p: Page) -> bool {
+    let state = p.input_state()
+    state.buttons == 0 && state.drag_data.is_empty() && state.pressed_keys.is_empty()
+}
+
+fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64, pipeline: bool = false) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target_x = normalize_f64(x, "x")?
     let target_y = normalize_f64(y, "y")?
@@ -287,7 +292,10 @@ fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u
         let params = "{\"type\":\"mouseMoved\",\"button\":${std.json.encode(last_button)},\"buttons\":$buttons,\"x\":$mx,\"y\":$my,\"modifiers\":$mods,\"force\":$force}"
         state.mouse_x = mx
         state.mouse_y = my
-        if !state.drag_data.is_empty() {
+        if pipeline {
+            p.send_quietly(p.session, "Input.dispatchMouseEvent", params)?
+            p.page_tasks.insert(p.id, PageTask { context: "", page: "", kind: "move" })
+        } else if !state.drag_data.is_empty() {
             p.send_drag("dragOver", state, mods)?
         } else if p.engine == "chromium" && last_button == "left" {
             state.drag_data = p.intercept_drag_move(params)?

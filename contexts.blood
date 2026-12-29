@@ -207,6 +207,15 @@ priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
+fn Page.start_first_context(mut p: Page) fails { std.sys.IoError } {
+    if !p.warm_from_first || !p.interactive || p.engine != "chromium" || p.is_blood ||
+        p.attachment.shared || p.attachment.connected || p.attachment.multi || p.headed ||
+        p.attachment.extension || p.attachment.persistent || p.created != 0 ||
+        p.spare.waiting != 0 || !p.contexts.is_empty() || !p.spare.context.is_empty() { return }
+    p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
+    p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+}
+
 pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The prepared context has no proxy of its own, and cannot get one later.
@@ -294,6 +303,9 @@ struct PageInit {
 // Apply the context's settings to the selected Chromium page. Page is enabled.
 fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.quick {
+        p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(WATCH_RAF, false))?
+    }
     if p.page_has_touch(session) {
         p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
@@ -402,6 +414,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.dismissals.remove(session)
     let _ = p.selector_settings.remove(session)
     let _ = p.bound.remove(session)
+    let _ = p.bound.remove("ack $session")
     p.forget_worlds(session)
     if p.session == session {
         p.session = ""

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, resolve } from 'node:path';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -1513,6 +1514,10 @@ class Page extends Queries {
         progress.check();
         const remaining = timeout ? Math.max(1, Math.ceil(end - performance.now())) : 0;
         const slice = timeout ? Math.min(interval, remaining) : interval;
+        if (process.env.BLOOD_CLICK_ACK === '1' && method === 'click' && !frame &&
+            !params.force && !params.trial && !params.resume && !params.modifiers &&
+            (params.button ?? 'left') === 'left' && (params.clickCount ?? 1) === 1)
+          params = {...params, receipt:randomUUID()};
         const value = Object.keys(params).length ? JSON.stringify({...params, timeout:slice, remaining}) : slice === 100 ? '' : String(slice);
         before = {request:this._documentRequest, pending:this._pendingNavigation};
         return this.#send(method, selector, value).catch(error => {
