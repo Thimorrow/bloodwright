@@ -444,6 +444,7 @@ priv fn project_browsers(options: Options) -> Vec<str> {
 
 @derive(std.Json)
 struct CatalogItem {
+    worker: str = ""
     title: str
     locks: Vec<str>
 }
@@ -467,14 +468,14 @@ priv fn submit_catalog(options: Options, engines: Vec<str>, path: str, titles: V
             for repeat in 0..options.repeat_each.to_u64() {
                 for title in titles {
                     if selected(options, path, title.title) {
-                        submit(.Run { repeat, path: path.clone(), title: title.title.clone(), browser: engine.clone(), locks: title.locks.clone() })
+                        submit(.Run { repeat, path: path.clone(), title: title.title.clone(), browser: engine.clone(), worker: title.worker.clone(), locks: title.locks.clone() })
                     }
                 }
             }
         } else {
             for title in titles {
                 if selected(options, path, title.title) {
-                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, submit)
+                    submit_repeated(options.repeat_each, path, title.title, engine, title.locks, title.worker, submit)
                 }
             }
         }
@@ -545,9 +546,9 @@ priv fn discover_js_batch(paths: Vec<str>) -> Option<Vec<BatchCatalogEntry>> nee
     .Some(entries)
 }
 
-priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, submit: (move Job) -> ()) {
+priv fn submit_repeated(repeat_each: u32, path: str, title: str, browser: str, locks: Vec<str>, worker: str, submit: (move Job) -> ()) {
     for repeat in 0..repeat_each.to_u64() {
-        submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), locks: locks.clone() })
+        submit(.Run { repeat, path: path.clone(), title: title.clone(), browser: browser.clone(), worker: worker.clone(), locks: locks.clone() })
     }
 }
 
@@ -590,7 +591,7 @@ priv fn submit_specs(options: Options, engines: Vec<str>, plan: SpecPlan, catalo
             continue
         }
         if !is_js_spec(path) {
-            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], submit) }
+            if selected(options, path, "") { submit_repeated(options.repeat_each, path, "", "", [], "", submit) }
             continue
         }
         if catalog is .Some(entries) {
@@ -609,7 +610,7 @@ priv fn submit_specs(options: Options, engines: Vec<str>, plan: SpecPlan, catalo
 
 priv fn discover(options: Options, submit: (move Job) -> ()) needs { std.sys.Process, std.sys.Fs } {
     let plan = plan_specs(options)
-    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser || options.list { discover_js_batch(plan.js) } else { .None }
+    let batch: Option<Vec<BatchCatalogEntry>> = if options.reuse_browser { discover_js_batch(plan.js) } else { .None }
     submit_specs(options, project_browsers(options), plan, batch, submit)
 }
 
@@ -871,7 +872,6 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
         }
         stopped = max_failures > 0 && specs.len() < jobs.len() && stats.unexpected >= max_failures
     } else if options.reuse_browser {
-        let failures = std.sync.Atomic.new<u64>(0)
         let lanes = plan_lanes(jobs, if options.file_workers { 1 } else { options.workers.to_u64() })
         let groups = worker_groups(jobs, lanes, options.workers.to_u64())
         // Only groups of tests take a booted host. The rest exit while the
@@ -896,6 +896,7 @@ priv fn run_with_jobs(move jobs: Vec<Job>, options: Options, move standby: Vec<S
         }
         release_hosts(mut spare)
         report_failed_hosts(move drop_standby(move unselected), options, mut stats, mut specs)
+        let failures = std.sync.Atomic.new<u64>(stats.unexpected)
         // A booted host owns the slot matching its parallel index.
         let taken_slots = Set.new<u64>()
         let next_index: u64 = 0

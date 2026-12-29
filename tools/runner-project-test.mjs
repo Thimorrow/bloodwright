@@ -13,6 +13,16 @@ try {
     return result
   }
 
+  const isolated = ['a','b'].map(name => join(dir, name + '.spec.mts'))
+  await writeFile(join(dir, 'counter.mts'), 'let i = 0; export const next = () => ++i')
+  for (const path of isolated)
+    await writeFile(path, `import {test} from '@playwright/test'
+      import {next} from './counter.mts'
+      test('title ' + next(), () => {})
+    `)
+  const list = JSON.parse(run(['--list', '--json', ...isolated], 0).stdout)
+  assert.deepEqual(list.specs.map(s => s.title), ['title 1', 'title 1'])
+
   const marker = join(dir, 'firefox-started')
   const spec = join(dir, 'projects.spec.mts')
   await writeFile(spec, `import { test, expect } from '@playwright/test'

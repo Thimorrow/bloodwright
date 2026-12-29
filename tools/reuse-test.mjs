@@ -108,6 +108,21 @@ try {
     const broken = report.specs.find(s => s.path === failing)
     assert.match(JSON.stringify(broken), /Discovery failed/)
   }
+  const stopped = direct(1, '--workers', '2', '-x', '--filter', 'own state a', counted[0], failing)
+  assert.equal(stopped.stats.expected, 0)
+  assert.equal(stopped.stats.unexpected, 1)
+
+  const pools = ['a', 'b'].map(name => join(dir, name + '-worker.spec.mts'))
+  for (const [i, file] of pools.entries())
+    await writeFile(file, `import { test as base, expect } from '@playwright/test'
+      const test = base.extend({ worker: [async ({}, use) => {
+        expect(globalThis.firstWorker).toBe(undefined)
+        globalThis.firstWorker = ${i}
+        await use(${i})
+      }, { scope: 'worker' }] })
+      test('pool ${i}', ({worker}) => expect(worker).toBe(${i}))
+    `)
+  assert.equal(direct(0, '--workers', '1', ...pools).stats.expected, 2)
   // A context fixture behind another one runs before the page exists.
   await writeFile(spec, `import { test as base, expect } from '@playwright/test'
     const test = base.extend({

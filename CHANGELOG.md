@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Isolated runs now list each file independently. Reused workers keep incompatible fixtures apart and report failed discovery without retrying the import. Chromium keeps its default network service isolation on Linux.
+- The TypeScript loader handles auto-accessors, type-only exports and CommonJS imports with URL suffixes. Interactive locator generation supports Python, Java and C# with the smaller DOM helper.
+
 - Browser and API HAR recordings now use a valid `Max-Age` to determine cookie expiry even when `Expires` comes later in the same header.
 - Traces of failed tests can be diagnosed offline. Test steps and browser actions share one time axis, `goto` lasts until its load state and records its error, and failed assertions show their message and source line. `trace open` reports incomplete traces and leaves nothing behind when an archive is broken.
 - Firefox traces contain console messages and page errors. Firefox and WebKit traces contain response bodies. DOM snapshots remain limited to Chromium.

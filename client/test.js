@@ -838,7 +838,10 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
       fn: async ({ context }, use) => {
         // A reused or precreated context already has its page.
         const existing = context._reused ? context.pages()[0] : context._precreatedPage;
-        if (context._precreatedPage) context._precreatedPage = undefined;
+        if (context._precreatedPage) {
+          context._precreatedPage = undefined;
+          await existing._bindingSetup;
+        }
         const page = await fixtureOperation('page', existing ? undefined : 'Create page', () => existing ?? context.newPage());
         const info = activeRun.getStore()?.info;
         if (info?._reportStep) _instrumentPage(page, info, { ownsContext: false });

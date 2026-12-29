@@ -530,7 +530,8 @@ priv fn reference_click_options(lang: str, double: bool, button: str, modifiers:
 priv fn Page.reference_named(mut p: Page, lang: str, selector: str) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.probe()?
-    p.invoke(id, "function(){return this.dom.utils.asLocator(${std.json.encode(lang)},${std.json.encode(selector)})}")?
+    let load = if p.interactive && lang != "javascript" && lang != "typescript" { "this.extend(${dom_extension()});" } else { "" }
+    p.invoke(id, "function(){${load}return this.dom.utils.asLocator(${std.json.encode(lang)},${std.json.encode(selector)})}")?
 }
 
 // "page.<locator>" for a target from reference_target.
@@ -1570,4 +1571,17 @@ priv fn web_json(data: str) -> str {
     }
     result.push(data[start..data.len()].clone())
     result
+}
+
+test "interactive role locators load their language factories" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        p.interactive = true
+        p.goto(fixture_url("<button>Save</button>"))?
+        let selector = r#"internal:role=button[name="Save"s]"#
+        assert p.reference_named("python", selector)?.starts_with("get_by_role(")
+        assert p.reference_named("java", selector)?.starts_with("getByRole(")
+        assert p.reference_named("csharp", selector)?.starts_with("GetByRole(")
+    }
 }

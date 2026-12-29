@@ -216,5 +216,16 @@ try {
   });
   assert.equal(host.status, 0, host.stderr);
   assert.equal(JSON.parse(host.stdout).ok, true, host.stdout);
+  // A broken standby discovery must not get a second import.
+  write('exit/playwright.config.mjs', 'export default { workers:1 };');
+  write('exit/exit.spec.mjs', `import {test} from '@playwright/test';
+    import {existsSync, writeFileSync} from 'node:fs';
+    const marker = new URL('./seen', import.meta.url);
+    if (!existsSync(marker)) { writeFileSync(marker, 'first'); process.exit(17); }
+    test('hidden failure', () => {});`);
+  const broken = run(['-c', 'exit'], 1);
+  assert.equal(broken.stats.unexpected, 1);
+  assert.match(JSON.stringify(broken.specs), /Discovery failed: exit 17/);
+
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

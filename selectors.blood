@@ -313,8 +313,8 @@ priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabl
         let encoded = std.json.encode(head)
         p.probe_json_prefix = encoded[0..encoded.len() - 1].clone()
     }
-    // An agent asks for locators in other languages without naming a script to
-    // load. Its few pages get the entire library, those of a test suite do not.
+    // Interactive sessions load the extension on demand for highlights and
+    // locator generation in languages other than JavaScript.
     let extension = if p.interactive { "null" } else { dom_extension() }
     let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames})"
     let encoded_tail = std.json.encode(tail)

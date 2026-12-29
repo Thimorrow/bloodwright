@@ -247,6 +247,8 @@ function usedAsValue(name, code) {
 
 // Syntax for which Node has to generate code instead of only removing types.
 const generated = [
+  // Auto-accessors need emitted code. Named exports may refer only to types.
+  /\baccessor\s+[#\w$\[]/, /\bexport\s*\{/,
   /@/, /\benum\s+[\w$]/, /\b(?:namespace|module)\s+[\w$.]+\s*\{/, /\bimport\s+(?:type\s+)?[\w$]+\s*=/, /\bexport\s*=/,
   /\b(?:import|export)\b[^\n;]*?["'][^"'\n]+["'][ \t]*assert[ \t]*\{/,
   // Angle-bracket assertions. A generic arrow function looks the same here.

@@ -523,22 +523,17 @@ fn discover_project_on_standby(move hosts: Vec<StandbyHost>, path: str) -> (Vec<
         .Some(raw) => try { Option.Some(std.json.decode<WarmProjectReply>(raw)?) } catch { std.json.Bad { .. } => .None },
         .None => .None,
     }
-    match move parsed {
-        .Some(reply) => {
-            if reply.ok && valid_project_files(paths, reply.files) {
-                let kept: Vec<StandbyHost> = [move first]
-                for host in move items { kept.push(move host) }
-                (move kept, .Some(move reply.files))
-            } else {
-                first.child.abort()
-                (move items, .None)
-            }
-        }
-        .None => {
-            first.child.abort()
-            (move items, .None)
+    if move parsed is .Some(reply) {
+        if reply.ok && valid_project_files(paths, reply.files) {
+            let kept: Vec<StandbyHost> = [move first]
+            for host in move items { kept.push(move host) }
+            return (move kept, .Some(move reply.files))
         }
     }
+    // The spec may already have run arbitrary setup. Never import it a second
+    // time just because this worker exited or failed to return a catalog.
+    let error = close_warm_child(.Some(move first.child)) ?? "Discovery failed: worker returned no valid project catalog"
+    (move items, .Some([ProjectFile { path: path.clone(), titles: [], error }]))
 }
 
 // Only hosts with a loaded file can fail here because of user code.

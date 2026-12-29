@@ -168,3 +168,25 @@ test('a helper is one module through its real path and a symlink', async t => {
     assert.notEqual((await import(pathToFileURL(join(root, 'real/helper.ts')).href + '?again')).token, token);
   });
 });
+
+test('auto-accessors and local type exports are lowered before loading', async t => {
+  const root = fixture(t, {
+    'package.json': {type:'module'},
+    'auto.ts': 'export class C { accessor value: number = 1; }',
+    'local.ts': 'interface Data { n: number }; export { Data }; export const value = 1;',
+  });
+  await withHooks(async load => {
+    const { C } = await load(join(root, 'auto.ts'));
+    assert.equal(new C().value, 1);
+    assert.deepEqual(Object.keys(await load(join(root, 'local.ts'))), ['value']);
+  });
+});
+
+test('CommonJS TypeScript keeps its format with a query or fragment', async t => {
+  const root = fixture(t, {'package.json':{}, 'a.ts':'module.exports = { value: 7 as number };'});
+  const url = pathToFileURL(join(root, 'a.ts')).href;
+  await withHooks(async () => {
+    for (const suffix of ['?v=1', '#first'])
+      assert.equal((await import(url + suffix)).default.value, 7);
+  });
+});

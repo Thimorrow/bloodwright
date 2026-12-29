@@ -86,11 +86,11 @@ function tsconfigNeedsTransform(fileName) {
 export function fastResolve(next) {
   return (specifier, context) => {
     if (typeof specifier === 'string' && specifier.startsWith('file:') && !specifier.includes('/node_modules/') &&
-        /\.ts(?:[?#]|$)/.test(specifier) && !context.conditions?.includes?.('require') && !context.conditions?.has?.('require')) {
-      const target = fileURLToPath(specifier.split(/[?#]/)[0]);
+        /\.ts$/.test(specifier) && !/[?#]/.test(specifier) && !context.conditions?.includes?.('require') && !context.conditions?.has?.('require')) {
+      const target = fileURLToPath(specifier);
       // Node identifies a module by its real path. Leave symlinks and other
       // spellings of the URL to it, so that each file loads only once.
-      if (file(target) && realpathSync(target) === target && specifier.replace(/[?#].*$/s, '') === pathToFileURL(target).href)
+      if (file(target) && realpathSync(target) === target && specifier === pathToFileURL(target).href)
         return { url: specifier, format: 'module-typescript', shortCircuit: true };
     }
     return next(specifier, context);

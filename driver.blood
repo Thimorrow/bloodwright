@@ -694,7 +694,8 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
             idle_us = 0
             continue
         }
-        if browser.has_client_line() { continue }
+        // Polling for a line can also consume the final EOF or read error.
+        if browser.has_client_line() || browser.client_eof() || !browser.process.client_error.is_empty() { continue }
         if shared {
             // A client command, browser output or either one ending wakes this
             // wait at once. An idle driver does not run at all.

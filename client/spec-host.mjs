@@ -13,6 +13,7 @@ import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   registry,
+  test as baseTest,
   declaredLocks,
   listTitles,
   finishDiscovery,
@@ -487,6 +488,20 @@ const lateErrors = info => info._clock.lateErrors.splice(0).filter(error => !inf
 // Upstream specs launch `playwright.chromium` directly. Never let that start Chromium in a Blood Browser run.
 const upstreamPlaywright = (playwright, engine) => engine === 'blood' ? {...playwright, chromium:engines.blood} : playwright;
 
+// A spec may change the driver, executable or browser environment at import time.
+function launchEnvironment() {
+  return JSON.stringify(process.env);
+}
+
+// Registration IDs are process-local. Only the built-in worker pool is
+// comparable across direct files discovered in different processes.
+function catalogItem(title) {
+  const entry = registry.get(title);
+  const signature = getEffectivePool(entry, projectUse).workerSignature();
+  const worker = signature === baseTest._pool.workerSignature() ? 'base' : JSON.stringify([specFile, signature]);
+  return { title, locks: declaredLocks(entry), worker };
+}
+
 class WorkerSession {
   constructor(engineName) {
     this.engineName = engineName;
@@ -538,7 +553,7 @@ class WorkerSession {
     if (this.engineName === 'blood' && process.env.BLOOD_UPSTREAM_URL) engine = 'blood';
     const defaultLaunch = !options || Object.entries(options).every(([k, v]) =>
       v === undefined || (k === 'headless' && v === true));
-    if (this.prelaunched && (engine !== this.engineName || !defaultLaunch)) {
+    if (this.prelaunched && (engine !== this.engineName || !defaultLaunch || this.prelaunched !== launchEnvironment())) {
       this.prelaunched = false;
       const pending = this.browserLaunchPromise;
       this.browserLaunchPromise = null;
@@ -1422,7 +1437,7 @@ async function serve() {
     !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
   delete process.env.BLOOD_PRELAUNCH;
   if (prelaunch) {
-    session.prelaunched = true;
+    session.prelaunched = launchEnvironment();
     session.ensureBrowser({}).catch(() => {});
   }
   let closing = false;
@@ -1442,7 +1457,7 @@ async function serve() {
           if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
           titles = projectTitles(titles);
         }
-        const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
+        const items = titles.map(catalogItem);
         write(JSON.stringify({ ok: true, filtered: Boolean(beforeFilter && !items.length), titles: items }) + '\n');
         continue;
       }
@@ -1611,7 +1626,7 @@ async function listBatch() {
         if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
         titles = projectTitles(titles);
       }
-      const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
+      const items = titles.map(catalogItem);
       results.push({ path, titles: items, filtered: Boolean(beforeFilter && !items.length), error: '' });
     } catch (error) {
       results.push({ path, titles: [], filtered: false, error: inspect(error, { depth: 4 }).slice(0, 65536) });
@@ -1636,10 +1651,7 @@ if (action === 'project-list' && (inline || project)) {
       writeCatalog(project.resultsDir, specFile, registry);
       titles = projectTitles(titles);
     }
-    if (!inline && process.argv[7] === 'catalog' && titles.some(title => {
-      const entry = registry.get(title);
-      return entry.locks.length || entry.scopes.some(scope => scope.locks.length);
-    })) titles = titles.map(title => ({title, locks:declaredLocks(registry.get(title))}));
+    if (!inline && process.argv[7] === 'catalog') titles = titles.map(catalogItem);
     process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
   } else {
     const session = new WorkerSession(engine);
@@ -1649,7 +1661,7 @@ if (action === 'project-list' && (inline || project)) {
     !project?.use?.launchOptions && !project?.use?.channel && project?.use?.headless !== false;
   delete process.env.BLOOD_PRELAUNCH;
   if (prelaunch) {
-    session.prelaunched = true;
+    session.prelaunched = launchEnvironment();
     session.ensureBrowser({}).catch(() => {});
   }
     let result;
