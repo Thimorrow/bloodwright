@@ -1,13 +1,13 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { Module, createRequire, registerHooks } from 'node:module';
-import { resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
+import { join, resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
 import { attemptDirectory } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -154,6 +154,12 @@ const serialize = error => plainTimeout(serializeError(error));
 const user = userFrames(path => path.startsWith(sep) !== (process.platform === 'win32') && !path.startsWith(import.meta.dirname + sep) &&
   !path.includes(sep + 'node_modules' + sep));
 
+// Captures of the current attempt, for the lifetime of this worker.
+const artifactsDir = project && join(project.outputDir, '.playwright-artifacts-' + Number(process.env.TEST_WORKER_INDEX || 0));
+if (project && action !== 'list') process.once('exit', () => {
+  try { rmdirSync(artifactsDir); } catch { /* Never used. */ }
+});
+
 // Reporters follow a configured project through this journal.
 let pendingStep;
 function journal(event) {
@@ -163,7 +169,7 @@ function journal(event) {
   appendFileSync(project.liveFile, (step ? JSON.stringify(step) + '\n' : '') + (event ? JSON.stringify(event) + '\n' : ''));
 }
 
-function reportAttempt(info) {
+function reportAttempt(info, trace) {
   const {testId, retry, workerIndex, parallelIndex} = info;
   const records = new WeakMap();
   let count = 0;
@@ -173,6 +179,7 @@ function reportAttempt(info) {
   info._reportError = serialize;
   info._boxError = box;
   Object.defineProperty(info, '_stepBoundary', {value(step, phase, parent) {
+    if (!project.reportSteps) return;
     if (phase === 'begin') {
       records.set(step, ++count);
       const id = count;
@@ -188,13 +195,27 @@ function reportAttempt(info) {
       journal({type:'stepEnd', testId, retry, id:records.get(step), title, location, duration, error, annotations});
     }
   }});
-  if (project.reportSteps) reportSteps(info, user, serialize);
+  // A trace names its actions after the steps of the test.
+  if (project.reportSteps || (trace?.mode ?? trace ?? 'off') !== 'off') reportSteps(info, user, serialize);
+  Object.defineProperty(info, '_tracing', {value:{artifactsDir() {
+    mkdirSync(artifactsDir, {recursive:true});
+    return artifactsDir;
+  }}});
+  const reported = new Set();
   Object.defineProperty(info, '_attachErrorContext', {value(errors) {
-    const details = flatten(failures(errors)).map(plainTimeout);
+    // Each later hook repeats the summary of the attempt with its own errors.
+    for (const error of errors) reported.add(error);
+    const details = flatten(failures([...reported])).map(plainTimeout);
+    if (!details.some(detail => detail.message)) return;
     info._captures.collect({ok:false});
     const path = info.outputPath('error-context.md');
     writeFileSync(path, errorContext(info, info.location ?? details[0]?.location, details.map(error => diagnosticText(error)).join('\n')));
-    info.attachments.push({name:'error-context', contentType:'text/markdown', path});
+    // The trace viewer needs a step. Reporters receive the attachment with the result.
+    const step = info._captures.isTracing() ? info._reportStep('test.attach', 'Attach "error-context"', null, null) : undefined;
+    const attach = () => info.attachments.push({name:'error-context', contentType:'text/markdown', path});
+    if (step) runWithTestContext({info, steps:[], activeStep:step.record}, attach);
+    else attach();
+    step?.end();
   }});
   trackAttachments(info, (items, step) =>
     journal({type:'attach', testId, retry, step:records.get(step), attachments:items.map(attachment)}));
@@ -858,10 +879,10 @@ class WorkerSession {
       info.line = entry.location?.line;
       info.column = entry.location?.column;
       info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
-      info._captures = captures(info, project.resultsDir);
+      info._captures = captures(info, artifactsDir);
       info._steps = [];
       Object.defineProperty(info, '_rebaselines', {value:project.rebaselines});
-      reportAttempt(info);
+      reportAttempt(info, pool.get('trace')?.value);
     }
     if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     inline?.configure(info, entry);

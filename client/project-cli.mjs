@@ -93,6 +93,12 @@ function clearOutput({outputDir, testDir}, dir) {
   for (const name of readdirSync(outputDir)) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
+// A killed worker leaves its captures behind.
+function clearCaptures({outputDir}) {
+  if (exists(outputDir)?.isDirectory()) for (const name of readdirSync(outputDir))
+    if (name.startsWith('.playwright-artifacts-')) rmSync(join(outputDir, name), {recursive:true, force:true});
+}
+
 // Keep the event loop free to drain server pipes and handle interruptions.
 async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
   signal.throwIfAborted();
@@ -385,7 +391,11 @@ Playwright projects
       for (const error of thrown) if (error !== interruption) output.onError(error === controller.signal.reason ? {message:error.message} : plainError(error));
       if (values.json) console.error(report.errors.map(error => error.message).join('\n'));
       status = Math.max(status, 1);
-    } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
+    } finally {
+      clearTimeout(timer);
+      rmSync(runtime, {recursive:true, force:true});
+      if (!values.list) for (const {project} of plan) clearCaptures(project);
+    }
     if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !['only-changed','test-list','test-list-invert'].some(name => values[name]) && !values.shard && !full.shard) {
       if (!report.specs.length) report.errors = [{message:'No tests found'}];
       output.onError({message:'Error: No tests found' + (positionals.length ? '.\nMake sure that arguments are regular expressions matching test files.\n' +

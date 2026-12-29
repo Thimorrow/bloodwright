@@ -40,6 +40,15 @@ export function trackAttachments(info, onAttach) {
   }});
 }
 
+// Our own frames would use up the default limit.
+function deepStack() {
+  const limit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 30;
+    return new Error().stack;
+  } finally { Error.stackTraceLimit = limit; }
+}
+
 // Unique in a worker, whose attempts can share a trace.
 let steps = 0;
 
@@ -55,7 +64,7 @@ export function reportSteps(info, {location, frames}, serialize, isBoxed) {
     info._identifyStep(record, category);
     if (place) {
       record.location = place;
-      const stack = site === undefined ? frames(new Error().stack) : [];
+      const stack = site === undefined ? frames(deepStack()) : [];
       Object.defineProperty(record, 'stack', {configurable:true, value:stack.length ? [place, ...stack.slice(1)] : [place]});
     }
     (parent ? parent.steps ??= [] : info._steps).push(record);

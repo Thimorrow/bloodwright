@@ -120,7 +120,7 @@ def main():
         workspace(work, args.cli, args.deps.resolve())
         raw = work / 'report.json'
         config = {'testDir': './tests/playwright-test', 'workers': args.workers, 'retries': 0, 'timeout': 30000,
-                  'fullyParallel': True, 'snapshotPathTemplate': '__screenshots__/{testFilePath}/{arg}{ext}',
+                  'fullyParallel': True, 'snapshotPathTemplate': 'tests/playwright-test/__screenshots__/{testFilePath}/{arg}{ext}',
                   'testIgnore': ['assets/**', 'stable-test-runner/**'], 'outputDir': str(work / 'test-results'),
                   'reporter': [['json', {'outputFile': str(raw)}]], 'projects': [{'name': 'playwright-test'}]}
         (work / 'playwright.config.cjs').write_text('module.exports = ' + json.dumps(config))
