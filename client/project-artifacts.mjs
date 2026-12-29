@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 import { crc32, inflateRawSync } from 'node:zlib';
 
@@ -210,7 +211,20 @@ function preview(value, visited = new Set()) {
   return value && typeof value === 'object' ? 'Object' : String(value);
 }
 
-function buildTestRunnerTrace(info, result, effective, existingNames) {
+// The viewer puts all traces of an archive on one time axis. Browser traces
+// use a monotonic clock, steps have wall times.
+function traceClockOffset(entries) {
+  for (const {name, body} of entries) {
+    if (!name.endsWith('.trace')) continue;
+    try {
+      const {wallTime, monotonicTime} = JSON.parse(body.toString('utf8', 0, body.indexOf(10)));
+      if (Number.isFinite(monotonicTime - wallTime)) return monotonicTime - wallTime;
+    } catch {}
+  }
+  return 0;
+}
+
+function buildTestRunnerTrace(info, result, effective, existingNames, clockOffset) {
   const includeAttachments = effective.attachments !== false;
   const includeSources = effective.sources !== false;
   const wallTime = info._startedAt ?? Date.now();
@@ -224,7 +238,7 @@ function buildTestRunnerTrace(info, result, effective, existingNames) {
     browserName: '',
     platform: process.platform,
     wallTime,
-    monotonicTime: wallTime,
+    monotonicTime: wallTime + clockOffset,
     title: info.title,
     options: {},
     sdkLanguage: 'javascript',
@@ -247,8 +261,8 @@ function buildTestRunnerTrace(info, result, effective, existingNames) {
   const visit = (step, parentId) => {
     // Library traces refer to the same identifier.
     const callId = step.stepId ?? 'step@' + (++seq);
-    const startTime = step.startTime instanceof Date ? step.startTime.getTime()
-      : (typeof step.startTime === 'number' ? step.startTime : wallTime);
+    const startTime = clockOffset + (step.startTime instanceof Date ? step.startTime.getTime()
+      : (typeof step.startTime === 'number' ? step.startTime : wallTime));
     const endTime = typeof step.duration === 'number' ? startTime + Math.max(0, step.duration) : startTime;
     const method = stepMethod(step.category);
     const stack = Array.isArray(step.stack) && step.stack.length
@@ -301,7 +315,7 @@ function buildTestRunnerTrace(info, result, effective, existingNames) {
     lines.push(JSON.stringify({
       type: 'before',
       callId,
-      startTime: wallTime,
+      startTime: wallTime + clockOffset,
       class: 'Test',
       method: 'attach',
       title,
@@ -310,16 +324,21 @@ function buildTestRunnerTrace(info, result, effective, existingNames) {
     lines.push(JSON.stringify({
       type: 'after',
       callId,
-      endTime: wallTime,
+      endTime: wallTime + clockOffset,
       ...(resolved ? {attachments: [resolved]} : {}),
     }));
   }
 
   const rawErrors = result?.errors?.length ? result.errors : (!result?.ok && info.errors?.length ? info.errors : []);
-  const formattedErrors = [];
+  const formattedErrors = [], sites = new Map();
   for (const error of rawErrors) {
     const message = formatErrorMessage(error);
     if (!message || formattedErrors.includes(message)) continue;
+    // Native TypeScript frames use file URLs, transformed frames use paths.
+    const stack = String(error?.stack ?? '');
+    const site = info.file && [info.file, pathToFileURL(info.file).href]
+      .map(file => stack.split(file + ':')[1]?.match(/^(\d+):(\d+)/)).find(Boolean);
+    if (site) sites.set(message, [{file:info.file, line:Number(site[1]), column:Number(site[2])}]);
     // Skip unprefixed duplicate of an Error whose "<Name>: <message>" is already emitted.
     if (formattedErrors.some(prev => prev.endsWith(': ' + message))) continue;
     const prevIdx = formattedErrors.findIndex(prev => message.endsWith(': ' + prev));
@@ -327,7 +346,7 @@ function buildTestRunnerTrace(info, result, effective, existingNames) {
     else formattedErrors.push(message);
   }
   for (const message of formattedErrors)
-    lines.push(JSON.stringify({type: 'error', message}));
+    lines.push(JSON.stringify({type: 'error', message, stack: sites.get(message)}));
 
   const hasSrc = [...existingNames].some(name => name.startsWith('src/'));
   if (includeSources && info.file && !hasSrc) {
@@ -352,7 +371,7 @@ function writeAugmentedZip(sourcePath, destination, info, result, effective, req
     existing.push(...requests.filter(entry => !present.has(entry.name)));
     const filtered = existing.filter(entry => entry.name !== 'test.trace');
     const names = new Set(filtered.map(entry => entry.name));
-    const {trace, extras} = buildTestRunnerTrace(info, result, effective, names);
+    const {trace, extras} = buildTestRunnerTrace(info, result, effective, names, traceClockOffset(filtered));
     const entries = [...filtered, {name: 'test.trace', body: trace}];
     for (const [name, body] of extras) entries.push({name, body});
     mkdirSync(dirname(destination), {recursive:true});

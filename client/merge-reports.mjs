@@ -9,26 +9,28 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { cases, mergeBlobs } from './project-blob.mjs';
 import { htmlReport, junitReport } from './project-output.mjs';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { isCommonJS } from './module-transform.mjs';
+import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const formats = new Set(['list','line','dot','failures','json','junit','html','null']);
 
 async function settings(path) {
   if (!path) return {};
   const resolver = projectResolver();
-  const hooks = registerHooks({
-    load:loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url:new URL('./test.js', import.meta.url).href, shortCircuit:true};
-      return resolver(name, context, next);
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url:new URL('./test.js', import.meta.url).href, shortCircuit:true};
+    return resolver(name, context, next);
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   try {
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(path)) await import('./test.js');
     const config = (await import(pathToFileURL(path))).default;
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a reporter configuration');
     return config;
-  } finally { hooks.deregister(); }
+  } finally { hooks.deregister(); unhookRequire(); }
 }
 
 function terminal(data, format) {

@@ -179,7 +179,7 @@ fn Page.relay(mut p: Page, source: str, msg: std.json.Cursor, embedded: bool = f
     let main = !embedded && p.is_main_frame(source, params)?
     if method == "Playwright.provisionalLoadFailed" { p.provisional_request_failed(source, params)? }
     if method.starts_with("Network.") { p.trace_network_event(source, method, params)? }
-    if method == "Runtime.consoleAPICalled" || method == "Console.messageAdded" || method == "Runtime.exceptionThrown" { p.trace_console_event(source, method, params)? }
+    if method == "Runtime.consoleAPICalled" || method == "Runtime.console" || method == "Console.messageAdded" || method == "Runtime.exceptionThrown" || method == "Page.uncaughtError" { p.trace_console_event(source, method, params)? }
     let page = std.json.encode(source)
     if method == "Page.fileChooserOpened" {
         let chooser = parse_file_chooser_event(p.engine, params)?

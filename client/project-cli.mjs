@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hostOptions } from './preloads.mjs';
 import { availableParallelism } from 'node:os';
 
 // Already active in this process. Do not let a relative cache path leak to servers.
@@ -76,6 +77,10 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
     if (value === null) delete env[key];
     else env[key] = value;
   }
+  if (env.NODE_OPTIONS) {
+    env.BLOOD_NODE_OPTIONS = env.NODE_OPTIONS;
+    env.NODE_OPTIONS = hostOptions(env);
+  }
   const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
     cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'ignore' : 'inherit'],
     env,
@@ -132,11 +137,13 @@ Playwright projects
   if (!parsed.values.config && !parsed.values.tsconfig && !directory && !configAt(cwd))
     return run(args).status;
   const [
-    { fastResolve, loadProjectModule, projectResolver },
+    { fastResolve, hookRequire, loadProjectModule, projectResolver },
+    { isCommonJS },
     { projectPlan, selectProjects, workers },
     filesMod,
   ] = await Promise.all([
     import('./project-resolver.mjs'),
+    import('./module-transform.mjs'),
     import('./project-plan.mjs'),
     import('./project-files.mjs'),
   ]);
@@ -155,16 +162,15 @@ Playwright projects
   const dir = dirname(configFile);
   const tsconfig = values.tsconfig && resolve(cwd, values.tsconfig);
   const resolveProject = projectResolver(tsconfig);
-  const hooks = registerHooks({
-    load: loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
-      if (name === 'playwright' || name === 'playwright-core')
-        return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
-      return resolveProject(name, context, fastResolve(next));
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
+    if (name === 'playwright' || name === 'playwright-core')
+      return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
+    return resolveProject(name, context, fastResolve(next));
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   const log = console.log;
   const controller = new AbortController();
   const interrupt = () => controller.abort(Error('Test run interrupted'));
@@ -174,6 +180,8 @@ Playwright projects
     console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(configFile)) await import('./test.js');
     const config = await load(configFile);
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a Playwright config object');
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
@@ -295,7 +303,7 @@ Playwright projects
     process.off('SIGTERM', interrupt);
     console.log = log;
     process.chdir(root);
-    hooks.deregister();
+    hooks.deregister(); unhookRequire();
   }
 }
 

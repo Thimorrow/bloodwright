@@ -2,9 +2,14 @@
 
 ## Unreleased
 
+- Traces of failed tests can be diagnosed offline. Test steps and browser actions share one time axis, `goto` lasts until its load state and records its error, and failed assertions show their message and source line. `trace open` reports incomplete traces and leaves nothing behind when an archive is broken.
+- Firefox traces contain console messages and page errors. Firefox and WebKit traces contain response bodies. DOM snapshots remain limited to Chromium.
 - `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
 - Reduced runner startup and per-test overhead across Blood Browser and Chromium: native Node TypeScript loading without eager `typescript.js`, in-process npm CLI wrapper (`tools/npm/bin.mjs`), lazy client/reporter/server imports, batched CDP page setup with pre-applied default viewport and combined `newContextAndPage`, `reuseContext` single-page resets, split core/lazy `DOM_SCRIPT` probe (−53% wire size on hot paths), zero-polling channel multiplexing in the Blood driver, fast-path `PageTask` completion, pipelined Chromium press/release clicks, standby-worker discovery without a separate discovery process, dynamic worker file stealing, and Blood Browser spare layout/utility-world pre-warming.
 - Fixed JSON line framing in `client/driver.js` so raw U+2028/U+2029 characters inside JSON payloads no longer split replies, restricted the 16 ms click stability span to `BLOOD_FAST_FRAMES=1` to avoid extra animation frames at 60 Hz, fixed clicks on pages that close during `mousedown`, and fixed a WebKit `setOffline` race when popups close mid-update.
+- Fixed `Cannot find module` errors in projects without `"type": "module"` when TypeScript configs or specs import local files without an extension, through `tsconfig` paths or from `@playwright/test`.
+- `--require` and `--import` in `NODE_OPTIONS` resolve from the project folder and run there, for example `--require tsconfig-paths/register` or `--require dotenv/config`.
+- Imports without an extension prefer `.js` over `.ts` when both files exist, as in Playwright.
 
 ## 0.1.3
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.
