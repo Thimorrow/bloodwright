@@ -91,6 +91,12 @@ function findEngines() {
   find('FIREFOX','firefox',1589,[mac ? 'firefox/Nightly.app/Contents/MacOS/firefox' : 'firefox/firefox']);
   find('WEBKIT','webkit',2413,['pw_run.sh']);
   find('BLOOD_FFMPEG','ffmpeg',1013,[mac ? 'ffmpeg-mac' : 'ffmpeg-linux']);
+  if (!env.BLOOD_BROWSER) {
+    const xdgCache = env.XDG_CACHE_HOME ? join(env.XDG_CACHE_HOME,'ms-playwright') : env.HOME && join(env.HOME,'.cache/ms-playwright');
+    const bloodRoots = [...roots, mac && xdgCache].filter(Boolean);
+    const path = bloodRoots.map(root => join(root,'blood-browser-0.1.12/blood-browser')).find(executable);
+    if (path) env.BLOOD_BROWSER = path;
+  }
   env.PLAYWRIGHT_BROWSERS_PATH ||= env.PW_BROWSER_DIR;
 }
 // Run a Node entry point in this process instead of starting a second one.
