@@ -1,5 +1,6 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
+import { isUtf8 } from 'node:buffer';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -40,7 +41,8 @@ import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
 import { fixtureProblems } from './fixture-validation.js';
-import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from './test-clock.js';
+import { captureChildOutput } from './child-output.mjs';
+import { CallbackClock, CallbackTimeout, INTERRUPTED, captureWorkerErrors, runCallback } from './test-clock.js';
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
@@ -768,6 +770,13 @@ class WorkerSession {
     }
   }
 
+  interrupt() {
+    this.interrupted = true;
+    if (!this.attemptInfo) return;
+    this.attemptInfo._abortReason = 'Test ended.';
+    this.attemptInfo._clock?.interrupt();
+  }
+
   async shutdown(info = this.lastInfo) {
     const errors = [];
     await this.closeActiveScopes(0, info, errors);
@@ -810,9 +819,12 @@ class WorkerSession {
     return withSelectorScope(async () => {
       const result = await this.runCase(title, retry, options);
       if (project) {
+        flushChildren?.();
         const info = this.lastInfo;
         info._captures.finish(result);
-        const errors = flatten(failures(result.errors)).map(plainTimeout);
+        const interrupted = info._clock?.interrupted && info.status === 'timedOut';
+        if (interrupted) info.status = 'interrupted';
+        const errors = flatten(failures(result.errors)).map(plainTimeout).filter(error => !interrupted || !error.message?.endsWith(INTERRUPTED));
         writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
         const {testId, retry, duration, status, expectedStatus, annotations, timeout, attachments} = info;
         journal({testId, retry, finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
@@ -913,6 +925,7 @@ class WorkerSession {
     }
     if (inline || project) {
       Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
+      if (this.interrupted) this.interrupt();
       Object.defineProperty(info, '_pendingAssertions', {value:new Set()});
       this.lastInfo = info;
     }
@@ -1439,8 +1452,11 @@ class WorkerSession {
 // Text stays readable in reports, any other bytes arrive unchanged.
 function streamData(chunk, encoding) {
   if (typeof chunk === 'string' && (typeof encoding !== 'string' || /^utf-?8$/i.test(encoding))) return {text:chunk};
-  return {buffer:Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined).toString('base64')};
+  const data = Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined);
+  return isUtf8(data) ? {text:data.toString()} : {buffer:data.toString('base64')};
 }
+
+let flushChildren;
 
 // A reused worker keeps the JS module and browser, never a test context.
 // Keep user logs out of the parent protocol, even for callbacks that run late.
@@ -1475,6 +1491,7 @@ async function serve() {
       return true;
     };
   }
+  if (project) flushChildren = captureChildOutput(project.resultsDir);
   let loadError;
   try { await loadSpec(); }
   catch (error) {
@@ -1505,6 +1522,10 @@ async function serve() {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     // The runner gives up on a test by closing the pipe before its reply.
     if (inline) inputs.on('close', () => { if (activeOutput) inline.interrupt(); });
+    if (project) process.on('SIGINT', () => {
+      session.interrupt();
+      inputs.close();
+    });
     for await (const line of inputs) {
       const request = JSON.parse(line);
       if (request.discover) {
@@ -1584,6 +1605,7 @@ async function serve() {
     }
     if (project) {
       await new Promise(resolve => setImmediate(resolve));
+      flushChildren();
       stopCapture();
       shutdownErrors.push(...workerErrors);
     }

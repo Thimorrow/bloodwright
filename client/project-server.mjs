@@ -72,21 +72,23 @@ export function signalGroup(child, signal) {
 // macOS reports EPERM, not ESRCH, for a group whose members all await reaping (Z)
 // or are still exiting (E).
 // A live process owned by another user must still surface as an error.
-function exited(group) {
+function exited(...groups) {
   const { status, stdout } = spawnSync('/bin/ps', ['-axo','pgid=,stat='], {encoding:'utf8',timeout:2000});
   return status === 0 && stdout.trim().split('\n').map(row => row.trim().split(/\s+/))
-    .every(([id, state]) => Number(id) !== group || /^Z|E/.test(state));
+    .every(([id, state]) => !groups.includes(Number(id)) || /^Z|E/.test(state));
 }
 
 // Blood puts worker processes in separate POSIX process groups. Freeze the
 // scheduler before enumerating its direct children, so no replacement worker
 // can start during cancellation. Never take a PID from a project or report.
-export function interruptRunner(child) {
+// The hosts then run their hooks and fixture teardowns, unless force aborts.
+export async function interruptRunner(child, force) {
   if (process.platform === 'win32') {
     signalGroup(child, 'SIGKILL');
     return;
   }
   if (!child.pid || !child.kill('SIGSTOP')) return;
+  const groups = [];
   try {
     const table = spawnSync('/bin/ps', ['-axo','pid=,ppid=,pgid='], {encoding:'utf8',timeout:2000});
     if (table.status !== 0) {
@@ -95,9 +97,17 @@ export function interruptRunner(child) {
     }
     for (const row of table.stdout.trim().split('\n')) {
       const [pid,parent,group] = row.trim().split(/\s+/).map(Number);
-      if (parent === child.pid && group === pid) signalGroup({pid}, 'SIGKILL');
+      if (parent !== child.pid || group !== pid) continue;
+      groups.push(pid);
+      try { process.kill(pid, 'SIGINT'); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
     }
-  } finally { signalGroup(child, 'SIGKILL'); }
+    const deadline = performance.now() + 30000;
+    while (!force.aborted && performance.now() < deadline && !exited(...groups)) await delay(50);
+  } finally {
+    for (const pid of groups) signalGroup({pid}, 'SIGKILL');
+    signalGroup(child, 'SIGKILL');
+  }
 }
 
 async function stop(child, closed, graceful) {

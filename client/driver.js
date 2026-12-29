@@ -154,6 +154,7 @@ export class Driver {
     const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
       env,
       stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
+      keepStdio: true,
     });
     if (process.platform !== 'win32') {
       const onExit = () => this.#killTree();

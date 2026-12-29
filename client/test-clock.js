@@ -1,6 +1,7 @@
 // Timeout accounting for async test callbacks. Blood enforces the process
 // deadline independently, including synchronous loops that block Node.
 export class CallbackTimeout extends Error {}
+export const INTERRUPTED = 'Test was interrupted.';
 
 // Tests can replace the global timer.
 const nativeTimeout = globalThis.setTimeout;
@@ -87,6 +88,12 @@ export class CallbackClock {
     this.running?.arm();
   }
 
+  // The run was cancelled. Give up on the callback, but let the cleanup finish.
+  interrupt() {
+    this.interrupted = true;
+    this.running?.expire();
+  }
+
   startCleanup() {
     const project = this.info.project.timeout ?? this.main.timeout;
     this.cleanup ??= budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
@@ -119,7 +126,7 @@ export class CallbackClock {
     const expiry = new Promise((_, fail) => { reject = fail; });
     const expire = () => {
       timedOut = true;
-      reject(timeoutError(kind, slot.timeout, fixture, location));
+      reject(this.interrupted ? new CallbackTimeout(INTERRUPTED) : timeoutError(kind, slot.timeout, fixture, location));
     };
     const arm = () => {
       clearTimeout(timer);
@@ -130,7 +137,7 @@ export class CallbackClock {
       if (left <= 0) expire();
       else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
     };
-    this.running = Object.assign(running, {arm});
+    this.running = Object.assign(running, {arm, expire});
     info._startedMono = running.start - slot.elapsed;
     onActiveError = error => {
       this.unhandledError ??= error;
@@ -140,6 +147,7 @@ export class CallbackClock {
     };
     try {
       arm();
+      if (this.interrupted && !this.cleanup) expire();
       if (timedOut) return await expiry;
       const task = Promise.resolve().then(callback);
       task.catch(error => { if (timedOut) this.lateErrors.push(error); });

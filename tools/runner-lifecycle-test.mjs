@@ -36,8 +36,8 @@ function write(file, source) {
   mkdirSync(dirname(join(dir, file)), {recursive:true});
   writeFileSync(join(dir, file), source);
 }
-function launch(args, env = {}) {
-  const child = spawn(process.execPath, ['client/project-cli.mjs', dir, '--json', ...args], {
+function launch(args, env = {}, json = ['--json']) {
+  const child = spawn(process.execPath, ['client/project-cli.mjs', dir, ...json, ...args], {
     timeout:20000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir, 'last.json'), ...env},
   });
   let stdout = '', stderr = '';
@@ -321,6 +321,70 @@ try {
     assert.equal(code, 1, output);
     for (const pattern of all) assert.equal(output.match(pattern)?.length, 1, reporter + ' ' + pattern + '\n' + output);
     assert.equal(output.match(/hello/g).length, 1);
+  }
+  // Processes started with inherited stdio print through the test, not into the protocol of the worker.
+  config("testDir:'./children', workers:1, reporter:'json'");
+  write('children/a.spec.ts', `
+    import {test} from '@playwright/test';
+    import {fork, spawn, spawnSync} from 'node:child_process';
+    import {setTimeout as wait} from 'node:timers/promises';
+    const exit = child => new Promise(ok => child.on('exit', ok));
+    test('sync', async () => {
+      spawnSync(process.execPath, ['-e', 'console.log("one"); console.error("two")'], {stdio:'inherit'});
+      await wait(300);
+    });
+    test('async', async () => {
+      await exit(spawn(process.execPath, ['-e', 'console.log("three")'], {stdio:['ignore', process.stdout, 'pipe']}));
+      await exit(fork(import.meta.dirname + '/child.mjs'));
+      process.stdout.write(Buffer.from('fünf'));
+      process.stderr.write(Buffer.from([0xff]));
+    });
+  `);
+  write('children/child.mjs', "process.stdout.write('four ');");
+  const children = await launch([], {}, []).result;
+  assert.equal(children.code, 0, children.stdout + children.stderr);
+  const [sync, async_] = JSON.parse(children.stdout).suites[0].specs.map(spec => spec.tests[0].results[0]);
+  const text = list => list.map(item => item.text ?? item.buffer).join('');
+  assert.deepEqual([text(sync.stdout), text(sync.stderr)], ['one\n', 'two\n']);
+  assert.deepEqual([text(async_.stdout), text(async_.stderr)], ['three\nfour fünf', '/w==']);
+  // A cancelled run lets the test clean up. A second signal gives up on it.
+  if (process.platform !== 'win32') {
+    config("testDir:'./cancel', workers:1, reporter:'line', timeout:0, globalTeardown:'./cancel/teardown.ts'");
+    write('cancel/teardown.ts', "import {appendFileSync} from 'node:fs'; export default () => appendFileSync('events', 'global ');");
+    write('cancel/a.spec.ts', `
+      import {test as base} from '@playwright/test';
+      import {appendFileSync, existsSync} from 'node:fs';
+      const mark = value => appendFileSync('events', value + ' ');
+      const test = base.extend({
+        item:async ({}, use) => { await use(1); mark('item'); throw Error('Broken teardown'); },
+        service:[async ({}, use) => { await use(1); mark('service'); }, {scope:'worker'}],
+      });
+      test.afterEach(async () => { mark('afterEach'); if (existsSync('hang')) await new Promise(() => setInterval(() => {}, 1000)); });
+      test.afterAll(() => mark('afterAll'));
+      test('waits', async ({item, service}) => { mark('running'); await new Promise(() => {}); });
+      test('later', () => mark('later'));
+    `);
+    for (const hang of [false, true]) {
+      write('events', '');
+      if (hang) write('hang', '');
+      const {child, result} = launch([], {}, []);
+      const seen = async value => {
+        for (let i=0; i<200 && !read('events').includes(value); ++i) await delay(50);
+      };
+      await seen('running');
+      child.kill('SIGINT');
+      if (hang) {
+        await seen('afterEach');
+        await delay(1100);
+        child.kill('SIGINT');
+      }
+      const {code, stdout} = await result;
+      assert.equal(code, 130, stdout);
+      assert.match(stdout, /1 interrupted\n.*waits.*\n  1 did not run/);
+      if (!hang) assert.match(stdout, /Test was interrupted\.[^]*Error: Broken teardown/);
+      assert.equal(read('events'), hang ? 'running afterEach global ' : 'running afterEach item afterAll service global ');
+    }
+    rmSync(join(dir, 'hang'));
   }
   console.log('Project lifecycle, dependency failures, reporting and server cleanup passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

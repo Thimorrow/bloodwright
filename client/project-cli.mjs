@@ -100,6 +100,9 @@ function clearCaptures({outputDir}) {
     if (name.startsWith('.playwright-artifacts-')) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
+// Set while cancelled workers clean up.
+let impatient;
+
 // Keep the event loop free to drain server pipes and handle interruptions.
 async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
   signal.throwIfAborted();
@@ -112,7 +115,10 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
     cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'pipe' : 'inherit'],
     env,
   });
-  const interrupt = () => interruptRunner(child);
+  const interrupt = () => {
+    impatient = new AbortController();
+    interruptRunner(child, impatient.signal).catch(error => console.error(error)).finally(() => { impatient = undefined; });
+  };
   signal.addEventListener('abort', interrupt, {once:true});
   try {
     let output = '', diagnosis = '';
@@ -196,10 +202,23 @@ Playwright projects
   const log = console.log;
   const controller = new AbortController();
   const interruption = Error('Test run interrupted');
-  const interrupt = () => {
-    // Package managers send the signal twice. A later one stops a cleanup which hangs.
-    if (!controller.signal.aborted) setTimeout(() => process.once('SIGINT', () => process.exit(130)), 1000).unref();
-    controller.abort(interruption);
+  let output, finishing, last = -Infinity;
+  const interrupt = async signal => {
+    // Package managers send the signal twice.
+    const now = performance.now();
+    if (now - last < 1000) return;
+    last = now;
+    if (finishing) {
+      process.off(signal, interrupt);
+      process.kill(process.pid, signal);
+    } else if (!controller.signal.aborted) controller.abort(interruption);
+    // A later one stops a cleanup which hangs.
+    else if (impatient && !impatient.signal.aborted) impatient.abort();
+    else {
+      finishing = output?.finish('interrupted');
+      await finishing;
+      process.exit(130);
+    }
   };
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
@@ -243,7 +262,7 @@ Playwright projects
     const state = values['last-failed-file'] ?? process.env.PLAYWRIGHT_LAST_RUN_OUTPUT_FILE ?? process.env.BLOOD_LAST_FAILED_FILE;
     const lastRun = state ? resolve(cwd, state) : full.filteredProjects.length && join(full.filteredProjects[0].outputDir, '.last-run.json');
     const failedBefore = values['last-failed'] && lastRun ? readFailures(lastRun) : undefined;
-    const output = await reporters(setting, full, {...values, lastRun});
+    output = await reporters(setting, full, {...values, lastRun});
     const report = { specs:[] };
     if (!values.list) report.stats = {expected:0, unexpected:0, flaky:0};
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
@@ -427,7 +446,7 @@ Playwright projects
       status = 1;
     }
     const before = timedOut ? 'timedout' : controller.signal.aborted ? 'interrupted' : status ? 'failed' : 'passed';
-    const outcome = await output.finish(before);
+    const outcome = await (finishing ??= output.finish(before));
     if (outcome !== before) status = outcome === 'passed' ? 0 : 1;
     if (values.json) await new Promise(done => process.stdout.write(JSON.stringify(report) + '\n', done));
     if (controller.signal.aborted) {
