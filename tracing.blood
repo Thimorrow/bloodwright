@@ -445,7 +445,7 @@ priv fn emit_context_options(mut ctx: ContextTrace) needs { std.sys.Clock } {
     let mono = fmt_ms(now_mono_ms())
     let title_field = if ctx.title.is_empty() { "" } else { ",\"title\":${std.json.encode(ctx.title)}" }
     let opts = if ctx.options_json.is_empty() { "{}" } else { ctx.options_json.clone() }
-    let platform = if std.os.macos() { "darwin" } else { "linux" }
+    let platform = if std.os.macos() { "darwin" } else if std.os.windows() { "win32" } else { "linux" }
     let line = "{\"version\":10,\"type\":\"context-options\",\"origin\":\"library\",\"browserName\":${std.json.encode(ctx.engine)},\"platform\":\"$platform\",\"playwrightVersion\":\"1.66.1\",\"wallTime\":$wall,\"monotonicTime\":$mono$title_field,\"options\":$opts,\"sdkLanguage\":${std.json.encode(ctx.sdk_language)},\"testIdAttributeName\":\"data-testid\"}"
     emit_line(mut ctx.trace_buf, line)
 }

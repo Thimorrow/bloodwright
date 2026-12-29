@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ZipArchive, ZipWriter } from '../client/har-zip.js';
 
-const engines = (process.env.BLOOD_TRACE_ENGINES ?? 'chromium,firefox,webkit').split(',');
+const engines = process.env.BLOOD_TRACE_ENGINES?.split(',') ??
+  ['chromium','firefox','webkit'].filter(name => process.env[name.toUpperCase()]);
+assert.ok(engines.length, 'No browser found, load tools/engines.sh first');
 const root = mkdtempSync(join(tmpdir(), 'blood offline trace '));
 const project = join(root,'project'), away = join(root,'elsewhere');
 const cli = resolve('client/cli/main.js');
@@ -31,6 +33,8 @@ try {
       server = createServer((request, response) => {
         if (request.url === '/slow.css') setTimeout(() => response.end(''), 400);
         else if (request.url === '/never.css') return;
+        else if (request.url === '/plain') response.end('plain');
+        else if (request.url === '/background') response.end('from another page');
         else if (request.url === '/order') response.writeHead(500, {'content-type':'application/json'}).end('{"error":"sold out"}');
         else response.writeHead(200, {'content-type':'text/html'}).end(
           '<link rel="stylesheet" href="' + (request.url === '/stuck' ? '/never.css' : '/slow.css') + '"><h1>Shop</h1><button>Order</button><p>open</p>' +
@@ -42,8 +46,12 @@ try {
       base = 'http://127.0.0.1:' + (server.address() as any).port;
     });
     test.afterAll(() => { server.closeAllConnections(); server.close(); });
-    test('order', async ({ page }, info) => {
+    test('order', async ({ page, context }, info) => {
       await page.goto(base);
+      // This response arrives while the first page is in use.
+      const other = await context.newPage();
+      await other.goto(base + '/plain');
+      await other.evaluate(() => { setTimeout(() => fetch('/background'), 200); });
       await info.attach('note', { body: 'customer Ada', contentType: 'text/plain' });
       await page.getByRole('button').click();
       await expect(page.locator('p')).toHaveText('ordered', { timeout: 1000 }); // failing line
@@ -97,6 +105,9 @@ try {
     const body = details.match(/Response body\n +(.+)/)?.[1];
     assert.ok(body, details);
     assert.equal(readFileSync(join(away, body.trim()),'utf8'), '{"error":"sold out"}');
+    const background = requests.split('\n').find(line => / background /.test(line));
+    const other = trace('request', background.trim().split('.')[0]).text.match(/Response body\n +(.+)/)?.[1];
+    assert.equal(readFileSync(join(away, other.trim()),'utf8'), 'from another page', browser);
     assert.match(trace('attachments').text, /note/);
     assert.equal(trace('attachment','1').status, 0);
     assert.equal(readFileSync(join(away,'.playwright-cli/note'),'utf8'), 'customer Ada');

@@ -26,7 +26,10 @@ priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -
     if session.is_empty() || request_id.is_empty() { return [] }
     try {
         if p.engine != "chromium" {
-            if session != p.session { return [] }
+            // A request can belong to another page than the current action.
+            let home = p.session.clone()
+            p.session = session.clone()
+            defer { p.session = home }
             let reply = p.send_engine("Network.getResponseBody", "{\"requestId\":${std.json.encode(request_id)}}", 500000000)?
             let result = std.json.Cursor.new(reply)
             if p.engine == "firefox" { return std.enc.base64_decode_vec(result.str_or("base64body", "")?, .Standard)? }
