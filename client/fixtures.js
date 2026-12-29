@@ -1,6 +1,7 @@
 // Dependency-ordered fixture pool and runner for Playwright-compatible JS/TS tests.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { locationLabel } from './fixture-validation.js';
+import { projectMode } from './project-mode.js';
 
 const declarationSites = new WeakMap();
 export function setFixtureSite(group, location) {
@@ -18,7 +19,7 @@ const dependencyErrors = [];
 function registrationDependencies(fn) {
   try { return parseFixtureDependencies(fn); }
   catch (error) {
-    if (!process.env.BLOOD_INLINE_PROJECT) throw error;
+    if (!projectMode) throw error;
     dependencyErrors.push(error);
     return [];
   }
@@ -252,7 +253,7 @@ function parseObjectPatternKeys(pattern) {
     if (inner[i] === ',') { i++; continue; }
     if (inner.startsWith('...', i)) {
       const rest = inner.slice(i).split(',')[0].trim();
-      if (process.env.BLOOD_INLINE_PROJECT)
+      if (projectMode)
         throw new TypeError('Rest property "' + rest + '" is not supported. List all used fixtures explicitly, separated by comma.');
       throw new TypeError('Rest property in fixture destructuring is not supported');
     }
@@ -321,7 +322,7 @@ function validateAuto(auto, name) {
 function validateScope(scope, name) {
   if (scope === undefined) return undefined;
   if (scope === 'test' || scope === 'worker') return scope;
-  if (process.env.BLOOD_INLINE_PROJECT)
+  if (projectMode)
     throw new TypeError('Fixture "' + name + '" has unknown { scope: \'' + String(scope) + '\' }.');
   throw new TypeError(`Invalid scope for fixture "${name}": ${String(scope)}`);
 }
@@ -339,7 +340,7 @@ function normalizeFixture(name, raw, previous) {
       ? (explicitScope ?? previous?.scope ?? 'test')
       : (explicitScope ?? 'test');
 
-    if (previous && process.env.BLOOD_INLINE_PROJECT) {
+    if (previous && projectMode) {
       if (scope !== previous.scope)
         throw Error('Fixture "' + name + '" has already been registered as a { scope: \'' + previous.scope +
           '\' } fixture defined in ' + locationLabel(previous.location) + '.');
@@ -373,7 +374,7 @@ function normalizeFixture(name, raw, previous) {
     }
 
     const deps = registrationDependencies(entry);
-    if (deps.includes(name) && !previous && !process.env.BLOOD_INLINE_PROJECT) {
+    if (deps.includes(name) && !previous && !projectMode) {
       throw new Error(`Fixture "${name}" has no previous definition to override`);
     }
     return {
@@ -398,7 +399,7 @@ function normalizeFixture(name, raw, previous) {
       throw new Error(`Fixture "${name}" has already been registered as a worker fixture`);
     }
     const deps = registrationDependencies(raw);
-    if (deps.includes(name) && !previous && !process.env.BLOOD_INLINE_PROJECT) {
+    if (deps.includes(name) && !previous && !projectMode) {
       throw new Error(`Fixture "${name}" has no previous definition to override`);
     }
     return {
@@ -505,7 +506,7 @@ export class FixturePool {
         while (reg.superReg && !reg.configured) reg = reg.superReg;
       } else {
         const value = declared && configured ? [options[name], raw[1]] : raw;
-        const inheritedWorker = process.env.BLOOD_INLINE_PROJECT && previous?.scope === 'worker' && typeof value === 'function';
+        const inheritedWorker = projectMode && previous?.scope === 'worker' && typeof value === 'function';
         reg = normalizeFixture(name, inheritedWorker ? [value, {scope:'worker'}] : value, previous);
         if (reg.scope === 'worker') reg.id = workerRegistrationId(reg);
         reg.location = declarationSites.get(fixtures);
@@ -564,7 +565,7 @@ async function runFixtureInstance(reg, depsObject, info) {
   });
 
   const use = async (value) => {
-    if (used && process.env.BLOOD_INLINE_PROJECT) throw new Error('Cannot provide fixture value for the second time');
+    if (used && projectMode) throw new Error('Cannot provide fixture value for the second time');
     if (used) throw new Error(`Fixture "${reg.name}" called use() more than once`);
     used = true;
     readyResolve({value});
@@ -613,7 +614,7 @@ async function runFixtureInstance(reg, depsObject, info) {
   const wrappedUse = async (value) => {
     setupStep?.end();
     setupStep = null;
-    if (used && process.env.BLOOD_INLINE_PROJECT) throw new Error('Cannot provide fixture value for the second time');
+    if (used && projectMode) throw new Error('Cannot provide fixture value for the second time');
     if (used) throw new Error(`Fixture "${reg.name}" called use() more than once`);
     used = true;
     readyResolve({value});
@@ -625,7 +626,7 @@ async function runFixtureInstance(reg, depsObject, info) {
     .then(() => phase ? workerPhase.run(phase, invoke) : invoke())
     .then(() => {
       if (!used) {
-        if (process.env.BLOOD_INLINE_PROJECT) throw Error('use() was not called in fixture "' + reg.name + '"');
+        if (projectMode) throw Error('use() was not called in fixture "' + reg.name + '"');
         throw new Error(`Fixture "${reg.name}" did not call use()`);
       }
       setupStep?.end();

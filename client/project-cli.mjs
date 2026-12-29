@@ -9,8 +9,9 @@ import { parseArgs } from 'node:util';
 import { loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
-import { reporters } from './project-report.mjs';
-import { collectResults } from './project-results.mjs';
+import { plainError, reporterEntries, reporters } from './project-report.mjs';
+import { collectResults, discoveredSpecs } from './project-results.mjs';
+import { PLAYWRIGHT_VERSION } from './version.js';
 import { fileHash } from './test-artifacts.js';
 import { projectFiles } from './project-files.mjs';
 
@@ -53,6 +54,14 @@ function run(argv, env = process.env) {
   return result;
 }
 
+const reporterDefaults = {preserveOutput:'always', reportSlowTests:{max:5, threshold:300000}, updateSourceMethod:'patch',
+  grep:/.*/, grepInvert:null, globalSetup:null, globalTeardown:null};
+
+function shardOf(value) {
+  const [, current, total] = /^(\d+)\/(\d+)$/.exec(value ?? '') ?? [];
+  return total ? {current:Number(current), total:Number(total)} : undefined;
+}
+
 // The native runner is serial and isolated by default. Share browsers and use
 // several workers here, as in a configured project.
 function withDefaults(argv) {
@@ -76,17 +85,18 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
     else env[key] = value;
   }
   const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
-    cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'ignore' : 'inherit'],
+    cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'pipe' : 'inherit'],
     env,
   });
   const interrupt = () => interruptRunner(child);
   signal.addEventListener('abort', interrupt, {once:true});
   try {
-    let output = '';
+    let output = '', diagnosis = '';
+    child.stderr?.setEncoding('utf8').on('data', data => { diagnosis = (diagnosis + data).slice(-65536); });
     child.stdout.setEncoding('utf8').on('data', data => { output += data; });
     const status = await new Promise((ok, fail) => child.once('error', fail).once('close', ok));
     signal.throwIfAborted();
-    if (status === null || !output) throw Error('Runner did not produce a report');
+    if (status === null || !output) throw Error(['Runner did not produce a report', diagnosis.trim()].filter(Boolean).join('\n'));
     return { status, ...JSON.parse(output) };
   } finally { signal.removeEventListener('abort', interrupt); }
 }
@@ -161,7 +171,8 @@ Playwright projects
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
-    console.log = console.error;
+    // Stdout carries the report of --json. A config may print whatever it wants.
+    if (values.json) console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
     const config = configFile ? await load(configFile) : {};
@@ -176,17 +187,21 @@ Playwright projects
     for (const limit of [globalTimeout, maxFailures])
       if (!Number.isSafeInteger(limit) || limit < 0 || limit > 2147483647) throw Error('Invalid timeout or failure limit');
     const full = {
-      ...config, updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
+      ...reporterDefaults, ...config, argv, version:PLAYWRIGHT_VERSION, tags:[config.tag ?? []].flat(),
+      forbidOnly:values['forbid-only'] ?? config.forbidOnly ?? false, fullyParallel:values['fully-parallel'] ?? config.fullyParallel ?? false,
+      failOnFlakyTests:values['fail-on-flaky-tests'] ?? config.failOnFlakyTests ?? false, quiet:values.quiet ?? config.quiet ?? false,
+      shard:shardOf(values.shard) ?? config.shard ?? null, metadata:config.metadata ?? {},
+      webServer:Array.isArray(config.webServer) ? null : config.webServer ?? null,
+      updateSnapshots:updateMode(values['update-snapshots'] ?? config.updateSnapshots ?? 'default'),
       projects, globalTimeout, maxFailures, configFile, configDir:dir, rootDir:resolve(dir, config.testDir ?? '.'),
       workers:workers(values.workers ?? config.workers),
       filteredProjects:plan.filter(entry => entry.selected).map(entry => entry.project),
     };
-    let setting = values.reporter ?? config.reporter ?? (values.list ? 'list' : undefined);
+    let setting = values.reporter || config.reporter;
     // Editors and wrappers append a reporter this way without touching the arguments.
     const extra = [...values['add-reporter'] ?? [], ...process.env.PW_TEST_REPORTER ? [process.env.PW_TEST_REPORTER] : []];
     if (extra.length) {
-      const current = Array.isArray(setting) ? setting : setting?.split(',').map(name => [name]) ?? [];
-      setting = [...current, ...extra.map(name => [name])];
+      setting = [...setting ? reporterEntries(setting) : values.json ? [] : [[process.env.CI ? 'dot' : 'list']], ...extra.map(name => [name])];
     }
     const output = await reporters(setting, full, values);
     const report = { specs:[] };
@@ -194,16 +209,17 @@ Playwright projects
     const runtime = mkdtempSync(join(tmpdir(), 'blood-project-'));
     const liveFile = output.live ? join(runtime, 'report-events.jsonl') : undefined;
     let status = 0;
-    let timedOut = false;
+    let timedOut = false, phase = 'global setup';
     const timer = globalTimeout && !values.list ? setTimeout(() => {
       timedOut = true;
-      controller.abort(Error('Global timeout of ' + globalTimeout + 'ms exceeded'));
+      controller.abort(Error('Timed out waiting ' + globalTimeout / 1000 + 's for the ' + phase + ' to run'));
     }, globalTimeout) : undefined;
     try {
       await using resources = new AsyncDisposableStack();
       if (!values.list) await setup(full, plan, resources, controller.signal);
+      phase = 'test suite';
       const paths = positionals.map(fileFilter);
-      const prepare = (entry, list) => invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values,
+      const prepare = (entry, list) => invocation(entry, {list, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       const selected = await selectProjects(plan, async entry => {
         const job = prepare(entry, true);
@@ -214,17 +230,21 @@ Playwright projects
         entry.listed = await execute(job.argv, job.manifest, controller.signal, true);
         return entry.listed.status !== 0 || entry.listed.specs.length > 0;
       });
-      if (output.needsCatalog) {
+      // Reporters see every test before the first one runs. A single project
+      // announces its tests on its own, which saves loading each file twice.
+      const alone = output.live && selected.length === 1 && !full.shard && !values['last-failed'] && !values.filter;
+      if (!alone) {
         const catalog = [];
         for (const entry of selected) {
           const job = prepare(entry, true);
           if (!job) continue;
+          // Dependencies run in full, whatever their first listing selected.
           if (!entry.listed || entry.dependency) entry.listed = await execute(job.argv, job.manifest, controller.signal, true);
           const specs = entry.listed.specs.map(spec => ({...spec, project:entry.project.name, projectId:entry.project.id}));
           collectResults(entry.resultsDir, specs, entry);
           catalog.push(...specs);
         }
-        await output.begin(catalog);
+        output.begin(catalog);
       }
       for (const entry of selected) {
         const {project, deps} = entry;
@@ -234,11 +254,10 @@ Playwright projects
         entry.failed = blocked;
         const job = prepare(entry, values.list || blocked);
         if (!job) continue;
-        if (!output.live) console.error('Project ' + (project.name || '(default)') + (limited ? ' (failure limit)' : blocked ? ' (dependency failed)' : ''));
-        const listed = (values.list || blocked) && (output.needsCatalog || !entry.dependency) && entry.listed;
-        const drain = liveFile && !listed && !blocked ? output.follow(liveFile) : undefined;
-        const part = listed || await execute(job.argv, job.manifest, controller.signal,
-          values.quiet || config.quiet || (setting && !values.json && !values.list), entry.env).finally(drain);
+        const listed = (values.list || blocked) && entry.listed;
+        const drain = liveFile && !listed ? output.follow(liveFile,
+          () => discoveredSpecs(entry.resultsDir, job.files, entry, job.repeats)) : undefined;
+        const part = listed || await execute(job.argv, job.manifest, controller.signal, !values.json || values.quiet || config.quiet, entry.env).finally(drain);
         status = Math.max(status, part.status);
         entry.failed ||= part.status !== 0;
         if (blocked) {
@@ -250,25 +269,30 @@ Playwright projects
         report.specs.push(...specs);
         if (!values.list) for (const [key, count] of Object.entries(part.stats))
           report.stats[key] = (report.stats[key] ?? 0) + count;
-        await output.progress(specs);
+        if (!output.begun) output.begin(specs);
+        output.progress(specs);
       }
     } catch (error) {
-      if (!output.reportsErrors) console.error(error?.message ?? String(error));
-      report.errors = [];
+      const thrown = [];
       while (error instanceof SuppressedError) {
-        report.errors.push({message:String(error.error)});
+        thrown.push(error.error);
         error = error.suppressed;
       }
-      report.errors.push({message:error?.message ?? String(error)});
+      thrown.push(error);
+      report.errors = thrown.map(error => ({message:error?.message ?? String(error)}));
+      for (const error of thrown) output.onError(error === controller.signal.reason ? {message:error.message} : plainError(error));
+      if (values.json) console.error(report.errors.map(error => error.message).join('\n'));
       status = Math.max(status, 1);
     } finally { clearTimeout(timer); rmSync(runtime, {recursive:true, force:true}); }
     if (!report.specs.length && !status && !values['pass-with-no-tests'] && !values.shard && !full.shard) {
       report.errors = [{message:'No tests found'}];
-      if (!output.reportsErrors) console.error('No tests found');
+      output.onError(report.errors[0]);
+      if (values.json) console.error('No tests found');
       status = 1;
     }
-    const outcome = await output.finish(report, timedOut ? 'timedout' : controller.signal.aborted ? 'interrupted' : status ? 'failed' : 'passed');
-    if (outcome) status = outcome === 'passed' ? 0 : 1;
+    const before = timedOut ? 'timedout' : controller.signal.aborted ? 'interrupted' : status ? 'failed' : 'passed';
+    const outcome = await output.finish(before);
+    if (outcome !== before) status = outcome === 'passed' ? 0 : 1;
     if (values.json) await new Promise(done => process.stdout.write(JSON.stringify(report) + '\n', done));
     if (controller.signal.aborted) {
       // A cancelled setup can still own timers. Dispose the resources above
@@ -305,7 +329,7 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
@@ -323,8 +347,8 @@ function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, r
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, locations, liveFile:list ? undefined : liveFile, liveQuiet:values.quiet || full.quiet, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
-    config:{configFile, rootDir:full.rootDir, workers:full.workers, globalTimeout:full.globalTimeout,
+    ...details, cwd, locations, liveFile:list ? undefined : liveFile, reportSteps:steps, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
+    config:{configFile, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
       maxFailures:full.maxFailures, updateSnapshots:full.updateSnapshots, metadata:full.metadata ?? {}, projects:full.projects.map(({webServer,...p}) => p)},
     configFile, configSource:tsconfig ? undefined : configFile, rootDir:full.rootDir,
     use:{baseURL:process.env.PLAYWRIGHT_TEST_BASE_URL, ...project.use},
@@ -355,9 +379,9 @@ function invocation(entry, {list, liveFile, configFile, full, paths, tsconfig, r
   };
   const argv = [];
   for (const [key, value] of Object.entries(flags)) {
-    if (value !== undefined && value !== false) argv.push('--' + key + (value === true ? '' : '=' + value));
+    if (value !== undefined && value !== null && value !== false) argv.push('--' + key + (value === true ? '' : '=' + value));
   }
-  return {argv:[...argv, ...files], manifest};
+  return {argv:[...argv, ...files], manifest, files, repeats:Number(flags['repeat-each'])};
 }
 
 function filters(options, values) {

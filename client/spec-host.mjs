@@ -32,7 +32,8 @@ import {
   traceLiveRequests,
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
-import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
+import { testId, writeAttempt } from './project-results.mjs';
+import { allTags, matchesFilters, reportSteps, trackAttachments, userFrames, writeCatalog } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
@@ -145,7 +146,39 @@ delete process.env.BLOOD_TEST_TSCONFIG;
 // comparison keeps the complete inspected error for its triage.
 const sources = new Map();
 const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
-const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const { serialize, box } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const user = userFrames(path => path.startsWith(sep) !== (process.platform === 'win32') && !path.startsWith(import.meta.dirname + sep) &&
+  !path.includes(sep + 'node_modules' + sep));
+
+// Reporters follow a configured project through this journal.
+function journal(event) {
+  if (project?.liveFile) appendFileSync(project.liveFile, JSON.stringify(event) + '\n');
+}
+
+function reportAttempt(info) {
+  const {testId, retry, workerIndex, parallelIndex} = info;
+  const records = new WeakMap();
+  let count = 0;
+  const attachment = ({body, ...item}) => ({...item, body:body?.toString('base64')});
+  Object.defineProperty(info, '_userLocation', {value:user.location});
+  Object.defineProperty(info, '_userFrames', {value:user.frames});
+  info._reportError = serialize;
+  info._boxError = box;
+  Object.defineProperty(info, '_stepBoundary', {value(step, phase, parent) {
+    if (phase === 'begin') {
+      const {title, subtitle, params, category, location, startTime} = step;
+      records.set(step, ++count);
+      journal({type:'step', testId, retry, id:count, parent:records.get(parent), title, subtitle, params, category, location, startTime});
+    } else {
+      const {title, location, duration, error, annotations} = step;
+      journal({type:'stepEnd', testId, retry, id:records.get(step), title, location, duration, error, annotations});
+    }
+  }});
+  if (project.reportSteps) reportSteps(info, user, serialize);
+  trackAttachments(info, (items, step) =>
+    journal({type:'attach', testId, retry, step:records.get(step), attachments:items.map(attachment)}));
+  journal({type:'begin', testId, retry, workerIndex, parallelIndex, startTime:new Date(info._startedAt)});
+}
 
 // Soft assertions and several independent failures arrive in one
 // AggregateError. List the failures themselves.
@@ -431,19 +464,8 @@ registerHooks({
 });
 
 function projectTitles(titles) {
-  const matchers = Object.fromEntries(Object.entries(project.filters).map(([key, patterns]) =>
-    [key, patterns.map(([source, flags]) => new RegExp(source, flags))]));
-  return titles.filter(title => {
-    const entry = registry.get(title);
-    const positions = project.locations?.[specFile];
-    if (positions && !positions.some(({line, column}) => [...entry.scopes, entry].some(item =>
-      item.location?.line === line && (!column || item.location.column === column)))) return false;
-    const text = [project.name, relative(project.testDir, specFile), ...entry.scopes.map(s => s.title),
-      entry.title, ...entry.scopes.flatMap(s => s.tags), ...entry.tags].filter(Boolean).join(' ');
-    const matches = patterns => patterns.some(re => { re.lastIndex = 0; return re.test(text); });
-    return (!matchers.include.length || matches(matchers.include)) && !matches(matchers.exclude) &&
-      (!matchers.cli.length || matches(matchers.cli)) && !matches(matchers.invert);
-  });
+  const matches = matchesFilters(project, specFile);
+  return titles.filter(title => matches(registry.get(title)));
 }
 
 async function loadSpec() {
@@ -719,14 +741,9 @@ class WorkerSession {
         info._captures.finish(result);
         const errors = failures(result.errors).map(error => serialize(error));
         writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
-        if (project.liveFile) {
-          const label = (project.name ? '[' + project.name + '] › ' : '') +
-            relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
-          const key = JSON.stringify([project.id, info.file, label, info.retry]);
-          appendFileSync(project.liveFile, JSON.stringify({key, testId:info.testId, finished:true, tags:info.tags,
-            duration:info.duration, status:info.status, expectedStatus:info.expectedStatus,
-            details:errors}) + '\n');
-        }
+        const {testId, retry, duration, status, expectedStatus, annotations, timeout, attachments} = info;
+        journal({testId, retry, finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
+          attachments:attachments.map(({body, ...item}) => ({...item, body:body?.toString('base64')}))});
       }
       return result;
     });
@@ -781,12 +798,14 @@ class WorkerSession {
       info.snapshotDir = resolvePath(project.snapshotDir, relative(project.testDir, specFile) + '-snapshots');
       info.testId = testId(project, specFile, info.titlePath, repeat);
       info.title = entry.title;
+      info.tags = allTags(entry, project.config?.tags);
       info.titlePath.unshift(relative(project.testDir, specFile));
       info.line = entry.location?.line;
       info.column = entry.location?.column;
       info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
       info._captures = captures(info, project.resultsDir);
       info._steps = [];
+      reportAttempt(info);
     }
     if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     inline?.configure(info, entry);
@@ -1108,7 +1127,9 @@ class WorkerSession {
               before?.end();
               if (before) info._phase = undefined;
               try {
-                await runCallback(info, 'test', () => entry.callback(testArgs, info));
+                // A bare call keeps our objects out of the stack.
+                const {callback} = entry;
+                await runCallback(info, 'test', () => callback(testArgs, info));
               } catch (error) {
                 if (error instanceof SkipSignal) {
                   skipped = true;
@@ -1329,18 +1350,30 @@ class WorkerSession {
   }
 }
 
+// Text stays readable in reports, any other bytes arrive unchanged.
+function streamData(chunk, encoding) {
+  if (typeof chunk === 'string' && (typeof encoding !== 'string' || /^utf-?8$/i.test(encoding))) return {text:chunk};
+  return {buffer:Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined).toString('base64')};
+}
+
 // A reused worker keeps the JS module and browser, never a test context.
 // Keep user logs out of the parent protocol, even for callbacks that run late.
 async function serve() {
   const signalExit = process.stderr.write.bind(process.stderr);
   const write = process.stdout.write.bind(process.stdout);
   const logs = new AsyncLocalStorage();
-  let activeOutput;
+  let activeOutput, session;
   for (const stream of ['stdout', 'stderr']) {
     const original = process[stream].write.bind(process[stream]);
     process[stream].write = (chunk, encoding, callback) => {
       const current = isWorkerTeardown() ? activeOutput : logs.getStore();
       if (inline && (!current || current === activeOutput)) inline.log(stream, chunk, encoding, !!current);
+      if (!current && project?.liveFile) {
+        if (!project.liveQuiet) journal({stream, ...streamData(chunk, encoding)});
+        const done = typeof encoding === 'function' ? encoding : callback;
+        if (done) queueMicrotask(done);
+        return true;
+      }
       if (!current && !inline) {
         return stream === 'stderr'
           ? original(chunk, encoding, callback)
@@ -1349,8 +1382,7 @@ async function serve() {
       if (!inline && current && current[stream].length < 262144) {
         const text = String(chunk).slice(0, 262144 - current[stream].length);
         current[stream] += text;
-        if (project?.liveFile && !project.liveQuiet)
-          appendFileSync(project.liveFile, JSON.stringify({stream,text}) + '\n');
+        if (!project?.liveQuiet) journal({stream, testId:session?.attemptInfo?.testId, retry:session?.attemptInfo?.retry, ...streamData(chunk, encoding)});
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
@@ -1373,7 +1405,7 @@ async function serve() {
       for (const [title, entry] of modules.get(file)) registry.set(title, entry);
     } else await loadSpec();
   }
-  const session = new WorkerSession(engine);
+  session = new WorkerSession(engine);
   let closing = false;
   const workerErrors = [];
   const stopCapture = inline && captureWorkerErrors(workerErrors);
@@ -1388,7 +1420,7 @@ async function serve() {
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {
-          writeCatalog(project.resultsDir, specFile, registry);
+          writeCatalog(project, specFile, registry);
           titles = projectTitles(titles);
         }
         const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
@@ -1491,7 +1523,7 @@ async function listProject() {
       if (inline) {
         results.push({path, titles:inline.titles(registry), error:''});
       } else {
-        writeCatalog(project.resultsDir, specFile, registry);
+        writeCatalog(project, specFile, registry);
         const all = listTitles();
         const titles = projectTitles(all).map(title => {
           const entry = registry.get(title);
@@ -1525,7 +1557,7 @@ async function listBatch() {
       let titles = listTitles();
       const beforeFilter = titles.length;
       if (project) {
-        writeCatalog(project.resultsDir, specFile, registry);
+        writeCatalog(project, specFile, registry);
         titles = projectTitles(titles);
       }
       const items = titles.map(title => ({ title, locks: declaredLocks(registry.get(title)) }));
@@ -1550,7 +1582,7 @@ if (action === 'project-list' && (inline || project)) {
     let titles = inline ? inline.titles(registry) : listTitles();
     const beforeFilter = titles.length;
     if (project) {
-      writeCatalog(project.resultsDir, specFile, registry);
+      writeCatalog(project, specFile, registry);
       titles = projectTitles(titles);
     }
     if (!inline && process.argv[7] === 'catalog' && titles.some(title => {

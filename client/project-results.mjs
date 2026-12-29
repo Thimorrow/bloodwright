@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileHash } from './test-artifacts.js';
 
-function recordPath(dir, ...key) {
+export function recordPath(dir, ...key) {
   return join(dir, fileHash(JSON.stringify(key)) + '.json');
 }
 
@@ -20,19 +20,6 @@ export function testId(project, path, titles, repeat) {
   return fileHash(file).slice(0,20) + '-' + fileHash(key).slice(0,20);
 }
 
-export function writeCatalog(dir, path, registry) {
-  const catalog = Object.create(null);
-  for (const [title, entry] of registry) {
-    catalog[title] = {
-      title:entry.title, location:entry.location,
-      groups:entry.scopes.filter(s => s.title).map(s => ({title:s.title, location:s.location})),
-      tags:[...entry.scopes, entry].flatMap(s => s.tags),
-      annotations:[...entry.scopes, entry].flatMap(s => s.annotations),
-    };
-  }
-  writeFileSync(recordPath(dir, path), JSON.stringify(catalog));
-}
-
 export function writeAttempt(dir, info, engine, title, errors, initialEnv) {
   const {file, repeatEachIndex, retry, workerIndex, parallelIndex, timeout, expectedStatus, annotations} = info;
   const attachments = info.attachments.map(item => ({...item, body:item.body?.toString('base64')}));
@@ -43,6 +30,17 @@ export function writeAttempt(dir, info, engine, title, errors, initialEnv) {
     env, workerIndex, parallelIndex, timeout, expectedStatus, annotations, attachments, errors,
     startTime:new Date(info._startedAt), steps:info._steps,
   }), {mode:0o600});
+}
+
+// The tests which discovery selected, before any of them ran.
+export function discoveredSpecs(dir, files, entry, repeats) {
+  const specs = files.flatMap(path => {
+    const titles = Object.entries(readRecord(recordPath(dir, path)) ?? {}).filter(([, item]) => item.selected).map(([title]) => title);
+    return Array.from({length:repeats}, (_, repeat) => titles.map(title =>
+      ({path, title, repeat, project:entry.project.name, projectId:entry.project.id}))).flat();
+  });
+  collectResults(dir, specs, entry);
+  return specs;
 }
 
 export function collectResults(dir, specs, entry) {

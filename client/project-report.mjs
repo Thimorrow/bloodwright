@@ -1,163 +1,23 @@
-import { followAttempts } from './report-live.mjs';
-import { failureOutput, failureReport, flag, htmlArchive, onlyFailures } from './report-filter.mjs';
-import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
-import { junit } from './report-junit.mjs';
+// Connect the native runner to reporters. The host journals every attempt while
+// it runs. Attempts it could not record come from the final native report.
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { htmlReport, junitReport } from './project-output.mjs';
+import { followEvents } from './report-live.mjs';
+import { failureReport, htmlArchive, onlyFailures } from './report-filter.mjs';
+import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
+import { junit } from './report-junit.mjs';
+import { htmlReport } from './project-output.mjs';
+import { declaredStatus, describeError, jsonView, makeSuite, makeTest, reportData } from './report-model.mjs';
+import { DotReporter, FailuresReporter, GitHubReporter, LineReporter, ListReporter, ListingReporter } from './report-terminal.mjs';
 
-const builtins = new Set(['blob','perfetto','list','line','dot','json','null','junit','html','github','failures']);
-const stream = text => text ? [{text}] : [];
-const location = (spec, site = spec.location) => ({file:spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
-const projectFor = (config, spec) => config.projects.find(p => p.id === spec.projectId);
-const key = spec => JSON.stringify([spec.projectId, spec.browser, spec.path, spec.title, spec.repeat ?? 0]);
+const terminals = {list:ListReporter, line:LineReporter, dot:DotReporter, failures:FailuresReporter};
+const files = ['json','junit','html','blob','perfetto'];
+const statuses = ['passed','failed','timedout','interrupted'];
 
-function resultFor(attempt) {
-  const {retry, duration, workerIndex, parallelIndex, startTime, annotations = [], attachments = [], steps} = attempt;
-  const status = ({expectedFailure:'failed', unexpectedPass:'passed'})[attempt.status] ?? attempt.status;
-  const errors = attempt.errors?.length ? attempt.errors : attempt.error ? [{message:attempt.stderr || attempt.error}] : [];
-  return {workerIndex, parallelIndex, retry, duration, startTime, status, annotations, attachments,
-    error:errors[0], errors, stdout:stream(attempt.stdout), stderr:stream(attempt.stderr),
-    steps:steps?.length ? steps : undefined};
-}
-
-function testResult(spec, project) {
-  const last = spec.attempts?.at(-1);
-  return {id:spec.id, repeatEachIndex:spec.repeat ?? 0, projectName:project.name, projectId:project.id, timeout:last?.timeout ?? project.timeout,
-    annotations:last?.annotations ?? spec.definition?.annotations ?? [],
-    expectedStatus:last?.expectedStatus ?? 'passed', status:spec.outcome ?? 'skipped',
-    results:(spec.attempts ?? []).map(resultFor)};
-}
-
-// Merge runs of the same declaration across repeats and browser projects.
-export function jsonReport(config, report, start) {
-  const suites = [];
-  for (const spec of report.specs) {
-    const file = relative(config.rootDir, spec.path);
-    let suite = suites.find(item => item.file === file);
-    if (!suite) {
-      suite = {file, title:file, line:0, column:0, specs:[]};
-      suites.push(suite);
-    }
-    for (const group of spec.definition?.groups ?? []) {
-      const children = suite.suites ??= [];
-      suite = children.find(item => item.title === group.title && item.line === group.location?.line);
-      if (!suite) {
-        suite = {...location(spec, group.location), file, title:group.title, specs:[]};
-        children.push(suite);
-      }
-    }
-    const title = spec.definition?.title ?? spec.title;
-    let item = suite.specs.find(item => item.title === title && item.line === spec.location?.line);
-    if (!item) {
-      item = {...location(spec), file, title, id:spec.id, ok:true, tags:(spec.tags ?? []).map(t => t.replace(/^@/,'')), tests:[]};
-      suite.specs.push(item);
-    }
-    if (spec.outcome === 'unexpected' || spec.error) item.ok = false;
-    item.tests.push(testResult(spec, projectFor(config, spec)));
-  }
-  // Discovery can fail before any attempt exists to carry the reason.
-  const errors = [...report.errors ?? [], ...report.specs
-    .filter(spec => spec.error && !spec.attempts?.some(attempt => attempt.error || attempt.errors?.length))
-    .map(spec => ({message:spec.error, location:location(spec)}))];
-  // Never serialize the entire config. It can contain credentials and webServer.env.
-  return {
-    config:{configFile:config.configFile, rootDir:config.rootDir, workers:config.workers,
-      maxFailures:config.maxFailures, globalTimeout:config.globalTimeout,
-      projects:config.projects.map(({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}) =>
-        ({id,name,testDir,outputDir,repeatEach,timeout,retries,metadata}))},
-    suites, errors,
-    stats:{startTime:start.toISOString(), duration:Date.now()-start.getTime(), expected:0, skipped:0,
-      unexpected:0, flaky:0, ...report.stats},
-  };
-}
-
-function suite(type, title, parent, site, project) {
-  const entries = [];
-  const node = {
-    type, title, parent, location:site, suites:[], tests:[], entries:() => entries.slice(),
-    project:() => project, titlePath:() => [...(parent?.titlePath() ?? []), title],
-    allTests:() => entries.flatMap(e => e.type === 'test' ? [e] : e.allTests()),
-    add(item) { entries.push(item); (item.type === 'test' ? node.tests : node.suites).push(item); },
-  };
-  parent?.add(node);
-  return node;
-}
-
-function tree(config, specs) {
-  const root = suite('root','');
-  const tests = new Map();
-  for (const spec of specs) {
-    const project = projectFor(config, spec);
-    let parent = root.suites.find(s => s.project() === project) ?? suite('project',project.name,root,undefined,project);
-    const file = relative(project.testDir, spec.path);
-    parent = parent.suites.find(s => s.location.file === spec.path) ??
-      suite('file',file,parent,{file:spec.path,line:0,column:0},project);
-    for (const group of spec.definition?.groups ?? [])
-      parent = parent.suites.find(s => s.title === group.title && s.location.line === group.location?.line) ??
-        suite('describe',group.title,parent,location(spec, group.location),project);
-    const test = {
-      type:'test', title:spec.definition?.title ?? spec.title, parent, location:location(spec), id:spec.id,
-      tags:spec.tags ?? [], results:[], annotations:spec.definition?.annotations ?? [], repeatEachIndex:spec.repeat ?? 0,
-      retries:project.retries, timeout:project.timeout, expectedStatus:'passed',
-      titlePath:() => [...parent.titlePath(), test.title], outcome:() => test._outcome ?? 'skipped',
-      ok:() => test.outcome() !== 'unexpected',
-    };
-    parent.add(test);
-    tests.set(key(spec), test);
-  }
-  return {root,tests};
-}
-
-async function notify(reporters, method, ...args) {
-  for (const reporter of reporters) await reporter[method]?.(...args);
-}
-
-async function emitSteps(reporters, test, result, steps, parent) {
-  for (const source of steps ?? []) {
-    const step = {...source, parent, category:'test.step', steps:[], attachments:[], annotations:[],
-      startTime:new Date(source.startTime), titlePath:() => [...(parent?.titlePath() ?? []), source.title]};
-    (parent ?? result).steps.push(step);
-    await notify(reporters,'onStepBegin',test,result,step);
-    await emitSteps(reporters,test,result,source.steps,step);
-    await notify(reporters,'onStepEnd',test,result,step);
-  }
-}
-
-async function emitTest(reporters, test, spec) {
-  if (!test) throw Error('Test changed since reporter discovery: ' + spec.title);
-  for (const attempt of spec.attempts ?? []) {
-    const data = resultFor(attempt);
-    test.expectedStatus = attempt.expectedStatus ?? 'passed';
-    test.annotations = data.annotations;
-    test.timeout = attempt.timeout ?? test.timeout;
-    const result = {retry:data.retry, workerIndex:data.workerIndex, parallelIndex:data.parallelIndex,
-      startTime:data.startTime ? new Date(data.startTime) : undefined, duration:-1, status:'skipped',
-      stdout:[], stderr:[], errors:[], attachments:[], steps:[], annotations:[]};
-    test.results.push(result);
-    await notify(reporters,'onTestBegin',test,result);
-    for (const [stream, method] of [['stdout','onStdOut'], ['stderr','onStdErr']]) {
-      for (const {text} of data[stream]) {
-        result[stream].push(text);
-        await notify(reporters,method,text,test,result);
-      }
-    }
-    await emitSteps(reporters,test,result,data.steps);
-    Object.assign(result, {duration:data.duration, status:data.status, error:data.error, errors:data.errors,
-      annotations:data.annotations, attachments:data.attachments.map(a => ({...a,body:a.body === undefined ? undefined : Buffer.from(a.body,'base64')}))});
-    test._outcome = spec.outcome;
-    await notify(reporters,'onTestEnd',test,result);
-  }
-}
-
-function githubEscape(value) {
-  return String(value).replaceAll('%','%25').replaceAll('\r','%0D').replaceAll('\n','%0A')
-    .replaceAll(':','%3A').replaceAll(',','%2C');
-}
-
-function blobPath(dir, options = {}, shard, configuredShard) {
+function blobPath(dir, options = {}, shard) {
   for (const key of Object.keys(options))
     if (!['outputDir','outputFile','fileName'].includes(key)) throw Error('Unsupported blob reporter option: ' + key);
   const env = process.env;
@@ -165,8 +25,7 @@ function blobPath(dir, options = {}, shard, configuredShard) {
   if (options.outputFile) return resolve(dir, options.outputFile);
   const folder = env.PLAYWRIGHT_BLOB_OUTPUT_DIR ? resolve(env.PLAYWRIGHT_BLOB_OUTPUT_DIR) :
     resolve(dir, options.outputDir ?? 'blob-report');
-  const [current, total] = shard ? shard.split('/') : [configuredShard?.current, configuredShard?.total];
-  const suffix = current ? '-' + String(current).padStart(String(total).length, '0') : '';
+  const suffix = shard ? '-' + String(shard.current).padStart(String(shard.total).length, '0') : '';
   return resolve(folder, env.PLAYWRIGHT_BLOB_OUTPUT_NAME ?? options.fileName ?? ('report' + suffix + '.zip'));
 }
 
@@ -179,151 +38,342 @@ function outputPath(name, options = {}, dir) {
   if (fileName) return resolve(env('DIR') ? resolve(env('DIR')) : resolve(dir, options.outputDir ?? '.'), fileName);
 }
 
-export async function reporters(setting, config, values) {
-  const start = new Date();
-  const dir = config.configDir;
-  const entries = Array.isArray(setting) ? [...setting] : (setting ?? 'list').split(',').map(name => [name]);
-  if (values.list && !entries.some(([name]) => name === 'list')) entries.push(['list']);
-  const names = new Set(entries.map(([name]) => name));
-  const custom = [];
-  for (const [name, options] of entries) {
-    if (builtins.has(name)) continue;
-    if (name === 'coverage') throw Error('Unsupported built-in reporter: ' + name);
-    const path = resolve(dir, name);
-    const file = statSync(path, {throwIfNoEntry:false})?.isFile() ? path : createRequire(resolve(dir, 'noop.js')).resolve(name);
-    const Reporter = (await import(pathToFileURL(file).href)).default;
-    const instance = new Reporter(options ?? {});
-    if (instance.version?.() === 'v2') await instance.onConfigure?.(config);
-    custom.push(instance);
-  }
-  let model;
-  // The other terminal formats list results as they arrive and explain them once at the end.
-  const summary = setting && !values.json && !values.list && !names.has('null') && !names.has('failures');
-  const lines = names.has('list') || names.has('line');
-  const live = setting && (names.has('failures') || names.has('dot') || lines) && !values.json && !values.list && !values['isolate-tests'];
-  const seen = new Set();
-  let printed = 0, midline = false, erasable = false;
-  function write(text) {
-    process.stderr.write(text);
-    midline = !text.endsWith('\n');
-    erasable = false;
-  }
-  // One line or character per attempt. Returns whether that replaces the failures report.
-  function printAttempt(title, projectId, {status, expectedStatus = 'passed', retry = 0, duration}) {
-    const passed = status === expectedStatus;
-    if (names.has('dot')) {
-      // shortcut: ignores retries set for a single describe block, resolve them per test if the marks matter there
-      const again = retry < config.projects.find(project => project.id === projectId).retries;
-      write(status === 'skipped' ? '°' : passed ? retry ? '±' : '·' : again ? '×' : status === 'timedOut' ? 'T' : 'F');
+function junitEnvironment() {
+  const prefix = 'PLAYWRIGHT_JUNIT_';
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith(prefix))
+    .map(([key, value]) => [key.slice(prefix.length), value]));
+}
+
+// Where a reporter writes its file, to notice two of them with the same target.
+export function reportTarget(name, options = {}, dir) {
+  if (name === 'json' || name === 'junit') return outputPath(name, options, dir);
+  if (name === 'html') return resolve(dir, options.outputFolder ?? 'playwright-report');
+}
+
+// Reports which are written once, from the finished data.
+function fileReporter(name, options = {}, {dir, mode, data}) {
+  const path = name === 'json' || name === 'junit' ? outputPath(name, options, dir) : undefined;
+  return {
+    version:() => 'v2',
+    printsToStdio:() => ['json','junit'].includes(name) && !path,
+    onConfigure(config) { this.config = config; },
+    async onEnd(result) {
+      let report = data(result);
+      if (name === 'blob') return (await import('./project-blob.mjs')).writeBlob(blobPath(dir, options, this.config.shard), report, path => resolve(path));
+      if (name === 'perfetto') return writePerfetto(perfettoPath(process.env, dir, options.outputFile, process.cwd()), report);
+      const filtered = onlyFailures(name, options, process.env, mode === 'list');
+      if (filtered) report = failureReport(report);
+      if (name === 'html') return htmlReport(report, resolve(dir, options.outputFolder ?? 'playwright-report'), await htmlArchive(report));
+      const text = name === 'json' ? JSON.stringify(jsonView(report), null, 2) + '\n' :
+        junit(report, {options, onlyFailures:filtered, env:junitEnvironment(), configDir:dir, cwd:process.cwd(), path}, path => path);
+      if (!path) return void process.stdout.write(text);
+      mkdirSync(dirname(path), {recursive:true});
+      writeFileSync(path, text);
+    },
+  };
+}
+
+// Our own frames say nothing about the user's config, hooks or reporters.
+export function plainError(error) {
+  if (!(error instanceof Error)) return {value:String(error)};
+  const message = error.name + ': ' + error.message;
+  const own = [import.meta.dirname, pathToFileURL(import.meta.dirname).href].map(path => path + '/');
+  const frames = (error.stack ?? '').split('\n').filter(line => /^ {4}at /.test(line) && !/[( ]node:/.test(line) && !own.some(path => line.includes(path)));
+  return {message, stack:[message, ...frames].join('\n')};
+}
+
+// Version 1 receives the config with onBegin and nothing before it.
+function modern(reporter) {
+  if (reporter.version?.() === 'v2') return reporter;
+  let config, early = [];
+  const later = method => (...args) => early ? void early.push([method, args]) : reporter[method]?.(...args);
+  return {
+    onConfigure(value) { config = value; },
+    printsToStdio:() => reporter.printsToStdio?.() ?? true,
+    onBegin(suite) {
+      const pending = early;
+      early = undefined;
+      const result = reporter.onBegin?.(config, suite);
+      for (const [method, args] of pending) reporter[method]?.(...args);
+      return result;
+    },
+    ...Object.fromEntries(['onStdOut','onStdErr','onError'].map(method => [method, later(method)])),
+    ...Object.fromEntries(['onTestBegin','onTestEnd','onStepBegin','onStepEnd','onEnd','onExit']
+      .map(method => [method, (...args) => reporter[method]?.(...args)])),
+  };
+}
+
+export function reporterEntries(setting) {
+  return Array.isArray(setting) ? setting.map(entry => [entry].flat()) : setting.split(',').map(name => [name]);
+}
+
+// A running report. It owns the tree of tests and calls every reporter in order.
+export async function createReport(setting, mode, {configDir:dir, silent}) {
+  const startTime = new Date(), start = performance.now();
+  const errors = [];
+  let config, data, root, tests = new Map(), broken = false, finished;
+  const context = {dir, mode, data:result => finished ??= data ?? reportData(config, root, errors, startTime, result.duration)};
+  const reporters = [];
+  let steps = false;
+  for (const [name, options] of setting) {
+    if (name === 'null') reporters.push({printsToStdio:() => false});
+    else if (Object.hasOwn(terminals, name)) reporters.push(mode === 'list' ? new ListingReporter() : new terminals[name](options));
+    else if (name === 'github') reporters.push(new GitHubReporter(options));
+    else if (files.includes(name)) {
+      reporters.push(fileReporter(name, options, context));
+      steps ||= name !== 'junit' && name !== 'json';
+    } else {
+      if (name === 'coverage') throw Error('Unsupported built-in reporter: ' + name);
+      const local = resolve(dir, name);
+      const path = statSync(local, {throwIfNoEntry:false})?.isFile() ? local : createRequire(resolve(dir, 'noop.js')).resolve(name[0] === '.' ? local : name);
+      let Reporter = await import(pathToFileURL(path).href);
+      while (Reporter && typeof Reporter === 'object' && 'default' in Reporter) Reporter = Reporter.default;
+      if (typeof Reporter !== 'function') throw Error('Reporter "' + name + '" must export a class');
+      reporters.push(modern(new Reporter({configDir:dir, _mode:mode, ...options})));
+      steps = true;
     }
-    if (lines) {
-      const {isTTY, columns} = process.stderr;
-      if (midline) write('\n');
-      if (retry) title += ' (retry #' + retry + ')';
-      ++printed;
-      if (names.has('list')) {
-        const time = duration < 1000 ? Math.round(duration) + 'ms' : (duration / 1000).toFixed(1) + 's';
-        write(status === 'skipped' ? '  -  ' + printed + ' ' + title + '\n' :
-          '  ' + (passed ? '✓' : '✘') + '  ' + printed + ' ' + title + ' (' + time + ')\n');
-      } else {
-        const text = '[' + printed + '] ' + title;
-        write(isTTY ? (erasable ? '\x1b[1A\x1b[2K' : '') + text.slice(0, columns) + '\n' : text + '\n');
-        erasable = true;
+  }
+  const prints = reporters.some(reporter => reporter.printsToStdio?.() ?? true);
+  // Someone who only writes files or posts annotations still wants to see progress.
+  if (reporters.length && !prints && !silent && !setting.some(([name]) => name === 'null') && mode !== 'merge')
+    reporters.unshift(mode === 'list' ? new ListingReporter() : process.env.CI ? new DotReporter() : new LineReporter());
+
+  function fail(error) {
+    broken = true;
+    call('onError', describeError(plainError(error), config.rootDir));
+  }
+  function call(method, ...args) {
+    for (const reporter of reporters) {
+      try {
+        const result = reporter[method]?.(...args);
+        result?.catch?.(error => method === 'onError' ? broken = true : fail(error));
+      } catch (error) {
+        if (method === 'onError') broken = true;
+        else fail(error);
       }
     }
-    return !names.has('failures');
+  }
+  // Merged reports are complete from the start and bring their own data.
+  function configure(value, merged) {
+    config = value;
+    data = merged;
+    call('onConfigure', config);
+  }
+  function begin(suite) {
+    root = suite;
+    for (const test of root.allTests()) tests.set(test.id, test);
+    call('onBegin', root);
+  }
+  function onError(error, worker) {
+    error = describeError(error, config.rootDir);
+    errors.push(error);
+    call('onError', error, worker);
+  }
+  function output(stream, chunk, test, result) {
+    result?.[stream].push(chunk);
+    call(stream === 'stdout' ? 'onStdOut' : 'onStdErr', chunk, test, result);
+  }
+  const chunk = ({text, buffer}) => text ?? Buffer.from(buffer, 'base64');
+  const position = result => ({stdout:result.stdout.length, stderr:result.stderr.length});
+
+  function beginAttempt(test, {retry, workerIndex, parallelIndex, startTime}) {
+    const result = {retry, workerIndex, parallelIndex, startTime:new Date(startTime ?? Date.now()), duration:-1, status:'skipped',
+      stdout:[], stderr:[], errors:[], attachments:[], steps:[], annotations:[]};
+    test.results.push(result);
+    call('onTestBegin', test, result);
+    return {test, result, steps:new Map()};
+  }
+  function addAttachments(attempt, items, step) {
+    for (const {body, ...item} of items) {
+      const attachment = {...item, body:body === undefined ? undefined : Buffer.from(body, 'base64')};
+      attempt.result.attachments.push(attachment);
+      step?.attachments.push(attachment);
+    }
+  }
+  function beginStep({test, result, steps}, data) {
+    const parent = steps.get(data.parent);
+    const step = {title:data.title, subtitle:data.subtitle, params:data.params, category:data.category ?? 'test.step', location:data.location,
+      parent, startTime:new Date(data.startTime), duration:-1, steps:[], attachments:[], annotations:[],
+      titlePath:() => [...parent?.titlePath() ?? [], data.title]};
+    Object.defineProperty(step, '_begin', {value:position(result)});
+    (parent ?? result).steps.push(step);
+    steps.set(data.id, step);
+    call('onStepBegin', test, result, step);
+  }
+  function endStep({test, result, steps}, data) {
+    const step = steps.get(data.id);
+    if (!step || step.duration >= 0) return;
+    if (data.error) step.error = describeError(data.error, config.rootDir, test.location.file);
+    Object.assign(step, {title:data.title ?? step.title, location:data.location ?? step.location,
+      duration:data.duration ?? 0, annotations:data.annotations ?? []});
+    Object.defineProperty(step, '_end', {value:position(result)});
+    call('onStepEnd', test, result, step);
+  }
+  function endAttempt(attempt, {status, expectedStatus = 'passed', duration, annotations = [], timeout, errors = [], attachments = []}) {
+    const {test, result, steps} = attempt;
+    // A worker which died leaves its steps open.
+    for (const id of [...steps.keys()].reverse()) endStep(attempt, {id});
+    // The host reports attachments as they arrive. A lost one is part of the final list.
+    addAttachments(attempt, attachments.slice(result.attachments.length));
+    // Reporters word an unexpected pass themselves.
+    if (status === 'passed' && expectedStatus === 'failed') errors = [];
+    errors = errors.map(error => describeError(error, config.rootDir, test.location.file));
+    Object.assign(test, {expectedStatus, annotations, timeout:timeout ?? test.timeout});
+    Object.assign(result, {status, duration, annotations, errors, error:errors[0]});
+    call('onTestEnd', test, result);
+  }
+  // Replay an attempt which nobody could follow.
+  function replay(test, data) {
+    const attempt = beginAttempt(test, data), {result} = attempt;
+    const written = {stdout:0, stderr:0};
+    function streams(until) {
+      for (const stream of ['stdout','stderr'])
+        for (const limit = until?.[stream] ?? data[stream].length; written[stream] < limit; ++written[stream])
+          output(stream, chunk(data[stream][written[stream]]), test, result);
+    }
+    function visit(steps, parent) {
+      for (const step of steps ?? []) {
+        const id = randomUUID();
+        streams(step.begin ?? written);
+        beginStep(attempt, {...step, id, parent});
+        visit(step.steps, id);
+        streams(step.end ?? written);
+        const own = (step.attachmentIndices ?? []).filter(index => data.attachments[index]);
+        for (const index of own) {
+          addAttachments(attempt, data.attachments.slice(result.attachments.length, index + 1));
+          attempt.steps.get(id).attachments.push(result.attachments[index]);
+        }
+        endStep(attempt, {...step, id});
+      }
+    }
+    visit(data.steps);
+    streams();
+    endAttempt(attempt, data);
   }
   return {
-    live,
-    reportsErrors:summary || names.has('failures') && !values.json && !values.list,
-    follow(file) {
+    steps, prints, configure, begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
+    test:id => tests.get(id), get begun() { return Boolean(root); }, get root() { return root; }, get broken() { return broken; },
+    async end(status, timing = {startTime, duration:performance.now() - start}) {
+      if (!root) begin(makeSuite('root', ''));
+      const result = {status, ...timing};
+      for (const reporter of reporters) {
+        try {
+          const answer = await reporter.onEnd?.(result);
+          if (answer?.status === undefined) continue;
+          if (!statuses.includes(answer.status)) throw Error('Invalid reporter status');
+          result.status = answer.status;
+        } catch (error) { fail(error); }
+      }
+      for (const reporter of reporters) {
+        try { await reporter.onExit?.(); } catch (error) { fail(error); }
+      }
+      return broken && result.status === 'passed' ? 'failed' : result.status;
+    },
+  };
+}
+
+const native = {expectedFailure:'failed', unexpectedPass:'passed'};
+
+// Build the observable tree from the metadata which discovery left behind.
+function modelFromSpecs(config, specs) {
+  const root = makeSuite('root', ''), suites = new Map();
+  const suite = (key, create) => suites.get(key) ?? suites.set(key, create()).get(key);
+  // Discovery order is by project. Reporters see projects in the order of the config.
+  for (const project of config.projects) for (const spec of specs) {
+    if (spec.projectId !== project.id || !spec.definition) continue;
+    const {groups, title, annotations, parallel} = spec.definition, repeat = spec.repeat ?? 0;
+    let parent = suite(project.id, () => makeSuite('project', project.name, root, undefined, project)), key = project.id;
+    const place = site => ({file:site?.file ?? spec.path, line:site?.line ?? 0, column:site?.column ?? 0});
+    key = JSON.stringify([key, spec.path, repeat]);
+    const file = parent;
+    parent = suite(key, () => makeSuite('file', relative(project.testDir, spec.path), file, {file:spec.path, line:0, column:0}, project));
+    for (const group of groups) {
+      const outer = parent;
+      key = JSON.stringify([key, group.title, group.location]);
+      parent = suite(key, () => makeSuite('describe', group.title, outer, place(group.location), project));
+    }
+    const test = makeTest(parent, {title, location:place(spec.location), id:spec.id, tags:spec.tags ?? [], annotations, timeout:project.timeout,
+      expectedStatus:declaredStatus(annotations), retries:project.retries, repeatEachIndex:repeat});
+    Object.defineProperty(test, '_parallel', {value:Boolean(parallel)});
+  }
+  return root;
+}
+
+// Workers which can have something to do at the same time.
+function usefulWorkers(config, root) {
+  const groups = new Set(root.allTests().map(test => test._parallel ? test :
+    JSON.stringify([test.parent.project().id, test.location.file, test.repeatEachIndex])));
+  return Math.max(1, Math.min(config.workers, groups.size));
+}
+
+export async function reporters(setting, config, values) {
+  const entries = reporterEntries(setting ?? (values.json ? 'null' : process.env.CI ? 'dot' : 'list'));
+  if (values.list && !values.json && !entries.some(([name]) => Object.hasOwn(terminals, name))) entries.unshift(['list']);
+  // With --json the terminal belongs to the report on stdout.
+  const report = await createReport(entries.filter(([name]) => !values.json || !Object.hasOwn(terminals, name) && name !== 'github'),
+    values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json});
+  report.configure(config);
+  const attempts = new Map();
+  const key = (id, retry) => id + ':' + retry;
+  function begin(specs) {
+    const root = modelFromSpecs(config, specs);
+    config.metadata = {...config.metadata, actualWorkers:usefulWorkers(config, root)};
+    report.begin(root);
+  }
+  function onEvent(event) {
+    const id = key(event.testId, event.retry);
+    if (event.type === 'begin') {
+      const test = report.test(event.testId);
+      if (test) attempts.set(id, report.beginAttempt(test, event));
+      return;
+    }
+    const attempt = attempts.get(id);
+    if (event.stream) report.output(event.stream, report.chunk(event), attempt?.test, attempt?.result);
+    if (!attempt || attempt.done) return;
+    if (event.type === 'step') report.beginStep(attempt, event);
+    else if (event.type === 'stepEnd') report.endStep(attempt, event);
+    else if (event.type === 'attach') report.addAttachments(attempt, event.attachments, attempt.steps.get(event.step));
+    else if (event.finished) {
+      attempt.done = true;
+      report.endAttempt(attempt, {...event, errors:event.details});
+    }
+  }
+  return {
+    live:!values['isolate-tests'] && !values.list,
+    steps:report.steps, begin, onError:report.onError,
+    get begun() { return report.begun; },
+    // The first attempt starts after discovery, whose metadata then is complete.
+    follow(file, discovered) {
       writeFileSync(file, '', {mode:0o600});
-      const options = entries.find(([name]) => name === 'failures')?.[1];
-      return followAttempts(file, write, flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), seen,
-        printAttempt);
+      return followEvents(file, event => {
+        if (!report.begun && event.type === 'begin') begin(discovered());
+        onEvent(event);
+      });
     },
-    needsCatalog:custom.length > 0,
-    async begin(specs) {
-      model = tree(config, specs);
-      for (const reporter of custom) {
-        if (reporter.version?.() === 'v2') await reporter.onBegin?.(model.root);
-        else await reporter.onBegin?.(config, model.root);
-      }
-    },
-    async progress(specs) {
+    progress(specs) {
       for (const spec of specs) {
-        if (model) await emitTest(custom, model.tests.get(key(spec)), spec);
-        if (values.json || (!setting && !values.list)) continue;
-        if (values.list) {
-          if (names.has('list')) process.stdout.write('[' + (spec.project || spec.browser) + '] ' + spec.path + ' › ' + spec.title + '\n');
+        const test = report.test(spec.id);
+        if (!test) {
+          // The file could not be loaded.
+          const failed = spec.attempts?.map(attempt => attempt.errors?.[0] ?? (attempt.stderr || attempt.error)) ?? [];
+          for (const error of failed.length ? failed : [spec.error]) if (error) report.onError(error);
           continue;
         }
-        const {file, line, column} = location(spec);
-        const project = projectFor(config, spec);
-        const label = (project.name ? '[' + project.name + '] › ' : '') + relative(project.testDir, file) + ':' + line + ':' + column + ' › ' + spec.title;
-        // Attempts that ended without a live event, such as those of a crashed worker or a skipped project.
-        for (const attempt of spec.attempts?.length ? spec.attempts : [{status:'skipped'}]) {
-          if (seen.has(spec.id + ':' + attempt.retry)) continue;
-          if (!values.quiet && !config.quiet && !names.has('null') && !names.has('failures')) {
-            if (attempt.stdout) write(attempt.stdout);
-            if (attempt.stderr && !attempt.error) write(attempt.stderr);
-          }
-          printAttempt(label, project.id, {...attempt, status:resultFor(attempt).status});
-        }
-        if (spec.outcome === 'unexpected' && names.has('github')) {
-          const last = spec.attempts.at(-1);
-          const message = last?.errors?.[0]?.message ?? last?.stderr ?? last?.error ?? '';
-          console.error('::error file=' + githubEscape(spec.path) + ',line=' + (spec.location?.line ?? 1) + '::' + githubEscape(message));
+        for (const item of spec.attempts ?? []) {
+          const attempt = attempts.get(key(spec.id, item.retry));
+          if (attempt?.done) continue;
+          const failure = item.errors?.length ? item.errors : item.error ? [item.stderr || item.error] : [];
+          const text = value => value ? [{text:value}] : [];
+          const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
+            annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,
+            stdout:text(item.stdout), stderr:item.error ? [] : text(item.stderr)};
+          if (attempt) {
+            attempt.done = true;
+            report.endAttempt(attempt, data);
+          } else report.replay(test, data);
         }
       }
     },
-    async finish(report, status) {
-      if (names.has('dot') && !values.json) console.error();
-      for (const error of report.errors ?? []) await notify(custom, 'onError', error);
-      const data = jsonReport(config, report, start);
-      if (summary) process.stderr.write(failureOutput(data, {quiet:true, slow:config.reportSlowTests}));
-      for (const [name, options] of entries) {
-        if (name === 'blob') {
-          const { writeBlob } = await import('./project-blob.mjs');
-          const file = blobPath(dir, options, values.shard, config.shard);
-          await writeBlob(file, data, path => resolve(path));
-          continue;
-        }
-        if (name === 'failures' && !values.json && !values.list) {
-          process.stderr.write(failureOutput(data, {live:seen, quiet:values.quiet || config.quiet,
-            omitTags:flag(process.env.PLAYWRIGHT_FAILURES_OMIT_TAGS, options?.omitTags), slow:config.reportSlowTests}));
-          continue;
-        }
-        if (name === 'perfetto') {
-          writePerfetto(perfettoPath(process.env, dir, options?.outputFile, process.cwd()), data);
-          continue;
-        }
-        if (!['json','junit','html'].includes(name)) continue;
-        const filtered = onlyFailures(name, options, process.env, values.list);
-        const view = filtered ? failureReport(data) : data;
-        if (name === 'html') {
-          htmlReport(view, resolve(dir, options?.outputFolder ?? 'playwright-report'), await htmlArchive(view));
-          continue;
-        }
-        const path = outputPath(name, options, dir);
-        const text = name === 'json' ? JSON.stringify(view, null, 2) + '\n' :
-          filtered ? junit(view,{options:options ?? {},onlyFailures:true,env:{},configDir:dir,
-            cwd:process.cwd(),path}, path => path) : junitReport(view, options);
-        if (path) {
-          mkdirSync(dirname(path), {recursive:true});
-          writeFileSync(path, text);
-        } else if (!values.json) process.stdout.write(text);
-      }
-      let override;
-      for (const reporter of custom) {
-        const result = await reporter.onEnd?.({status:override ?? status, startTime:start, duration:data.stats.duration});
-        if (result?.status) {
-          if (!['passed','failed','timedout','interrupted'].includes(result.status)) throw Error('Invalid reporter status');
-          override = result.status;
-        }
-      }
-      await notify(custom, 'onExit');
-      return override;
-    },
+    finish:status => report.end(status),
   };
 }
