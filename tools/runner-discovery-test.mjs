@@ -117,5 +117,14 @@ try {
       test('title ' + next(), () => {});`);
   write('titles/playwright.config.mjs', 'export default { workers:2 };');
   assert.equal(run(['-c', 'titles', '--isolate-tests']).stats.expected, 2);
+
+  // Files importing node:test during project-list must not run tests on exit and
+  // break discovery of valid Playwright specs in the same project.
+  write('mixed/playwright.config.mjs', 'export default { testDir: "." };');
+  write('mixed/valid.spec.mjs', `import { test } from '@playwright/test'; test('pw ok', () => {});`);
+  write('mixed/node-runner.test.mjs', `import { test } from 'node:test'; test('boom', () => { throw Error('should not run during discovery'); });`);
+  const mixed = run(['-c', 'mixed', '--list'], 1);
+  assert.ok(mixed.specs.some(s => s.title === 'pw ok'));
+  assert.ok(mixed.specs.some(s => s.path.endsWith('node-runner.test.mjs') && /No test titles returned/.test(s.error)));
   console.log('Config discovery and execution passed');
 } finally { rmSync(dir, {recursive:true, force:true}); }

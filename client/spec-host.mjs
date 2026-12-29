@@ -1471,14 +1471,30 @@ async function serve() {
 
 async function listProject() {
   const write = process.stdout.write.bind(process.stdout);
+  const writeErr = process.stderr.write.bind(process.stderr);
+  const bufferedStderr = [];
+  let bufferedBytes = 0;
   for (const stream of ['stdout', 'stderr']) {
     process[stream].write = (chunk, encoding, callback) => {
       if (inline) inline.log(stream, chunk, encoding);
+      else if (stream === 'stderr' && bufferedBytes < 65536) {
+        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        bufferedStderr.push(text);
+        bufferedBytes += text.length;
+      }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
       return true;
     };
   }
+  const flushBufferedStderr = () => {
+    if (bufferedStderr.length) writeErr(bufferedStderr.join(''));
+  };
+  process.once('uncaughtException', error => {
+    flushBufferedStderr();
+    writeErr(inspect(error, { depth: 4 }) + '\n');
+    process.exit(1);
+  });
   const results = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
     resetRegistry();
@@ -1505,7 +1521,10 @@ async function listProject() {
       else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
     }
   }
-  write(JSON.stringify(results));
+  await new Promise(resolve => write(JSON.stringify(results), resolve));
+  // Exit cleanly once the JSON catalog is flushed so files that import
+  // side-effecting frameworks (e.g. `node:test`) cannot run during discovery.
+  process.exit(0);
 }
 
 async function listBatch() {
