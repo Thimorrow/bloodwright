@@ -453,6 +453,9 @@ function runApiStep(info, title, params, invoke, apiName, suiteContext) {
           (/Target page, context or browser has been closed/.test(error.message) || /^Timeout \d+ms exceeded\./.test(error.message))) {
         error.message = apiName + ': ' + error.message;
       }
+      // A retried action has lost its caller by now.
+      if (location?.file && error instanceof Error && !error.stack?.includes(location.file + ':'))
+        error.stack = (error.stack ?? String(error)) + '\n    at ' + location.file + ':' + location.line + ':' + location.column;
       step.end(error);
       throw error;
     });

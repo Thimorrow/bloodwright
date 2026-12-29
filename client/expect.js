@@ -662,6 +662,16 @@ function display(value, parents = new Set(), budget = {remaining:300}) {
   return array ? '[' + parts.join(', ') + ']' : '{' + parts.join(', ') + '}';
 }
 
+// The step context adds frames of its own between a matcher and its caller.
+const innerFrames = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
+function callerFrame() {
+  const limit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 30;
+    return new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
+  } finally { Error.stackTraceLimit = limit; }
+}
+
 // A promise which settled the wrong way fails before the matcher runs.
 function promiseFailure(promise, isNot, key, problem, value) {
   const header = 'expect(received).' + promise + (isNot ? '.not' : '') + '.' + key + '()';
@@ -813,8 +823,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
           if (Array.isArray(args[0]) && args[0].some(v => v instanceof RegExp))
             throw TypeError('"expected" argument in toContainClass cannot contain RegExp values');
         }
-        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !line.includes(import.meta.url));
-        return browserMatcher(value, key, args, isNot, opts, frame);
+        return browserMatcher(value, key, args, isNot, opts, callerFrame());
       }
       if (key === 'toHaveScreenshot') {
         if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
@@ -824,9 +833,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
         const project = getActiveTestContext()?.info?.project;
         const defaults = screenshotDefaults(project?.expect?.toHaveScreenshot);
-        // The step context adds frames of its own between here and the caller.
-        const inner = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
-        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !inner.some(part => line.includes(part)));
+        const frame = callerFrame();
         const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
         return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout))
           .catch(error => {
