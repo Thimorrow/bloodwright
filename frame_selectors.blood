@@ -144,7 +144,7 @@ priv fn frame_gone(message: str) -> bool {
 /// Every later retry starts from the main document again.
 const FRAME_REPLACED: str = "Execution context was destroyed while resolving a frame"
 
-priv fn Page.current_frame(p: Page) -> str fails { BrowserError } {
+fn Page.current_frame(p: Page) -> str fails { BrowserError } {
     if p.scope.is_empty() { return p.main_frame_id()? }
     let parts = p.scope.split(" ")
     parts[parts.len() - 1].clone()
@@ -179,7 +179,12 @@ priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.St
 // Move to the document that contains the selected elements and return the
 // selector to use there. The caller must call leave_frames afterwards.
 // Nothing is dispatched to the page here, so a lost frame can be retried.
-fn Page.descend(mut p: Page, selector: str, root: str, target_world: bool = false, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.descend(mut p: Page, selector: str, root: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    p.descend_in_world(selector, root, false, utility)?
+}
+
+priv fn Page.descend_in_world(mut p: Page, selector: str, root: str, target_world: bool, utility: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !has_frame_control(selector) { return selector.clone() }
     let depth = p.hops.len()
@@ -264,19 +269,20 @@ priv const FRAME_AT: str = r#"(function(path) {
     return rest.join('.')
 })"#
 
-fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64, retry_in_client: bool, utility: bool = false) -> str
+fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64, wait: ActionWait) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
+    let utility = wait.utility
     let rest = path.clone()
     while !rest.is_empty() {
         let probe = p.active_probe(utility)?
         rest = p.invoke(probe, "function(){return $FRAME_AT.call(this,${std.json.encode(rest)})}")?
         p.hop(0, utility)?
     }
-    p.wait_for(selector, "click", options, timeout, retry_in_client, utility)?
+    p.wait_for(selector, "click", options, timeout, wait)?
 }
 
 // Translate a point through the embedding elements of one renderer, and
@@ -432,7 +438,7 @@ fn Page.run_framed_handle(mut p: Page, method: str, selector: str, value: str) -
     // Locator callbacks execute in the selected document's own realm. A
     // same-origin element may still have a different global and script policy.
     let target_world = p.engine == "chromium" && (method.starts_with("handle.locatorEvaluate") || method.starts_with("handle.evalOnElement"))
-    let inner = p.descend(selector, root, target_world)?
+    let inner = p.descend_in_world(selector, root, target_world, false)?
     if p.hops.len() == depth { return p.run_handle(method, selector, value)? }
     if method == "handle.wait" { return p.framed_wait(start, inner, value)? }
     if !scoped { return p.framed_reply(p.run_handle(method, inner, value)?)? }

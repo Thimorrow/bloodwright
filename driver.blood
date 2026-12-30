@@ -56,7 +56,7 @@ fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs
     }
     let depth = p.hops.len()
     defer p.leave_frames(depth)
-    let inner = p.descend(selector, "", false, utility)?
+    let inner = p.descend(selector, "", utility)?
     let id = p.active_probe(utility)?
     p.invoke(id, "function(){return this.read(${std.json.encode(inner)},${std.json.encode(method)},${std.json.encode(arg)})}")?
 }

@@ -451,7 +451,7 @@ priv fn Page.prepare_capture(mut p: Page, opts: ScreenshotOptions, resume: bool)
     p.prepare_capture(opts, true)?
 }
 
-priv fn Page.mask_frame(mut p: Page, selectors: Vec<str>, color: str, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.mask_frame(mut p: Page, mut masked: Vec<FramePlace>, selectors: Vec<str>, color: str, full: bool) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
@@ -463,6 +463,7 @@ priv fn Page.mask_frame(mut p: Page, selectors: Vec<str>, color: str, full: bool
     }
     if !utility_selectors.is_empty() {
         let probe = p.utility_probe()?
+        masked.push(p.place())
         let _ = p.invoke(probe, "function(){return ($MASK)(this.select,${std.json.encode(utility_selectors)},${std.json.encode(color)},$full)}")?
         p.go_to(saved)
     }
@@ -474,7 +475,7 @@ priv fn Page.mask_frame(mut p: Page, selectors: Vec<str>, color: str, full: bool
 
 // Each selector ends in one execution world. Enter it through its owner
 // element, since a cross-origin frame has no other identity in the selector.
-priv fn Page.apply_masks(mut p: Page, opts: ScreenshotOptions, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.apply_masks(mut p: Page, mut masked: Vec<FramePlace>, opts: ScreenshotOptions, full: bool) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let home = p.session.clone()
     let frames: Vec<FrameMask> = [FrameMask { path: [], selectors: [] }]
@@ -513,7 +514,25 @@ priv fn Page.apply_masks(mut p: Page, opts: ScreenshotOptions, full: bool) needs
         if frame.selectors.is_empty() { continue }
         defer { p.session = home.clone(); p.world = ""; p.scope = "" }
         for id in frame.path { p.enter_handle_frame(id)? }
-        p.mask_frame(frame.selectors, opts.mask_color, full && frame.path.is_empty())?
+        p.mask_frame(mut masked, frame.selectors, opts.mask_color, full && frame.path.is_empty())?
+    }
+}
+
+// The main-world cleanup cannot see overlays registered in isolated worlds.
+// Keep their exact contexts so a navigation cannot clean the wrong document.
+priv fn Page.clear_utility_masks(mut p: Page, masked: Vec<FramePlace>) needs { std.sys.Clock, std.sys.Stdio } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    for place in masked {
+        p.go_to(place)
+        try {
+            let _ = p.capture_eval("window.__pwCleanupMask?.(); 'ok'")?
+        } catch {
+            BrowserError { message } => {
+                if !capture_interrupted(message) { std.sys.Stdio.eprintln("capture mask cleanup failed: $message") }
+            },
+            _ => std.sys.Stdio.eprintln("capture mask cleanup failed")
+        }
     }
 }
 
@@ -535,8 +554,10 @@ priv fn Page.capture_image(mut p: Page, opts: ScreenshotOptions, page: CapturePa
     if !too_large.is_empty() { fail BrowserError { message: too_large } }
     let transparent = opts.omit_background && opts.format != "jpeg"
     if transparent { p.set_capture_background(true)? }
+    let masked: Vec<FramePlace> = []
+    defer { if !masked.is_empty() { p.clear_utility_masks(masked) } }
     let image = try {
-        if !opts.mask.is_empty() { p.apply_masks(opts, area.of_document)? }
+        if !opts.mask.is_empty() { p.apply_masks(mut masked, opts, area.of_document)? }
         p.protocol_capture(opts, area, page.scroll_x, page.scroll_y)?
     } catch {
         e => {

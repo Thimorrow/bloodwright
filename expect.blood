@@ -474,7 +474,7 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         if scripts_disabled { slice = 0 }
         let lost = false
         let outcome = try {
-            let inner = p.descend(selector, "", false, utility)?
+            let inner = p.descend(selector, "", utility)?
             let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return this.expect(${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.

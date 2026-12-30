@@ -536,6 +536,17 @@ priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, fil
     if obj_id.is_empty() {
         fail BrowserError { message: "Failed to resolve file input element" }
     }
+    // Firefox scopes object IDs to the execution context. Upload commands
+    // use the frame's main world after the selector probe is restored.
+    if utility && p.engine == "firefox" {
+        defer p.release_remote(obj_id)?
+        let frame = p.current_frame()?
+        let .Some(context) = p.worlds.get_cloned("${p.session} $frame") else {
+            fail BrowserError { message: "Frame was detached" }
+        }
+        let adopted = p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj_id)?
+        return std.json.Cursor.new(adopted).field("remoteObject")?.field("objectId")?.as_str()?
+    }
     obj_id
 }
 

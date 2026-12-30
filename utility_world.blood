@@ -115,21 +115,30 @@ fn Page.utility_probe(mut p: Page, frame: str = "") -> str needs { std.sys.Clock
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = p.utility_world_frame(frame)?
     let world = p.utility_world(target)?
-    p.world = world
+    p.world = world.clone()
     let key = "${p.session} $target utility"
     if p.helpers.get_cloned(key) is .Some(cached) {
         if !cached.starts_with(WARMING) { return cached }
         if p.collect_warm_probe(key, cached)? is .Some(warm) { return warm }
     }
     let expr = p.dom_expression_json(true)
-    let handle = p.remote_object_json(expr)?
+    // A navigation can invalidate the id before the new context is announced.
+    // Let the caller retry without discarding a replacement received in flight.
+    let handle = try { p.remote_object_json(expr)? } catch {
+        BrowserError { message } => {
+            if !context_gone(message) { fail BrowserError { message } }
+            p.forget_execution_worlds(p.session, world)
+            fail BrowserError { message: "Execution context was destroyed" }
+        },
+        e => fail e,
+    }
     p.helpers.insert(key, handle.clone())
     handle
 }
 
-fn Page.active_probe(mut p: Page, utility: bool, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.active_probe(mut p: Page, utility: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if utility { p.utility_probe()? } else { p.probe(pointer)? }
+    if utility { p.utility_probe()? } else { p.probe()? }
 }
 
 priv fn engines_has_main_world(engines: str) -> bool {
@@ -170,7 +179,7 @@ fn Page.selector_uses_main_world(mut p: Page, selector: str) -> bool
     if !engines_has_main_world(settings.engines) { return false }
     let saved = p.place()
     defer p.go_to(saved)
-    let probe = p.utility_probe()?
+    let probe = p.probe()?
     try {
         p.invoke(probe, "function(){return String(this.usesMainEngine(${std.json.encode(selector)}))}")? == "true"
     } catch {

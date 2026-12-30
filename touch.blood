@@ -239,7 +239,7 @@ fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sy
     defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
-    let inner = p.descend(selector, "", false, utility)?
+    let inner = p.descend(selector, "", utility)?
     let id = p.active_probe(utility)?
     let function = "function(){return $TAP_POINT.call(this,${std.json.encode(inner)},JSON.parse(${std.json.encode(payload)}),${p.frozen})}"
     let state = try { p.invoke_with_gesture(id, function, false)? } catch {

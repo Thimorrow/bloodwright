@@ -1036,7 +1036,7 @@ priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, conten
 
 // Ask the inspector for a reference in the destination world. Supplying only
 // a frame ID resolves its embedding element, including in closed shadow roots.
-priv fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
+fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let child = std.json.encode(frame)
     let ref = if object.is_empty() { "\"frameId\":$child" } else { "\"objectId\":${std.json.encode(object)}" }
@@ -1108,15 +1108,19 @@ priv fn Page.register_resolved_node(mut p: Page, raw: str, probe: str, context: 
 
 // Query once in the utility world. Transfer the inspector reference, never
 // a selector or DOM path, back to the main document's handle registry.
-priv fn Page.utility_match(mut p: Page, selector: str, frame: str, context: str) -> Option<str>
+priv fn Page.utility_match(mut p: Page, selector: str, frame: str, context: str) -> (str, str)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = p.place()
     defer p.go_to(start)
     let helper = p.utility_probe(frame)?
-    let raw = p.invoke_reference(helper, "function(){return this.select(${std.json.encode(selector)})[0] ?? null}")?
-    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
+    // Return selector errors in the handle protocol so their JS type survives
+    // inspector transports that only report the exception message.
+    let raw = p.invoke_reference(helper, "function(){try{return this.select(${std.json.encode(selector)})[0] ?? null}catch(e){return JSON.stringify({ok:false,error:{e:{n:e.name,m:e.message,s:e.stack}}})}}")?
+    let result = remote_result(raw)?
+    if result.opt_field("value")? is .Some(value) && value.kind()? == .Str { return ("", value.as_str()?) }
+    let .Some(obj) = result.opt_str("objectId")? else { return ("", r#"{"ok":true,"handle":null}"#) }
     defer p.release_remote(obj)?
-    .Some(p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?)
+    (p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?, "")
 }
 
 priv fn is_utility_element_read(op: str) -> bool {
@@ -1125,10 +1129,16 @@ priv fn is_utility_element_read(op: str) -> bool {
     op == "boundingBox"
 }
 
-priv fn Page.utility_read_node(mut p: Page, frame: str, util_world: str, obj: str, op: str, arg_json: str) -> str
+struct ElementRead {
+    op: str
+    arg_json: str
+}
+
+priv fn Page.utility_read_node(mut p: Page, frame: str, obj: str, read: ElementRead) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
+    let util_world = p.utility_world(frame)?
     let raw = p.resolve_frame_node(frame, ",\"executionContextId\":$util_world", obj)?
     let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
     let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else {
@@ -1141,7 +1151,7 @@ priv fn Page.utility_read_node(mut p: Page, frame: str, util_world: str, obj: st
     defer p.release_remote(util_obj)?
     let helper = p.utility_probe(frame)?
     let argument = "{\"objectId\":${std.json.encode(util_obj)}}"
-    let body = "const op=${std.json.encode(op)};const arg=$arg_json;if(op==='isChecked')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'checked').matches});if(op==='isVisible'||op==='isHidden'){if(arg&&!el.isConnected)return JSON.stringify({ok:false,error:{e:{n:'Error',m:'Element is not attached to the DOM'}}});return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isVisible'?'visible':'hidden',probe.frameVisible(el)).matches})}if(op==='isEnabled'||op==='isDisabled')return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isEnabled'?'enabled':'disabled').matches});if(op==='isEditable')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'editable').matches});const box=probe.boundingBox(el,arg);return JSON.stringify({ok:true,value:box?{o:Object.entries(box),id:1}:null})"
+    let body = "const op=${std.json.encode(read.op)};const arg=${read.arg_json};if(op==='isChecked')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'checked').matches});if(op==='isVisible'||op==='isHidden'){if(arg&&!el.isConnected)return JSON.stringify({ok:false,error:{e:{n:'Error',m:'Element is not attached to the DOM'}}});return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isVisible'?'visible':'hidden',probe.frameVisible(el)).matches})}if(op==='isEnabled'||op==='isDisabled')return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isEnabled'?'enabled':'disabled').matches});if(op==='isEditable')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'editable').matches});const box=probe.boundingBox(el,arg);return JSON.stringify({ok:true,value:box?{o:Object.entries(box),id:1}:null})"
     let answer = if p.engine == "firefox" {
         let source = std.json.encode("(probe,el)=>{$body}")
         p.send_engine("Runtime.callFunction", "{\"executionContextId\":$util_world,\"functionDeclaration\":$source,\"args\":[{\"objectId\":${std.json.encode(helper)}},$argument],\"returnByValue\":true}")?
@@ -1172,8 +1182,7 @@ priv fn Page.utility_element_read(mut p: Page, frame: str, value: str) -> Option
     }
     let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
     defer p.release_remote(obj)?
-    let util_world = p.utility_world(frame)?
-    .Some(p.utility_read_node(frame, util_world, obj, op, arg_json)?)
+    .Some(p.utility_read_node(frame, obj, ElementRead { op: op, arg_json: arg_json })?)
 }
 
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
@@ -1241,7 +1250,8 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
         let .Some(context) = p.worlds.get_cloned("${p.session} $target") else { fail BrowserError { message: "Execution context was destroyed" } }
         let _ = p.run_handle("handle.adopt", "", "{}")?
         let probe = p.probe()?
-        let .Some(raw) = p.utility_match(selector, target, context)? else { return r#"{"ok":true,"handle":null}"# }
+        let (raw, reply) = p.utility_match(selector, target, context)?
+        if !reply.is_empty() { return reply }
         let desc = p.register_resolved_node(raw, std.json.encode(probe), context, true)?
         return "{\"ok\":true,\"handle\":$desc}"
     }
