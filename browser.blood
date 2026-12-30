@@ -227,6 +227,7 @@ pub struct Page {
     priv clock_ids: Map<str, str>
     priv clock_pending: Map<u64, str>
     priv helpers: Map<str, str>
+    priv snapshot_helpers: Map<str, str>
     priv tabs: Map<str, Tab>
     priv spare: Spare = Spare {}
     priv attachment: Attachment
@@ -426,7 +427,7 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         sw: ServiceWorkerStore.new(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
         tracing: TraceStore.in_directory(setup.traces_dir), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
-        docs: Map.new<str, Document>(), helpers: Map.new<str, str>(),
+        docs: Map.new<str, Document>(), helpers: Map.new<str, str>(), snapshot_helpers: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
         clock_sources: Map.new<str, str>(), clock_ids: Map.new<str, str>(), clock_pending: Map.new<u64, str>(),
