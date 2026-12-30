@@ -155,4 +155,89 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const text = await page.frame({name:'late'}).$('b');
     assert.equal(await page.evaluate(node => node.textContent, text), 'text');
   });
+
+  test(name + ' page.evaluate skips frame tree refresh on static iframes', options, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(
+      '<iframe name="one" srcdoc="<p>1</p>"></iframe>' +
+      '<iframe name="two" srcdoc="<p>2</p>"></iframe>' +
+      '<iframe name="three" srcdoc="<p>3</p>"></iframe>'
+    );
+    for (const frameName of ['one', 'two', 'three'])
+      await page.frame({name:frameName}).waitForSelector('p');
+    await page._refreshDocument();
+    assert.equal(page.frames().length, 4);
+
+    let frameTreeCalls = 0;
+    const send = page._driver.send.bind(page._driver);
+    page._driver.send = (method, params) => {
+      if (method === 'frameTree') frameTreeCalls++;
+      return send(method, params);
+    };
+    try {
+      for (let i = 0; i < 10; i++) assert.equal(await page.evaluate(() => 1), 1);
+      assert.equal(await page.evaluate(async () => 2), 2);
+      assert.equal(await page.frame({name:'one'}).evaluate(() => 3), 3);
+      assert.equal(frameTreeCalls, 0);
+
+      await page.evaluate(() => {
+        const frame = document.createElement('iframe');
+        frame.name = 'four';
+        frame.srcdoc = '<p>4</p>';
+        document.body.append(frame);
+      });
+      assert.ok(frameTreeCalls > 0);
+      assert.ok(page.frame({name:'four'}));
+      assert.equal(page.frames().length, 5);
+
+      await page.evaluate(() => document.querySelector('[name=four]').remove());
+      assert.equal(page.frame({name:'four'}), null);
+      assert.equal(page.frames().length, 4);
+    } finally {
+      page._driver.send = send;
+    }
+
+    await page.setContent('<iframe name="outer" srcdoc="<iframe name=inner srcdoc=&quot;<p>x</p>&quot;></iframe>"></iframe>');
+    while (!page.frame({name:'inner'})) await page._refreshDocument();
+    await page.frame({name:'inner'}).waitForSelector('p');
+    await page._refreshDocument();
+    frameTreeCalls = 0;
+    page._driver.send = (method, params) => {
+      if (method === 'frameTree') frameTreeCalls++;
+      return send(method, params);
+    };
+    try {
+      assert.equal(await page.frame({name:'outer'}).evaluate(() => 1), 1);
+      assert.equal(frameTreeCalls, 0);
+    } finally {
+      page._driver.send = send;
+    }
+  });
+
+  test(name + ' page.evaluate succeeds while iframes come and go', {...options, timeout: 60000}, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(`<body></body><script>setInterval(() => {
+      const f = document.createElement('iframe'); f.srcdoc = '<p>x</p>';
+      document.body.append(f); setTimeout(() => f.remove(), 7) }, 5)</script>`);
+    for (let i = 0; i < 300; i++) assert.equal(await page.evaluate(() => 1), 1);
+  });
+
+  test(name + ' surviving frame waitForFunction refreshes after earlier sibling vanishes', {...options, timeout: 30000}, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<iframe name="first" srcdoc="<p>1</p>"></iframe><iframe name="second" srcdoc="<p>2</p>"></iframe>');
+    while (!page.frame({name:'second'})) await page._refreshDocument();
+    const second = page.frame({name:'second'});
+    assert.deepEqual(second._path, [1]);
+    await page.evaluate(() => document.querySelector('iframe[name="first"]').remove());
+    page._framesDirty = true;
+    const handle = await second.waitForFunction(() => window.name);
+    assert.equal(await handle.jsonValue(), 'second');
+    await handle.dispose();
+  });
 }

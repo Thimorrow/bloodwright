@@ -881,7 +881,7 @@ export function installHandles(page, request) {
       const method = handle ? 'handle.evaluateHandle' : 'handle.evaluate';
       const send = frameRequest(frame, traceMethod);
       const env = await run(send,method,'',payload);
-      if ((loading && frame.parentFrame()) || page._framesDirty || frame.childFrames().length) await page._refreshDocument();
+      if ((loading && frame.parentFrame()) || page._framesDirty) await page._refreshDocument();
       // A subframe action can finish the top-level load. Publish its frame
       // tree and resolve that navigation before returning to the caller.
       if (loading && page._loadStates.has('load')) await loading.catch(() => {});
@@ -902,7 +902,6 @@ export function installHandles(page, request) {
         ? { fn, isExpr, arg: args[1]?.exposeFunctions ? await evaluationArgument(page, args[0]) : serializeArgument(args[0], page) }
         : { fn, isExpr };
       const env = await run(request, 'handle.evaluate', '', payload);
-      if (page._children?.length) await page._refreshDocument();
       return parseResult(env.value);
     },
 
