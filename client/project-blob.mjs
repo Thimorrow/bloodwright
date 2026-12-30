@@ -125,7 +125,7 @@ export async function writeBlob(file, report, local, run) {
     }
   }
   for (const {worker, ...error} of report.errors)
-    emit('onError', {error, workerInfo:worker && {workerIndex:worker.workerIndex, parallelIndex:worker.parallelIndex, projectName:worker.project.name}});
+    emit('onError', {error, workerInfo:worker && {workerIndex:worker.workerIndex, parallelIndex:worker.parallelIndex, projectId:worker.project.id, projectName:worker.project.name}});
   emit('onEnd', {result:{startTime:Date.parse(report.stats.startTime), duration:report.stats.duration,
     status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'}});
   zip.addBuffer(Buffer.from(messages.join('\n') + '\n'), 'report.jsonl');
@@ -301,7 +301,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       }
     }
     let begun = false;
-    const own = [];
+    const own = new Map();
     for (const {method, params:p} of events.slice(2, -1)) {
       if (method === 'onProject' && !begun) {
         const {suites, webServer: _webServer, ...project} = p.project;
@@ -315,12 +315,15 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
         if (project.snapshotDir) project.snapshotDir = resolveDir(rootDir, project.snapshotDir);
         project.webServer = [];
         projects.push(project);
-        own.push(project);
+        own.set(baseId, project);
         collect(suites, null, project);
       } else if (method === 'onBegin' && !begun) begun = true;
       else if (method === 'onError') {
         const err = patchError(p.error, foreign, sourceRoot, override);
-        const project = p.workerInfo && own.find(project => project.name === p.workerInfo.projectName);
+        // IDs in the archive precede any suffix added to avoid a collision across shards.
+        const project = p.workerInfo && (p.workerInfo.projectId !== undefined
+          ? own.get(p.workerInfo.projectId)
+          : [...own.values()].find(project => project.name === p.workerInfo.projectName));
         const workerIndex = p.workerInfo?.workerIndex >= 0 ? p.workerInfo.workerIndex + firstWorker : p.workerInfo?.workerIndex;
         if (workerIndex >= 0) workerIndexes = Math.max(workerIndexes, workerIndex + 1);
         const worker = project && {worker:{workerIndex, parallelIndex:p.workerInfo.parallelIndex, project}};

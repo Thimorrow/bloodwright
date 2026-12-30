@@ -11,7 +11,7 @@ const names = {1:'stdout', 2:'stderr'};
 
 // shortcut: the output of a running child appears when it exits or a test ends, read the files on a timer for live output
 export function captureChildOutput(dir) {
-  const captures = new Set();
+  const captures = new Set(), finished = new Set();
   let count = 0;
   // Every child has its own files, whose content belongs to the test which started it.
   // They are open here only while it starts, so many children do not reach the limit of open files.
@@ -48,14 +48,21 @@ export function captureChildOutput(dir) {
   function started(capture) {
     for (const {fd} of capture?.files.values() ?? []) closeSync(fd);
   }
-  // Its own children can write after a process has exited, so files stay until the test ends.
-  function flush() {
+  // Descendants can still write after their parent exits. Check those files
+  // once more at worker shutdown, without keeping their descriptors open.
+  function flush(final = false) {
     for (const capture of captures) {
       read(capture);
-      if (!capture.exited) continue;
-      for (const {path} of capture.files.values()) unlinkSync(path);
+      if (!capture.exited && !final) continue;
       captures.delete(capture);
+      finished.add(capture);
     }
+    if (!final) return;
+    for (const capture of finished) {
+      read(capture);
+      for (const {path} of capture.files.values()) unlinkSync(path);
+    }
+    finished.clear();
   }
   const {spawn} = childProcess.ChildProcess.prototype;
   childProcess.ChildProcess.prototype.spawn = function(options) {

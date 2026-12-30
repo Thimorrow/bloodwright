@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { cases } from '../client/project-blob.mjs';
+import { cases, mergeBlobs, writeBlob } from '../client/project-blob.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const pw = join(root, 'pw');
@@ -93,13 +93,21 @@ test('invalid inputs and unsupported reporters fail without replacing an earlier
   assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Cannot find module 'unknown'/);
 });
 
-test('a merge writes one blob again and never over its inputs', t => {
+test('a merge writes one blob again and never over its inputs', async t => {
   const {dir,run} = project(t);
   // Runs which select other tests get other file names.
   run([pw,'test','--reporter=blob','--project=desktop','a.spec']);
   run([pw,'test','--reporter=blob','--project=desktop','b.spec'],1);
   const files = readdirSync(join(dir,'blob-report')).sort();
   assert.equal(files.length,2);
+  const combined = await mergeBlobs(files.map(file => join(dir, 'blob-report', file)));
+  const projects = combined.config.projects;
+  assert.deepEqual(projects.map(p => p.name), ['desktop', 'desktop']);
+  combined.errors = projects.map((project, i) => ({message:'oops', worker:{project, workerIndex:i, parallelIndex:0}}));
+  const roundTrip = join(dir, 'round-trip.zip');
+  await writeBlob(roundTrip, combined, resolve);
+  const reread = await mergeBlobs([roundTrip]);
+  assert.deepEqual(reread.errors.map(error => error.worker.project.id), projects.map(p => p.id));
   for (const file of files) assert.match(file,/^report-desktop-[0-9a-f]{7}\.zip$/);
   const read = folder => JSON.parse(run([pw,'merge-reports','--reporter=json',folder]).stdout);
   run([pw,'merge-reports','--reporter=blob','blob-report'],0,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'});

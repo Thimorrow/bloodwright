@@ -254,9 +254,13 @@ try {
     // Output of a finished test and of its children stays with that test.
     const owned = project('owned', {'playwright.config.mjs':"export default {workers:1};",
       'owner.mjs':"export default class { onStdOut(chunk, test) { for (const [word] of String(chunk).matchAll(/late-\\w+/g)) process.stdout.write('%%' + word + ' ' + test?.title + '\\n'); } }",
-      'a.spec.ts':load + `import { spawn } from 'node:child_process';
+      'a.spec.ts':load + `import { spawn, spawnSync } from 'node:child_process';
         test('starts', () => {
           setTimeout(() => console.log('late-timer'), 300);
+          const script = "setTimeout(() => console.log('late-grandchild'), 350)";
+          spawnSync(process.execPath, ['-e',
+            "require('node:child_process').spawn(process.execPath, ['-e', " + JSON.stringify(script) + "], {stdio:'inherit'}).unref()"
+          ], {stdio:'inherit'});
           spawn(process.execPath, ['-e', "setTimeout(() => console.log('late-child'), 200)"], {stdio:'inherit'});
         });
         test('waits', async () => {
@@ -264,7 +268,7 @@ try {
           await new Promise(resolve => child.once('exit', resolve));
           await new Promise(resolve => setTimeout(resolve, 900));
         });`});
-    assert.deepEqual(owned(['--reporter=./owner.mjs']).ran.sort(), ['late-child starts', 'late-own waits', 'late-timer starts']);
+    assert.deepEqual(owned(['--reporter=./owner.mjs']).ran.sort(), ['late-child starts', 'late-grandchild starts', 'late-own waits', 'late-timer starts']);
 
     // A failed test keeps its own stderr, without the errors which its host prints.
     const loud = project('loud', {'a.spec.ts':load + "test('loud', () => { console.error('%%mine'); throw Error('%%no'); });\n",

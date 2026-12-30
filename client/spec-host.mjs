@@ -1789,7 +1789,7 @@ async function serve() {
     }
     if (project) {
       await new Promise(resolve => setImmediate(resolve));
-      flushChildren();
+      flushChildren(true);
       stopCapture();
       shutdownErrors.push(...workerErrors);
     }

@@ -636,6 +636,7 @@ export async function loadTrace(cwd = process.cwd()) {
   const kept = actionsList.filter(action => {
     const twin = action.class === 'Test' && browserActions.get(action.callId);
     if (!twin) return true;
+    if (!twin.stack?.length && action.stack?.length) twin.stack = action.stack;
     for (const key of ['parentId', 'error', 'attachments']) twin[key] ??= action[key];
     return false;
   });
