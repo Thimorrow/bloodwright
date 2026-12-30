@@ -482,6 +482,7 @@ priv fn Page.adopt_page(mut p: Page, page: AttachedPage) needs { std.sys.Clock, 
     p.prepare_attached_page(page.session)?
     p.apply_popup_storage_overrides(context, page.session)?
     p.tracing.on_page_open(context, page.session)
+    p.start_trace_screencast(context, page.session)?
     // Only the driver protocol consumes page events. MCP returns its updated
     // tab list in the response to the next tool request.
     if !p.interactive && p.attachment.extension { return }

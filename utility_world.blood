@@ -14,7 +14,7 @@ fn Page.utility_world_name(p: Page) -> str {
 // renderer reports the old context's destruction after the next commit.
 fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
     if removed.is_empty() {
-        let _ = p.snapshot_helpers.remove(source)
+        p.clear_snapshot_cache(source)
     }
     let stale: Vec<str> = []
     for key in p.worlds.keys_view() {

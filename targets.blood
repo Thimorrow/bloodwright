@@ -191,6 +191,7 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     p.apply_popup_storage_overrides(context, session)?
     p.tracing.on_page_open(context, session)
     p.start_video(session)?
+    p.start_trace_screencast(context, session)?
     std.sys.Stdio.write_out("{\"event\":\"popup\",\"page\":${std.json.encode(session)},\"opener\":${std.json.encode(source)},\"sibling\":${std.json.encode(sibling)}$viewport}\n")?
     true
 }
