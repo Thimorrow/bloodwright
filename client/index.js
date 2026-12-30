@@ -345,7 +345,7 @@ class Browser {
 
   #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
 
-  async #createContext(owned, options = {}, reused, withPage = false) {
+  async #createContext(owned, options = {}, reused, withPage = false, workerFixture = false) {
     const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
@@ -382,16 +382,18 @@ class Browser {
     const certificates = options.clientCertificates !== undefined
       ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
       : undefined;
-    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage); }
+    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage, workerFixture); }
     catch (error) {
       certificates?.close();
       throw error;
     }
   }
 
-  async #openContext(owned, options, defaults, certificates, reused, withPage = false) {
+  async #openContext(owned, options, defaults, certificates, reused, withPage, workerFixture) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
+    if (workerFixture && process.env.BLOOD_FRESH_TAB === '1' && !certificates && !this._remote && !this._shared)
+      settings.prefetchTab = true;
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const canCombine = withPage && !reused && !credentials && !headers?.length &&
       options.storageState === undefined && options.permissions === undefined &&
@@ -460,7 +462,7 @@ class Browser {
     const usable = held && held.key === key && !held.context._discarded && this._driver.engine === 'chromium';
     const context = await this._driver.run(async () => {
       if (held && !usable && !held.context._discarded) await this._driver.send('closeContext', {context:held.id});
-      if (!usable) return this.#createContext(false, options);
+      if (!usable) return this.#createContext(false, options, undefined, false, true);
       const context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
       await context._createPage();
       return context;

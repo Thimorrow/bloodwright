@@ -189,3 +189,57 @@ test('evaluation arguments and result values in traces require a separate opt-in
     assert.deepEqual(result(actions[1]), {v:'null'});
   }
 });
+
+test('a worker can prepare a new tab without ever returning a used target', options, async t => {
+  const settings = {BLOOD_FRESH_TAB:'1', PW_TEST_REUSE_CONTEXT:'1', TEST_WORKER_INDEX:'0'};
+  const previous = Object.keys(settings).map(key => [key, process.env[key]]);
+  Object.assign(process.env, settings);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const worker = await chromium.launch();
+  t.after(() => worker.close());
+  const ids = new Set();
+  let contextId, lastPage;
+  for (let i = 0; i < 5; ++i) {
+    const viewport = {width:800 + i, height:610};
+    const context = await worker._newWorkerContextForReuse({viewport});
+    contextId ??= context._guid;
+    assert.equal(context._guid, contextId);
+    const page = context.pages()[0] ?? await context.newPage();
+    assert.deepEqual(context.pages(), [page]);
+    if (lastPage) {
+      assert.ok(lastPage.isClosed());
+      await assert.rejects(lastPage.title(), /Test ended|closed/);
+    }
+    const session = await context.newCDPSession(page);
+    const {targetInfo} = await session.send('Target.getTargetInfo');
+    await session.detach();
+    assert.ok(!ids.has(targetInfo.targetId));
+    ids.add(targetInfo.targetId);
+    assert.equal(page.url(), 'about:blank');
+    await page.goto(origin);
+    assert.deepEqual(await page.evaluate(() => [window.name, innerWidth, typeof window.stale]), ['', viewport.width, 'undefined']);
+    assert.deepEqual(await stored(page), {cookie:'', local:0, session:0, databases:0, caches:0});
+    await page.evaluate(() => {
+      window.name = 'old';
+      window.stale = true;
+      localStorage.old = sessionStorage.old = 'old';
+      document.cookie = 'old=1';
+      addEventListener('pagehide', () => { localStorage.late = 'late'; });
+    });
+    if (i === 1) {
+      const otherContext = await worker.newContext();
+      assert.notEqual(otherContext._guid, contextId);
+      const extra = await otherContext.newPage();
+      await extra.goto(origin);
+      assert.equal(await extra.evaluate(() => localStorage.length), 0);
+      await otherContext.close();
+    }
+    lastPage = page;
+    await worker._releaseReusedContext('Test ended.');
+  }
+});

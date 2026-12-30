@@ -16,6 +16,7 @@ struct Tab {
 fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
+    let fixture = p.prefetch_tab && options.bool_or("prefetchTab", false)?
     let context = p.new_context(read_proxy(options)?)?
     try { p.configure_driver_context(context, options)? } catch {
         e => {
@@ -24,6 +25,7 @@ fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs
             fail e
         }
     }
+    if fixture { p.fixture_context = context.clone() }
     context
 }
 
@@ -88,10 +90,12 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.
     // A page can open another one before it closes. Finish this first, because
     // add_popup() ignores tabs without an opener while a page is being prepared.
     while p.context_page(context) is .Some(key) { p.close_page(context, key)? }
-    // Only an attached page can clear origins. Start the next test's page for
-    // this, and let new_page() take it over like any other prepared page. It
-    // stays blank and unknown to the client until then.
-    if p.spare.context.is_empty() && p.spare.waiting == 0 {
+    // Only an attached page can clear origins. Claim a fresh blank target
+    // here, after the previous test's pages closed, or create one on demand.
+    // No earlier page creation in this context can claim it.
+    if p.spare.reused && p.spare.context == context {
+        p.spare.claimed = true
+    } else if p.spare.context.is_empty() && p.spare.waiting == 0 {
         p.spare = Spare { context: context.clone(), claimed: true, reused: true }
         p.spare_send("", "Target.createTarget", blank_target(context))?
     }
@@ -162,7 +166,9 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     }
     if msg.opt_field("error")?.is_some() {
         // Fall back to an ordinary page. A claimed context itself is still valid.
-        if !p.spare.claimed && !p.spare.context.is_empty() {
+        if p.spare.reused && !p.spare.target.is_empty() {
+            p.send_quietly("", "Target.closeTarget", "{\"targetId\":${std.json.encode(p.spare.target)}}")?
+        } else if !p.spare.claimed && !p.spare.reused && !p.spare.context.is_empty() {
             p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(p.spare.context)}}")?
         }
         p.spare = Spare {}
@@ -229,7 +235,7 @@ pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) ->
     // The prepared context has no proxy of its own, and cannot get one later.
     let ordinary = proxy.server.is_empty()
     if ordinary && p.spare.waiting != 0 && p.spare.context.is_empty() { p.settle_spare()? }
-    if ordinary && !p.spare.context.is_empty() && !p.spare.claimed {
+    if ordinary && !p.spare.reused && !p.spare.context.is_empty() && !p.spare.claimed {
         p.spare.claimed = true
         let _ = p.contexts.insert(p.spare.context.clone())
         return p.spare.context.clone()
@@ -296,7 +302,12 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     // context has prepared its own, and may never need a second context.
     let start_spare = if p.warm_from_first { p.created >= 1 } else { p.created > 1 }
     // Blood Browser opens a page faster than it can prepare one on the side.
-    if !p.is_blood && p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
+    if p.prefetch_tab && p.interactive && !context.is_empty() && context == p.fixture_context &&
+        !p.attachment.multi && !p.attachment.extension && !p.attachment.shared &&
+        p.spare.waiting == 0 && p.spare.context.is_empty() {
+        p.spare = Spare { context: context.clone(), reused: true }
+        p.spare_send("", "Target.createTarget", blank_target(context))?
+    } else if !p.is_blood && p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
         p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
     }
     p.session.clone()
@@ -464,7 +475,7 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     if p.attachment.context == context { fail BrowserError { message: "The default context closes with its browser" } }
-    if p.spare.claimed && p.spare.context == context {
+    if (p.spare.claimed || p.spare.reused) && p.spare.context == context {
         p.settle_spare()?
         p.spare = Spare {}
     }
@@ -494,6 +505,7 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
 
 // The browser has disposed the context, or another client did.
 fn Page.forget_context(mut p: Page, context: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if context == p.fixture_context { p.fixture_context = "" }
     p.tracing.on_context_close(context)
     p.video.close_context(context)
     let _ = p.storage_overrides.remove(context)
