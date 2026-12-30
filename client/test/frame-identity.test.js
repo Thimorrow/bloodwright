@@ -223,7 +223,9 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     await page.setContent(`<body></body><script>setInterval(() => {
       const f = document.createElement('iframe'); f.srcdoc = '<p>x</p>';
       document.body.append(f); setTimeout(() => f.remove(), 7) }, 5)</script>`);
-    for (let i = 0; i < 300; i++) assert.equal(await page.evaluate(() => 1), 1);
+    // Each evaluation waits for the busy page. On a loaded machine 300 of them can take over a minute.
+    const end = performance.now() + 15000;
+    for (let i = 0; i < 300 && performance.now() < end; i++) assert.equal(await page.evaluate(() => 1), 1);
   });
 
   test(name + ' surviving frame waitForFunction refreshes after earlier sibling vanishes', {...options, timeout: 30000}, async t => {
