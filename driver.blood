@@ -145,7 +145,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("sw.") {
         return p.sw_command(c.context, ServiceWorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
     }
-    if c.method == "context.reset" { p.reset_driver_context(c.context, c.value)?; return "" }
+    if c.method == "context.reset" { return if p.reset_driver_context(c.context, c.value)? { "" } else { "stale" } }
     if c.method == "removeContextScript" { p.remove_context_script(c.context, c.value)?; return "" }
     if c.method == "setHTTPCredentials" { p.set_http_credentials(c.context, c.value)?; return "" }
     if c.method == "setContextHeaders" { p.set_context_headers(c.context, c.value)?; return "" }
@@ -172,6 +172,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method == "newPage" || c.method == "closePage" {
         let id = p.tracing.begin_action(TraceAction { context: c.context.clone(), page_id: c.page.clone(), method: c.method.clone(), selector: "", value: "", location: c.location.clone(), call: c.call.clone() })
         if c.method == "closePage" { p.flush_trace_network(c.context, true) }
+        if c.method == "closePage" && c.value == "silent" { p.silence_page(c.context, c.page)? }
         let result = try {
             if c.method == "newPage" { p.new_page(c.context, c.value == "background")? } else { p.close_page(c.context, c.page)?; "" }
         } catch {

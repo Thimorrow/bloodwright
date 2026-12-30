@@ -269,7 +269,25 @@ Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1
 
 Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen mit einem einzelnen Erwartungswert und einem Timeout von mindestens 2500 ms oder ohne Zeitlimit (0) beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
 
-`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck für `click`, `check` und `uncheck` zusammen gesendet werden. Wenn ein Änderungsereignis die Checkbox ersetzt, prüft der Treiber den Zustand am erneut aufgelösten Locator, ohne noch einmal zu klicken. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+
+### Frischer Tab im wiederverwendeten Kontext
+
+Standardmäßig bekommt jeder Test einen neuen Browserkontext und eine neue Seite. Wer den Kontext eines Workers zwischen Tests zurücksetzen möchte, kann für lokales Chromium ohne sichtbares Fenster leere Tabs für die nächsten Tests vorbereiten.
+
+```sh
+PW_TEST_REUSE_CONTEXT=1 BLOOD_FRESH_TAB=1 ./pw test --browser chromium --workers 4 examples
+```
+
+Der experimentelle Modus braucht beide Umgebungsvariablen und einen regulären Testworker. Er lässt die Startoptionen des Browsers unverändert, wenn eigene Argumente, ausgelassene Standardargumente, ein dauerhaftes Profil oder ein externer Browser verwendet werden. Bei einem normalen lokalen Start setzt der Treiber `--renderer-process-limit=1`. Chromium kann für die Isolation weitere Prozesse starten. Verschiedene Tabs können sich einen Renderer teilen.
+
+Eine vorbereitete Seite gehört ausschließlich dem Kontext der Test-Fixture. Der Treiber hält die Skripte der bisherigen Seiten an, schließt die Seiten und löscht Cookies, Berechtigungen und die gespeicherten Daten besuchter Ursprünge vor der Übergabe. Der nächste Test erhält einen eigenen Tab mit einem neuen Dokument. In CDP können bis zu 16 zusätzliche leere Tabs sichtbar sein. Tests, die einen frischen Browserkontext, einen eigenen Cache oder bestimmte Prozessgrenzen voraussetzen, sollten beide Variablen weglassen.
+
+Der Treiber öffnet mehrere leere Tabs auf einmal, höchstens so viele, wie der Worker voraussichtlich noch Tests bekommt. Diese Tabs teilen sich meist einen bereits warmen Renderer. Jeder Tab wird nur für einen Test verwendet. Vor der Übergabe prüft der Treiber, ob der Tab antwortet. Ist der gemeinsame Renderer abgestürzt oder antwortet er nicht, bekommt der nächste Test einen neuen Kontext. Bei einer blockierten Seite kann das einige Sekunden dauern. Einen neuen Kontext gibt es auch, wenn ein Test eine Seite selbst schließt, weil deren Skripte dann noch kurz weiterlaufen können.
+
+Unter Linux läuft der Netzwerkdienst in diesem Modus im Browserprozess (`NetworkServiceInProcess2`). Die Sandbox der Renderer bleibt eingeschaltet.
+
+Die Klickoptionen funktionieren unabhängig davon. Bei Vergleichen sollten beide Seiten dieselbe Browserdatei verwenden. Pro Test einen neuen Tab zu öffnen und pro Test einen neuen Browserkontext anzulegen sind verschiedene Messbedingungen.
 
 Für einen Vergleich im Projektverzeichnis übernimmt der Agent-Benchmark `BLOOD_ADAPTIVE_CLICKS` und setzt `BLOOD_FAST_FRAMES=0`. Beide Läufe messen den gesamten Ablauf aus Ausfüllen, Klicken und Textprüfung.
 

@@ -127,6 +127,38 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
         await assert.rejects(click, error => error.name === 'AbortError' && error.cause === reason);
       });
 
+      await t.test('verify a replaced checkbox without dispatching a second click', async () => {
+        for (const checked of [false, true]) {
+          await page.setContent('<label for="box">Toggle</label><input id="box" type="checkbox">');
+          await page.evaluate(initial => {
+            document.querySelector('#box').checked = initial;
+            window.changes = 0;
+            document.onchange = event => {
+              ++window.changes;
+              event.target.replaceWith(event.target.cloneNode());
+            };
+          }, checked);
+          await page.locator(checked ? 'label' : '#box').setChecked(!checked, {timeout:2000});
+          assert.equal(await page.isChecked('#box'), !checked);
+          assert.equal(await page.evaluate(() => window.changes), 1);
+        }
+      });
+
+      await t.test('a missing, ambiguous or unchanged replacement cannot pass a check', async () => {
+        for (const [copies, error] of [[0, /not attached/], [1, /did not change/], [2, /strict mode/]]) {
+          await page.setContent('<input type="checkbox">');
+          await page.evaluate(count => {
+            window.changes = 0;
+            document.onchange = event => {
+              ++window.changes;
+              event.target.outerHTML = '<input type="checkbox">'.repeat(count);
+            };
+          }, copies);
+          await assert.rejects(page.locator('input').check({timeout:1500}), error);
+          assert.equal(await page.evaluate(() => window.changes), 1);
+        }
+      });
+
       await t.test('a trial and an already satisfied check send no input', async () => {
         await page.setContent(`<!doctype html><style>
           body {margin:0} label {display:block; border:4px solid; width:160px; height:40px}

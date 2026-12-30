@@ -345,7 +345,7 @@ class Browser {
 
   #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
 
-  async #createContext(owned, options = {}, reused, withPage = false) {
+  async #createContext(owned, options = {}, reused, withPage = false, workerFixture = false) {
     const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
@@ -382,16 +382,18 @@ class Browser {
     const certificates = options.clientCertificates !== undefined
       ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
       : undefined;
-    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage); }
+    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage, workerFixture); }
     catch (error) {
       certificates?.close();
       throw error;
     }
   }
 
-  async #openContext(owned, options, defaults, certificates, reused, withPage = false) {
+  async #openContext(owned, options, defaults, certificates, reused, withPage, workerFixture) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
+    if ((workerFixture || reused) && process.env.BLOOD_FRESH_TAB === '1' && !certificates && !this._remote && !this._shared)
+      settings.prefetchTabs = hooks.testsAhead ?? 1;
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const canCombine = withPage && !reused && !credentials && !headers?.length &&
       options.storageState === undefined && options.permissions === undefined &&
@@ -405,7 +407,11 @@ class Browser {
       id = created.context;
       initialPageId = created.page;
     } else {
-      if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
+      if (reused && await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})}) === 'stale') {
+        // A page of the previous test may still run, so its context cannot be reused.
+        await this._driver.send('closeContext', {context:reused.id});
+        reused = undefined;
+      }
       id = reused?.id ?? await this._driver.send('newContext', {value});
     }
     const context = apply(new BrowserContext(this, id, owned));
@@ -460,10 +466,19 @@ class Browser {
     const usable = held && held.key === key && !held.context._discarded && this._driver.engine === 'chromium';
     const context = await this._driver.run(async () => {
       if (held && !usable && !held.context._discarded) await this._driver.send('closeContext', {context:held.id});
-      if (!usable) return this.#createContext(false, options);
-      const context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
-      await context._createPage();
-      return context;
+      let context;
+      if (usable) try {
+        context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
+        await context._createPage();
+        return context;
+      } catch (error) {
+        await this._driver.send('closeContext', {context:context?._id ?? held.id}).catch(() => {});
+        if (context) context._discarded = true;
+        context?._didClose();
+        // The renderer of the previous test can crash until the new page is ready.
+        if (!/Page crashed$/.test(error.message)) throw error;
+      }
+      return this.#createContext(false, options, undefined, false, true);
     });
     await Promise.all(context.pages().map(page => page._bindingSetup));
     context._reused = true;
@@ -482,7 +497,7 @@ class Browser {
     for (const page of context._pages) page._beginClose();
     await this._driver.run(async () => {
       if (context.isClosed()) return;
-      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id}).catch(() => {});
+      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id, value:'silent'}).catch(() => {});
       context._didClose();
     });
     if (failure) throw failure;

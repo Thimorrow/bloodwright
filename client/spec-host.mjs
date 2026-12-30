@@ -48,6 +48,7 @@ import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowse
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
 import { runPreloads } from './preloads.mjs';
+import { hooks } from './instrumentation.js';
 import { fastResolve, hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 
 const engines = { chromium, firefox, webkit, blood, selectors, request: lazyRequest, errors: clientErrors, devices: clientDevices };
@@ -1732,6 +1733,7 @@ async function serve() {
         continue;
       }
       const { title: testTitle, retry: testRetry, file, next, repeat } = request;
+      hooks.testsAhead = request.ahead;
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {

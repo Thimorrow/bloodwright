@@ -387,13 +387,20 @@ const PROBE: str = r#"({
         }
         function confirmed() {
             if (guarded) guard()
+            armCheckbox()
+            return point
+        }
+        function armCheckbox() {
             if (checking && !trial) probe.verifyChecked = () => {
-                if (!checkbox.isConnected) throw Error('Element is not attached to the DOM')
-                if (dom.elementState(checkbox,'checked').matches !== goal)
+                // A change listener may render a new input. Re-read the same
+                // locator without dispatching a second click.
+                const live = checkbox.isConnected ? checkbox : lookup()
+                if (!live?.isConnected) throw Error('Element is not attached to the DOM')
+                const current = live === checkbox ? live : dom.retarget(live, 'follow-label')
+                if (dom.elementState(current,'checked').matches !== goal)
                     throw Error('Clicking the checkbox did not change its state')
                 return ''
             }
-            return point
         }
         // With author scripting disabled the page cannot service timers or
         // animation callbacks. The driver spaces the two layout samples.
@@ -422,7 +429,9 @@ const PROBE: str = r#"({
         // has no callback of its own waiting, except in a document which is still
         // about to get its first frame. Without a running animation either,
         // nothing moves between frames.
-        const single = probe.browserName === 'chromium' && action === 'click' && !trial && !prepare && !span && !frozen
+        const simple = probe.browserName === 'chromium' && (action === 'click' || checking) &&
+            !trial && !prepare && !span && !frozen
+        const single = simple && action === 'click'
         const started = clock.performance.now()
         // A transition which has just started has not moved yet, and none moves
         // without a frame. Transitions of colors, e.g. on hover, move nothing,
@@ -450,7 +459,7 @@ const PROBE: str = r#"({
                     document.getAnimations().length === 0
             } catch { return false }
         }
-        const shortcut = quick && single && !resume && !force && !position && !clientAttempt &&
+        const shortcut = quick && simple && !resume && !force && !position && !clientAttempt &&
             win === window && top === window && root === document && previousRect &&
             previousRect.x === box.x && previousRect.y === box.y && (button ?? 'left') === 'left' &&
             (steps ?? 1) === 1 && (clickCount ?? 1) === 1 && idle()
@@ -466,6 +475,7 @@ const PROBE: str = r#"({
         }
         const verifyAfterMove = shortcut && window.frames.length && framesClear()
         if (shortcut && !window.frames.length) {
+            armCheckbox()
             guard(e => {
                 if (!e.composedPath().includes(target)) return 'replaced'
                 if (!entered && !target.matches(':hover')) return 'hover not delivered'
@@ -671,7 +681,8 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
 
 priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let quick = p.quick && action == "click" && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
+    let press = action == "click" || action == "check" || action == "uncheck"
+    let quick = p.quick && press && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
     let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$timeout_ms,${p.frozen},$quick,${std.json.encode(p.ack_name)})}"
     p.probe_action(function, expected)?
 }
