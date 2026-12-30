@@ -40,12 +40,12 @@ class ApiWorker {
 
   async ready() { await once(this.#child, 'spawn'); }
 
-  async send(method, { context = '', payload = '', lookup } = {}) {
+  async send(method, { context = '', payload = '', lookup, onResponseError } = {}) {
     if (this.#failure) throw this.#failure;
     if (this.#pending) throw new Error('Blood API driver is busy');
     const id = String(this.#nextId++);
     const reply = Promise.withResolvers();
-    this.#pending = { id, method, lookup, ...reply };
+    this.#pending = { id, method, lookup, onResponseError, ...reply };
     this.#write({ id, method, context, payload });
     return reply.promise;
   }
@@ -84,6 +84,10 @@ class ApiWorker {
     const error = response.code === 'timeout' ? new TimeoutError(message) : new Error(message);
     if (typeof response.code === 'string')
       error.code = NODE_CODES[response.code] ?? response.code;
+    if (response.response && pending.onResponseError) {
+      try { pending.onResponseError(response.response); }
+      catch (cause) { error.cause = cause; }
+    }
     pending.reject(error);
   }
 

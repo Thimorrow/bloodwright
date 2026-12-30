@@ -1,22 +1,43 @@
 import { sep } from 'node:path';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { formatErrorStack } from './errors.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as util from 'node:util';
-import { resolveURL } from './network.js';
 import { serializeArgument } from './handles.js';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { matchSnapshot } from './snapshot-files.js';
-import { ariaBaseline } from './snapshot-aria.js';
 import { getActiveTestContext, runWithTestContext } from './test.js';
 import { runLocatorHandlers } from './locator-handlers.js';
+
+function resolveURL(url, base) {
+  if (!base) return url;
+  try { return new URL(url, base).href; }
+  catch { return url; }
+}
+
+const lazyRequire = createRequire(import.meta.url);
+let matchSnapshotFn, ariaBaselineFn;
 
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
-// Reports hold JSON. Playwright leaves out parameters which are none, such as a BigInt or a circular object.
+// Reporting must not run a getter or toJSON before the matcher sees the value.
+function plainParams(value, seen) {
+  if (typeof value === 'function') return false;
+  if (!value || typeof value !== 'object') return true;
+  if (util.types.isProxy(value) || 'toJSON' in value) return false;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) return false;
+  return Object.values(Object.getOwnPropertyDescriptors(value)).every(property =>
+    'value' in property && plainParams(property.value, seen));
+}
+
 export function reportedParams(params) {
-  try { return JSON.parse(JSON.stringify(params)); } catch { /* The step is still reported. */ }
+  try {
+    if (plainParams(params, new Set())) return JSON.parse(JSON.stringify(params));
+  } catch { /* Leave out circular values and BigInts. */ }
 }
 
 // Mark groups created here, so that reports can list the failures themselves.
@@ -186,7 +207,9 @@ async function matchURL(page, predicate, spec, signal, failure) {
         page._loadStates.has('load') && !page._pendingLoad) return;
     if (signal?.aborted || (spec.timeout && performance.now() >= end))
       throw failure({found:true, hasReceived:true, received:href}, signal?.aborted ? abortMessage(signal) : '', !signal?.aborted);
-    await sleep(spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50);
+    const wait = spec.timeout ? Math.min(50, Math.max(1, end - performance.now())) : 50;
+    if (page._driver?.pushEvents) await page._driver.waitEvent(wait).catch(() => {});
+    else await sleep(wait);
   }
 }
 
@@ -230,7 +253,8 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
       throw new Error('"role" argument in toHaveRole must be a string');
     if (name === 'aria') {
       if (typeof expected !== 'string') options = {...options, ...expected};
-      baseline = ariaBaseline(getActiveTestContext()?.info, expected, isNot, callsite);
+      ariaBaselineFn ??= lazyRequire('./snapshot-aria.js').ariaBaseline;
+      baseline = ariaBaselineFn(getActiveTestContext()?.info, expected, isNot, callsite);
       if (!baseline) return;
       spec.expression = 'to.match.aria';
       spec.template = expected = baseline.withChildren(unindent(baseline.template));
@@ -326,7 +350,10 @@ export async function pollAssertion(actual, spec, signal, failure, state = {}) {
     const left = timeout ? Math.max(1, Math.ceil(deadline - performance.now())) : 0;
     const final = timeout && (left <= 80 || timeout <= 100);
     const slice = {...spec, timeout: left, totalTimeout: timeout};
-    if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
+    const watch = !final && singleProbe && !signal && attempt < 2 &&
+      !owner._locatorHandlers?.size && spec.expression === 'to.have.text' && !spec.isNot;
+    if (watch) slice.sliceMs = backoff[attempt + 1];
+    else if (retryInClient || (!final && singleProbe)) slice.retryInClient = true;
     else if (!final) slice.sliceMs = 80;
     try {
       await actual._assert(slice);
@@ -350,6 +377,7 @@ export async function pollAssertion(actual, spec, signal, failure, state = {}) {
       }
       if (failure && message.length > RETRY_PREFIX.length) last = observe(message.slice(RETRY_PREFIX.length));
       const delay = backoff[Math.min(attempt++, backoff.length - 1)];
+      if (watch) continue;
       if (!signal?.aborted && delay) await sleep(Math.min(delay, Math.max(1, deadline - performance.now())));
     }
   }
@@ -858,7 +886,8 @@ function createExpect(defaults = {}, custom = {}, root = false) {
       }
       if (key === 'toMatchSnapshot') {
         if (args.length > 2) throw TypeError('Expected a snapshot name and optional comparison options');
-        return matchSnapshot(value, args[0], isNot, message, args[1]);
+        matchSnapshotFn ??= lazyRequire('./snapshot-files.js').matchSnapshot;
+        return matchSnapshotFn(value, args[0], isNot, message, args[1]);
       }
       if (key === 'toBeOK') return verifyOK(value, isNot, message);
       if (key === 'toThrow' || key === 'toThrowError') {

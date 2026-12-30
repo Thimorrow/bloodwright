@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { registerServerLifecycle } from '../browser-server.js';
 import { RemoteServer, RunServer } from '../../tools/reference-remote-server.mjs';
 
 const browserServerPath = new URL('../browser-server.js', import.meta.url).href;

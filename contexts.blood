@@ -72,10 +72,6 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.
     if p.engine != "chromium" { fail BrowserError { message: "Reusing a context requires Chromium" } }
     if !p.contexts.contains(context) || p.attachment.context == context { fail BrowserError { message: "Unknown or closed browser context" } }
     let options = std.json.Cursor.new(value)
-    let stale: Vec<str> = []
-    for key in p.tabs.keys_view() {
-        if p.tabs.get_view(key) is .Some(tab) && tab.context == context { stale.push(key.clone()) }
-    }
     p.tracing.on_context_close(context)
     p.video.close_context(context)
     let _ = p.context_scripts.remove(context)
@@ -89,51 +85,96 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.
     let _ = p.touch_contexts.remove(context)
     let _ = p.bound.remove("context $context")
     p.downloads.close_context(context)?
-    // A closed target has no session. This page only clears the origins.
-    let cleaner = p.new_page(context)?
-    for key in stale {
-        if p.tabs.contains(key) { p.close_page(context, key)? }
+    // A page can open another one before it closes. Finish this first, because
+    // add_popup() ignores tabs without an opener while a page is being prepared.
+    while p.context_page(context) is .Some(key) { p.close_page(context, key)? }
+    // Only an attached page can clear origins. Start the next test's page for
+    // this, and let new_page() take it over like any other prepared page. It
+    // stays blank and unknown to the client until then.
+    if p.spare.context.is_empty() && p.spare.waiting == 0 {
+        p.spare = Spare { context: context.clone(), claimed: true, reused: true }
+        p.spare_send("", "Target.createTarget", blank_target(context))?
     }
-    p.select_page(context, cleaner)?
-    p.clear_all_cookies(context)?
-    p.storage_clear_permissions(context)?
+    let next = p.spare.reused && p.spare.context == context
+    if next { p.settle_spare()? }
+    let cleaner = if next { p.spare.session.clone() } else { "" }
+    // Another context is being prepared, or the page above failed to start.
+    let temporary = cleaner.is_empty()
+    if temporary { cleaner = p.new_page(context)? }
+    let id = "{\"browserContextId\":${std.json.encode(context)}}"
+    let steps: Vec<CdpStep> = [CdpStep { method: "Storage.clearCookies", params: id.clone() }, CdpStep { method: "Browser.resetPermissions", params: id }]
     let origins = p.take_visited(context)
     for origin in options.field("origins")?.decode<Vec<str>>()? { origins.insert(origin.clone(), true) }
     for origin in origins.keys_view() {
-        let _ = p.call("Storage.clearDataForOrigin", "{\"origin\":${std.json.encode(origin)},\"storageTypes\":\"all\"}")?
+        steps.push(CdpStep { session: cleaner.clone(), method: "Storage.clearDataForOrigin", params: "{\"origin\":${std.json.encode(origin)},\"storageTypes\":\"all\"}" })
     }
-    p.close_page(context, cleaner)?
+    let replies = p.call_together(steps)?
+    for i in 0..replies.len() {
+        if !replies[i].error.is_empty() { fail BrowserError { message: "${steps[i].method}: ${replies[i].error}" } }
+    }
+    if temporary { p.close_page(context, cleaner)? }
     p.configure_driver_context(context, options.field("settings")?)?
+}
+
+priv fn Page.context_page(p: Page, context: str) -> Option<str> {
+    for key in p.tabs.keys_view() {
+        if p.tabs.get_view(key) is .Some(tab) && tab.context == context { return .Some(key.clone()) }
+    }
+    .None
+}
+
+priv fn blank_target(context: str) -> str {
+    "{\"url\":\"about:blank\",\"background\":true,\"browserContextId\":${std.json.encode(context)}}"
 }
 
 const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"},{"type":"service_worker"},{"exclude":true}]}"#
 
 // A new renderer takes over 20 ms to start. Once a client has asked for a second
 // context, prepare the next empty one while the current page is in use.
-struct Spare { context: str = "", target: str = "", session: str = "", waiting: u64 = 0, claimed: bool = false, prepared: bool = false }
+// A reused context prepares its next page in the same way, see reset_driver_context().
+struct Spare {
+    context: str = "", target: str = "", session: str = "", window: u64 = 0, waiting: u64 = 0
+    claimed: bool = false, prepared: bool = false, measuring: bool = false, reused: bool = false
+    default_viewport: bool = false
+}
 
-priv fn Page.spare_send(mut p: Page, method: str, params: str) fails { std.sys.IoError } {
+priv fn Page.spare_send(mut p: Page, session: str, method: str, params: str) fails { std.sys.IoError } {
     p.id += 1
     p.spare.waiting = p.id
-    let session = if p.spare.session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(p.spare.session)}" }
-    p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$session}\0")?
+    let owner = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
+    p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$owner}\0")?
 }
 
 // Each reply triggers the next step. The current command never waits for it.
 fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, std.sys.IoError } {
     p.spare.waiting = 0
+    if p.spare.measuring {
+        // Without the window's id the new page asks for it again.
+        p.spare.measuring = false
+        if msg.opt_field("result")? is .Some(result) { p.spare.window = result.u64_or("windowId", 0)? }
+        if !p.headed && !p.spare.reused && p.spare.prepared && p.spare.window != 0 && !p.spare.session.is_empty() {
+            let bounds = window_bounds(p.spare.window, ViewportSize { width: 1280, height: 720 })
+            p.send_quietly("", bounds.method, bounds.params)?
+            p.send_quietly(p.spare.session, "Emulation.setDeviceMetricsOverride", DEFAULT_VIEWPORT_METRICS)?
+            p.spare.default_viewport = true
+        }
+        return
+    }
     if msg.opt_field("error")?.is_some() {
         // Fall back to an ordinary page. A claimed context itself is still valid.
+        if !p.spare.claimed && !p.spare.context.is_empty() {
+            p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(p.spare.context)}}")?
+        }
         p.spare = Spare {}
         return
     }
     let result = msg.field("result")?
     if p.spare.context.is_empty() {
         p.spare.context = result.field("browserContextId")?.as_str()?
-        p.spare_send("Target.createTarget", "{\"url\":\"about:blank\",\"background\":true,\"browserContextId\":${std.json.encode(p.spare.context)}}")?
+        p.spare_send("", "Target.createTarget", blank_target(p.spare.context))?
     } else if p.spare.target.is_empty() {
         p.spare.target = result.field("targetId")?.as_str()?
-        p.spare_send("Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
+        p.spare_send("", "Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
     } else if p.spare.session.is_empty() {
         p.spare.session = result.field("sessionId")?.as_str()?
         let session = p.spare.session.clone()
@@ -146,7 +187,17 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
             p.send_quietly(session, "Inspector.enable", "{}")?
             p.spare.prepared = true
         }
-        p.spare_send("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+        p.spare_send(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
+    } else if !p.is_blood {
+        p.spare.measuring = true
+        let query = window_query(p.spare.target)
+        p.spare_send("", query.method, query.params)?
+    } else if p.spare.prepared {
+        if !p.headed && !p.spare.reused {
+            p.send_quietly(p.spare.session, "Emulation.setDeviceMetricsOverride", DEFAULT_VIEWPORT_METRICS)?
+            p.spare.default_viewport = true
+        }
+        p.warm_spare_probe()?
     }
 }
 
@@ -156,6 +207,20 @@ priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     while p.spare.waiting != 0 {
         let raw = p.receive(deadline)?
         p.observe(std.json.Cursor.new(raw))?
+    }
+}
+
+fn Page.start_first_context(mut p: Page) needs { std.sys.Clock } fails { std.sys.IoError, BrowserError } {
+    if !p.warm_from_first || !p.interactive || p.engine != "chromium" || p.is_blood ||
+        p.attachment.shared || p.attachment.connected || p.attachment.multi || p.headed ||
+        p.attachment.extension || p.attachment.persistent || p.created != 0 ||
+        p.spare.waiting != 0 || !p.contexts.is_empty() || !p.spare.context.is_empty() { return }
+    try {
+        p.send_quietly("", "Target.setAutoAttach", PAGE_AUTO_ATTACH)?
+        p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => fail p.pipe_closed_error(),
+        e => fail e,
     }
 }
 
@@ -198,6 +263,7 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     let ctx = if context.is_empty() { "" } else { ",\"browserContextId\":${std.json.encode(context)}" }
     let target = ready.target.clone()
     let session = ready.session.clone()
+    let window = ready.window
     if session.is_empty() {
         p.creating = context.clone()
         defer { p.creating = "" }
@@ -206,8 +272,14 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
             session = std.mem.take(mut p.attachment.created_session)
             if session.is_empty() { fail BrowserError { message: "Extension did not attach the new tab" } }
         } else {
-            let attached = p.call("Target.attachToTarget", "{\"targetId\":\"$target\",\"flatten\":true}")?
-            session = std.json.Cursor.new(attached).field("sessionId")?.as_str()?
+            let steps: Vec<CdpStep> = [CdpStep { method: "Target.attachToTarget", params: "{\"targetId\":\"$target\",\"flatten\":true}" }]
+            // Only a viewport on Chromium needs the native window id.
+            let sized = !p.is_blood && p.context_emulation.get_view(context) is .Some(options) && options.viewport.is_some()
+            if sized { steps.push(window_query(target)) }
+            let replies = p.call_together(steps)?
+            if !replies[0].error.is_empty() { fail BrowserError { message: "Target.attachToTarget: ${replies[0].error}" } }
+            session = std.json.Cursor.new(replies[0].result).field("sessionId")?.as_str()?
+            if sized && replies[1].error.is_empty() { window = window_id(replies[1].result)? }
         }
     }
     p.tabs.insert(session.clone(), Tab { context: context.clone(), target })
@@ -218,22 +290,50 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     } else if !ready.prepared && !background {
         p.send_quietly(session, "Page.bringToFront", "{}")?
     }
-    p.initialize_page(context, session, ready.prepared)?
+    p.initialize_page(context, session, PageInit { prepared: ready.prepared, default_viewport: ready.default_viewport }, window)?
     p.created += 1
-    // Other clients of a shared browser would see the prepared page.
-    if p.interactive && p.created > 1 && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
-        p.spare_send("Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
+    // Other clients of a shared browser would see the prepared page. A reused
+    // context has prepared its own, and may never need a second context.
+    let start_spare = if p.warm_from_first { p.created >= 1 } else { p.created > 1 }
+    // Blood Browser opens a page faster than it can prepare one on the side.
+    if !p.is_blood && p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
+        p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
     }
     p.session.clone()
 }
 
+@derive(Copy)
+struct PageInit {
+    prepared: bool = false
+    default_viewport: bool = false
+}
+
 // Apply the context's settings to the selected Chromium page. Page is enabled.
-fn Page.initialize_page(mut p: Page, context: str, session: str, prepared: bool = false) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.quick {
+        p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(WATCH_RAF, false))?
+    }
     if p.page_has_touch(session) {
         p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
     }
-    p.initialize_page_emulation(context)?
+    if p.interactive {
+        if !init.prepared {
+            p.send_quietly(session, "Runtime.enable", "{}")?
+            p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
+            p.send_quietly(session, "Network.enable", "{}")?
+            p.send_quietly(session, "Log.enable", "{}")?
+            p.send_quietly(session, "Inspector.enable", "{}")?
+        }
+        // The renderer works on the commands above in the meantime. Workers of
+        // an existing page can attach right after watch_page_targets().
+        if p.created == 0 { p.detect_worker_readiness()? }
+        p.watch_page_targets(session)?
+    }
+    if p.mcp_console && !init.prepared { p.mcp_capture_enable(true)? }
+    // The reply to the last command also confirms the quiet ones before it.
+    p.finish_chromium_page(context, window, if init.prepared { CdpStep { session: session.clone(), method: "Page.bringToFront" } }
+        else { CdpStep { session: session.clone(), method: "Page.setLifecycleEventsEnabled", params: r#"{"enabled":true}"# } }, init.default_viewport)?
     p.start_video(session)?
     p.apply_initial_offline(context, session)?
     p.apply_http_auth(context, session, false)?
@@ -242,26 +342,10 @@ fn Page.initialize_page(mut p: Page, context: str, session: str, prepared: bool 
         // Leave the tab's focus emulation unchanged.
         p.attach_workers(session)?
     }
-    if p.interactive {
-        if p.created == 0 { p.detect_worker_readiness()? }
-        p.watch_page_targets(session)?
-        if !prepared {
-            let _ = p.call("Runtime.enable", "{}")?
-            let _ = p.call("Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
-            let _ = p.call("Network.enable", "{}")?
-            p.send_quietly(session, "Log.enable", "{}")?
-            p.send_quietly(session, "Inspector.enable", "{}")?
-        }
-    }
     p.apply_storage_overrides(context, session)?
     let clock = p.clock_source(session)
     if !clock.is_empty() { p.install_chromium_clock(clock, true)? }
     p.tracing.on_page_open(context, session)
-    if prepared {
-        let _ = p.call("Page.bringToFront", "{}")?
-    } else {
-        let _ = p.call("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
-    }
 }
 
 fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {
@@ -330,7 +414,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.file_choosers.remove(session)
     let _ = p.tabs.remove(session)
     let _ = p.open_dialogs.remove(session)
-    let _ = p.helpers.remove(session)
+    p.retire_helper(session)
     let _ = p.inputs.remove(session)
     let _ = p.scripts.remove(session)
     let _ = p.chromium_scripts.remove(session)
@@ -338,6 +422,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.dismissals.remove(session)
     let _ = p.selector_settings.remove(session)
     let _ = p.bound.remove(session)
+    let _ = p.bound.remove("ack $session")
     p.forget_worlds(session)
     if p.session == session {
         p.session = ""
@@ -361,7 +446,7 @@ priv fn Page.forget_worlds(mut p: Page, session: str) {
         let _ = p.worlds.remove(key)
         let _ = p.utility_worlds.remove(key)
         let _ = p.isolated.remove(key)
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
     }
 }
 

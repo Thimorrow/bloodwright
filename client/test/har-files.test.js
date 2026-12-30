@@ -3,9 +3,28 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { RequestTrace } from '../api-har.js';
 import { installHar } from '../har.js';
 import { checkRecordHar } from '../har-recorder.js';
 import { ZipArchive, ZipWriter } from '../har-zip.js';
+
+test('API trace cookies prefer valid Max-Age over Expires in either order', async t => {
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.method(Date, 'now', () => now);
+  const expires = 'Expires=Wed, 01 Jan 2031 00:00:00 GMT';
+  const headers = [`Max-Age=0; ${expires}`, `${expires}; Max-Age=60`, `Max-Age=60; ${expires}`,
+    `${expires}; Max-Age=1.5`, `Max-Age=; ${expires}`]
+    .map((attrs, i) => ({name:'Set-Cookie', value:`c${i}=1; ${attrs}`}));
+  const trace = new RequestTrace('test', 'cookies', '1.0');
+  const worker = {send:async method => method === 'storageState' ? {cookies:[]} : {status:200, headers}};
+  await trace._recording.fetch({worker, defaults:{extraHTTPHeaders:[]}, decode:async () => {},
+    payload:{method:'GET', url:'https://example.test/', headers:[], params:[]}});
+  const [entry] = trace._recording.contents().entries;
+  assert.deepEqual(entry.response.cookies.map(cookie => cookie.expires), [
+    '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z', '2026-01-01T00:01:00.000Z',
+    '2031-01-01T00:00:00.000Z', '2031-01-01T00:00:00.000Z',
+  ]);
+});
 
 async function directory(t) {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'blood-har-'));

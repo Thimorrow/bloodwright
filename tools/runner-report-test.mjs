@@ -56,6 +56,10 @@ try {
       test('retry <&>', async ({}, info) => {
         expect(readFileSync('events','utf8')).toContain('begin 6');
         expect(info.config.metadata.suite).toBe('public');
+        const mutate = function () { this.x++; return {x:this.x}; };
+        const expected = {x:1, toJSON:mutate};
+        expect({x:1, toJSON:mutate}).toEqual(expected);
+        expect(expected.x).toBe(1);
         expect(info.project.expect.timeout).toBe(1200);
         await info.attach('note',{body:'order '+info.retry});
         await test.step('save', async () => test.step('confirm', async () => {

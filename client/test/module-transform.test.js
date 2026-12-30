@@ -91,3 +91,29 @@ test('keeps import() in CommonJS output for functions which run in a page', () =
     assert.doesNotMatch(output, /__importStar\(require|__blood_import__/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('uses native module-typescript fast path for ordinary TS and falls back for enums and CJS+ESM mix', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-fast-ts-'));
+  try {
+    writeFileSync(join(dir, 'package.json'), '{}');
+    const plain = join(dir, 'plain.ts');
+    writeFileSync(plain, 'export const answer: number = 42;\n');
+    const plainResult = loadProjectModule(pathToFileURL(plain).href, { conditions: ['import'] }, () => { throw Error('unexpected next'); });
+    assert.equal(plainResult.format, 'module-typescript');
+
+    const withEnum = join(dir, 'enum.ts');
+    writeFileSync(withEnum, 'export enum Color { Red, Blue }\n');
+    const enumResult = loadProjectModule(pathToFileURL(withEnum).href, { conditions: ['import'] }, () => { throw Error('unexpected next'); });
+    assert.equal(enumResult.format, 'commonjs');
+
+    const mixed = join(dir, 'mixed.ts');
+    writeFileSync(mixed, 'import { join } from "node:path";\nexport const here = join(__dirname, "x");\n');
+    const mixedResult = loadProjectModule(pathToFileURL(mixed).href, { conditions: ['import'] }, () => { throw Error('unexpected next'); });
+    assert.equal(mixedResult.format, 'commonjs');
+
+    const ctsEsm = join(dir, 'esm.cts');
+    writeFileSync(ctsEsm, 'import { join } from "node:path";\nexport const p = join("a", "b");\n');
+    const ctsResult = loadProjectModule(pathToFileURL(ctsEsm).href, { conditions: ['import'] }, () => { throw Error('unexpected next'); });
+    assert.equal(ctsResult.format, 'commonjs');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -23,7 +23,7 @@ Ersetze `tests` durch deinen Testpfad. Ohne `chromium` installiert der zweite Be
 
 ### Aus dem Quellcode bauen
 
-Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
+Auf einem Mac mit Apple Silicon brauchst du [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Node 25.9.0 mit npm, Python 3 und Git. Die [Beispieldatei](examples/guest.spec.ts) importiert `@playwright/test` wie gewohnt.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -55,7 +55,7 @@ Installiere `blood-browser` separat im PATH oder setze `BLOOD_BROWSER` auf den P
 ./pw cli open --browser=blood
 ```
 
-In JavaScript kannst du `blood` aus `./client/index.js` importieren und mit `await blood.launch()` starten. Im Runner funktionieren auch `--project blood` und `use.browserName` mit dem Wert `'blood'`. Chromium bleibt Standard. `--browser all` führt weiterhin Chromium, Firefox und WebKit aus. Das Backend ist experimentell und unterstützt weder dauerhafte Profile noch eigene Startargumente. `browser.version()` liefert die CDP-Kompatibilitätsversion. Die installierte Version zeigt `blood-browser version`.
+In JavaScript kannst du `blood` aus `./client/index.js` importieren und mit `await blood.launch()` starten. Im Runner funktionieren auch `--project blood` und `use.browserName` mit dem Wert `'blood'`. Chromium bleibt Standard. `--browser all` führt weiterhin Chromium, Firefox und WebKit aus. Das Backend ist experimentell und unterstützt keine dauerhaften Profile. Eigene Startargumente sind auf die von Blood Browser unterstützten Schalter begrenzt (`--enable-features=WebMCP`, `--disable-features=WebMCP`, `--enable-features=IsolateSandboxedIframes`, `--site-per-process`, `--no-proxy-server`, `--disable-extensions`, `--enable-back-forward-cache`, `--disable-back-forward-cache`, `--window-size=<w>,<h>` im Bereich `1..16384`, `--lang=<code>`, `--user-agent=<druckbares ASCII>`, `--host-resolver-rules=MAP <*.test|*.example> 127.0.0.1` und `--page-memory-mb=<768..1536>`); unbekannte Schalter sowie `--user-data-dir` und `--remote-debugging-pipe` werden abgelehnt. `browser.version()` liefert die CDP-Kompatibilitätsversion. Die installierte Version zeigt `blood-browser version`.
 
 ## Neu einrichten
 
@@ -110,3 +110,7 @@ Die lokale Prüfung deckt einen Ausschnitt der API ab. Die Statusdatei kennzeich
 Die ersten beiden Befehle messen den [Formulartest](bench/fixture.html) mit und ohne Navigation. `series` misst je zehn Einträge im selben Tab. Die Messung speichert die Rohdaten neu. [Details zum Versuchsaufbau](bench/README.md).
 
 Der Referenzcode von Microsoft unterliegt der [Apache-Lizenz](tools/PLAYWRIGHT-LICENSE). Die zugehörigen [Hinweise](tools/PLAYWRIGHT-NOTICE) liegen bei. Browser, Microsoft-Checkout, lokale Profile und installierte npm-Pakete gehören nicht zum Quellarchiv.
+
+## Mitmachen
+
+Mit `./pw check` prüfst du alle drei Blood-Pakete inklusive Lint, ohne Browser herunterzuladen. Die [Anleitung für Beiträge](CONTRIBUTING.md) erklärt die Einrichtung, gezielte Tests und die CI für Forks. Melde Sicherheitsprobleme bitte [vertraulich](SECURITY.md).

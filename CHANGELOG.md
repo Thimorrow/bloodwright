@@ -15,12 +15,46 @@
 - Ctrl+C lets hooks, fixtures and global teardowns finish. A second Ctrl+C stops waiting.
 - Pending timers of a finished test no longer delay the run. Output of child processes with inherited stdio belongs to the test and no longer fails the run.
 
-- Traces of failed tests can be diagnosed offline. Test steps and browser actions share one time axis, `goto` lasts until its load state and records its error, and failed assertions show their message and source line. `trace open` reports incomplete traces and leaves nothing behind when an archive is broken.
-- Firefox traces contain console messages and page errors. Firefox and WebKit traces contain response bodies. DOM snapshots remain limited to Chromium.
-- `bloodwright install blood` downloads the tested Blood Browser 0.1.12 and verifies its checksum. `bloodwright agent blood` and `bloodwright mcp blood` now work in the npm package. Blood Browser is experimental and has no sandbox, so use it only for pages you trust.
+### Build
+
+- Updated the driver, runner and API service to Blood 0.0.26. The API service now decodes Brotli responses before sending them to the JavaScript client.
+
+### Performance
+
+- The runner can prepare the first private Chromium context during startup. Positive text assertions with a single expected value now observe DOM changes during the first two retry intervals when the timeout is at least 2500 ms or unlimited (0) and no abort signal or locator handler is present.
+- Added experimental Chromium options `BLOOD_ADAPTIVE_CLICKS=1` for stationary targets and `BLOOD_CLICK_ACK=1` for browser-side click confirmation. Both are off by default. `BLOOD_PREBUILT=1 ./pw test` skips the build check for prebuilt benchmark runs.
+
+- Clicks in Chromium wait for one animation frame instead of two. The target must keep its position for at least 17 ms. A target whose animation has just started still needs a second frame, except for transitions of colors, opacity and shadows, which move nothing. Hover, trial clicks, Firefox and WebKit keep the previous check.
+- Blood Browser applies the same rule without the minimum time. A click there waits for a real animation frame while the document is new or something is animated, and continues at once when the page is idle. It no longer prepares a spare page, which cost more time and memory than it saved.
+- Chromium and Blood Browser receive the DOM helper while a new document still loads, as long as tests query their documents.
+
+## 0.1.4
+
+### Test runner
+
+- With `fullyParallel`, idle workers can take over individual tests from a busy file. Serial groups and shared hooks stay together. The runner respects each project's worker limit.
+- Isolated runs list each file independently. Discovery failures include the failed import or process error. The runner no longer retries a failed import or shares discovery state with the first test.
+- Reused workers keep incompatible fixtures and different browsers apart. Dependent projects see files created or removed by their dependencies.
+- TypeScript configs and specs in CommonJS projects can resolve extensionless imports, `tsconfig` paths and `@playwright/test`. When both files exist, extensionless imports prefer `.js` over `.ts`, as in Playwright.
+- The loader handles auto-accessors, type-only exports, static JSON imports and CommonJS imports with URL suffixes. It uses Node's native TypeScript loader where possible and compiles files that need a transform.
+- Preloads in `NODE_OPTIONS`, including `--require` and `--import`, resolve and run from the project directory.
+
+### Traces and recordings
+
+- Failed assertions in offline traces show the message and source line. Steps and browser actions share a timeline. Navigation spans include the wait for the requested load state and any error.
+- Firefox traces include console messages and page errors. Firefox and WebKit traces include response bodies. DOM snapshots remain limited to Chromium.
+- `trace open` reports incomplete traces and cleans up after a broken archive.
+- Browser and API HAR recordings use a valid cookie `Max-Age` even when `Expires` comes later in the header.
+
+### Browsers and CLI
+
+- `bloodwright install blood` verifies the checksum of Blood Browser 0.1.12. The npm package now supports `bloodwright agent blood` and `bloodwright mcp blood`. Blood Browser is experimental and has no sandbox. Use it only for trusted pages.
+- Interactive locator generation supports Python, Java and C#.
+- The CLI loads fewer modules at startup. Chromium batches page setup, and reused contexts can reset a single page. Chromium keeps its default network service isolation on Linux.
+- Fixed clicks that close the page during `mousedown` and a WebKit race when a popup closes during an offline update. The 16 ms click stability check now requires `BLOOD_FAST_FRAMES=1`.
+- Unicode line and paragraph separators in JSON payloads no longer split driver replies.
 
 ## 0.1.3
-
 - Bloodwright runs on Node 24 LTS from 24.11.0 as well as on Node 25.9.0 and later.
 - Chromium accepts common Linux and container launch arguments such as `--disable-dev-shm-usage` and `--use-gl=angle`. `--no-sandbox` works only if you pass it yourself. The sandbox stays on by default.
 - Bloodwright finds browsers in the standard Playwright caches. If no cache has the pinned revision, it uses the newest one in the first cache with that browser.

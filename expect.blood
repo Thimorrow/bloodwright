@@ -2,7 +2,7 @@ namespace playwright
 
 // A check and its mutation subscription run in the same tab task. This also
 // samples CSS-only changes. Blood owns the deadline across document changes.
-priv const EXPECT: str = r#"(async function(selector, options, timeout, frozen, scriptsDisabled) {
+const EXPECT: str = r#"(async function(selector, options, timeout, frozen, scriptsDisabled) {
     const {dom} = this
     const {expression, isNot} = options
     if (options.propertyWire !== undefined) options.expectedValue = this.__bh.decode(options.propertyWire)
@@ -472,7 +472,7 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         let lost = false
         let outcome = try {
             let inner = p.descend(selector, "")?
-            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return $EXPECT.call(this,${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
+            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return this.expect(${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.
                 let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?

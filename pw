@@ -12,6 +12,26 @@ ensure_driver() {
         fi
     done
 }
+ensure_blood() {
+    need_driver=0
+    for source in ./*.blood; do
+        if [ ! -x ./form-test ] || [ "$source" -nt ./form-test ]; then need_driver=1; break; fi
+    done
+    need_runner=0
+    for source in runner/*.blood; do
+        if [ ! -x ./runner/runner ] || [ "$source" -nt ./runner/runner ]; then need_runner=1; break; fi
+    done
+    need_api=0
+    for source in api/*.blood api/package.lock; do
+        if [ ! -x ./api/api ] || [ "$source" -nt ./api/api ]; then need_api=1; break; fi
+    done
+    runner_build= api_build=
+    if [ "$need_runner" -eq 1 ]; then (cd runner && blood build --release) >&2 & runner_build=$!; fi
+    if [ "$need_api" -eq 1 ]; then (cd api && blood build --release) >&2 & api_build=$!; fi
+    if [ "$need_driver" -eq 1 ]; then blood build --release -o form-test >&2; fi
+    if [ -n "$runner_build" ]; then wait "$runner_build"; fi
+    if [ -n "$api_build" ]; then wait "$api_build"; fi
+}
 build_blood() {
     # The compiler uses one core, so build the three projects side by side.
     (cd runner && blood build --release) >&2 & runner_build=$!
@@ -77,6 +97,16 @@ case "${1:-help}" in
         # Sessions and output files belong to the caller's workspace.
         cd "$caller"
         exec node "$root/client/cli/main.js" "$@" ;;
+    check)
+        if [ "$#" -ne 1 ]; then echo "Usage: ./pw check" >&2; exit 2; fi
+        if ! command -v blood >/dev/null 2>&1; then
+            echo "Install Blood 0.0.26 and add it to PATH. See CONTRIBUTING.md." >&2
+            exit 1
+        fi
+        for package in . runner api; do
+            echo "Checking $package"
+            (cd "$package" && blood check && blood lint) || exit 1
+        done ;;
     build) build_blood ;;
     run-server)
         ensure_driver
@@ -106,8 +136,14 @@ case "${1:-help}" in
         exec node "$root/client/merge-reports.mjs" "$@" ;;
     test)
         shift
-        build_blood
-        exec node client/project-cli.mjs "$caller" "$@" ;;
+        if [ "${BLOOD_PREBUILT:-0}" = 1 ]; then
+            for binary in "${BLOOD_DRIVER:-./form-test}" "${BLOOD_RUNNER:-./runner/runner}" ./api/api; do
+                if [ ! -x "$binary" ]; then echo "Missing prebuilt binary: $binary" >&2; exit 1; fi
+            done
+        else
+            ensure_blood
+        fi
+        NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$PWD/.blood/node-cache}" exec node client/project-cli.mjs "$caller" "$@" ;;
     verify)
         : "${CHROMIUM:?Run ./pw install or set CHROMIUM}"
         : "${FIREFOX:?Run ./pw install or set FIREFOX}"
@@ -191,6 +227,6 @@ case "${1:-help}" in
         fi
         python3 tools/upstream_inventory.py "$ref" --status tools/status.json ;;
     help|--help|-h)
-        echo "Usage: ./pw install [blood | --reference | --headed] | run-server [options] | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
+        echo "Usage: ./pw install [blood | --reference | --headed] | run-server [options] | check | build | agent [ENGINE] | mcp [ENGINE [--origin URL]] | cli COMMAND... | codegen [OPTIONS] [URL] | bench agent|suite|workflow|mcp | test [--browser all] [--json] PATH... | merge-reports [--reporter NAMES] [DIR] | verify | inventory | xray [--live] [--paired SUITE] [--audit DIR] | discovery [--suite NAME] | gaps [--json] | probe [--run] | conformance" ;;
     *) echo "Unknown command. Run ./pw help" >&2; exit 2 ;;
 esac

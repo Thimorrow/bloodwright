@@ -29,7 +29,7 @@ Replace `tests` with your test path. Omit `chromium` to install all three browse
 
 ### Build from source
 
-On Apple Silicon macOS, install [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
+On Apple Silicon macOS, install [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Node 25.9.0 with npm, Python 3 and Git. Put `blood` and `node` on your PATH. The driver uses POSIX pipes. [Linux CI](.github/workflows/ci.yml) exercises Chromium on x86-64.
 
 ```sh
 git clone https://github.com/Thimorrow/bloodwright.git
@@ -85,7 +85,7 @@ Discovery imports test modules and runs their top-level code. An API inventory e
 ./pw cli open --browser=blood
 ```
 
-In JavaScript, import `blood` from `./client/index.js` and call `await blood.launch()`. You can also select `--project blood` or set `use.browserName` to `'blood'`. Chromium remains the default. `--browser all` runs Chromium, Firefox and WebKit. Blood Browser support is experimental. Persistent profiles and custom launch arguments are unsupported. `browser.version()` returns the CDP compatibility version. Run `blood-browser version` for the installed release.
+In JavaScript, import `blood` from `./client/index.js` and call `await blood.launch()`. You can also select `--project blood` or set `use.browserName` to `'blood'`. Chromium remains the default. `--browser all` runs Chromium, Firefox and WebKit. Blood Browser support is experimental. Persistent profiles are unsupported. Custom launch arguments are limited to Blood Browser's supported switches (`--enable-features=WebMCP`, `--disable-features=WebMCP`, `--enable-features=IsolateSandboxedIframes`, `--site-per-process`, `--no-proxy-server`, `--disable-extensions`, `--enable-back-forward-cache`, `--disable-back-forward-cache`, `--window-size=<w>,<h>` with `1..16384`, `--lang=<code>`, `--user-agent=<printable ASCII>`, `--host-resolver-rules=MAP <*.test|*.example> 127.0.0.1`, and `--page-memory-mb=<768..1536>`); unknown switches, `--user-data-dir`, and `--remote-debugging-pipe` are refused. `browser.version()` returns the CDP compatibility version. Run `blood-browser version` for the installed release.
 
 Results with 0.1.12 on an Apple silicon Mac, December 2026:
 
@@ -188,4 +188,4 @@ These small local tests measure a workflow. They do not establish a general lang
 
 ## Contributing
 
-Start with [the roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [repository instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports. See the [release checklist](RELEASING.md) before distributing a source archive.
+Run `./pw check` to check and lint the Blood packages without downloading browsers. The [contribution guide](CONTRIBUTING.md) covers setup, focused tests and fork CI. See the [roadmap](ROADMAP.md) and [instructions for coding agents](AGENTS.md). Use the [security policy](SECURITY.md) for sensitive reports. See the [release checklist](RELEASING.md) before distributing a source archive.

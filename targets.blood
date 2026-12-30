@@ -11,6 +11,77 @@ fn Page.send_quietly(mut p: Page, session: str, method: str, params: str) fails 
     p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$owner}\0")?
 }
 
+// Several Chromium commands which do not depend on each other's results.
+// Without a session the browser itself answers.
+struct CdpStep { session: str = "", method: str, params: str = "{}" }
+
+struct CdpReply { result: str = "{}", error: str = "" }
+
+// Send all steps at once and wait for every reply. Chromium handles them in
+// this order. A rejected step does not stop the later ones, so callers have
+// to check each reply.
+fn Page.call_together(mut p: Page, steps: Vec<CdpStep>) -> Vec<CdpReply> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if steps.is_empty() { return [] }
+    let ids: Vec<u64> = []
+    let requests = ""
+    // Browser commands can still succeed when the selected page goes away.
+    let page = ""
+    for step in steps {
+        if step.session == p.session { page = p.session.clone() }
+        p.id += 1
+        ids.push(p.id)
+        let owner = if step.session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(step.session)}" }
+        requests = "$requests{\"id\":${p.id},\"method\":\"${step.method}\",\"params\":${p.default_scope(step.method, step.params)}$owner}\0"
+    }
+    p.write_pipe(requests)?
+    let replies = Map.new<u64, CdpReply>()
+    try { p.collect_replies(ids, page, mut replies)? } catch {
+        e => {
+            // Nobody waits for the others any more.
+            for id in ids { if !replies.contains(id) { let _ = p.quiet.insert(id) } }
+            fail e
+        }
+    }
+    let ordered: Vec<CdpReply> = []
+    for id in ids { ordered.push(replies.get_cloned(id) ?? CdpReply {}) }
+    ordered
+}
+
+// The same limits and interruptions as in Page.call().
+priv fn Page.collect_replies(mut p: Page, ids: Vec<u64>, page: str, mut replies: Map<u64, CdpReply>) needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let limit = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 30000000000 }
+    let deadline = std.sys.Clock.now() + limit
+    while replies.len() < ids.len() {
+        if !p.open_dialogs.is_empty() && p.call_timeout_ms == 0 { deadline = std.sys.Clock.now() + 40000000000 }
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { message } => {
+                if p.call_timeout_ms > 0 { fail BrowserError { message: "Timeout ${p.call_timeout_ms}ms exceeded" } }
+                fail BrowserError { message }
+            },
+            e => fail e,
+        }
+        let msg = std.json.Cursor.new(frame)
+        let id = msg.u64_or("id", 0)?
+        if ids.contains(id) {
+            let reply = if msg.opt_field("error")? is .Some(err) { CdpReply { error: err.field("message")?.as_str()? } }
+                else { CdpReply { result: std.text.from_utf8_slice(msg.field("result")?.raw()?)? } }
+            replies.insert(id, reply)
+            deadline = std.sys.Clock.now() + limit
+            continue
+        }
+        p.observe(msg)?
+        if p.mcp_dialogs && !p.mcp_modal_kind.is_empty() {
+            for waiting in ids { if !replies.contains(waiting) { let _ = p.quiet.insert(waiting) } }
+            return
+        }
+        if page.is_empty() { continue }
+        if p.has_crashed(page) { fail BrowserError { message: "Page crashed" } }
+        if page != p.session { fail BrowserError { message: "Target page, context or browser has been closed" } }
+    }
+}
+
 // WebKit wraps commands for a page target. The inner reply arrives separately.
 struct WebKitCommand { method: str, params: str = "{}" }
 
@@ -289,7 +360,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
         let key = "$source ${msg.field("params")?.str_or("frameId", "")?}"
         let _ = p.utility_worlds.remove(key)
         let _ = p.worlds.remove(key)
-        let _ = p.helpers.remove(key)
+        p.retire_helper(key)
         return
     }
     if method != "Runtime.executionContextCreated" { return }
@@ -323,7 +394,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
         return
     }
     p.worlds.insert(key.clone(), world)
-    let _ = p.helpers.remove(key)
+    p.retire_helper(key)
 }
 
 priv const OWNER: str = r#"function(path) {

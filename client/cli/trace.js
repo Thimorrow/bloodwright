@@ -589,7 +589,6 @@ export async function loadTrace(cwd = process.cwd()) {
         const snapshot = event.snapshot;
         if (!snapshot) continue;
         if (snapshot.pageId) pages.add(snapshot.pageId);
-        const index = snapshots.length;
         snapshots.push(snapshot);
         if (snapshot.resourceOverrides) {
           for (const override of snapshot.resourceOverrides) {

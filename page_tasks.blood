@@ -12,7 +12,8 @@ struct PageTask {
 }
 
 fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_session: Option<str> = .None) -> str
-    fails { std.sys.IoError, BrowserError } {
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.id + 1
     if p.engine == "webkit" {
         p.send_target(p.session, p.document()?.target, WebKitCommand { method: method.clone(), params: params.clone() })?
@@ -25,7 +26,39 @@ fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_sessi
     }
     let context = if p.tabs.get_view(p.session) is .Some(tab) { tab.context.clone() } else { "" }
     p.page_tasks.insert(id, PageTask { context, page: p.session.clone(), kind: kind.clone() })
+    // Most content writes, evaluations and local navigations finish within a
+    // millisecond. Returning the result directly avoids a follow-up page.poll
+    // round trip while still yielding immediately on dialogs, routes or slow calls.
+    let deadline = std.sys.Clock.now() + 2000000
+    while p.open_dialogs.is_empty() && p.paused_routes.is_empty() {
+        let .Some(current) = p.page_tasks.get_view(id) else {
+            fail BrowserError { message: "Target page, context or browser has been closed" }
+        }
+        if !current.reply.is_empty() { return p.finish_task(id)? }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let _ = p.pump_within(deadline - now)?
+    }
+    if p.page_tasks.get_view(id) is .Some(current) && !current.reply.is_empty() {
+        return p.finish_task(id)?
+    }
     "pending:$id"
+}
+
+priv fn Page.finish_task(mut p: Page, id: u64) -> str
+    fails { BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(done) = p.page_tasks.remove(id) else { fail BrowserError { message: "Unknown page operation" } }
+    let response = std.json.Cursor.new(done.reply)
+    if response.opt_field("error")? is .Some(error) {
+        fail BrowserError { message: error.str_or("message", "Browser operation failed")? }
+    }
+    let result = std.text.from_utf8_slice(response.field("result")?.raw()?)?
+    if done.kind == "navigate" { return "navigation:${navigation_loader(p.engine, result)?}" }
+    let remote = remote_result(result)?
+    if done.kind == "handle" { return remote.field("value")?.as_str()? }
+    if done.kind == "content" { return "content" }
+    if remote.opt_field("value")? is .Some(value) { return std.text.from_utf8_slice(value.raw()?)? }
+    ""
 }
 
 fn Page.task_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json.Bad, std.Malformed } {
@@ -64,24 +97,14 @@ fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
     }
     let .Some(current) = p.page_tasks.get_view(id) else { fail BrowserError { message: "Target page, context or browser has been closed" } }
     if current.reply.is_empty() { return "pending:$id" }
-    let .Some(done) = p.page_tasks.remove(id) else { fail BrowserError { message: "Unknown page operation" } }
-    let response = std.json.Cursor.new(done.reply)
-    if response.opt_field("error")? is .Some(error) {
-        fail BrowserError { message: error.str_or("message", "Browser operation failed")? }
-    }
-    let result = std.text.from_utf8_slice(response.field("result")?.raw()?)?
-    if done.kind == "navigate" { return "navigation:${navigation_loader(p.engine, result)?}" }
-    let remote = remote_result(result)?
-    if done.kind == "handle" { return remote.field("value")?.as_str()? }
-    if done.kind == "content" { return "content" }
-    if remote.opt_field("value")? is .Some(value) { return std.text.from_utf8_slice(value.raw()?)? }
-    ""
+    p.finish_task(id)?
 }
 
 // Read an existing world without implicitly attaching a frame or waiting for
 // the next document. A stale context must never select the new main world.
 fn Page.raw_evaluate(mut p: Page, frame: str, expression: str) -> str
-    fails { BrowserError, std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
     let key = "${p.session} $target"
     let source: Option<str> = .None

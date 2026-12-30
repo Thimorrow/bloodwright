@@ -4,7 +4,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createInterface } from 'node:readline';
 import { browserExecutablePath, findExecutable, fixtureBrowsers } from './browser-types.js';
 
 export { browserExecutablePath, fixtureBrowsers };
@@ -28,6 +27,29 @@ const inspections = new Set(['events','frameTree','expect','count','url','title'
   'textContent','inputValue','innerHTML','innerText','getAttribute','boundingBox','allInnerTexts','allTextContents',
   'isVisible','isChecked','isEnabled','isDisabled','isEditable']);
 const yieldsToRoutes = method => inspections.has(method) || method.startsWith('handle.');
+
+// Unlike readline, split only on LF. U+2028 and U+2029 are valid inside a JSON
+// string. A partial line stays in chunks, so large replies are joined once.
+function readLines(stream, receive) {
+  let partial = [];
+  stream.on('data', chunk => {
+    let start = 0;
+    for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+      if (!partial.length) {
+        receive(chunk.toString('utf8', start, end));
+        continue;
+      }
+      partial.push(chunk.subarray(start, end));
+      const line = Buffer.concat(partial).toString('utf8');
+      partial = [];
+      receive(line);
+    }
+    if (start < chunk.length) partial.push(chunk.subarray(start));
+  });
+  stream.on('end', () => {
+    if (partial.length) receive(Buffer.concat(partial).toString('utf8'));
+  });
+}
 
 const FIREFOX_PREF_NAME = /^[A-Za-z0-9_.-]{1,256}$/;
 
@@ -111,6 +133,9 @@ export class Driver {
     this.engine = engine === 'blood' ? 'chromium' : engine;
     this.#onClose = onClose;
     const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
+    delete env.BLOOD_CLICK_BINDING;
+    if (engine === 'chromium' && env.BLOOD_CLICK_ACK === '1')
+      env.BLOOD_CLICK_BINDING = '__bwClick_' + randomUUID().replaceAll('-', '');
     delete env.BLOOD_REFERENCE_PROXY_PORT;
     delete env.BLOOD_FIREFOX_PREFS;
     if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)
@@ -184,22 +209,24 @@ export class Driver {
         this.debuggingEndpoint = endpoint.promise;
         child.once('close', () => endpoint.resolve(undefined));
       }
-      const stderr = createInterface({input:child.stderr, crlfDelay:Infinity});
-      stderr.on('line', line => {
+      readLines(child.stderr, line => {
+        if (line.endsWith('\r')) line = line.slice(0, -1);
         if (endpoint && line.startsWith('DevTools listening on ')) {
           const match = /^DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)(\/devtools\/browser\/[a-f0-9-]+)$/.exec(line);
           if (match && fixed === '--remote-debugging-port=' + match[1]) endpoint.resolve([match[1], match[2]]);
         }
         if (setup?.persistent && !line.includes(':INFO:CONSOLE:') && line.includes('Failed to create a ProcessSingleton'))
           this.#profileConflict = true;
-        const sig = line.match(/Browser error: \w+ ended by signal (\d+)/);
-        if (sig) this._browserSignal = Number(sig[1]);
-        const code = line.match(/Browser error: \w+ exit code (\d+)/);
-        if (code) this._browserExitCode = Number(code[1]);
+        if (line.includes('Browser error: ')) {
+          const sig = line.match(/Browser error: \w+ ended by signal (\d+)/);
+          if (sig) this._browserSignal = Number(sig[1]);
+          const code = line.match(/Browser error: \w+ exit code (\d+)/);
+          if (code) this._browserExitCode = Number(code[1]);
+        }
         if (!line.includes(':INFO:CONSOLE:') || !line.includes(this.#contentPrefix))
           process.stderr.write(line + '\n');
       });
-      stderr.on('error', error => this.#fail(error));
+      child.stderr.on('error', error => this.#fail(error));
     }
     this.#exited = new Promise(resolve => {
       child.once('close', (code, signal) => {
@@ -209,8 +236,7 @@ export class Driver {
         resolve(code);
       });
     });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    for (const stream of [child, lines])
+    for (const stream of [child, child.stdout])
       stream.on('error', error => this.#fail(error));
     child.stdin.on('error', error => {
       // On EPIPE the driver may have already written a final browserClosed
@@ -220,8 +246,8 @@ export class Driver {
       // A driver can also close stdin and stay alive without a diagnostic.
       setTimeout(() => { if (!this.#failure) this.#fail(error); }, 1000).unref();
     });
-    lines.on('line', line => this.#receive(line));
-    lines.on('close', () => {
+    readLines(child.stdout, line => this.#receive(line));
+    child.stdout.on('end', () => {
       if (!this.#shutdownAcknowledged)
         this.#fail(new Error('Blood driver closed stdout unexpectedly'));
     });
@@ -378,18 +404,18 @@ export class Driver {
     const location = this.#traceLocation.getStore();
     if (location && this.contexts.get(context)?.tracing?._recording)
       request.location = JSON.stringify(location);
-    if (Object.values(request).some(field => typeof field !== 'string'))
+    if (typeof method !== 'string' || typeof context !== 'string' || typeof page !== 'string' ||
+        typeof selector !== 'string' || typeof value !== 'string')
       throw new TypeError(`${method} requires string arguments`);
     this.#nextId++;
     const reply = { id, method, page, ...Promise.withResolvers() };
     this.#pending = reply;
-    const written = new Promise((resolve, reject) => {
-      this.#child.stdin.write(JSON.stringify(request) + '\n', error => {
-        if (!error || error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') resolve();
-        else reject(error);
-      });
+    // A lost pipe may still deliver a final diagnostic. The stdin error
+    // handler gives it time. Any other write failure ends this command.
+    this.#child.stdin.write(JSON.stringify(request) + '\n', error => {
+      if (error && error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') reply.reject(error);
     });
-    const [result] = await Promise.all([reply.promise, written]);
+    const result = await reply.promise;
     // Deliver the notification in the caller's async context. The pipe
     // reader belongs to the first attempt that opened this browser.
     if (reply.artifact) {

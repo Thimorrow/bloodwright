@@ -9,14 +9,14 @@ import { dirname, join, resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '../..');
 const windows = process.platform === 'win32';
 if (!windows && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw Error('Build on Apple Silicon with Docker');
-const version = '0.1.3';
+const version = '0.1.4';
 const stage = mkdtempSync(join(tmpdir(), 'bloodwright-'));
 const output = join(root, 'artifacts');
 const run = (cmd, args, cwd = stage) => execFileSync(cmd, args, {cwd, stdio:'inherit'});
 try {
   const files = execFileSync('git', ['ls-files', '-z'], {cwd:root, encoding:'utf8'}).split('\0');
   for (const file of files) {
-    if (!/^(?:(?:runner\/|api\/)?[^/]+\.blood|client\/(?!test\/).+\.(?:js|mjs|cjs)|client\/cli\/(?:SKILL\.md|dashboard\.html|annotation\.html)|client\/package\.json|LICENSE|NOTICE|tools\/engines.sh)$/.test(file)) continue;
+    if (file !== 'api/package.lock' && !/^(?:(?:runner\/|api\/)?[^/]+\.blood|client\/(?!test\/).+\.(?:js|mjs|cjs)|client\/cli\/(?:SKILL\.md|dashboard\.html|annotation\.html)|client\/package\.json|LICENSE|NOTICE|tools\/engines.sh)$/.test(file)) continue;
     mkdirSync(dirname(join(stage, file)), {recursive:true});
     copyFileSync(join(root, file), join(stage, file));
   }
@@ -48,7 +48,7 @@ try {
         return '"bloodwright-spec-host"';
       }));
     }
-    if (hosts !== 6) throw Error('Review runner host entry points before packaging');
+    if (hosts !== 8) throw Error('Review runner host entry points before packaging');
     mkdirSync(join(stage,'libexec'));
     writeFileSync(join(stage,'libexec/bloodwright-spec-host'), "#!/usr/bin/env node\nimport('../client/spec-host.mjs');\n", {mode:0o755});
     for (const arch of ['arm64','x64']) {

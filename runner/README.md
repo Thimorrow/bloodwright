@@ -46,7 +46,7 @@ Der öffentliche Einstieg ist `./pw test`. Das native Programm `runner/runner` b
 ```
 
 - Vorhandene Datei- und Ordnerpfade haben Vorrang. Andernfalls gilt der Filter als regulärer Ausdruck. Mit `Datei:Zeile` oder `Datei:Zeile:Spalte` lässt sich ein Test oder eine ganze `describe`-Gruppe auswählen. Die Optionen eines inneren `test.use` gelten auch für die Fixtures äußerer `beforeEach`- und `afterEach`-Hooks.
-- Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt. Bei `--fully-parallel` können Tests einer `serial`-Gruppe noch auf mehrere Worker verteilt werden. Solche Dateien bis dahin ohne `fullyParallel` ausführen.
+- Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker; freie Worker übernehmen noch ungestartete Dateien von ausgelasteten kompatiblen Workern. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt.
 - Projekte laufen nacheinander. Änderungen der Prozessumgebung aus Setup-Tests erreichen ihre abhängigen Projekte und das zugehörige Teardown-Projekt. Die Übergabe erfolgt über das temporäre Laufverzeichnis. Der Reporter erhält diese Daten nicht. Bei mehreren Schreibern zählt die Reihenfolge im Ergebnis.
 - `maxFailures` begrenzt unerwartete Fehler über die Projekte hinweg. Teardown-Projekte bleiben ausführbar. `globalTimeout` oder `--global-timeout` begrenzt den Lauf einschließlich Serverstart und asynchronem Setup. Synchron blockierender Konfigurationscode kann die Ausführung des Timers verhindern. Der native Runner überwacht den Testprozess zusätzlich. `--shard` teilt wie Playwright alle Tests aller Projekte gemeinsam auf. Dateien und `serial`-Gruppen bleiben zusammen, abhängige Setup-Projekte laufen in jedem Shard. `PWTEST_SHARD_WEIGHTS=60:40` gewichtet die Teile.
 - `--last-failed` nutzt den letzten Lauf. Die Datei `.last-run.json` liegt im `outputDir` des ersten gewählten Projekts und verwendet das Format von Playwright. Eine Datei gilt für alle Projekte. `--last-failed-file`, `PLAYWRIGHT_LAST_RUN_OUTPUT_FILE` oder `BLOOD_LAST_FAILED_FILE` nennen einen anderen Pfad. Tests, die wegen eines früheren Fehlers nicht liefen, werden ebenfalls wiederholt.
@@ -263,6 +263,23 @@ Der Runner endet mit 0 bei Erfolg, 1 bei einem Fehler oder einer leeren Auswahl 
 
 ## Parallele Ausführung
 
+Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1 ./pw test` verlangt vorhandene ausführbare Programme, ohne ihre Aktualität zu prüfen. Nach Änderungen erneut bauen.
+
+Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen mit einem einzelnen Erwartungswert und einem Timeout von mindestens 2500 ms oder ohne Zeitlimit (0) beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
+
+`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+
+Für einen Vergleich im Projektverzeichnis übernimmt der Agent-Benchmark `BLOOD_ADAPTIVE_CLICKS` und setzt `BLOOD_FAST_FRAMES=0`. Beide Läufe messen den gesamten Ablauf aus Ausfüllen, Klicken und Textprüfung.
+
+```sh
+BLOOD_ADAPTIVE_CLICKS=0 ./pw bench agent --browser chromium --rounds 3
+BLOOD_ADAPTIVE_CLICKS=1 ./pw bench agent --browser chromium --rounds 3
+```
+
+Zwei andere Benchmarks eignen sich dafür nicht. `./pw bench suite` entfernt alle geerbten `BLOOD_`-Variablen. `./run.sh series` erzwingt `BLOOD_FAST_FRAMES=1` und deaktiviert damit adaptive Klicks.
+
+`BLOOD_CLICK_ACK=1` aktiviert für den Node-Client eine experimentelle Klickbestätigung. Der Treiber registriert beim ersten geeigneten Klick einer Seite eine CDP-Bindung mit zufälligem Namen. Der Browser räumt bei einem erfolgreichen einfachen Klick ohne Navigationsentscheidung den Ereignislistener auf und bestätigt den aktuellen Versuch. Fehlt die passende Bestätigung, fragt der Treiber wie bisher nach. Dadurch entfallen einzelne Protokollaufrufe, es entstehen aber auch neue Befehle und Ereignisse. Die Option ist standardmäßig ausgeschaltet.
+
 Die Erkennung läuft seriell. Jeder ausgewählte Test belegt pro Browser einen Platz, auch wenn mehrere Tests in derselben Datei stehen. Ein ausführbares Programm belegt unabhängig von `--browser` genau einen Platz. Wiederholungen laufen nacheinander auf demselben Platz. Sobald ein Platz frei wird, kann der nächste Test starten. Die Wartezeit zählt nicht zum Timeout.
 
 Ohne Browserwiederverwendung startet jeder JS/TS-Versuch einen eigenen Browser. Über den Client kann ein Test mehrere Kontexte und Seiten im selben Browser anlegen. Parallel laufende Tests müssen gemeinsam genutzte Ressourcen wie Dateien und Ports selbst koordinieren.
@@ -273,7 +290,7 @@ Mit einem Worker ohne Browserwiederverwendung meldet der Runner jedes Ergebnis s
 
 ## Reine Programme
 
-Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.24 und es ist kein Node erforderlich.
+Andere ausführbare Dateien startet der Runner ohne Argumente. Dafür genügt Blood 0.0.26 und es ist kein Node erforderlich.
 
 ```sh
 cd runner

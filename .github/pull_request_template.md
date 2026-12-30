@@ -1,13 +1,11 @@
-## Change and motivation
+## What changes and why?
 
-## Test evidence
+<!-- Include a small reproduction, the previous result and the expected behavior. Link any related issue. -->
 
-- [ ] Checked the build and types
-- [ ] Added or updated tests for the changed behavior
-- [ ] Listed tested browser engines and any gaps
-- [ ] Updated public documentation and changelog where relevant
-- [ ] Checked redistribution rights and notices for imported code and removed sensitive data from examples and logs
+## How did you check it?
 
-## Decision impact
+<!-- Commands and results, browser versions where relevant, and anything you couldn't run. See CONTRIBUTING.md for focused checks. For docs, mention the examples or links you checked. -->
 
-State whether this changes an existing decision, proposes a new one, or has no impact. Include the benchmark method for performance claims.
+## Compatibility and scope
+
+<!-- Delete this section if it doesn't apply. Mention API or design decisions, tests, declarations, docs and changelog updates. Include benchmark methodology for speed claims and source notices for imported code. -->

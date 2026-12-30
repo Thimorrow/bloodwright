@@ -2,12 +2,15 @@ namespace playwright
 
 // A private remote object per document. No state is installed on window.
 // The DOM library is compiled into the binary. Only user data is JSON encoded.
-const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false) => {
+const SELECT_HEAD: str = r#"((probe, browserName, customEngines = [], isUnderTest = false, scriptsDisabled = false, testIdAttributeName = 'data-testid', isUtilityWorld = false, isInteractive = false, extension = null, warmLayout = false, fastFrames = false, isBlood = false) => {
     const module = {}
     const { Event, MouseEvent, KeyboardEvent, InputEvent, CustomEvent, Node, Map, Set } = globalThis
 "#
 
 const SELECT_TAIL: str = r#"
+    // Highlights and other rarely used parts of the library can follow later.
+    probe.extend = module.link
+    if (extension) module.link(extension)
     const dom = new (module.exports.InjectedScript())(globalThis, {
         isUnderTest, sdkLanguage: 'javascript', browserName, frameSeq: 1,
         testIdAttributeName, stableRafCount: 1, isUtilityWorld, customEngines: isUtilityWorld ? customEngines.filter(e => e.contentScript) : customEngines
@@ -16,6 +19,8 @@ const SELECT_TAIL: str = r#"
     probe.interactive = isInteractive
     probe.dom = dom
     probe.browserName = browserName
+    probe.fastFrames = fastFrames
+    probe.isBlood = isBlood
     // The private handle serializer also uses Map after evaluating page code.
     // Give the bundled runtime the original constructor without restoring globals.
     const compile = probe.compile
@@ -250,6 +255,11 @@ const SELECT_TAIL: str = r#"
         if (method.startsWith('is')) return String(this.dom.elementState(el,method.slice(2).toLowerCase(),frameVisible && this.frameVisible(el)).matches)
         throw Error('Unknown read ' + method)
     }
+    if (warmLayout && document.body) {
+        document.body.getBoundingClientRect()
+        probe.select('body')
+        dom.elementState(document.body, 'visible', true)
+    }
     return probe
 })"#
 
@@ -265,28 +275,130 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
-    let _ = p.helpers.remove("${p.session} utility")
+    p.retire_helper("${p.session} utility")
     if engines != previous.engines {
-        let _ = p.helpers.remove(p.session)
-    } else if p.helpers.get_cloned(p.session) is .Some(handle) {
+        p.retire_helper(p.session)
+    } else if p.helpers.contains(p.session) {
+        let handle = p.probe()?
         let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
     }
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
 }
 
+// The rarely used part of the DOM library, as a function for probe.extend().
+fn dom_extension() -> str { DOM_SCRIPT[DOM_EXTENSION_START..DOM_EXTENSION_END].clone() }
+
+// Every document receives these scripts. Leave out indentation and comments.
+// None of them has a string or template that continues on another line.
+priv fn compact_script(source: str) -> str {
+    let lines: Vec<str> = []
+    for line in source.split("\n") {
+        let text = line.trim()
+        if !text.is_empty() && !text.starts_with("//") { lines.push(text) }
+    }
+    std.text.join(lines, "\n")
+}
+
 // Cache the JSON-escaped static body once per browser process so creating a
 // new document probe only encodes the small per-page settings suffix.
 fn Page.dom_expression_json(mut p: Page, utility: bool = false) -> str {
+    let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
+    let disabled = p.scripts_disabled()
+    p.dom_expression_with(settings, disabled, utility)
+}
+
+priv fn Page.dom_expression_with(mut p: Page, settings: SelectorSettings, disabled: bool, utility: bool, warm_layout: bool = false) -> str {
     if p.probe_json_prefix.is_empty() {
-        let head = "$SELECT_HEAD$DOM_SCRIPT\nprobe.control=$CONTROL;\n$SELECT_TAIL($PROBE,"
+        let own = compact_script("probe.control=$CONTROL;\nprobe.expect=$EXPECT;\n$SELECT_TAIL($PROBE,")
+        let head = "${compact_script(SELECT_HEAD)}\n${DOM_SCRIPT[0..DOM_CORE_END]}\n$own"
         let encoded = std.json.encode(head)
         p.probe_json_prefix = encoded[0..encoded.len() - 1].clone()
     }
-    let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
-    let disabled = p.scripts_disabled()
-    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive})"
+    // Interactive sessions load the extension on demand for highlights and
+    // locator generation in languages other than JavaScript.
+    let extension = if p.interactive { "null" } else { dom_extension() }
+    let tail = "${std.json.encode(p.engine)},JSON.parse(${std.json.encode(settings.engines)}),${p.under_test},$disabled,${std.json.encode(settings.test_id)},$utility,${p.interactive},$extension,$warm_layout,${p.fast_frames},${p.is_blood})"
     let encoded_tail = std.json.encode(tail)
     "${p.probe_json_prefix}${encoded_tail[1..encoded_tail.len()]}"
+}
+
+// Marks a helper whose evaluation was sent ahead. The number is its task.
+const WARMING: str = "warming:"
+
+// Transferring and compiling the DOM library takes most of the first query in
+// a document. Send it to the prepared empty page while this one is in use. The
+// marker is kept with the real helpers, so whatever retires a helper, such as a
+// navigation or a closed page, also retires a result which has not arrived.
+fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
+    if !p.spare.prepared || p.spare.waiting != 0 || p.spare.session.is_empty() || p.helpers.contains(p.spare.session) { return }
+    let .Some(tab) = p.tabs.get_view(p.session) else { return }
+    // A server's document replaces the empty one, and the helper with it. Only
+    // work ahead while this client fills its pages without a navigation.
+    let prefix = "${tab.context} "
+    for origin in p.visited.keys_view() { if origin.starts_with(prefix) { return } }
+    // The client registers custom engines per page, which needs a new helper.
+    if p.selector_settings.get_view(p.session) is .Some(settings) && settings.engines != "[]" { return }
+    p.send_probe(p.spare.session.clone(), p.dom_expression_with(SelectorSettings {}, false, false, p.is_blood))?
+}
+
+// The browser can compile the library while a new document still loads. Stop
+// after a document that nobody queried, and continue with the next query.
+fn Page.warm_document_probe(mut p: Page, session: str) fails { std.sys.IoError } {
+    if !p.probe_ahead || session != p.session || !p.world.is_empty() || p.frozen || p.scripts_disabled() { return }
+    // A custom engine may read what the page's own scripts define.
+    if p.selector_settings.get_view(session) is .Some(settings) && settings.engines != "[]" { return }
+    p.send_probe(session, p.dom_expression_json())?
+}
+
+priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.sys.IoError } {
+    let id = p.id + 1
+    p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
+    p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })
+    p.helpers.insert(session.clone(), "$WARMING$id")
+}
+
+// Drop a helper whose document is gone. One which is still marked as sent ahead
+// has a task nobody else knows, so its reply would stay until the browser exits.
+fn Page.retire_helper(mut p: Page, key: str) {
+    let .Some(helper) = p.helpers.remove(key) else { return }
+    if !helper.starts_with(WARMING) { return }
+    p.probe_ahead = false
+    if (try std.num.parse_u64(helper[WARMING.len()..helper.len()])).ok() is .Some(id) { let _ = p.page_tasks.remove(id) }
+}
+
+// Take the helper which was sent ahead. Without one the caller evaluates it.
+fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let .Some(id) = (try std.num.parse_u64(marker[WARMING.len()..marker.len()])).ok() else { return .None }
+    // It was created for a page whose scripts are enabled.
+    let usable = !p.scripts_disabled()
+    let active = p.session.clone()
+    let limit = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { 30000000000 }
+    let deadline = std.sys.Clock.now() + limit
+    while usable && !p.has_crashed(active) && p.helpers.get_cloned(key) == .Some(marker.clone()) {
+        let .Some(task) = p.page_tasks.get_view(id) else { break }
+        if !task.reply.is_empty() { break }
+        if std.sys.Clock.now() >= deadline {
+            // Another evaluation would get the same budget again. Keep the task,
+            // a later query can still collect its reply.
+            if p.call_timeout_ms > 0 { fail BrowserError { message: "Timeout ${p.call_timeout_ms}ms exceeded" } }
+            break
+        }
+        let _ = p.pump()?
+    }
+    // A navigation while waiting has retired the document of this result.
+    let current = p.helpers.get_cloned(key) == .Some(marker.clone())
+    if current { let _ = p.helpers.remove(key) }
+    let reply = p.page_tasks.remove(id)
+    if p.has_crashed(active) { fail BrowserError { message: "Page crashed" } }
+    if p.session != active { fail BrowserError { message: "Target page, context or browser has been closed" } }
+    let .Some(done) = reply else { return .None }
+    if !usable || !current || done.reply.is_empty() { return .None }
+    let .Some(result) = std.json.Cursor.new(done.reply).opt_field("result")? else { return .None }
+    if result.opt_field("exceptionDetails")?.is_some() { return .None }
+    let .Some(handle) = result.field("result")?.opt_str("objectId")? else { return .None }
+    p.helpers.insert(key.clone(), handle.clone())
+    .Some(handle)
 }
 
 struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }

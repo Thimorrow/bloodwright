@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { fastResolve, hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { closure, projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
 import { maxRetries, retryRules, validateConfig, validateOptions } from './project-config.mjs';
 import { excluded } from './attempt-report.mjs';
@@ -19,6 +19,10 @@ import { fileHash } from './test-artifacts.js';
 import { applyRebaselines, sourceMethods } from './snapshot-source.js';
 import { projectFiles } from './project-files.mjs';
 import { changedFiles, listedFile, parseLocation, testList, toRegExp } from './project-select.mjs';
+import { isCommonJS } from './module-transform.mjs';
+import { hostOptions } from './preloads.mjs';
+
+delete process.env.NODE_COMPILE_CACHE;
 
 const [caller, ...argv] = process.argv.slice(2);
 // parseArgs cannot express that the value of an option is optional. Whatever follows -- belongs to the config.
@@ -112,6 +116,10 @@ async function execute(argv, manifest, signal, quiet = false, inherited = {}) {
     if (value === null) delete env[key];
     else env[key] = value;
   }
+  if (env.NODE_OPTIONS) {
+    env.BLOOD_NODE_OPTIONS = env.NODE_OPTIONS;
+    env.NODE_OPTIONS = hostOptions(env);
+  }
   const child = spawn(runner, ['--json', '--pass-with-no-tests', ...argv], {
     cwd:root, detached:true, stdio:['inherit','pipe',quiet ? 'pipe' : 'inherit'],
     env,
@@ -190,16 +198,15 @@ Playwright projects
   if (tsconfig && !exists(tsconfig)) throw Error('--tsconfig "' + values.tsconfig + '" does not exist');
   validateOptions(values);
   const resolveProject = projectResolver(tsconfig);
-  const hooks = registerHooks({
-    load: loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
-      if (name === 'playwright' || name === 'playwright-core')
-        return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
-      return resolveProject(name, context, next);
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url: new URL('./test.js', import.meta.url).href, shortCircuit: true};
+    if (name === 'playwright' || name === 'playwright-core')
+      return {url:new URL('./index.js', import.meta.url).href, shortCircuit:true};
+    return resolveProject(name, context, fastResolve(next));
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   const log = console.log;
   const controller = new AbortController();
   const interruption = Error('Test run interrupted');
@@ -228,6 +235,7 @@ Playwright projects
     if (values.json) console.log = console.error;
     process.chdir(cwd);
     process.env.BLOOD_DRIVER ||= join(root, 'form-test');
+    if (configFile && isCommonJS(configFile)) await import('./test.js');
     const config = configFile ? await loadConfig(configFile) : {};
     if (values['isolate-tests'] && values['reuse-browser']) throw Error('Conflicting worker options');
     if (values.browser && config.projects)
@@ -465,7 +473,7 @@ Playwright projects
     process.off('SIGTERM', interrupt);
     console.log = log;
     process.chdir(root);
-    hooks.deregister();
+    hooks.deregister(); unhookRequire();
   }
 }
 
@@ -510,8 +518,9 @@ function invocation(entry, {list, lists, changed, steps, liveFile, configFile, f
   entry.resultsDir ??= mkdtempSync(join(runtime, 'project-'));
   const manifest = join(entry.resultsDir, 'project.json');
   const {webServer, ...details} = project;
+  const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
+    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveQuiet:values.quiet || full.quiet, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
@@ -529,7 +538,7 @@ function invocation(entry, {list, lists, changed, steps, liveFile, configFile, f
     'last-failed-file':join(entry.resultsDir, 'native-last-run.json'),
     browser:project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
     // shortcut: 16 workers at most, raise it together with the native runner.
-    workers:Math.min(16, project.workers ?? 16, full.workers), retries:entry.retries ?? project.retries,
+    workers:workerCount, retries:entry.retries ?? project.retries,
     // A shared host sends its own deadline with each test. Until then it may still be loading.
     timeout:project.timeout && !values['isolate-tests'] ? Math.max(project.timeout, 20000) : project.timeout,
     'repeat-each':repeats,

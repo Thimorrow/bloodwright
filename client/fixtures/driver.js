@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { closeSync, writeFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
 
 assert.equal(process.argv.length, 2);
 assert.equal(process.env.BLOOD_DRIVER_MODE, '1');
@@ -10,8 +9,8 @@ let contexts = 0;
 let pages = 0;
 let content = '';
 let busy = false;
-const lines = createInterface({ input: process.stdin });
-lines.on('line', line => {
+let partial = [];
+function onLine(line) {
   assert.equal(busy, false, 'received another request before replying');
   busy = true;
   const request = JSON.parse(line);
@@ -39,6 +38,7 @@ lines.on('line', line => {
       reply.error = 'Runtime.callFunction: Failed to find execution context with id = id-2';
       break;
     case 'newContext': reply.value = 'c' + ++contexts; break;
+    case 'newContextAndPage': reply.value = JSON.stringify({ context: 'c' + ++contexts, page: 'p' + ++pages }); break;
     case 'newPage': reply.value = 'p' + ++pages; break;
     case 'goto': {
       reply.value = value + '/final';
@@ -92,6 +92,23 @@ lines.on('line', line => {
     if (selector === '.end-output')
       process.stdout.end();
     if (method === 'closeBrowser' && reply.ok)
-      lines.close();
+      process.stdin.pause();
   });
+}
+process.stdin.on('data', chunk => {
+  let start = 0;
+  for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+    if (!partial.length) {
+      onLine(chunk.toString('utf8', start, end));
+      continue;
+    }
+    partial.push(chunk.subarray(start, end));
+    const line = Buffer.concat(partial).toString('utf8');
+    partial = [];
+    onLine(line);
+  }
+  if (start < chunk.length) partial.push(chunk.subarray(start));
+});
+process.stdin.on('end', () => {
+  if (partial.length) onLine(Buffer.concat(partial).toString('utf8'));
 });

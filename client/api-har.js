@@ -9,6 +9,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { getCallSites, types } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { CookieJar } from './api-cookies.js';
+import { isoDate, nameValue, parseCookie } from './har-cookies.js';
 import { ZipWriter } from './har-zip.js';
 import { compileURLGlob, matchesURL } from './network.js';
 
@@ -23,33 +24,6 @@ function setHeader(headers, name, value) {
   const at = headers.findIndex(h => h.name.toLowerCase() === name.toLowerCase());
   if (at < 0) headers.push({name, value});
   else headers[at] = {name, value};
-}
-
-function nameValue(text) {
-  const at = text.indexOf('=');
-  return at < 0 ? {name:'', value:text.trim()} : {name:text.slice(0, at).trim(), value:text.slice(at + 1).trim()};
-}
-
-function isoDate(value) {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
-}
-
-function parseCookie(text) {
-  const [pair, ...attributes] = text.split(/; */);
-  const cookie = nameValue(pair);
-  for (const attribute of attributes) {
-    const at = attribute.indexOf('=');
-    const name = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
-    const value = at < 0 ? '' : attribute.slice(at + 1).trim();
-    if (name === 'domain' || name === 'path') cookie[name] = value;
-    else if (name === 'expires') cookie.expires = isoDate(value);
-    else if (name === 'max-age') cookie.expires = isoDate(Date.now() + Number(value) * 1000);
-    else if (name === 'httponly') cookie.httpOnly = true;
-    else if (name === 'secure') cookie.secure = true;
-    else if (name === 'samesite') cookie.sameSite = value;
-  }
-  return cookie;
 }
 
 // The headers the driver sends, as far as the client can know them.
@@ -200,7 +174,7 @@ class Recording {
 
   // Performs one API request in the given driver context, which must have no
   // extra headers of its own, and records every hop.
-  async fetch({worker, context, payload, defaults, lookup, decode}) {
+  async fetch({worker, context, payload, defaults, lookup}) {
     let headers = [];
     for (const {name, value} of [...defaults.extraHTTPHeaders, ...payload.headers]) setHeader(headers, name, value);
     let body = payload.hasBody ? Buffer.from(payload.bodyBase64, 'base64') : undefined;
@@ -216,9 +190,10 @@ class Recording {
       const started = performance.now();
       let result;
       try {
-        result = await worker.send('fetch', {context, lookup, payload:JSON.stringify({
+        const onResponseError = entry ? metadata => this.#respond(entry, metadata, undefined, started) : undefined;
+        result = await worker.send('fetch', {context, lookup, onResponseError, payload:JSON.stringify({
           ...payload, url:target, params, method, headers, hasBody:!!body, bodyBase64:body?.toString('base64') ?? '',
-          maxRedirects:0, failOnStatusCode:false,
+          maxRedirects:0, failOnStatusCode:false, followRedirectsInClient:maxRedirects > 0,
           timeout:deadline ? Math.max(1, Math.ceil(deadline - started)) : 0,
         })});
       } catch (error) {
@@ -227,10 +202,7 @@ class Recording {
       }
       const location = [301, 302, 303, 307, 308].includes(result.status) ? find(result.headers, 'location') : undefined;
       const follow = location !== undefined && maxRedirects > 0;
-      // A decoding failure is reported by the caller, which decodes again.
-      const decoded = {...result};
-      if (!follow) await decode(decoded).catch(() => {});
-      const received = follow ? undefined : Buffer.from(decoded.bodyBase64 ?? '', 'base64');
+      const received = follow ? undefined : Buffer.from(result.bodyBase64 ?? '', 'base64');
       const next = follow ? new URL(location, result.url) : undefined;
       if (entry) {
         if (next) entry.response.redirectURL = next.href;

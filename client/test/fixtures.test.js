@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -37,9 +37,10 @@ function runHost(specFile, action, { title = '', engine = 'chromium', retry = '0
   });
 }
 
-function runServe(specFile, requests, { engine = 'chromium', env = {} } = {}) {
+function runServe(specFile, requests, { engine = 'chromium', cwd, env = {} } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [specHostPath, specFile, 'serve', '', engine, '0'], {
+      cwd,
       env: {
         ...process.env,
         BLOOD_DRIVER: mockDriverPath,
@@ -144,6 +145,20 @@ test('FixturePool dependency ordering, diamond reuse, overrides (super), and rev
     'teardown:b',
     'teardown:a',
   ]);
+});
+
+test('FixturePool finds a context behind other fixtures, but not behind the page', () => {
+  const pool = FixturePool.createBase({
+    context: { fn: async ({}, use) => use() },
+    page: { fn: async ({ context }, use) => use(context) },
+  }).extend({
+    setup: async ({ context }, use) => use(context),
+    helper: async ({ setup }, use) => use(setup),
+    model: async ({ page }, use) => use(page),
+  }).extend({ helper: async ({ helper }, use) => use(helper) });
+  assert.equal(pool.reaches(['helper', 'page'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['context'], 'context', 'page'), true);
+  assert.equal(pool.reaches(['model', 'page'], 'context', 'page'), false);
 });
 
 test('FixturePool detects cycles, missing super, scope mismatches, and worker->test deps', async () => {
@@ -453,7 +468,7 @@ test('serve mode preserves protocol, worker fixtures, scope hooks, isolated cont
 
   // Auto fixtures (worker and test) run eagerly before beforeAll / beforeEach.
   const autoSpec = writeSpec(dir, 'auto-fixtures.spec.mjs', `
-    import { test, expect } from '@playwright/test';
+    import { test } from '@playwright/test';
     const order = [];
     const fx = test.extend({
       wAuto: [async ({}, use) => {
@@ -475,7 +490,6 @@ test('serve mode preserves protocol, worker fixtures, scope hooks, isolated cont
       console.log('AUTO=' + order.join(','));
     });
     fx('body', () => order.push('body'));
-    fx('verify', () => { expect(true).toBe(true); });
   `);
   const autoRun = runHost(autoSpec, 'run', { title: 'body' });
   assert.equal(autoRun.status, 0, autoRun.stderr);
@@ -761,4 +775,38 @@ test('async describe registers nested fixtures in the right suite and surfaces d
   const failed = runHost(broken, 'list');
   assert.notEqual(failed.status, 0);
   assert.match(failed.stderr, /async registration failed/);
+});
+
+test('standby launch respects an executable selected by the spec', async t => {
+  const dir = withTempDir(t);
+  const file = writeSpec(dir, 'env.spec.mts', `
+    import { test, expect } from '@playwright/test';
+    process.env.CHROMIUM = 'changed-chromium';
+    test('env', async ({page}) => expect(await page.title()).toBe('changed-chromium'));
+  `);
+  const result = await runServe('', [{file, title:'env', retry:0}], {env:{BLOOD_PRELAUNCH:'1'}});
+  assert.equal(result.lines[0]?.ok, true, JSON.stringify(result));
+});
+
+test('the precreated page fixture waits for binding setup', async () => {
+  const {createBaseFixturePool} = await import('../test.js');
+  const page = {_bindingSetup:Promise.reject(Error('binding failed'))};
+  const context = {_precreatedPage:page};
+  const fixture = createBaseFixturePool().get('page');
+  await assert.rejects(fixture.fn({context}, () => assert.fail('test ran before binding setup')), /binding failed/);
+});
+
+test('standby launch resolves a relative Chromium path again after chdir', async t => {
+  const first = withTempDir(t), second = realpathSync(withTempDir(t));
+  // The mock driver reports the selected path without launching the executable.
+  for (const dir of [first, second]) writeFileSync(join(dir, 'browser'), '', {mode:0o755});
+  const file = writeSpec(second, 'cwd.spec.mts', `
+    import { test, expect } from '@playwright/test';
+    process.chdir(${JSON.stringify(second)});
+    test('cwd', async ({page}) => expect(await page.title()).toBe(${JSON.stringify(join(second, 'browser'))}));
+  `);
+  const result = await runServe('', [{file, title:'cwd', retry:0}], {
+    cwd:first, env:{BLOOD_PRELAUNCH:'1', CHROMIUM:'./browser'},
+  });
+  assert.equal(result.lines[0]?.ok, true, JSON.stringify(result));
 });

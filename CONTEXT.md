@@ -28,7 +28,7 @@ A CDP connection reads the frame tree of each existing page because its frames m
 
 Chromium tabs use focus emulation so that background pages can run the animation frames needed for actionability checks. Closing a context accepts pending beforeunload dialogs so Chromium can finish the unload during teardown.
 
-Each TypeScript test gets an isolated context. A context can contain multiple tabs sharing storage. Page helpers are tied to the document and must be invalidated at navigation. Browser messages can interleave with command results. The Chromium path associates completion with the correct navigation loader.
+Each TypeScript test gets an isolated context. A context can contain multiple tabs sharing storage. Page helpers are tied to the document and must be invalidated at navigation; the hot path injects only the core DOM probe and loads highlight/multi-language codegen helpers on demand. Browser messages can interleave with command results; on POSIX hosts, the driver reads browser output through a private FIFO into the same channel as client commands so idle waits wake immediately without polling. The Chromium path associates completion with the correct navigation loader.
 
 The `bench/` dependency tree is for tools and upstream comparisons. It is separate from the driver. To compare the implementations use the [benchmark guide](bench/README.md).
 
@@ -44,7 +44,7 @@ trace fixture opens saved archives in a separate sandboxed window using the
 inline UI renderer. Named trace exports also retain the trace and network
 streams in the supplied traces directory.
 
-Use Node 25.9.0, Blood 0.0.24, the reference checkout at Playwright v1.66.1
+Use Node 25.9.0, Blood 0.0.26, the reference checkout at Playwright v1.66.1
 and its locked Electron 42.11.16 package and matching binary under
 `.reference/playwright/node_modules/electron`. The package needs its installed
 `path.txt` and `dist` directory. Linux requires a display and working Chromium

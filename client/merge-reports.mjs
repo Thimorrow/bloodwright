@@ -7,25 +7,27 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { mergeBlobs } from './project-blob.mjs';
 import { createReport, reporterEntries, reportTarget } from './project-report.mjs';
-import { loadProjectModule, projectResolver } from './project-resolver.mjs';
+import { hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { modelFromData } from './report-model.mjs';
+import { isCommonJS } from './module-transform.mjs';
 
 async function settings(path) {
   if (!path) return {};
   const resolver = projectResolver();
-  const hooks = registerHooks({
-    load:loadProjectModule,
-    resolve(name, context, next) {
-      if (name === '@playwright/test' || name === 'playwright/test')
-        return {url:new URL('./test.js', import.meta.url).href, shortCircuit:true};
-      return resolver(name, context, next);
-    },
-  });
+  const resolveModule = (name, context, next) => {
+    if (name === '@playwright/test' || name === 'playwright/test')
+      return {url:new URL('./test.js', import.meta.url).href, shortCircuit:true};
+    return resolver(name, context, next);
+  };
+  const hooks = registerHooks({load:loadProjectModule, resolve:resolveModule});
+  const unhookRequire = hookRequire(resolveModule);
   try {
+    // Node 24 cannot require() an ES module graph that was never imported.
+    if (isCommonJS(path)) await import('./test.js');
     const config = (await import(pathToFileURL(path))).default;
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Expected a reporter configuration');
     return config;
-  } finally { hooks.deregister(); }
+  } finally { hooks.deregister(); unhookRequire(); }
 }
 
 async function main() {

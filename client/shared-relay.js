@@ -361,6 +361,8 @@ export class SharedBrowser {
       if (other.left) continue;
       for (const [session, info] of other.sessions) {
         if (!info.metrics || !targets.delete(info.target)) continue;
+        // Chromium can drop the override on detach while the surviving session still caches it.
+        pending.push(this.#request(other, session, 'Emulation.clearDeviceMetricsOverride', {}, CLEANUP_TIMEOUT));
         pending.push(this.#request(other, session, 'Emulation.setDeviceMetricsOverride', info.metrics, CLEANUP_TIMEOUT));
       }
     }

@@ -12,21 +12,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium, firefox, webkit } from '../index.js';
 import { checkLaunchArgs } from '../attachment.js';
+import { freePort } from './loopback.js';
 
 const root = mkdtempSync(join(realpathSync(tmpdir()), 'blood-attachment-'));
 process.env.TMPDIR = root;
 if (process.platform === 'win32') process.env.TEMP = process.env.TMP = root;
 test.after(() => rmSync(root, {recursive:true, force:true, maxRetries:5}));
 const native = {skip:!process.env.CHROMIUM, timeout:30000};
-
-async function freePort() {
-  const server = createSocketServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const {port} = server.address();
-  server.close();
-  await once(server, 'close');
-  return port;
-}
 
 async function serve(t, handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -52,9 +44,17 @@ async function eventually(check) {
 
 test('launch args reject arbitrary feature switches and unsafe flags', async () => {
   assert.deepEqual(checkLaunchArgs('chromium', ['--disable-http2']), ['--disable-http2']);
+  assert.deepEqual(checkLaunchArgs('chromium', ['--disable-features=WebMCP']), ['--disable-features=WebMCP']);
+  assert.deepEqual(
+    checkLaunchArgs('blood', ['--enable-features=WebMCP', '--disable-features=WebMCP', '--page-memory-mb=1024', '--site-per-process']),
+    ['--enable-features=WebMCP', '--disable-features=WebMCP', '--page-memory-mb=1024', '--site-per-process'],
+  );
+  for (const arg of ['--no-sandbox', '--disable-features=Other', '--page-memory-mb=767', '--page-memory-mb=1537', '--remote-debugging-port=9222']) {
+    assert.throws(() => checkLaunchArgs('blood', [arg]), /Unsupported browser argument/, arg);
+  }
   for (const arg of ['--disable-gpu-sandbox', '--remote-debugging-address=0.0.0.0',
     '--remote-debugging-port', '--remote-debugging-port=', '--remote-debugging-port=65536', '--remote-debugging-port=1 --no-sandbox',
-    '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other',
+    '--remote-allow-origins=*', '--load-extension=/tmp/x', '--enable-features=WebMCP,Other', '--disable-features=Other', '--page-memory-mb=1024',
     '--use-gl=foo;bar', '--use-gl=', '--window-size=0,0', '--lang=en;rm', '--force-color-profile=hdr', '--no-sandbox --foo']) {
     await assert.rejects(chromium.launch({args:[arg]}), /Unsupported browser argument/, arg);
   }

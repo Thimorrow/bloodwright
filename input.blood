@@ -261,7 +261,12 @@ pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.
     p.mouse_move_until(x, y, steps, 0)?
 }
 
-fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.pointer_free(mut p: Page) -> bool {
+    let state = p.input_state()
+    state.buttons == 0 && state.drag_data.is_empty() && state.pressed_keys.is_empty()
+}
+
+fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64, pipeline: bool = false) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target_x = normalize_f64(x, "x")?
     let target_y = normalize_f64(y, "y")?
@@ -287,7 +292,10 @@ fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u
         let params = "{\"type\":\"mouseMoved\",\"button\":${std.json.encode(last_button)},\"buttons\":$buttons,\"x\":$mx,\"y\":$my,\"modifiers\":$mods,\"force\":$force}"
         state.mouse_x = mx
         state.mouse_y = my
-        if !state.drag_data.is_empty() {
+        if pipeline {
+            p.send_quietly(p.session, "Input.dispatchMouseEvent", params)?
+            p.page_tasks.insert(p.id, PageTask { context: "", page: "", kind: "move" })
+        } else if !state.drag_data.is_empty() {
             p.send_drag("dragOver", state, mods)?
         } else if p.engine == "chromium" && last_button == "left" {
             state.drag_data = p.intercept_drag_move(params)?
@@ -301,6 +309,43 @@ fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u
 
 pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let _ = p.press_mouse(button, click_count, false)?
+}
+
+// Press without waiting, for a release which follows immediately. Chromium
+// handles input in order and answers the release after the press. The result
+// is for finish_press() and press_rejected(). It is 0 after an ordinary press.
+fn Page.mouse_down_ahead(mut p: Page, button: str, click_count: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    // A release which ends a native drag is a different command.
+    let ahead = p.engine == "chromium" && !p.is_blood && !p.mcp_dialogs && p.input_state().drag_data.is_empty()
+    p.press_mouse(button, click_count, ahead)?
+}
+
+// Report a press which the browser rejected.
+fn Page.finish_press(mut p: Page, press: u64) fails { BrowserError, std.json.Bad } {
+    let .Some(task) = p.page_tasks.remove(press) else { return }
+    if task.reply.is_empty() { return }
+    if std.json.Cursor.new(task.reply).opt_field("error")? is .Some(error) {
+        fail BrowserError { message: "Input.dispatchMouseEvent: ${error.str_or("message", "Mouse press failed")?}" }
+    }
+}
+
+// The page went away before the release was acknowledged. Its closing can
+// overtake the answer to a delivered press, but a page which was closed before
+// the press rejects it. Any call to the browser itself returns after that.
+fn Page.press_rejected(mut p: Page, press: u64) -> bool needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.quiet.contains(press) { let _ = p.call("Browser.getVersion", "{}")? }
+    let _ = p.quiet.remove(press)
+    try { p.finish_press(press)?; false } catch {
+        BrowserError { .. } => true,
+        _ => ?
+    }
+}
+
+priv fn Page.press_mouse(mut p: Page, button: str, click_count: u64, ahead: bool) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let btn = validate_button(button)?
     if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
     let state = p.input_state()
@@ -310,10 +355,17 @@ pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.s
     let mods = compute_modifiers(state.pressed_keys)
     let force: f64 = if next_buttons > 0 { 0.5 } else { 0.0 }
     let params = "{\"type\":\"mousePressed\",\"button\":${std.json.encode(btn)},\"buttons\":$next_buttons,\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"clickCount\":$click_count,\"force\":$force}"
-    let _ = p.call("Input.dispatchMouseEvent", params)?
+    let press: u64 = 0
+    if ahead {
+        press = p.id + 1
+        p.send_quietly(p.session, "Input.dispatchMouseEvent", params)?
+        // Without a page, so that closing it does not discard the answer.
+        p.page_tasks.insert(press, PageTask { context: "", page: "", kind: "press" })
+    } else { let _ = p.call("Input.dispatchMouseEvent", params)? }
     state.last_button = btn
     state.buttons = next_buttons
     p.save_input_state(state)
+    press
 }
 
 pub fn Page.mouse_up(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }

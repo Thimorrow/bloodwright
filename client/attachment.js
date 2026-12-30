@@ -1,16 +1,14 @@
 // Browsers with a default context: persistent profiles and CDP connections.
 // Launch options shared with ordinary and server launches are checked here.
-import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { createServer } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
-import { arch, release, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLAYWRIGHT_VERSION } from './api.js';
+import { computeUserAgent } from './api.js';
 import { channelExecutable } from './channels.js';
 import { TimeoutError } from './errors.js';
 import { checkEndpoint, isLoopback, versionURL } from './cdp-endpoint.js';
@@ -20,7 +18,7 @@ import { openCertificateProxy } from './client-certificates.js';
 
 const allowedSwitches = new Set([
   '--use-mock-keychain', '--password-store=basic',
-  '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--disable-http2', '--site-per-process', '--enable-features=WebMCP',
+  '--no-proxy-server', '--disable-web-security', '--test-third-party-cookie-phaseout', '--disable-http2', '--site-per-process', '--enable-features=WebMCP', '--disable-features=WebMCP',
   '--enable-features=IsolateSandboxedIframes',
   '--enable-features=AllowDevtoolsConnectedDiscard',
   '--disable-features=OverlayScrollbar,FluentOverlayScrollbar,OverlayScrollbars',
@@ -36,23 +34,41 @@ const allowedSwitches = new Set([
   '--mute-audio', '--no-first-run', '--no-default-browser-check',
   '--hide-scrollbars', '--single-process',
 ]);
+const bloodAllowedSwitches = new Set([
+  '--no-proxy-server', '--site-per-process', '--disable-extensions',
+  '--enable-features=WebMCP', '--disable-features=WebMCP',
+  '--enable-features=IsolateSandboxedIframes',
+  '--enable-back-forward-cache', '--disable-back-forward-cache',
+]);
 const allowedUseGl = new Set(['angle', 'egl', 'swiftshader', 'swiftshader-webgl', 'desktop', 'disabled', 'osmesa', 'vulkan']);
 const allowedUseAngle = new Set(['swiftshader', 'swiftshader-webgl', 'gl', 'gles', 'vulkan', 'd3d11', 'metal', 'default']);
 const allowedColorProfiles = new Set(['srgb', 'scrgb-linear', 'display-p3-d65', 'generic-rgb', 'color-spin-gamma24', 'rec2020']);
 const WINDOW_SIZE = /^--window-size=([1-9]\d{0,4}),([1-9]\d{0,4})$/;
 const LANG_FLAG = /^--lang=[A-Za-z0-9_-]{1,35}$/;
 const PORT = /^--remote-debugging-port=(\d{1,5})$/;
+const PAGE_MEMORY_MB = /^--page-memory-mb=(\d{3,4})$/;
 
-function isAllowedFlagValue(arg) {
-  if (arg.startsWith('--use-gl=')) return allowedUseGl.has(arg.slice('--use-gl='.length));
-  if (arg.startsWith('--use-angle=')) return allowedUseAngle.has(arg.slice('--use-angle='.length));
-  if (arg.startsWith('--force-color-profile=')) return allowedColorProfiles.has(arg.slice('--force-color-profile='.length));
+function isAllowedWindowSizeOrLang(arg) {
   const size = WINDOW_SIZE.exec(arg);
   if (size) {
     const w = Number(size[1]), h = Number(size[2]);
     return w >= 1 && w <= 16384 && h >= 1 && h <= 16384;
   }
   return LANG_FLAG.test(arg);
+}
+
+function isAllowedPageMemoryMb(arg) {
+  const match = PAGE_MEMORY_MB.exec(arg);
+  if (!match) return false;
+  const mb = Number(match[1]);
+  return mb >= 768 && mb <= 1536;
+}
+
+function isAllowedFlagValue(arg) {
+  if (arg.startsWith('--use-gl=')) return allowedUseGl.has(arg.slice('--use-gl='.length));
+  if (arg.startsWith('--use-angle=')) return allowedUseAngle.has(arg.slice('--use-angle='.length));
+  if (arg.startsWith('--force-color-profile=')) return allowedColorProfiles.has(arg.slice('--force-color-profile='.length));
+  return isAllowedWindowSizeOrLang(arg);
 }
 
 function localResolverRules(arg) {
@@ -74,7 +90,19 @@ function localResolverRules(arg) {
 export function checkLaunchArgs(engine, args, persistent = false) {
   if (args === undefined || (Array.isArray(args) && !args.length)) return undefined;
   if (!Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw TypeError('args must be an array of strings');
-  if (engine !== 'chromium') throw Error('Launch args are only supported in Chromium');
+  if (engine !== 'chromium' && engine !== 'blood') throw Error('Launch args are only supported in Chromium');
+  if (engine === 'blood') {
+    for (const arg of args) {
+      if (!arg.startsWith('-')) throw Error('Arguments can not specify page to be opened: ' + arg);
+      if (arg.startsWith('--user-data-dir'))
+        throw Error("Pass userDataDir parameter to 'browserType.launchPersistentContext' instead of specifying '--user-data-dir' argument");
+      if (arg.startsWith('--remote-debugging-pipe')) throw Error('Playwright manages remote debugging connection itself.');
+      if (!bloodAllowedSwitches.has(arg) && !isAllowedWindowSizeOrLang(arg) && !localResolverRules(arg) &&
+          !isAllowedPageMemoryMb(arg) && !/^--user-agent=[\x20-\x7e]+$/.test(arg))
+        throw Error('Unsupported browser argument ' + arg);
+    }
+    return [...args];
+  }
   const extensions = new Map();
   for (const arg of args) {
     const match = persistent && /^(--load-extension|--disable-extensions-except)=(.*)$/s.exec(arg);
@@ -440,22 +468,7 @@ async function discover(endpoint, headers, timeout) {
 
 let ownUserAgent;
 export function defaultUserAgent() {
-  if (ownUserAgent) return ownUserAgent;
-  let system = 'unknown unknown';
-  try {
-    if (process.platform === 'linux') {
-      const fields = Object.fromEntries(readFileSync('/etc/os-release', 'utf8').split('\n')
-        .map(line => line.match(/^(\w+)="?(.*?)"?$/)?.slice(1)).filter(Boolean));
-      system = `${fields.ID || 'linux'} ${fields.VERSION_ID || 'unknown'}`;
-    } else if (process.platform === 'darwin') {
-      const version = execFileSync('/usr/bin/sw_vers', ['-productVersion'], { encoding: 'utf8' });
-      system = `macOS ${version.trim().split('.').slice(0, 2).join('.')}`;
-    } else if (process.platform === 'win32') {
-      system = `windows ${release().split('.').slice(0, 2).join('.')}`;
-    }
-  } catch {}
-  const node = process.versions.node.split('.').slice(0, 2).join('.');
-  return ownUserAgent = `Playwright/${PLAYWRIGHT_VERSION} (${arch()}; ${system}) node/${node}${process.env.CI ? ' CI/1' : ''}`;
+  return ownUserAgent ??= computeUserAgent();
 }
 
 // Only the Android bridge supplies launch-time settings for its own default context.

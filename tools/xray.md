@@ -1,6 +1,6 @@
 # Bloodwright X-Ray
 
-Run from the repository root with Node 25.9.0, Blood 0.0.24 and Python 3.10 or later. Prepare the checkout and dependencies once with `./pw inventory` and `./pw install --reference`. X-Ray checks the pinned revision and requires clean reference sources. It never updates the port status or edits upstream tests.
+Run from the repository root with Node 25.9.0, Blood 0.0.26 and Python 3.10 or later. Prepare the checkout and dependencies once with `./pw inventory` and `./pw install --reference`. X-Ray checks the pinned revision and requires clean reference sources. It never updates the port status or edits upstream tests.
 
 ## Commands
 

@@ -927,7 +927,7 @@ fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.s
             // Forget only what belonged to the retired session.
             if p.isolated.get_cloned(key) == .Some(session.clone()) { let _ = p.isolated.remove(key) }
             let _ = p.worlds.remove("$session $frame")
-            let _ = p.helpers.remove("$session $frame")
+            p.retire_helper("$session $frame")
             replaced = true
             continue
         }
