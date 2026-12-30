@@ -928,6 +928,7 @@ fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.s
             if p.isolated.get_cloned(key) == .Some(session.clone()) { let _ = p.isolated.remove(key) }
             let _ = p.worlds.remove("$session $frame")
             p.retire_helper("$session $frame")
+            p.retire_helper("$session $frame utility")
             replaced = true
             continue
         }
@@ -1111,18 +1112,68 @@ priv fn Page.utility_match(mut p: Page, selector: str, frame: str, context: str)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = p.place()
     defer p.go_to(start)
-    p.world = p.utility_world(frame)?
-    let key = "${p.session} utility"
-    let helper = p.helpers.get_cloned(key) ?? ""
-    if helper.is_empty() {
-        let expr = p.dom_expression_json(true)
-        helper = p.remote_object_json(expr)?
-        p.helpers.insert(key, helper.clone())
-    }
+    let helper = p.utility_probe(frame)?
     let raw = p.invoke_reference(helper, "function(){return this.select(${std.json.encode(selector)})[0] ?? null}")?
     let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
     defer p.release_remote(obj)?
     .Some(p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?)
+}
+
+priv fn is_utility_element_read(op: str) -> bool {
+    op == "isVisible" || op == "isHidden" || op == "isChecked" ||
+    op == "isEnabled" || op == "isDisabled" || op == "isEditable" ||
+    op == "boundingBox"
+}
+
+priv fn Page.utility_read_node(mut p: Page, frame: str, util_world: str, obj: str, op: str, arg_json: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    let raw = p.resolve_frame_node(frame, ",\"executionContextId\":$util_world", obj)?
+    let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
+    let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else {
+        fail BrowserError { message: "Element is not attached to the DOM" }
+    }
+    let .Some(util_obj) = node.opt_str("objectId")? else {
+        fail BrowserError { message: "Element is not attached to the DOM" }
+    }
+    p.world = util_world.clone()
+    defer p.release_remote(util_obj)?
+    let helper = p.utility_probe(frame)?
+    let argument = "{\"objectId\":${std.json.encode(util_obj)}}"
+    let body = "const op=${std.json.encode(op)};const arg=$arg_json;if(op==='isChecked')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'checked').matches});if(op==='isVisible'||op==='isHidden'){if(arg&&!el.isConnected)return JSON.stringify({ok:false,error:{e:{n:'Error',m:'Element is not attached to the DOM'}}});return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isVisible'?'visible':'hidden',probe.frameVisible(el)).matches})}if(op==='isEnabled'||op==='isDisabled')return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isEnabled'?'enabled':'disabled').matches});if(op==='isEditable')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'editable').matches});const box=probe.boundingBox(el,arg);return JSON.stringify({ok:true,value:box?{o:Object.entries(box),id:1}:null})"
+    let answer = if p.engine == "firefox" {
+        let source = std.json.encode("(probe,el)=>{$body}")
+        p.send_engine("Runtime.callFunction", "{\"executionContextId\":$util_world,\"functionDeclaration\":$source,\"args\":[{\"objectId\":${std.json.encode(helper)}},$argument],\"returnByValue\":true}")?
+    } else {
+        let source = std.json.encode("function(el){const probe=this;$body}")
+        p.call("Runtime.callFunctionOn", "{\"objectId\":${std.json.encode(helper)},\"functionDeclaration\":$source,\"arguments\":[$argument],\"returnByValue\":true}")?
+    }
+    remote_result(answer)?.field("value")?.as_str()?
+}
+
+priv fn Page.utility_element_read(mut p: Page, frame: str, value: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" && !p.interactive { return .None }
+    if p.worlds.get_cloned("${p.session} $frame").is_none() { return .None }
+    let cursor = std.json.Cursor.new(value)
+    let op = cursor.str_or("op", "")?
+    if !is_utility_element_read(op) { return .None }
+    let id = cursor.field("id")?.as_str()?
+    let arg_json = if cursor.opt_field("arg")? is .Some(raw_arg) {
+        std.text.from_utf8_slice(raw_arg.raw()?)?
+    } else { "undefined" }
+    let probe = p.probe()?
+    let raw = try {
+        p.invoke_reference(probe, "function(){const el=this.__bh?.getHandle(${std.json.encode(id)});if(!el||typeof el!=='object'||el.nodeType!==1||typeof el.tagName!=='string')return null;return el}")?
+    } catch {
+        BrowserError { .. } => return .None,
+        e => fail e,
+    }
+    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
+    defer p.release_remote(obj)?
+    let util_world = p.utility_world(frame)?
+    .Some(p.utility_read_node(frame, util_world, obj, op, arg_json)?)
 }
 
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
@@ -1183,16 +1234,20 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
     if !is_handle_method(method) {
         fail BrowserError { message: "Unsupported handle method: $method" }
     }
-    if method == "handle.elementHandle" && frame.is_none() && !has_frame_control(selector) && std.json.Cursor.new(value).bool_or("checkWorld", false)? {
+    if method == "handle.elementHandle" && !has_frame_control(selector) && (p.engine != "chromium" || p.interactive) &&
+        std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() }).u64_or("timeout", 0)? == 0 &&
+        !p.selector_uses_main_world(selector)? {
+        let target = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+        let .Some(context) = p.worlds.get_cloned("${p.session} $target") else { fail BrowserError { message: "Execution context was destroyed" } }
+        let _ = p.run_handle("handle.adopt", "", "{}")?
         let probe = p.probe()?
-        if p.invoke(probe, "function(){return String(this.useUtility(${std.json.encode(selector)}))}")? == "true" {
-            let main = p.main_frame_id()?
-            let .Some(context) = p.worlds.get_cloned("${p.session} $main") else { fail BrowserError { message: "Execution context was destroyed" } }
-            let _ = p.run_handle("handle.adopt", "", "{}")?
-            let .Some(raw) = p.utility_match(selector, main, context)? else { return r#"{"ok":true,"handle":null}"# }
-            let desc = p.register_resolved_node(raw, std.json.encode(probe), context, true)?
-            return "{\"ok\":true,\"handle\":$desc}"
-        }
+        let .Some(raw) = p.utility_match(selector, target, context)? else { return r#"{"ok":true,"handle":null}"# }
+        let desc = p.register_resolved_node(raw, std.json.encode(probe), context, true)?
+        return "{\"ok\":true,\"handle\":$desc}"
+    }
+    if method == "handle.elementRead" {
+        let target = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+        if p.utility_element_read(target, value)? is .Some(reply) { return reply }
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
     if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }

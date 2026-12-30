@@ -522,7 +522,10 @@ priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, fil
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if selector.is_empty() { fail BrowserError { message: "Missing selector for setInputFiles" } }
-    let probe_id = p.probe()?
+    let utility = !p.selector_uses_main_world(selector)?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let probe_id = p.active_probe(utility)?
     let call_fn = "async function(){return ($UPLOAD_RESOLVE_JS).call(this,${std.json.encode(selector)},$file_count,$is_dir,$is_clear,$timeout_ms)}"
     let state = p.invoke(probe_id, call_fn)?
     if state != "ok" {

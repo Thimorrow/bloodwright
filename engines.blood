@@ -73,6 +73,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         p.forget_execution_worlds(key, "")
         doc.target = args.field("newTargetId")?.as_str()?
         p.retire_helper(key)
+        p.retire_utility_helpers(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.frameAttached" && doc.frame.is_empty() {
         doc.frame = args.field("frameId")?.as_str()?
@@ -91,6 +92,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         if frame.opt_str("parentId")?.is_some() { return }
         doc.frame = frame.field("id")?.as_str()?
         p.retire_helper(key)
+        p.retire_utility_helpers(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.navigationAborted" && args.str_or("frameId", "")? == doc.frame {
         doc.failure = args.str_or("errorText", "Navigation failed")?

@@ -109,11 +109,16 @@ fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force:
 
 fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let utility = action != "dispatchEvent" &&
+        !(action == "selectOption" && value.contains("\"handle\":")) &&
+        !p.selector_uses_main_world(selector)?
+    let saved = p.place()
+    defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     // An ARIA capture follows its own frames to keep their references.
     // Naming a referenced element only reads them, so it can enter the frame.
-    let inner = try { if action.starts_with("ariaSnapshot") && action != "ariaSnapshotRef" { selector.clone() } else { p.descend(selector, "")? } } catch {
+    let inner = try { if action.starts_with("ariaSnapshot") && action != "ariaSnapshotRef" { selector.clone() } else { p.descend(selector, "", false, utility)? } } catch {
         BrowserError { message } => {
             if message != FRAME_REPLACED { fail BrowserError { message } }
             let _ = p.pump()?
@@ -125,28 +130,31 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
     let aria = if action.starts_with("ariaSnapshot") { ARIA_SNAPSHOT } else { "null" }
     let source = "function(){return this.control(${std.json.encode(inner)},${std.json.encode(action)},$arg,$force,${p.frozen},$aria,$timeout)}"
     let status = try {
-        let id = p.probe()?
+        let id = p.active_probe(utility)?
         p.invoke(id, source)?
     } catch {
         BrowserError { message } => {
             if !action.starts_with("ariaSnapshot") || !(context_gone(message) || message.contains("Inspected target navigated or closed")) {
                 fail BrowserError { message }
             }
-            p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+            let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
+            p.retire_helper(key)
+            p.retire_utility_helpers(key)
             return "~document changed during ARIA snapshot"
         },
         _ => ?
     }
     if action.starts_with("ariaSnapshot") && status.starts_with("@aria-children:") {
-        return p.aria_children(status[15..status.len()].clone())?
+        return p.aria_children(status[15..status.len()].clone(), utility)?
     }
     if action.starts_with("ariaSnapshot") && status.starts_with("@aria-frame:") {
-        return p.aria_in_frame(status[12..status.len()].clone(), action, value)?
+        return p.aria_in_frame(status[12..status.len()].clone(), action, value, utility)?
     }
-    if action == "ariaSnapshotRef" && !status.starts_with("~") { return p.name_through_frames(status, depth)? }
+    if action == "ariaSnapshotRef" && !status.starts_with("~") { return p.name_through_frames(status, depth, utility)? }
     if action == "fill" && status == "insert" {
         // Keyboard input belongs to the page, also for a separate renderer.
         p.leave_frames(depth)
+        p.go_to(saved)
         if value.is_empty() { p.press_key("Delete")? }
         else { p.keyboard_insert_text(value)? }
         return ""

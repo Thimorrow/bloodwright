@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { expect } from '../expect.js';
 import * as engines from '../index.js';
 
 for (const name of ['chromium', 'firefox', 'webkit']) {
@@ -48,5 +49,45 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     assert.ok(messages.includes('__blood_content_user'));
     assert.equal(messages.filter(message => message.startsWith('__blood_content_')).length, 1);
     assert.equal((await page.consoleMessages({filter:'all'})).filter(m => m.text().startsWith('__blood_content_')).length, 1);
+  });
+}
+
+for (const name of ['chromium', 'firefox', 'webkit']) {
+  test(name + ' role and visibility checks ignore main-world ownerDocument and checkVisibility overrides', {
+    skip: !process.env[name.toUpperCase()], timeout:45000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+
+    await page.setContent('<div id=app><button onclick="window.clicked=(window.clicked||0)+1">Go</button></div>');
+    await page.evaluate(() =>
+      Object.defineProperty(document.querySelector('#app'), 'ownerDocument', { value: {} }));
+    const button = page.getByRole('button', { name: 'Go' });
+    await expect(button).toBeVisible({ timeout: 2000 });
+    assert.equal(await button.isVisible(), true);
+    assert.equal(await button.count(), 1);
+    await button.waitFor({ timeout: 2000 });
+    const handle = await button.elementHandle();
+    assert.equal(await handle.isVisible(), true);
+    assert.equal(await handle.evaluate(el => el.parentElement.ownerDocument.defaultView), undefined);
+    await handle.dispose();
+    await button.click({ timeout: 2000 });
+    assert.equal(await page.evaluate(() => window.clicked), 1);
+
+    await page.setContent('<button onclick="window.clicked2=(window.clicked2||0)+1">Go</button>');
+    await page.evaluate(() => { Element.prototype.checkVisibility = () => false; });
+    const hiddenOverrideButton = page.getByRole('button', { name: 'Go' });
+    await expect(hiddenOverrideButton).toBeVisible({ timeout: 2000 });
+    assert.equal(await hiddenOverrideButton.isVisible(), true);
+    await hiddenOverrideButton.waitFor({ timeout: 2000 });
+    const handle2 = await hiddenOverrideButton.elementHandle();
+    assert.equal(await handle2.isVisible(), true);
+    await handle2.dispose();
+    await hiddenOverrideButton.click({ timeout: 2000 });
+    assert.equal(await page.evaluate(() => window.clicked2), 1);
+    assert.equal(await page.evaluate(() => document.querySelector('button').checkVisibility()), false);
+    const snap = await page.snapshot();
+    assert.ok(snap.elements.some(el => el.role === 'button' && el.name === 'Go'));
   });
 }

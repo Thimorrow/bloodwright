@@ -749,8 +749,14 @@ fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cu
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = args.field("target")?.as_str()?
     let attribute = config.str_or("testId", "data-testid")?
-    let probe = p.probe()?
-    let info = p.invoke(probe, "function(){const target=${std.json.encode(target)};this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(attribute)};return /^(?:f\\d+)?e\\d+$/.test(target)?(this.ariaRoutes?.get(target) ?? 'aria-ref='+target):target}")?
+    let saved = p.place()
+    let info = try {
+        let probe = p.utility_probe()?
+        p.invoke(probe, "function(){const target=${std.json.encode(target)};this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(attribute)};return /^(?:f\\d+)?e\\d+$/.test(target)?(this.ariaRoutes?.get(target) ?? 'aria-ref='+target):target}")?
+    } catch {
+        e => { p.go_to(saved); fail e }
+    }
+    p.go_to(saved)
     let display = if info.starts_with("aria-ref=") || info.ends_with(" >> aria-ref=$target") {
         if p.read_element(info, "count")? == "0" {
             fail BrowserError { message: "Ref $target not found in the current page snapshot. Try capturing new snapshot." }
@@ -1277,8 +1283,10 @@ priv fn Page.reference_wait(mut p: Page, config: std.json.Cursor, args: std.json
     }
     let timeout = if duration == 0 { config.u64_or("timeout", 10000)? } else { duration * 1000 }
     let start = std.sys.Clock.now()
+    let saved = p.place()
+    defer p.go_to(saved)
     loop {
-        let id = p.probe()?
+        let id = p.utility_probe()?
         for hidden in [false, true] {
             let item = if hidden { gone } else { text }
             let .Some(query) = item else { continue }

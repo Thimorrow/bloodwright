@@ -454,8 +454,11 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
     let slice_ms = if once { 0 } else if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
     let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
     let scripts_disabled = p.scripts_disabled()
+    let utility = expression != "to.have.property" && !p.selector_uses_main_world(selector)?
     let start = std.sys.Clock.now()
     let last_outcome: str = ""
+    let saved = p.place()
+    defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     loop {
@@ -471,18 +474,19 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         if scripts_disabled { slice = 0 }
         let lost = false
         let outcome = try {
-            let inner = p.descend(selector, "")?
+            let inner = p.descend(selector, "", false, utility)?
             let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return this.expect(${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.
                 let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?
             }
-            let id = p.probe()?
+            let id = p.active_probe(utility)?
             p.invoke(id, source)?
         } catch {
             BrowserError { message } => {
                 if !context_gone(message) {
                     p.leave_frames(depth)
+                    p.go_to(saved)
                     if !opts.bool_or("structured", false)? || !message.contains("matched elements in multiple frames") { fail BrowserError { message } }
                     let locator = std.json.encode(opts.str_or("locator", selector)?)
                     fail BrowserError { message: "__blood_expect_failed__:{\"error\":${std.json.encode(message)},\"locator\":$locator}" }
@@ -494,6 +498,7 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
             _ => ?
         }
         p.leave_frames(depth)
+        p.go_to(saved)
         if outcome.is_empty() {
             // Either the assertion passed, or a navigation interrupted it.
             if lost {
