@@ -232,6 +232,8 @@ Playwright projects
     if (values.browser && config.projects)
       throw Error('Cannot use --browser option when configuration file defines projects. Specify browserName in the projects instead.');
     const {plan, projects} = projectPlan(config, dir, values);
+    if (!values.list && config.retryStrategy && config.retryStrategy !== 'immediate')
+      process.stderr.write(`Warning: Bloodwright does not support retryStrategy '${config.retryStrategy}'. Using 'immediate' instead.\n`);
     for (const entry of plan) {
       for (const dep of [...entry.deps, ...entry.owners]) dep.exportEnv = true;
     }

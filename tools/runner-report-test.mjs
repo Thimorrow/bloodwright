@@ -8,12 +8,13 @@ import { join } from 'node:path';
 const dir = mkdtempSync(join(tmpdir(), 'blood reports #'));
 const write = (file, source) => writeFileSync(join(dir,file), source);
 const read = file => readFileSync(join(dir,file),'utf8');
-function run(args = [], status = 0) {
+function run(args = [], status = 0, checkStderr) {
   const result = spawnSync(process.execPath, ['client/project-cli.mjs',dir,'--json',...args], {
     encoding:'utf8', timeout:45000, env:{...process.env,BLOOD_LAST_FAILED_FILE:join(dir,'last.json')},
   });
   assert.ifError(result.error);
   assert.equal(result.status,status,result.stderr + result.stdout);
+  checkStderr?.(result.stderr);
   return JSON.parse(result.stdout);
 }
 try {
@@ -133,5 +134,29 @@ try {
   assert.deepEqual(timed.specs.map(s => s.attempts[0].timeout), [8000,80,1800]);
   write('orders.spec.ts', "import {test} from '@playwright/test'; test('wait',async()=>new Promise(r=>setTimeout(r,15000)));");
   assert.match(run(['--reporter=null','--global-timeout=1000'],1).errors[0].message,/Timed out waiting 1s for the test suite to run/);
+  write('orders.spec.ts', `
+    import {test, expect} from '@playwright/test';
+    test('first', async () => test.step('a step', async () => { expect(1).toBe(2); }));
+    test('second', async () => {});
+    test('conditional', async () => { throw Error('CDN problem'); });
+  `);
+  for (const strategy of ['deferred', 'isolated', 'immediate', undefined]) {
+    write('playwright.config.ts', `
+      import {defineConfig} from '@playwright/test';
+      export default defineConfig({
+        workers:1, retryStrategy:${JSON.stringify(strategy)},
+        retries:[{count:1}, {count:2, condition:/CDN problem/}],
+      });
+    `);
+    const report = run([], 1, stderr => {
+      const warnings = stderr.split('\n').filter(line => line.includes('retryStrategy'));
+      if (strategy === 'deferred' || strategy === 'isolated') {
+        assert.equal(warnings.length, 1, stderr);
+        assert.match(warnings[0], new RegExp(strategy + '.*immediate'));
+      } else assert.deepEqual(warnings, []);
+    });
+    assert.deepEqual(report.specs.map(spec => spec.attempts.length), [2, 1, 3]);
+    if (strategy === 'deferred') run(['--list'], 0, stderr => assert.doesNotMatch(stderr, /retryStrategy/));
+  }
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

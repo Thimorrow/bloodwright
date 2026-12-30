@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The project CLI warns when `retryStrategy` is set to `deferred` or `isolated`. Retries still run immediately.
 - The runner for Playwright projects behaves much more like Playwright. Folders without a config run as a project, reporters receive events live, and configs are validated with Playwright's messages.
 - Changed: errors in a config or on the command line end with exit code 1. Tags must start with `@`. Screenshots of a project without a config no longer have a browser suffix.
 - Changed: `--last-failed` reads and writes Playwright's `.last-run.json`, one file for all projects. Records in the old format of configured projects are ignored.
