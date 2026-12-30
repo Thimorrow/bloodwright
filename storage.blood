@@ -568,10 +568,11 @@ priv fn parse_geolocation(raw: str) -> Option<GeoPoint> fails { std.json.Bad, Br
 
 // Sends a Chromium CDP command at browser level (no sessionId) or to an explicit sessionId.
 fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
+    p.note_command(session, method)
     let sid = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
     p.process.write_all("{\"id\":$expected,\"method\":\"$method\",\"params\":${p.default_scope(method, params)}$sid}\0")?
     let deadline = std.sys.Clock.now() + 10000000000
@@ -592,7 +593,7 @@ fn Page.cdp_call(mut p: Page, session: str, method: str, params: str) -> str
 
 // Sends a WebKit page-proxy command (e.g. Emulation.grantPermissions) to a specific pageProxyId.
 priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let prev = p.session.clone()
     p.session = session.clone()
@@ -602,7 +603,7 @@ priv fn Page.webkit_proxy_call(mut p: Page, session: str, method: str, params: s
 
 // Evaluates a JS expression returning a string in an explicit tab session without changing p.session.
 fn Page.eval_in_session(mut p: Page, session: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
@@ -643,7 +644,7 @@ priv fn Page.require_context(p: Page, context: str) fails { BrowserError } {
 // ---------------------------------------------------------------------------
 
 priv fn Page.get_live_cookies(mut p: Page, context: str) -> Vec<Cookie>
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
     let reply = if p.engine == "chromium" {
@@ -666,7 +667,7 @@ priv fn Page.get_live_cookies(mut p: Page, context: str) -> Vec<Cookie>
 }
 
 priv fn Page.set_engine_cookies(mut p: Page, context: str, cookies: Vec<Cookie>)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if cookies.is_empty() { return }
     let encoded = encode_engine_set_cookies(cookies, p.engine)
@@ -681,7 +682,7 @@ priv fn Page.set_engine_cookies(mut p: Page, context: str, cookies: Vec<Cookie>)
 }
 
 fn Page.clear_all_cookies(mut p: Page, context: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"browserContextId\":${std.json.encode(context)}}"
     if p.engine == "chromium" {
@@ -694,7 +695,7 @@ fn Page.clear_all_cookies(mut p: Page, context: str)
 }
 
 priv fn Page.storage_cookies(mut p: Page, context: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let urls: Vec<ParsedUrl> = []
     if !value.trim().is_empty() {
@@ -712,14 +713,14 @@ priv fn Page.storage_cookies(mut p: Page, context: str, value: str) -> str
 }
 
 priv fn Page.storage_add_cookies(mut p: Page, context: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let cookies = parse_set_cookies(value)?
     p.set_engine_cookies(context, cookies)?
 }
 
 priv fn Page.storage_clear_cookies(mut p: Page, context: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let filter = parse_clear_filter(value)?
     if !has_clear_filter(filter) {
@@ -767,7 +768,7 @@ fn Page.apply_popup_storage_overrides(mut p: Page, context: str, session: str) f
 }
 
 fn Page.apply_storage_overrides(mut p: Page, context: str, session: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.storage_overrides.get_cloned(context) is .Some(settings) {
         try {
@@ -785,7 +786,7 @@ fn Page.apply_storage_overrides(mut p: Page, context: str, session: str)
 }
 
 priv fn Page.disable_javascript(mut p: Page, context: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let _ = p.send_engine("Browser.setJavaScriptDisabled", "{\"browserContextId\":${std.json.encode(context)},\"javaScriptDisabled\":true}")?
@@ -797,7 +798,7 @@ priv fn Page.disable_javascript(mut p: Page, context: str)
 }
 
 priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let c = std.json.Cursor.new(value)
     let perms: Vec<str> = []
@@ -849,7 +850,7 @@ priv fn Page.storage_grant_permissions(mut p: Page, context: str, value: str)
 }
 
 fn Page.storage_clear_permissions(mut p: Page, context: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         let _ = p.cdp_call("", "Browser.resetPermissions", "{\"browserContextId\":${std.json.encode(context)}}")?
@@ -870,7 +871,7 @@ fn Page.storage_clear_permissions(mut p: Page, context: str)
 }
 
 priv fn Page.storage_set_geolocation(mut p: Page, context: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let geo = parse_geolocation(value)?
     if p.engine == "chromium" {
@@ -1114,7 +1115,7 @@ priv fn write_storage_js(origin: str, raw: str, clear: bool) -> str {
 // Navigates a temporary Chromium tab to `origin` with synthetic empty HTML interception
 // and evaluates `expression`, closing the tab and restoring p.session before returning.
 priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
     let prev = p.session.clone()
@@ -1148,7 +1149,7 @@ priv fn Page.visit_origin_chromium(mut p: Page, context: str, origin: str, expre
     p.eval_in_session(temp, expression)?
 }
 
-priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     try {
         let _ = p.cdp_call("", "Target.closeTarget", "{\"targetId\":\"$target\"}")?
     } catch {
@@ -1163,7 +1164,7 @@ priv fn Page.close_temp_target_quiet(mut p: Page, target: str) needs { std.sys.C
 // driver, including after WebKit replaces the target during navigation.
 const STORAGE_RESPONSE: str = r#"{"action":"fulfill","status":200,"statusText":"OK","mimeType":"text/html","headers":[{"name":"content-type","value":"text/html"}],"body":"PCFET0NUWVBFIGh0bWw+PGh0bWw+PC9odG1sPg=="}"#
 priv fn Page.visit_origin_other(mut p: Page, context: str, origin: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Cannot visit origins for storageState while virtual time is active" } }
     let prev = p.session.clone()
@@ -1193,7 +1194,7 @@ priv fn Page.visit_origin_other(mut p: Page, context: str, origin: str, expressi
 }
 
 priv fn Page.visit_origin(mut p: Page, context: str, origin: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         return p.visit_origin_chromium(context, origin, expression)?
@@ -1202,7 +1203,7 @@ priv fn Page.visit_origin(mut p: Page, context: str, origin: str, expression: st
 }
 
 priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let extra_origins: Vec<str> = []
     let databases = false
@@ -1257,7 +1258,7 @@ priv fn Page.storage_export_state(mut p: Page, context: str, value: str) -> str
 }
 
 priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let c = std.json.Cursor.new(value)
     let clear = c.bool_or("clear", true)?
@@ -1347,7 +1348,7 @@ priv fn Page.storage_import_state(mut p: Page, context: str, value: str)
 // ---------------------------------------------------------------------------
 
 pub fn Page.storage_command(mut p: Page, context: str, method: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_context(context)?
     if method == "storage.bypassCSP" {

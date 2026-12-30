@@ -22,7 +22,7 @@ priv fn Page.emulation_trace_options(p: Page, context: str) -> str {
 }
 
 priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -> Vec<u8>
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if session.is_empty() || request_id.is_empty() { return [] }
     try {
         if p.engine != "chromium" {
@@ -73,7 +73,7 @@ priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -
 }
 
 fn Page.flush_trace_network(mut p: Page, context: str, force: bool)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if !p.tracing.wants_snapshots(context) || p.trace_requests.is_empty() { return }
     let ready: Vec<str> = []
     for key in p.trace_requests.keys_view() {
@@ -164,7 +164,7 @@ fn Page.trace_screencast_message(mut p: Page, source: str, method: str, msg: std
     true
 }
 
-fn Page.enable_trace_css(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio } {
+fn Page.enable_trace_css(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if p.engine != "chromium" || session.is_empty() || !p.tracing.wants_snapshots(context) { return }
     if p.trace_css_enabled.contains(session) { return }
     let .Some(tab) = p.tabs.get_view(session) else { return }
@@ -209,7 +209,7 @@ priv fn Page.disable_trace_css(mut p: Page, session: str) fails { std.sys.IoErro
 }
 
 fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.json.Bad } {
     if method == "trace.load" {
         let page = std.json.Cursor.new(value).field("page")?.as_str()?
@@ -348,7 +348,7 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
 
 // What a user types belongs in a trace, except into a password field. A control
 // which cannot be inspected yet counts as one.
-fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     let saved = p.place()
     defer p.go_to(saved)
     try {
@@ -657,7 +657,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
 // Only read an existing execution context of this page. Never navigate,
 // attach another target or run a user gesture to fill a missing snapshot.
 priv fn trace_child_document(mut p: Page, bundle: str, index: u64, shot: TraceScreenshot) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let reply = p.invoke_reference(bundle, "function(){const node=this.owners[$index];return node?.isConnected ? node : null}", false)?
     let .Some(owner) = remote_result(reply)?.opt_str("objectId")? else { return "" }
     defer { let _ = (try p.send_quietly(shot.page_id, "Runtime.releaseObject", "{\"objectId\":${std.json.encode(owner)}}")).ok() }
@@ -685,7 +685,7 @@ priv fn trace_child_document(mut p: Page, bundle: str, index: u64, shot: TraceSc
 }
 
 priv fn trace_frame_bundle(mut p: Page, bundle: str, shot: TraceScreenshot, deadline: u64, mut extra: Vec<str>) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let old_timeout = p.call_timeout_ms
     p.call_timeout_ms = if old_timeout > 0 && old_timeout < 50 { old_timeout } else { 50 }
     defer { p.call_timeout_ms = old_timeout }
@@ -757,7 +757,7 @@ priv fn Page.expand_style_refs(p: Page, move json: str, page_id: str, nonce: str
 }
 
 priv fn direct_snapshot_request(mut p: Page, shot: TraceScreenshot, args: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     if shot.selector.is_empty() {
         let expression = "$DOM_SNAPSHOT_JS($args)"
@@ -769,7 +769,7 @@ priv fn direct_snapshot_request(mut p: Page, shot: TraceScreenshot, args: str) -
 }
 
 priv fn snapshot_cdp_result(mut p: Page, request: str, deadline: u64) -> Option<str>
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -797,7 +797,7 @@ priv fn snapshot_cdp_result(mut p: Page, request: str, deadline: u64) -> Option<
 }
 
 priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if p.engine != "chromium" || shot.call_id.is_empty() || shot.page_id.is_empty() { return }
     if shot.phase != "before" && shot.phase != "after" && shot.phase != "action" { return }
     if !p.tracing.wants_snapshots(shot.context) || p.session != shot.page_id { return }
@@ -922,7 +922,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
     }
 }
 
-priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if shot.call_id.is_empty() || !p.tracing.wants_aria(shot.context) || p.session != shot.page_id { return }
     let saved = p.place()
     defer p.go_to(saved)
@@ -940,7 +940,7 @@ priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.C
     if snapshot.starts_with("[") || snapshot.starts_with("{") { p.tracing.record_aria_snapshot(shot, snapshot) }
 }
 
-priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if shot.phase == "before" {
         p.flush_trace_network(shot.context, false)
     }

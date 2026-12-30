@@ -4,7 +4,7 @@ namespace playwright
 // Always end on the same connection that started the trace. An empty
 // session denotes the browser itself, even if a tab is currently selected.
 fn Page.begin_performance_trace(mut p: Page, session: str, value: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
     if p.engine != "chromium" { fail BrowserError { message: "Browser tracing requires Chromium" } }
     if p.trace_session.is_some() {
@@ -30,7 +30,7 @@ fn Page.begin_performance_trace(mut p: Page, session: str, value: str)
     p.trace_session = .Some(session.clone())
 }
 
-fn Page.end_performance_trace(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.end_performance_trace(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, BrowserError } {
     let .Some(session) = p.trace_session.clone() else { fail BrowserError { message: "Tracing was not started." } }
     let home = p.session.clone()

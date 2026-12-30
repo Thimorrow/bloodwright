@@ -12,8 +12,10 @@ let busy = false;
 let partial = [];
 function onLine(line) {
   assert.equal(busy, false, 'received another request before replying');
-  busy = true;
   const request = JSON.parse(line);
+  // Sent before the client has loaded, see early-driver.js.
+  if (request.id === 'early') return process.stdout.write(JSON.stringify({id:request.id, ok:true, value:''}) + '\n');
+  busy = true;
   const { id, method, context, page, selector, value } = request;
   assert.equal(id, String(++sequence));
   assert.deepEqual(request, { id, method, context, page, selector, value });

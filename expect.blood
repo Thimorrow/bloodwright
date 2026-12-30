@@ -442,7 +442,7 @@ priv fn format_expect_failure(opts: std.json.Cursor, selector: str, raw_obs: str
     "${std.text.join(lines, "\n")}\n"
 }
 
-fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let opts = std.json.Cursor.new(payload)
     let expression = opts.field("expression")?.as_str()?

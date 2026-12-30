@@ -90,13 +90,13 @@ priv fn firefox_proxy(proxy: ProxySettings, target: str) -> str fails { BrowserE
     "{$target\"type\":\"$kind\",\"bypass\":${std.json.encode(hosts)},\"host\":${std.json.encode(proxy.host)},\"port\":${proxy.port}$login}"
 }
 
-fn Page.enable_firefox_proxy(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.enable_firefox_proxy(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.proxy.server.is_empty() { return }
     let _ = p.send_engine("Browser.setBrowserProxy", firefox_proxy(p.proxy, "")?)?
 }
 
-fn Page.set_firefox_proxy(mut p: Page, context: str, proxy: ProxySettings) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.set_firefox_proxy(mut p: Page, context: str, proxy: ProxySettings) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.send_engine("Browser.setContextProxy", firefox_proxy(proxy, "\"browserContextId\":${std.json.encode(context)},")?)?
 }

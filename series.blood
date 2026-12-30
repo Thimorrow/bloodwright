@@ -2,7 +2,7 @@ namespace playwright
 
 // One independent batch. Every submission still fills, moves, presses and releases.
 // A unique suffix prevents a previous result from satisfying a new assertion.
-fn run_series(mut page: Page, mode: str, round: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn run_series(mut page: Page, mode: str, round: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let names: Vec<str> = []
     let expected: Vec<str> = []
@@ -29,7 +29,7 @@ fn run_series(mut page: Page, mode: str, round: u64) needs { std.sys.Clock, std.
     }
 }
 
-fn series() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn series() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let mode = std.sys.Env.var("SERIES_MODE") ?? "pipeline"
     let path = std.sys.Env.var("SERIES_FILE") ?? "bench/fixture.html"

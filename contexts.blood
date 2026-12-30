@@ -1,5 +1,27 @@
 namespace playwright
 
+// A tab which goes on to the next test together with its session.
+struct KeptTab { session: str, target: str, window: u64, setup: str }
+
+// These leave nothing behind in a session once its document is gone.
+const HARMLESS: [str; 21] = ["Runtime.evaluate", "Runtime.callFunctionOn", "Runtime.getProperties", "Runtime.releaseObject",
+    "Input.dispatchMouseEvent", "Input.dispatchKeyEvent", "Input.insertText", "Page.navigate", "Page.reload", "Page.bringToFront",
+    "Page.getLayoutMetrics", "Page.getFrameTree", "Page.getNavigationHistory", "Page.navigateToHistoryEntry", "Page.handleJavaScriptDialog",
+    "Page.createIsolatedWorld", "DOM.describeNode", "DOM.resolveNode", "DOM.getFrameOwner", "DOM.getContentQuads", "Network.getResponseBody"]
+
+fn Page.note_command(mut p: Page, session: str, method: str) {
+    if !p.prefetch_tab || session.is_empty() { return }
+    for name in HARMLESS { if name == method { return } }
+    let _ = p.altered.insert(session.clone())
+}
+
+// Another tab of the context can have changed which one is active.
+fn Page.note_sibling(mut p: Page, context: str) {
+    let pages: Vec<str> = []
+    for key in p.tabs.keys_view() { if p.tabs.get_view(key) is .Some(tab) && tab.context == context { pages.push(key.clone()) } }
+    if pages.len() > 1 { for page in pages { let _ = p.altered.insert(page.clone()) } }
+}
+
 struct Tab {
     context: str
     target: str
@@ -7,6 +29,11 @@ struct Tab {
     crashed: bool = false
     // Its scripts have stopped for good, see silence_page().
     silenced: bool = false
+    // A client's own CDP session was attached to it.
+    shared: bool = false
+    // The window and settings from its creation, see page_setup().
+    window: u64 = 0
+    setup: str = ""
     initial_tree: u64 = 0
     trace_navigation: str = ""
     trace_content: str = ""
@@ -15,7 +42,7 @@ struct Tab {
     preloads: Vec<Preload> = []
 }
 
-fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let options = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
     let fixture = p.prefetch_tab && options.opt_field("prefetchTabs")?.is_some()
@@ -34,7 +61,7 @@ fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs
     context
 }
 
-fn Page.configure_driver_context(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn Page.configure_driver_context(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if options.bool_or("hasTouch", false)? { p.enable_touch(context)? }
     p.configure_context_emulation(context, ContextEmulation {
@@ -60,6 +87,11 @@ fn Page.record_origin(mut p: Page, source: str, frame: std.json.Cursor) fails { 
     if p.tabs.get_view(owner) is .Some(tab) { p.visited.insert("${tab.context} $origin", true) }
 }
 
+fn Page.has_visited(p: Page, context: str) -> bool {
+    for entry in p.visited.keys_view() { if entry.starts_with("$context ") { return true } }
+    false
+}
+
 fn Page.take_visited(mut p: Page, context: str) -> Map<str, bool> {
     let origins = Map.new<str, bool>()
     let known: Vec<str> = []
@@ -74,8 +106,8 @@ fn Page.take_visited(mut p: Page, context: str) -> Map<str, bool> {
 // Reuse a browser context for the next test. Its pages close first, so that none
 // of their scripts can write again after the storage has been cleared. Settings
 // which cannot change on a live context need a new one, see the client.
-// Returns false if the context cannot be reused safely.
-fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+// Returns the context for the next test, which is empty if none can be reused safely, and its page.
+fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { fail BrowserError { message: "Reusing a context requires Chromium" } }
     if !p.contexts.contains(context) || p.attachment.context == context { fail BrowserError { message: "Unknown or closed browser context" } }
@@ -92,36 +124,48 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> bool need
     let _ = p.offline_states.remove(context)
     let _ = p.touch_contexts.remove(context)
     let _ = p.bound.remove("context $context")
-    p.downloads.close_context(context)?
+    p.downloads.reset_context(context)?
     // A page can open another one before it closes. Finish this first, because
     // add_popup() ignores tabs without an opener while a page is being prepared.
     while p.context_page(context) is .Some(key) {
         p.silence_page(context, key)?
         if p.tabs.contains(key) { p.close_page(context, key)? }
     }
-    if p.unsettled.contains(context) { return false }
+    let settings = options.field("settings")?
+    let id = "{\"browserContextId\":${std.json.encode(context)}}"
+    let steps: Vec<CdpStep> = [CdpStep { method: "Storage.clearCookies", params: id.clone() }, CdpStep { method: "Browser.resetPermissions", params: id }]
+    let origins = p.take_visited(context)
+    for origin in options.field("origins")?.decode<Vec<str>>()? { origins.insert(origin.clone(), true) }
+    for origin in origins.keys_view() {
+        steps.push(CdpStep { session: PREPARED_PAGE, method: "Storage.clearDataForOrigin", params: "{\"origin\":${std.json.encode(origin)},\"storageTypes\":\"all\"}" })
+    }
+    if context == p.fixture_context {
+        let next = if p.fresh_tab { p.take_next_tab(move steps)? } else { p.take_other_context(move steps)? }
+        if !next.is_empty() {
+            p.tabs_ahead = settings.u64_or("prefetchTabs", 0)?
+            p.configure_driver_context(next, settings)?
+        }
+        // The client can also ask for a page on its own if this one fails.
+        let page: Option<str> = if next.is_empty() || !options.bool_or("page", false)? { .None } else { try p.new_page(next) }
+        return "{\"context\":${std.json.encode(next)},\"page\":${std.json.encode(page ?? "")}}"
+    }
+    if p.unsettled.contains(context) { return r#"{"context":""}"# }
     // Only an attached page can clear origins. Claim a fresh blank target
     // here, after the previous test's pages closed, or create one on demand.
     // No earlier page creation in this context can claim it.
     if p.spare.reused && p.spare.context == context {
         p.spare.claimed = true
     } else if p.spare.context.is_empty() && p.spare.waiting == 0 {
-        p.start_blank(context, true)?
+        p.spare = Spare { context: context.clone(), claimed: true, reused: true }
+        p.start_blank()?
     }
-    if context == p.fixture_context && p.spare.reused && !p.blank_answers()? { return false }
     let next = p.spare.reused && p.spare.context == context
     if next { p.settle_spare()? }
     let cleaner = if next { p.spare.session.clone() } else { "" }
     // Another context is being prepared, or the page above failed to start.
     let temporary = cleaner.is_empty()
     if temporary { cleaner = p.new_page(context)? }
-    let id = "{\"browserContextId\":${std.json.encode(context)}}"
-    let steps: Vec<CdpStep> = [CdpStep { method: "Storage.clearCookies", params: id.clone() }, CdpStep { method: "Browser.resetPermissions", params: id }]
-    let origins = p.take_visited(context)
-    for origin in options.field("origins")?.decode<Vec<str>>()? { origins.insert(origin.clone(), true) }
-    for origin in origins.keys_view() {
-        steps.push(CdpStep { session: cleaner.clone(), method: "Storage.clearDataForOrigin", params: "{\"origin\":${std.json.encode(origin)},\"storageTypes\":\"all\"}" })
-    }
+    for step in mut steps { if step.session == PREPARED_PAGE { step.session = cleaner.clone() } }
     let replies = p.call_together(steps)?
     for i in 0..replies.len() {
         if !replies[i].error.is_empty() { fail BrowserError { message: "${steps[i].method}: ${replies[i].error}" } }
@@ -131,10 +175,8 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> bool need
         // It was blank and never ran a script.
         let _ = p.unsettled.remove(context)
     }
-    let settings = options.field("settings")?
-    if context == p.fixture_context { p.tabs_ahead = settings.u64_or("prefetchTabs", 0)? }
     p.configure_driver_context(context, settings)?
-    true
+    "{\"context\":${std.json.encode(context)}}"
 }
 
 // Chromium reports a closed page before its scripts have stopped, and they could
@@ -142,7 +184,7 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> bool need
 // detaches from it, which allows scripts again, so it also has to stay frozen.
 // Chromium only freezes a page that is hidden, and focus emulation keeps it visible.
 // Otherwise forget_tab() gives up the context once the page has closed.
-fn Page.silence_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.silence_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" || p.is_blood { return }
     let _ = p.validate_tab(context, session)?
@@ -173,6 +215,67 @@ fn Page.silence_page(mut p: Page, context: str, session: str) needs { std.sys.Cl
     }
 }
 
+// The next test runs in another context, so it does not have to wait until this
+// page is gone. Leave the same steps to start_next(). Returns false if the page
+// has to close right now.
+fn Page.retire_page(mut p: Page, context: str, session: str) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.fresh_tab || context.is_empty() || context != p.fixture_context || !p.spare.reused || p.spare.crashed || p.video.contexts.contains(context) { return false }
+    let tab = p.validate_tab(context, session)?
+    if tab.crashed { return false }
+    p.select_page(context, session)?
+    let keep = p.keeps_tab(context, session)
+    if !keep {
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Emulation.setFocusEmulationEnabled", params: r#"{"enabled":false}"# })
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Page.setWebLifecycleState", params: r#"{"state":"frozen"}"# })
+    }
+    for owner in p.page_isolated_sessions(session) { p.cleaning.push(CdpStep { session: owner.clone(), method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":true}"# }) }
+    p.cleaning.push(CdpStep { session: session.clone(), method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":true}"# })
+    if keep {
+        let same = !tab.setup.is_empty() && !p.altered.contains(session)
+        let visited = p.has_visited(context)
+        // Page scripts cannot run any more. Everything else that a test can set
+        // belongs to its session, and the next one gets a new session unless
+        // this one is still as it was.
+        // Without access to the storage of the site the tab cannot stay.
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Runtime.evaluate", params: if visited { r#"{"expression":"sessionStorage.clear()"}"# } else { r#"{"expression":"1"}"# } })
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Page.navigate", params: r#"{"url":"about:blank"}"# })
+        // The next document must not start with the pointer above one of its elements.
+        if p.inputs.contains(session) { p.cleaning.push(CdpStep { session: session.clone(), method: POINTER_AWAY, params: r#"{"type":"mouseMoved","x":-1,"y":-1}"# }) }
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Page.resetNavigationHistory" })
+        let fresh = if same && p.quick { "$WATCH_RAF;window.name=''" } else { "window.name=''" }
+        if same { p.cleaning.push(CdpStep { session: session.clone(), method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":false}"# }) }
+        p.cleaning.push(CdpStep { session: session.clone(), method: "Runtime.evaluate", params: "{\"expression\":${std.json.encode(fresh)}}" })
+        if same {
+            p.kept.insert(context.clone(), KeptTab { session: session.clone(), target: tab.target.clone(), window: tab.window, setup: tab.setup.clone() })
+        } else {
+            p.cleaning.push(CdpStep { method: "Target.detachFromTarget", params: "{\"sessionId\":${std.json.encode(session)}}" })
+            p.blanks.insert(context.clone(), [tab.target.clone()])
+        }
+    } else {
+        p.cleaning.push(CdpStep { method: "Target.closeTarget", params: "{\"targetId\":${std.json.encode(tab.target)}}" })
+    }
+    tab.silenced = true
+    p.tabs.insert(session.clone(), move tab)
+    p.tracing.on_page_close(context, session)
+    p.remove_page_workers(session)?
+    p.forget_tab(session)
+    true
+}
+
+// Session storage belongs to a tab and only a document of the same origin can
+// clear it, so a tab which has seen several origins has to go.
+priv fn Page.keeps_tab(p: Page, context: str, session: str) -> bool {
+    if p.open_dialogs.contains(session) { return false }
+    if p.tabs.get_view(session) is .Some(tab) && tab.shared { return false }
+    if p.inputs.get_view(session) is .Some(input) && input.buttons != 0 { return false }
+    let pages: u64 = 0
+    for key in p.tabs.keys_view() { if p.tabs.get_view(key) is .Some(tab) && tab.context == context { pages += 1 } }
+    let origins: u64 = 0
+    for entry in p.visited.keys_view() { if entry.starts_with("$context ") { origins += 1 } }
+    pages == 1 && origins <= 1 && p.cleaning.is_empty() && p.page_isolated_sessions(session).is_empty()
+}
+
 priv fn Page.context_page(p: Page, context: str) -> Option<str> {
     for key in p.tabs.keys_view() {
         if p.tabs.get_view(key) is .Some(tab) && tab.context == context { return .Some(key.clone()) }
@@ -185,46 +288,217 @@ priv fn blank_target(context: str) -> str {
 }
 
 // Chromium only puts a blank tab into the process of another one until that
-// process has loaded a site. Open several blank tabs at once, so that the tests
-// which use them share a renderer that is already warm. Each gets its own tab.
-const MAX_BLANK_TABS: u64 = 16
+// process has loaded a site. Open enough for the tests ahead before the first of
+// them is used, so that these tests share a renderer which is already warm. Each
+// gets its own tab. Open them one by one, because each keeps the browser busy
+// for about a millisecond while a test runs.
+const MAX_BLANK_TABS: u64 = 15
 
-// Prepare the next test's page in a reused context.
-priv fn Page.start_blank(mut p: Page, context: str, claimed: bool) fails { std.sys.IoError } {
-    p.spare = Spare { context: context.clone(), claimed, reused: true }
-    if context == p.fixture_context && (try p.blanks.pop()).ok() is .Some(target) {
-        p.spare.target = move target
+fn Page.fill_blanks(mut p: Page) fails { std.sys.IoError } {
+    let context = p.fixture_context.clone()
+    if !p.fresh_tab || context.is_empty() || !p.blank_calls.is_empty() || p.tabs_ahead == 0 { return }
+    let ready = if p.blanks.get_view(context) is .Some(targets) { targets.len() } else { 0 }
+    // The prepared page already has a tab.
+    if ready >= std.num.min(p.tabs_ahead - 1, MAX_BLANK_TABS) { return }
+    p.id += 1
+    p.blank_calls.insert(p.id, context.clone())
+    p.process.write_all("{\"id\":${p.id},\"method\":\"Target.createTarget\",\"params\":${blank_target(context)}}\0")?
+}
+
+fn Page.opens_blanks(p: Page, context: str) -> bool {
+    for id in p.blank_calls.keys_view() {
+        if p.blank_calls.get_view(id) is .Some(owner) && owner == context { return true }
+    }
+    false
+}
+
+// Give a prepared page in a reused context a tab.
+priv fn Page.start_blank(mut p: Page) fails { std.sys.IoError } {
+    let context = p.spare.context.clone()
+    if p.kept.remove(context) is .Some(tab) {
+        p.spare.target = tab.target
+        p.spare.session = tab.session
+        p.spare.window = tab.window
+        p.spare.setup = tab.setup
+        p.spare.prepared = true
+        return p.next_step()?
+    }
+    let targets = p.blanks.get_cloned(context) ?? []
+    if !targets.is_empty() {
+        // Later ones may belong to a process which has not loaded a site yet.
+        p.spare.target = targets[0].clone()
+        p.blanks.insert(context, targets[1..targets.len()].to_vec())
+        p.fill_blanks()?
         return p.spare_send("", "Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
     }
     p.spare_send("", "Target.createTarget", blank_target(context))?
-    if context != p.fixture_context || !p.blank_calls.is_empty() { return }
-    // Only the page of the current test is still missing if it has been claimed.
-    let others = if claimed { p.tabs_ahead } else { p.tabs_ahead - 1 }
-    for _ in 0..std.num.min(others, MAX_BLANK_TABS - 1) {
-        p.id += 1
-        p.blank_calls.insert(p.id, true)
-        p.process.write_all("{\"id\":${p.id},\"method\":\"Target.createTarget\",\"params\":${blank_target(context)}}\0")?
-    }
+    p.fill_blanks()?
 }
 
-// The next page can share its process with the previous one, which may have
-// crashed. A busy machine only costs the context.
-priv fn Page.blank_answers(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }
+// A page takes a few milliseconds to go away and to be replaced. Tests take
+// turns in two contexts, so that this happens during the test in between. Each
+// has a renderer of its own. Steps for the previous test's context follow once
+// its next page is ready, because only an attached page can clear origins.
+// Fresh tabs stay in one context. A second renderer saves them less than it
+// costs once several workers share the processors.
+priv fn Page.start_next(mut p: Page) fails { std.sys.IoError } {
+    if p.fresh_tab {
+        p.spare = Spare { context: p.fixture_context.clone(), reused: true }
+        return p.start_blank()?
+    }
+    p.spare = Spare { context: p.other_context.clone(), reused: true, steps: std.mem.replace(mut p.cleaning, Vec.new<CdpStep>()) }
+    if !p.other_context.is_empty() {
+        // Before the second test there is nothing to clean up yet.
+        if p.spare.steps.is_empty() { p.spare.steps.push(CdpStep { method: "" }) }
+        return p.next_step()?
+    }
+    p.spare.steps = []
+    p.start_other_context()?
+    // advance_spare() continues with the answer.
+    p.spare.first = p.other_call
+    p.spare.waiting = p.other_call
+    p.other_call = 0
+}
+
+priv fn Page.start_other_context(mut p: Page) fails { std.sys.IoError } {
+    if p.other_call != 0 || !p.other_context.is_empty() { return }
+    p.id += 1
+    p.other_call = p.id
+    p.process.write_all("{\"id\":${p.id},\"method\":\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":true}}\0")?
+}
+
+const POINTER_AWAY: str = "Input.dispatchMouseEvent"
+const PREPARED_PAGE: str = "prepared"
+// No command has this number.
+const LOADING_BLANK: u64 = 18446744073709551615
+
+// The document of the last test is gone once its tab has loaded an empty one.
+fn Page.spare_loaded(mut p: Page, session: str, event: std.json.Cursor) fails { std.sys.IoError, std.json.Bad } {
+    if event.str_or("name", "")? != "load" || !p.spare.steps.any(|step| step.session == session) { return }
+    p.spare.loaded = event.str_or("loaderId", "")?
+    if p.spare.waiting == LOADING_BLANK && p.spare.loaded == p.spare.loader { p.finish_batch()? }
+}
+
+// Clear the context through the page of the next test. That page can share its
+// renderer with the last one, which may have crashed. Returns an empty string
+// if it does not answer. A busy machine only costs the context.
+priv fn Page.take_next_tab(mut p: Page, move steps: Vec<CdpStep>) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let context = p.fixture_context.clone()
+    if p.unsettled.contains(context) { return "" }
+    if p.spare.waiting == 0 && p.spare.context.is_empty() { p.start_next()? }
+    if !p.spare.reused { return "" }
+    p.spare.claimed = true
     let previous = p.call_timeout_ms
     p.call_timeout_ms = 2000
     defer { p.call_timeout_ms = previous }
     try {
         p.settle_spare()?
-        if p.spare.session.is_empty() { return false }
-        p.spare.checking = true
-        p.spare_send(p.spare.session.clone(), "Runtime.evaluate", r#"{"expression":"1"}"#)?
+        if p.spare.crashed || p.spare.session.is_empty() { return "" }
+        // The renderer has passed on the last page's writes once it answers.
+        p.spare.steps = [CdpStep { session: PREPARED_PAGE, method: "Runtime.evaluate", params: r#"{"expression":"1"}"# }]
+        for step in move steps { p.spare.steps.push(move step) }
+        p.spare.done = 0
+        p.next_step()?
         p.settle_spare()?
-        !p.spare.crashed && !p.spare.session.is_empty()
     } catch {
-        BrowserError { .. } => false,
+        BrowserError { .. } => return "",
         e => fail e,
     }
+    if p.spare.crashed { "" } else { context }
+}
+
+// Hand out the other context and leave this one to start_next(). Returns an
+// empty string if the other one is not usable. A busy machine only costs that.
+priv fn Page.take_other_context(mut p: Page, move steps: Vec<CdpStep>) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !p.spare.reused && (p.spare.waiting != 0 || !p.spare.context.is_empty()) { return "" }
+    if p.spare.waiting == 0 && p.spare.context.is_empty() { p.start_next()? }
+    let previous = p.call_timeout_ms
+    p.call_timeout_ms = 2000
+    defer { p.call_timeout_ms = previous }
+    try { p.settle_spare()? } catch {
+        BrowserError { .. } => return "",
+        e => fail e,
+    }
+    if p.spare.crashed || p.spare.session.is_empty() || p.unsettled.contains(p.spare.context) { return "" }
+    let last = p.fixture_context.clone()
+    p.fixture_context = p.spare.context.clone()
+    p.other_context = last.clone()
+    p.spare.claimed = true
+    let _ = p.contexts.insert(p.fixture_context.clone())
+    // An empty step attaches to the next page, see next_step(). The first one
+    // after it waits for the renderer, which may still close the last page.
+    p.cleaning.push(CdpStep { method: "" })
+    if !p.kept.contains(last) { p.cleaning.push(CdpStep { session: PREPARED_PAGE, method: "Runtime.evaluate", params: r#"{"expression":"1"}"# }) }
+    for step in move steps { p.cleaning.push(move step) }
+    if p.unsettled.contains(last) {
+        // A page may still run in it.
+        p.other_context = ""
+        p.cleaning = []
+        p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(last)}}")?
+        p.forget_context(last)?
+    }
+    p.fixture_context.clone()
+}
+
+// Nobody waits for the prepared page any more.
+priv fn Page.quiet_spare(mut p: Page) {
+    if p.spare.waiting == 0 || p.spare.waiting == LOADING_BLANK { return }
+    for id in p.spare.first..p.spare.waiting + 1 { let _ = p.quiet.insert(id) }
+}
+
+// Every step has to succeed before another test may use the context. Chromium
+// handles those for one session in this order, so send them together. Steps for
+// the browser itself wait for the page's.
+priv fn Page.next_step(mut p: Page) fails { std.sys.IoError } {
+    let requests = ""
+    p.spare.first = p.id + 1
+    p.spare.left = 0
+    let paged = false
+    while p.spare.done < p.spare.steps.len() {
+        let step = p.spare.steps[p.spare.done].clone()
+        if step.method.is_empty() {
+            if p.spare.left != 0 { break }
+            p.spare.done += 1
+            return p.start_blank()?
+        }
+        if step.method == POINTER_AWAY {
+            // Chromium answers with the next frame. Its order suffices.
+            p.spare.done += 1
+            p.send_quietly(step.session, step.method, step.params)?
+            p.spare.first = p.id + 1
+            continue
+        }
+        // A command which is still under way when the document goes away gets an error.
+        if p.spare.left != 0 && (step.session.is_empty() && paged || step.method == "Page.navigate") { break }
+        if !step.session.is_empty() { paged = true }
+        p.spare.done += 1
+        p.spare.left += 1
+        p.id += 1
+        let session = if step.session == PREPARED_PAGE { p.spare.session.clone() } else { step.session }
+        let owner = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
+        requests = "$requests{\"id\":${p.id},\"method\":\"${step.method}\",\"params\":${step.params}$owner}\0"
+        if step.method == "Page.navigate" { break }
+    }
+    if p.spare.left == 0 { return }
+    p.spare.waiting = p.id
+    p.spare.stepping = true
+    p.process.write_all(requests)?
+}
+
+priv fn Page.finish_batch(mut p: Page) fails { std.sys.IoError } {
+    p.spare.waiting = 0
+    p.spare.stepping = false
+    p.spare.loader = ""
+    if p.spare.failed {
+        // The last page can lose a command while it navigates.
+        if p.spare.retried || !p.spare.session.is_empty() { p.spare.crashed = true; return }
+        p.spare.retried = true
+        p.spare.failed = false
+        p.spare.done = 0
+    }
+    p.next_step()?
 }
 
 const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"},{"type":"service_worker"},{"exclude":true}]}"#
@@ -235,11 +509,20 @@ const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":tru
 struct Spare {
     context: str = "", target: str = "", session: str = "", window: u64 = 0, waiting: u64 = 0
     claimed: bool = false, prepared: bool = false, measuring: bool = false, reused: bool = false
-    default_viewport: bool = false, crashed: bool = false, checking: bool = false
+    default_viewport: bool = false, crashed: bool = false
+    // What a reused context still has to do, see start_next().
+    steps: Vec<CdpStep> = [], done: u64 = 0, stepping: bool = false, retried: bool = false, failed: bool = false
+    // The commands under way, from first to waiting, and how many still run.
+    first: u64 = 0, left: u64 = 0
+    // The empty document which replaces the last test's, and the last one that loaded.
+    loader: str = "", loaded: str = ""
+    // Settings of a tab which is still attached, see page_setup().
+    setup: str = ""
 }
 
 priv fn Page.spare_send(mut p: Page, session: str, method: str, params: str) fails { std.sys.IoError } {
     p.id += 1
+    p.spare.first = p.id
     p.spare.waiting = p.id
     let owner = if session.is_empty() { "" } else { ",\"sessionId\":${std.json.encode(session)}" }
     p.process.write_all("{\"id\":${p.id},\"method\":\"$method\",\"params\":$params$owner}\0")?
@@ -247,12 +530,21 @@ priv fn Page.spare_send(mut p: Page, session: str, method: str, params: str) fai
 
 // Each reply triggers the next step. The current command never waits for it.
 fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, std.sys.IoError } {
-    p.spare.waiting = 0
-    if p.spare.checking {
-        p.spare.checking = false
-        p.spare.crashed = msg.opt_field("error")?.is_some()
-        return
+    if p.spare.stepping {
+        p.spare.left -= 1
+        if msg.opt_field("result")? is .Some(result) {
+            if result.opt_field("exceptionDetails")?.is_some() { p.spare.failed = true }
+            if result.opt_str("loaderId")? is .Some(loader) { p.spare.loader = loader }
+        } else { p.spare.failed = true }
+        if p.spare.left != 0 { return }
+        if p.spare.loader != p.spare.loaded && !p.spare.loader.is_empty() {
+            // Chromium answers before it replaces the document, see spare_loaded().
+            p.spare.waiting = LOADING_BLANK
+            return
+        }
+        return p.finish_batch()?
     }
+    p.spare.waiting = 0
     if p.spare.measuring {
         // Without the window's id the new page asks for it again.
         p.spare.measuring = false
@@ -263,9 +555,12 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
             p.send_quietly(p.spare.session, "Emulation.setDeviceMetricsOverride", DEFAULT_VIEWPORT_METRICS)?
             p.spare.default_viewport = true
         }
-        return
+        // Its renderer may be new. It keeps the compiled helper for later documents.
+        if p.prefetch_tab && p.spare.prepared && !p.spare.session.is_empty() { p.warm_renderer()? }
+        return p.next_step()?
     }
     if msg.opt_field("error")?.is_some() {
+        if p.spare.reused && p.spare.context == p.other_context { p.spare.crashed = true; return }
         // Fall back to an ordinary page. A claimed context itself is still valid.
         if p.spare.reused && !p.spare.target.is_empty() {
             p.send_quietly("", "Target.closeTarget", "{\"targetId\":${std.json.encode(p.spare.target)}}")?
@@ -278,10 +573,13 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     let result = msg.field("result")?
     if p.spare.context.is_empty() {
         p.spare.context = result.field("browserContextId")?.as_str()?
-        p.spare_send("", "Target.createTarget", blank_target(p.spare.context))?
+        if p.spare.reused { p.other_context = p.spare.context.clone() }
+        p.start_blank()?
     } else if p.spare.target.is_empty() {
         p.spare.target = result.field("targetId")?.as_str()?
         p.spare_send("", "Target.attachToTarget", "{\"targetId\":${std.json.encode(p.spare.target)},\"flatten\":true}")?
+        // The browser is idle until the test file has loaded.
+        if p.prefetch_tab && !p.fresh_tab && p.contexts.is_empty() { p.start_other_context()? }
     } else if p.spare.session.is_empty() {
         p.spare.session = result.field("sessionId")?.as_str()?
         let session = p.spare.session.clone()
@@ -292,6 +590,10 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
             p.send_quietly(session, "Network.enable", "{}")?
             p.send_quietly(session, "Log.enable", "{}")?
             p.send_quietly(session, "Inspector.enable", "{}")?
+            if !p.ack_name.is_empty() {
+                p.send_quietly(session, "Runtime.addBinding", "{\"name\":${std.json.encode(p.ack_name)}}")?
+                let _ = p.bound.insert("ack $session")
+            }
             p.spare.prepared = true
         }
         p.spare_send(session, "Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#)?
@@ -308,7 +610,7 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     }
 }
 
-priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.settle_spare(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let limit = if p.call_timeout_ms > 0 { p.call_timeout_ms * 1000000 } else { DEFAULT_CALL_TIMEOUT_NS }
     let deadline = std.sys.Clock.now() + limit
@@ -332,7 +634,7 @@ fn Page.start_first_context(mut p: Page) needs { std.sys.Clock } fails { std.sys
     }
 }
 
-pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The prepared context has no proxy of its own, and cannot get one later.
     let ordinary = proxy.server.is_empty()
@@ -352,7 +654,7 @@ pub fn Page.new_context(mut p: Page, proxy: ProxySettings = ProxySettings {}) ->
     id
 }
 
-pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Cannot switch targets with virtual time active" } }
     if !context.is_empty() && !p.contexts.contains(context) {
@@ -369,6 +671,17 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     let ready = if prepared { p.spare.clone() } else { Spare {} }
     if prepared { p.spare = Spare {} }
     if ready.crashed { fail BrowserError { message: "Page crashed" } }
+    let same = !ready.setup.is_empty()
+    if same {
+        p.tabs.insert(ready.session.clone(), Tab { context: context.clone(), target: ready.target.clone(), silenced: true })
+        if p.page_setup(ready.session) != ready.setup {
+            // This test needs other settings than the last one in this tab.
+            p.send_quietly("", "Target.closeTarget", "{\"targetId\":${std.json.encode(ready.target)}}")?
+            p.forget_tab(ready.session)
+            ready = Spare {}
+            same = false
+        }
+    }
     let ctx = if context.is_empty() { "" } else { ",\"browserContextId\":${std.json.encode(context)}" }
     let target = ready.target.clone()
     let session = ready.session.clone()
@@ -391,7 +704,8 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
             if sized && replies[1].error.is_empty() { window = window_id(replies[1].result)? }
         }
     }
-    p.tabs.insert(session.clone(), Tab { context: context.clone(), target })
+    p.tabs.insert(session.clone(), Tab { context: context.clone(), target, window, setup: ready.setup.clone() })
+    p.note_sibling(context)
     p.session = session.clone()
     p.loaded.clear()
     if ready.session.is_empty() {
@@ -399,7 +713,7 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     } else if !ready.prepared && !background {
         p.send_quietly(session, "Page.bringToFront", "{}")?
     }
-    p.initialize_page(context, session, PageInit { prepared: ready.prepared, default_viewport: ready.default_viewport }, window)?
+    p.initialize_page(context, session, PageInit { prepared: ready.prepared, default_viewport: ready.default_viewport, reused: ready.reused, same }, window)?
     p.created += 1
     // Other clients of a shared browser would see the prepared page. A reused
     // context has prepared its own, and may never need a second context.
@@ -407,7 +721,9 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     // Blood Browser opens a page faster than it can prepare one on the side.
     if !context.is_empty() && context == p.fixture_context {
         // After the last test no other page is needed.
-        if p.tabs_ahead > 0 && p.spare.waiting == 0 && p.spare.context.is_empty() { p.start_blank(context, false)? }
+        if p.tabs_ahead > 0 && p.spare.waiting == 0 && p.spare.context.is_empty() {
+            p.start_next()?
+        }
     } else if !p.is_blood && p.interactive && !ready.reused && start_spare && !context.is_empty() && !p.attachment.shared && !p.spare.claimed && p.spare.waiting == 0 && p.spare.context.is_empty() {
         p.spare_send("", "Target.createBrowserContext", r#"{"disposeOnDetach":true}"#)?
     }
@@ -418,34 +734,55 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
 struct PageInit {
     prepared: bool = false
     default_viewport: bool = false
+    reused: bool = false
+    // It is still set up from an earlier test with the same settings.
+    same: bool = false
+}
+
+// What decides whether a tab which is already set up suits another test.
+priv fn Page.page_setup(p: Page, session: str) -> str {
+    let setup = "touch ${p.page_has_touch(session)}"
+    for setting in p.page_metrics(session) { setup = "$setup\n${setting.method} ${setting.params}" }
+    for setting in p.page_emulation(session) { setup = "$setup\n${setting.method} ${setting.params}" }
+    setup
 }
 
 // Apply the context's settings to the selected Chromium page. Page is enabled.
-fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit = PageInit {}, window: u64 = 0) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if p.quick {
-        p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(WATCH_RAF, false))?
-    }
-    if p.page_has_touch(session) {
-        p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
-    }
-    if p.interactive {
-        if !init.prepared {
-            p.send_quietly(session, "Runtime.enable", "{}")?
-            p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
-            p.send_quietly(session, "Network.enable", "{}")?
-            p.send_quietly(session, "Log.enable", "{}")?
-            p.send_quietly(session, "Inspector.enable", "{}")?
+    if init.same {
+        if !p.ack_name.is_empty() { let _ = p.bound.insert("ack $session") }
+    } else {
+        if p.quick {
+            p.send_quietly(session, ADD_INIT_SCRIPT, init_script_params(WATCH_RAF, false))?
         }
-        // The renderer works on the commands above in the meantime. Workers of
-        // an existing page can attach right after watch_page_targets().
-        if p.created == 0 { p.detect_worker_readiness()? }
-        p.watch_page_targets(session)?
+        if p.page_has_touch(session) {
+            p.send_quietly(session, "Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+        }
+        if p.interactive {
+            if !init.prepared {
+                p.send_quietly(session, "Runtime.enable", "{}")?
+                p.send_quietly(session, "Page.addScriptToEvaluateOnNewDocument", p.utility_world_params())?
+                p.send_quietly(session, "Network.enable", "{}")?
+                p.send_quietly(session, "Log.enable", "{}")?
+                p.send_quietly(session, "Inspector.enable", "{}")?
+            }
+            // The renderer works on the commands above in the meantime. Workers of
+            // an existing page can attach right after watch_page_targets().
+            if p.created == 0 { p.detect_worker_readiness()? }
+            p.watch_page_targets(session)?
+        }
+        if p.mcp_console && !init.prepared { p.mcp_capture_enable(true)? }
+        // The reply to the last command also confirms the quiet ones before it.
+        p.finish_chromium_page(context, window, if init.prepared { CdpStep { session: session.clone(), method: "Page.bringToFront" } }
+            else { CdpStep { session: session.clone(), method: "Page.setLifecycleEventsEnabled", params: r#"{"enabled":true}"# } }, init)?
+        // Whatever a session gets from here on is specific to its test.
+        let _ = p.altered.remove(session)
+        if p.prefetch_tab && !p.fresh_tab && p.tabs.get_cloned(session) is .Some(tab) {
+            tab.setup = p.page_setup(session)
+            p.tabs.insert(session.clone(), move tab)
+        }
     }
-    if p.mcp_console && !init.prepared { p.mcp_capture_enable(true)? }
-    // The reply to the last command also confirms the quiet ones before it.
-    p.finish_chromium_page(context, window, if init.prepared { CdpStep { session: session.clone(), method: "Page.bringToFront" } }
-        else { CdpStep { session: session.clone(), method: "Page.setLifecycleEventsEnabled", params: r#"{"enabled":true}"# } }, init.default_viewport)?
     p.start_video(session)?
     p.apply_initial_offline(context, session)?
     p.apply_http_auth(context, session, false)?
@@ -474,7 +811,7 @@ fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { Browser
     tab
 }
 
-pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.select_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let tab = p.validate_tab(context, session)?
     if p.session == session { return }
@@ -548,6 +885,7 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     let _ = p.selector_settings.remove(session)
     let _ = p.bound.remove(session)
     let _ = p.bound.remove("ack $session")
+    let _ = p.altered.remove(session)
     p.forget_worlds(session)
     if p.session == session {
         p.session = ""
@@ -576,7 +914,7 @@ priv fn Page.forget_worlds(mut p: Page, session: str) {
     }
 }
 
-pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let tab = p.validate_tab(context, session)?
     p.select_page(context, session)?
@@ -586,13 +924,13 @@ pub fn Page.close_page(mut p: Page, context: str, session: str) needs { std.sys.
     p.forget_tab(session)
 }
 
-pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     if p.attachment.context == context { fail BrowserError { message: "The default context closes with its browser" } }
     if p.spare.reused && p.spare.context == context {
         // Its tab goes away with the context and may never answer.
-        if p.spare.waiting != 0 { let _ = p.quiet.insert(p.spare.waiting) }
+        p.quiet_spare()
         p.spare = Spare {}
     } else if p.spare.claimed && p.spare.context == context {
         p.settle_spare()?
@@ -624,12 +962,23 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
 
 // The browser has disposed the context, or another client did.
 fn Page.forget_context(mut p: Page, context: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Its tabs went away with it.
+    let _ = p.blanks.remove(context)
+    let _ = p.kept.remove(context)
+    let pending: Vec<u64> = []
+    for id in p.blank_calls.keys_view() { if p.blank_calls.get_view(id) is .Some(owner) && owner == context { pending.push(id) } }
+    for id in pending { let _ = p.blank_calls.remove(id); let _ = p.quiet.insert(id) }
     if context == p.fixture_context {
-        // Its tabs went away with it.
         p.fixture_context = ""
-        p.blanks = []
-        let pending = std.mem.replace(mut p.blank_calls, Map.new<u64, bool>())
-        for id in pending.keys_view() { let _ = p.quiet.insert(id) }
+        let other = std.mem.take(mut p.other_context)
+        if p.spare.reused {
+            p.quiet_spare()
+            p.spare = Spare {}
+        }
+        if !other.is_empty() {
+            p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(other)}}")?
+            p.forget_context(other)?
+        }
     }
     p.tracing.on_context_close(context)
     p.video.close_context(context)

@@ -111,7 +111,7 @@ fn reference_console_events(config: std.json.Cursor, events: str) -> str
 
 // The cookies and local storage of the context, in a new file.
 fn Page.reference_storage_state(mut p: Page, config: std.json.Cursor, context: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let name = args.str_or("filename", "")?
     let path = ""
@@ -142,7 +142,7 @@ fn Page.reference_storage_state(mut p: Page, config: std.json.Cursor, context: s
 
 // Replaces cookies and local storage with a file inside the allowed roots.
 fn Page.reference_set_storage_state(mut p: Page, config: std.json.Cursor, context: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let name = args.field("filename")?.as_str()?
     let paths = reference_client_paths(config, std.json.Cursor.new("[${std.json.encode(name)}]"))?
@@ -187,7 +187,7 @@ fn reference_output_path(config: std.json.Cursor, name: str) -> (str, str)
 
 // Call once per page before a click can open a chooser.
 fn Page.reference_intercept_files(mut p: Page)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.upload_command("upload.setInterceptFileChooser", "", r#"{"enabled":true}"#)?
 }
@@ -219,7 +219,7 @@ fn Page.reference_chooser_gate(p: Page, name: str, chooser: str) fails { Browser
 // The caller owns the chooser state: it passes the pending target and clears it
 // only after this succeeds, so a failed upload can be retried.
 fn Page.reference_file_upload(mut p: Page, config: std.json.Cursor, args: std.json.Cursor, chooser: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if chooser.is_empty() {
         fail BrowserError { message: "Error: The tool \"browser_file_upload\" can only be used when there is related modal state present." }
@@ -296,7 +296,7 @@ priv fn drop_key(key: str) -> str {
 }
 
 fn Page.reference_drop(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let paths: Vec<str> = []
     if args.opt_field("paths")? is .Some(list) { paths = reference_client_paths(config, list)? }
@@ -352,7 +352,7 @@ fn Page.reference_drop(mut p: Page, config: std.json.Cursor, args: std.json.Curs
 // Closes the current page. Later tools still need one, so the last page is
 // replaced by a blank page in the same context.
 fn Page.reference_close(mut p: Page, mut state: AgentState) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let closing = p.session.clone()
     let context = state.context.clone()

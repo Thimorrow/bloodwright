@@ -44,7 +44,7 @@ fn Page.main_frame_id(p: Page) -> str fails { BrowserError } {
 // The inspector knows the actual document, even after adoption into a popup.
 // In CDP frameId on an iframe refers to its content, on <html> to its owner.
 fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let arg = "\"objectId\":${std.json.encode(object)}"
     if p.engine == "chromium" {
         return std.json.Cursor.new(p.call("DOM.describeNode", "{$arg}")?).field("node")?.str_or("frameId", "")?
@@ -56,7 +56,7 @@ fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) 
 
 // A replacement document can commit between capturing the list and resolving
 // an owner. Discard the incomplete snapshot and read the new document.
-fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + 3000000000
     let world = p.world.clone()
@@ -76,7 +76,7 @@ fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.s
     }
 }
 
-priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let main = p.main_frame_id()?
     let groups: Vec<str> = []
@@ -112,7 +112,7 @@ priv fn child_gone(message: str) -> bool {
 // Reach descendants beyond a same-origin boundary through the parent's
 // own execution context. Each group uses local indices for its parent links.
 priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>, inspect_owners: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The usual no-frame case needs neither a remote object nor a second
     // evaluation and release. Keep the original owner-resolution path for
     // nested, cross-origin and closed-shadow frames.

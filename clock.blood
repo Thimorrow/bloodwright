@@ -2,7 +2,7 @@ namespace playwright
 
 /// Freeze only after loading a local test fixture. This affects the whole target.
 /// While paused, missing states fail immediately. Advance explicitly before asserting.
-pub fn Page.freeze_time(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.freeze_time(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { return }
     if p.session.is_empty() { fail BrowserError { message: "Load a document before freezing time" } }
@@ -12,7 +12,7 @@ pub fn Page.freeze_time(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
 
 /// Run scheduled tasks in Chromium up to the requested virtual deadline.
 /// The protocol acknowledgement alone does not mean the timers have run.
-pub fn Page.advance_time(mut p: Page, ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.advance_time(mut p: Page, ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.frozen { fail BrowserError { message: "Call freeze_time first" } }
     if ms == 0 { return }
