@@ -210,6 +210,26 @@ try {
       }
     }
 
+    const guarded = project('guarded', {
+      'playwright.config.mjs':"export default {projects:[{name:'a',testDir:'a',outputDir:'out'},{name:'b',testDir:'out/.playwright-artifacts-tests'}]};",
+      'a/main.spec.ts':load + say('one'), 'out/.playwright-artifacts-tests/source.spec.ts':load + say('two'),
+    });
+    guarded(['--project=a']);
+    assert.ok(existsSync(join(dir, 'guarded/out/.playwright-artifacts-tests/source.spec.ts')));
+
+    // Independent shuffle seeds must not change ownership of generated hook groups.
+    const shuffledParts = [1,2].map(n => {
+      const suite = project('hooks-' + n, {
+        'playwright.config.mjs':`export default {workers:1, fullyParallel:true, projects:[
+          {name:'B', testMatch:'b.spec.ts', dependencies:['setup']}, {name:'setup', testMatch:'setup.ts'}]};`,
+        'b.spec.ts':load + 'test.beforeAll(() => {});' + ['one','two','three','four'].map(say).join(''),
+        'setup.ts':load + `import {appendFileSync} from 'node:fs';
+          test('generate', () => appendFileSync('b.spec.ts', ${JSON.stringify(say('extra'))}));`,
+      });
+      return suite(['--shard=' + n + '/2','--shuffle=seed' + n]).ran;
+    });
+    assert.deepEqual(shuffledParts.flat().sort(), ['B extra','B four','B one','B three','B two']);
+
     // A shard remembers its own failures.
     const broken = project('shard-failure', {'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n"});
     broken(['--shard=2/2'], 1);
@@ -232,6 +252,12 @@ try {
       "test('a-b', ({}, info) => writeFileSync(info.outputPath('other'), ''));\n"});
     twins([], 1);
     assert.deepEqual(readdirSync(join(dir, 'twins/test-results/a-a-b')).filter(name => name === 'proof'), ['proof']);
+
+    const suffix = project('suffix', {'a.spec.mjs':load + `import {writeFileSync} from 'node:fs';
+      for (const name of ['a b', 'a-b', 'a-b-a1dc7'])
+        test(name, ({}, info) => writeFileSync(info.outputPath('marker'), name));`});
+    suffix(['--workers=1']);
+    assert.equal(readdirSync(join(dir,'suffix/test-results')).filter(name => name.startsWith('a-a-b')).length, 3);
 
     // So do files whose paths look the same, also when they run at once.
     const writes = "import { existsSync, writeFileSync } from 'node:fs';\ntest('same', async ({}, info) => { const own = info.outputPath('own'); expect(existsSync(own)).toBe(false); writeFileSync(own, info.file); await new Promise(resolve => setTimeout(resolve, 300)); });\n";
@@ -303,6 +329,21 @@ try {
       'errors.mjs':"export default class { onTestEnd(test, {stderr, errors}) { process.stdout.write('\\n%%' + JSON.stringify([stderr.join(''), errors.length]) + '\\n'); } }"});
     for (const args of [[], ['--isolate-tests']])
       assert.deepEqual(loud(['--reporter=./errors.mjs', ...args], 1).ran.at(-1), JSON.stringify(['%%mine\n', 1]));
+
+    const verbose = project('verbose', {
+      'check.mjs':`export default class {
+        onTestEnd(test, result) {
+          const length = chunks => chunks.reduce((n, chunk) => n + chunk.length, 0);
+          console.log('%%' + [length(result.stdout), length(result.stderr), Buffer.isBuffer(result.stderr[0])].join('/'));
+        }
+      }`,
+      'a.spec.ts':load + `import {spawnSync} from 'node:child_process';
+        test('verbose', () => {
+          spawnSync(process.execPath, ['-e', 'process.stdout.write("x".repeat(1048576))'], {stdio:'inherit'});
+          process.stderr.write(Buffer.alloc(1048576, 255));
+        });`,
+    });
+    assert.deepEqual(verbose(['--reporter=./check.mjs']).ran, ['262144/262144/true']);
 
     // Many children do not leave files open.
     const many = project('many', {'a.spec.ts':load + `import { spawn, spawnSync } from 'node:child_process';

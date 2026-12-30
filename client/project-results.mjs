@@ -27,7 +27,7 @@ export function writeAttempt(dir, info, engine, title, errors, initialEnv) {
   if (initialEnv) for (const key of new Set([...Object.keys(initialEnv), ...Object.keys(process.env)]))
     if (initialEnv[key] !== process.env[key]) env[key] = process.env[key] ?? null;
   writeFileSync(recordPath(dir, file, engine, title, repeatEachIndex, retry), JSON.stringify({
-    env, workerIndex, parallelIndex, timeout, expectedStatus, annotations, attachments, errors,
+    env, workerIndex, parallelIndex, timeout, expectedStatus, unexpected:info._unexpected, annotations, attachments, errors,
     startTime:new Date(info._startedAt), steps:info._steps,
   }), {mode:0o600});
 }

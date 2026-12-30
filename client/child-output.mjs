@@ -37,12 +37,18 @@ export function captureChildOutput(dir) {
   }
   function read({files, write}) {
     for (const [target, file] of files) {
-      const size = statSync(file.path).size - file.position;
-      if (size <= 0) continue;
-      const data = Buffer.alloc(size), fd = openSync(file.path, 'r');
-      try { file.position += readSync(fd, data, 0, size, file.position); }
-      finally { closeSync(fd); }
-      write(target, data);
+      const end = statSync(file.path).size;
+      if (end <= file.position) continue;
+      const fd = openSync(file.path, 'r');
+      try {
+        while (file.position < end) {
+          const data = Buffer.alloc(Math.min(65536, end - file.position));
+          const count = readSync(fd, data, 0, data.length, file.position);
+          if (!count) break;
+          file.position += count;
+          write(target, data.subarray(0, count));
+        }
+      } finally { closeSync(fd); }
     }
   }
   function started(capture) {

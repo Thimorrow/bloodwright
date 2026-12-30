@@ -57,7 +57,7 @@ export function junit(report, target, local) {
           ++suite.skipped;
           elements.push(xml('skipped', {}));
         }
-        const problems = test.results.filter(r => r.status !== test.expectedStatus && r.status !== 'skipped').map(problem);
+        const problems = test.results.filter(r => (r.unexpected || r.status !== test.expectedStatus) && r.status !== 'skipped').map(problem);
         if (test.status === 'unexpected') {
           const first = problems[0];
           if (!first) throw Error('Missing JUnit failure details');

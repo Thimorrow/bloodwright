@@ -61,6 +61,7 @@ const EXIT_EXPECTED_FAILURE = 78;
 const EXIT_UNEXPECTED_PASS = 79;
 const EXIT_WORKER_ERROR = 80;
 const EXIT_NO_RETRY = 81;
+const EXIT_FINAL_UNEXPECTED_PASS = 82;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
 // A standby worker starts on one of the package's own modules, wherever the
@@ -929,7 +930,7 @@ class WorkerSession {
         // The MCP host has no plan and learns the full title from the event.
         const label = project.testMcp && (project.name ? '[' + project.name + '] › ' : '') +
           relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
-        journal({testId, retry, ...(label && {key:JSON.stringify([project.id, info.file, label, retry])}), finished:true, duration, status, expectedStatus, annotations, timeout, details:errors,
+        journal({testId, retry, ...(label && {key:JSON.stringify([project.id, info.file, label, retry])}), finished:true, duration, status, expectedStatus, unexpected:info._unexpected, annotations, timeout, details:errors,
           attachments:attachments.map(({body, ...item}) => ({...item, body:body?.toString('base64')}))});
         const kept = project.preserveOutput !== 'never' && (project.preserveOutput !== 'failures-only' || !result.ok);
         if (!kept && info._ownOutput) rmSync(info._ownOutput, {recursive:true, force:true});
@@ -1057,11 +1058,15 @@ class WorkerSession {
             output = attemptDirectory(info, project, specFile);
             // Titles such as "a b" and "a-b" share one name, and so do a-b.spec.ts and a/b.spec.ts.
             // The first test of a run keeps it, later ones get their own, so that no test removes the files of another.
-            const claim = join(project.resultsDir, 'output-' + basename(output));
-            try { writeFileSync(claim, info.testId, {flag:'wx'}); }
-            catch (error) {
-              if (error.code !== 'EEXIST') throw error;
-              if (readFileSync(claim, 'utf8') !== info.testId) output += '-' + fileHash(info.testId).slice(0, 5);
+            const base = output;
+            for (let n = 0; ; ++n) {
+              const claim = join(project.resultsDir, 'output-' + basename(output));
+              try { writeFileSync(claim, info.testId, {flag:'wx'}); break; }
+              catch (error) {
+                if (error.code !== 'EEXIST') throw error;
+                if (readFileSync(claim, 'utf8') === info.testId) break;
+                output = base + '-' + fileHash(info.testId).slice(0, 5) + (n ? '-' + n : '');
+              }
             }
             info._ownOutput = output;
             mkdirSync(output, {recursive:true});
@@ -1528,6 +1533,7 @@ class WorkerSession {
         ...teardownErrors,
       ];
       info.status = 'failed';
+      if (info.expectedStatus === 'failed') info._unexpected = true;
       info.errors = [...new Set([...allErrors, ...info.errors])];
       info.error = allErrors[0];
       for (const serialScope of getSerialScopes(entry)) {
@@ -1625,10 +1631,11 @@ async function serve() {
           : process.stderr.write(chunk, encoding, callback);
       }
       if (!inline && current && current[stream].length < 262144) {
-        const text = String(chunk).slice(0, 262144 - current[stream].length);
-        current[stream] += text;
+        const remaining = 262144 - current[stream].length;
+        const bounded = typeof chunk === 'string' ? chunk.slice(0, remaining) : chunk.subarray(0, remaining);
+        current[stream] += typeof bounded === 'string' ? bounded : Buffer.from(bounded).toString();
         const owner = owners.get(current) ?? session?.attemptInfo;
-        if (!project?.liveQuiet) journal({stream, testId:owner?.testId, retry:owner?.retry, ...streamData(chunk, encoding)});
+        if (!project?.liveQuiet) journal({stream, testId:owner?.testId, retry:owner?.retry, ...streamData(bounded, encoding)});
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
@@ -1976,7 +1983,8 @@ if (action === 'project-list' && (inline || project)) {
     } else if (result.status === 'expectedFailure') {
       process.exitCode = EXIT_EXPECTED_FAILURE;
     } else if (result.status === 'unexpectedPass') {
-      process.exitCode = EXIT_UNEXPECTED_PASS;
+      const exhausted = project && Number(retry) >= retryLimit(entryRetries(project, registry.get(title)), failures(result.errors));
+      process.exitCode = exhausted ? EXIT_FINAL_UNEXPECTED_PASS : EXIT_UNEXPECTED_PASS;
     } else if (!result.ok) {
       const exhausted = project && retry >= retryLimit(entryRetries(project, registry.get(title)), failures(result.errors));
       process.exitCode = session.attemptInfo?._hasNonRetriableError || exhausted ? EXIT_NO_RETRY : 1;

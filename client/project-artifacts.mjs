@@ -387,7 +387,14 @@ function writeAugmentedZip(sourcePaths, destination, info, result, effective, re
     mkdirSync(dirname(destination), {recursive:true});
     writeFileSync(destination, buildZipSync(entries));
   } catch {
-    if (sourcePaths.length) copyFileSync(sourcePaths[0], destination);
+    if (!sourcePaths.length) return;
+    // Keep every context when the combined archive exceeds the ZIP limits.
+    mkdirSync(dirname(destination), {recursive:true});
+    for (const [index, path] of sourcePaths.entries()) {
+      const target = index ? info.outputPath('trace-' + (index + 1) + '.zip') : destination;
+      copyFileSync(path, target);
+      if (index) info.attachments.push({name:'trace', contentType:'application/zip', path:target});
+    }
   }
 }
 

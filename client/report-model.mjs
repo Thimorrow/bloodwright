@@ -28,10 +28,10 @@ export function makeTest(parent, data) {
 
 function outcome({results, expectedStatus}) {
   let skipped = 0, expected = 0, unexpected = 0;
-  for (const {status} of results) {
+  for (const {status, unexpected:forced} of results) {
     if (status === 'interrupted') continue;
     if (status === 'skipped') skipped += expectedStatus === 'skipped';
-    else if (status === expectedStatus) ++expected;
+    else if (!forced && status === expectedStatus) ++expected;
     else ++unexpected;
   }
   if (!expected && !unexpected) return 'skipped';

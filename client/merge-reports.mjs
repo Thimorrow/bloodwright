@@ -2,7 +2,7 @@
 // implicitly. Only an explicit --config loads user code.
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { mergeBlobs } from './project-blob.mjs';
@@ -48,7 +48,15 @@ async function main() {
   const extra = process.env.PW_TEST_REPORTER;
   const reporter = [...reporterEntries(values.reporter || (config.reporter ?? 'list')), ...extra ? [[extra]] : []];
   // The same file can have several paths through links.
-  const real = path => existsSync(path) ? realpathSync(path) : path;
+  function real(path) {
+    const tail = [];
+    let parent = resolve(path);
+    while (!existsSync(parent) && dirname(parent) !== parent) {
+      tail.push(basename(parent));
+      parent = dirname(parent);
+    }
+    return join(realpathSync(parent), ...tail.reverse());
+  }
   const targets = reporter.map(([name, options]) => reportTarget(name, options, configDir)).filter(Boolean).map(real);
   const inputs = files.map(real);
   const conflict = targets.find((path, index) => inputs.includes(path) || targets.indexOf(path) !== index);
@@ -71,7 +79,7 @@ async function main() {
   for (const {worker, ...error} of data.errors) report.onError(error, worker);
   // Failed tests are no failure of the merge. Only a broken reporter is.
   const failed = data.errors.length || data.stats.unexpected;
-  await report.end(failed ? 'failed' : 'passed', {startTime:new Date(data.stats.startTime), duration:data.stats.duration});
+  await report.end(data.runStatus === 'passed' && failed ? 'failed' : data.runStatus, {startTime:new Date(data.stats.startTime), duration:data.stats.duration});
   if (report.broken) process.exitCode = 1;
 }
 

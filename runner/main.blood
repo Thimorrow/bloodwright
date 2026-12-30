@@ -330,7 +330,7 @@ priv fn attempt(spec: Spec, retry: u64, timeout: u32) -> Attempt needs { std.sys
                     result.status = .Skipped
                 } else if is_js && code == 78 {
                     result.status = .ExpectedFailure
-                } else if is_js && code == 79 {
+                } else if is_js && (code == 79 || code == 82) {
                     result.status = .UnexpectedPass
                     result.error = "expected to fail, but passed"
                 } else {
@@ -398,7 +398,7 @@ priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, st
         let result = attempt(spec, retry, options.timeout)
         let status = result.status
         // A JS host reports 81 if a retry would hide the failure, such as a new snapshot.
-        let final = !spec.browser.is_empty() && result.exit_code == .Some(81)
+        let final = !spec.browser.is_empty() && (result.exit_code == .Some(81) || result.exit_code == .Some(82))
         spec.attempts.push(move result)
         if final { break }
         match status {

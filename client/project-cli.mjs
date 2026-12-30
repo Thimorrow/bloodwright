@@ -92,17 +92,12 @@ function withDefaults(argv) {
 }
 
 // Every run starts with empty artifact folders, unless one holds the tests of any project.
-function clearOutput({outputDir}, sources) {
+function clearOutput({outputDir}, sources, capturesOnly = false) {
   if (!exists(outputDir)?.isDirectory()) return;
   const target = realpathSync.native(outputDir) + sep;
   if (sources.some(path => (path + sep).startsWith(outputDir + sep) || exists(path) && (realpathSync.native(path) + sep).startsWith(target))) return;
-  for (const name of readdirSync(outputDir)) rmSync(join(outputDir, name), {recursive:true, force:true});
-}
-
-// A killed worker leaves its captures behind.
-function clearCaptures({outputDir}) {
-  if (exists(outputDir)?.isDirectory()) for (const name of readdirSync(outputDir))
-    if (name.startsWith('.playwright-artifacts-')) rmSync(join(outputDir, name), {recursive:true, force:true});
+  for (const name of readdirSync(outputDir))
+    if (!capturesOnly || name.startsWith('.playwright-artifacts-')) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
 // Set while cancelled workers clean up.
@@ -389,7 +384,7 @@ Playwright projects
           collectResults(entry.resultsDir, specs, entry);
           const signature = items => JSON.stringify(items.map(spec => [spec.id, spec.definition]));
           if (signature(previous) === signature(specs)) return;
-          const partition = split && (items => split.refresh(items, entry.project.fullyParallel));
+          const partition = split && (items => split.refresh(values.shuffle ? [...items].sort(order) : items, entry.project.fullyParallel));
           entry.planned = await output.refresh(id, specs, dependencies, partition, failedBefore);
         };
         if (!output.preprocesses) output.begin(catalog, dependencies);
@@ -470,7 +465,7 @@ Playwright projects
     } finally {
       clearTimeout(timer);
       rmSync(runtime, {recursive:true, force:true});
-      if (!values.list) for (const {project} of plan) clearCaptures(project);
+      if (!values.list) for (const {project} of plan) clearOutput(project, [cwd, dir, ...projects.map(({testDir}) => testDir)], true);
     }
     if (!output.found && !report.errors && !focused && !custom && !values['pass-with-no-tests'] && !['only-changed','test-list','test-list-invert'].some(name => values[name]) && (!full.shard || unmatched)) {
       if (!report.specs.length) report.errors = [{message:'No tests found'}];

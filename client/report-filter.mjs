@@ -48,7 +48,7 @@ export function failurePrinter(write) {
   function attempt(key, title, result, expectedStatus) {
     const {status,retry,duration} = result;
     if (status === 'skipped') return;
-    const passed = status === expectedStatus;
+    const passed = !result.unexpected && status === expectedStatus;
     if (passed && !(retry && status === 'passed' && indices.has(key))) return;
     if (!indices.has(key)) indices.set(key, indices.size + 1);
     const lines = ['  ' + indices.get(key) + ') ' + title, ''];

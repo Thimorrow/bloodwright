@@ -79,7 +79,7 @@ function fileReporter(name, options = {}, {dir, mode, data, selection}) {
     onConfigure(config) { this.config = config; },
     async onEnd(result) {
       let report = data(result);
-      if (name === 'blob') return (await import('./project-blob.mjs')).writeBlob(blobPath(dir, options, this.config.shard, selection), report, path => resolve(path));
+      if (name === 'blob') return (await import('./project-blob.mjs')).writeBlob(blobPath(dir, options, this.config.shard, selection), report, path => resolve(path), {status:result.status});
       if (name === 'perfetto') return writePerfetto(perfettoPath(process.env, dir, options.outputFile, process.cwd()), report);
       const filtered = onlyFailures(name, options, process.env, mode === 'list');
       if (filtered) report = failureReport(report);
@@ -268,7 +268,7 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
     Object.defineProperty(step, '_end', {value:position(result)});
     call('onStepEnd', test, result, step);
   }
-  function endAttempt(attempt, {status, expectedStatus = 'passed', duration, annotations = [], timeout, errors = [], attachments = []}) {
+  function endAttempt(attempt, {status, expectedStatus = 'passed', duration, annotations = [], timeout, errors = [], attachments = [], unexpected}, notify = true) {
     const {test, result, steps} = attempt;
     // A worker which died leaves its steps open.
     for (const id of [...steps.keys()].reverse()) endStep(attempt, {id});
@@ -279,7 +279,8 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
     errors = errors.map(error => describeError(error, config.rootDir, test.location.file));
     Object.assign(test, {expectedStatus, annotations, timeout:timeout ?? test.timeout});
     Object.assign(result, {status, duration, annotations, errors, error:errors[0]});
-    call('onTestEnd', test, result);
+    if (unexpected) result.unexpected = true;
+    if (notify) call('onTestEnd', test, result);
   }
   // Replay an attempt which nobody could follow.
   function replay(test, data) {
@@ -308,6 +309,7 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
     visit(data.steps);
     streams();
     endAttempt(attempt, data);
+    return attempt;
   }
   return {
     steps, prints, configure, replaceProject, preprocess, preprocesses:reporters.some(reporter => reporter.preprocess), begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
@@ -399,7 +401,7 @@ export async function reporters(setting, config, values) {
   const report = await createReport(entries.filter(([name]) => !values.json || !Object.hasOwn(terminals, name) && name !== 'github'),
     values.list ? 'list' : 'test', {configDir:config.configDir, silent:values.json, lastRun:values.lastRun, selection:selectionName(values, config.tags)});
   report.configure(config);
-  const attempts = new Map();
+  const attempts = new Map(), pending = new Map();
   const key = (id, retry) => id + ':' + retry;
   function begin(specs, dependencies) { announce(modelFromSpecs(config, specs, dependencies)); }
   function announce(root) {
@@ -412,9 +414,13 @@ export async function reporters(setting, config, values) {
       return report.onError(error, {workerIndex, parallelIndex, project:config.projects.find(({id}) => id === event.project)});
     }
     const id = key(event.testId, event.retry);
-    const previous = attempts.get(key(event.testId, event.retry - 1));
-    // A crashed worker never ends its attempt. The scheduler tells how it went, so the retry waits for that.
-    if (previous && !previous.done) return void (previous.retries ??= []).push(event);
+    const previous = key(event.testId, event.retry - 1);
+    // Import failures can precede even the first begin event.
+    if (event.retry > 0 && !attempts.get(previous)?.done) {
+      if (!pending.has(previous)) pending.set(previous, []);
+      pending.get(previous).push(event);
+      return;
+    }
     if (event.type === 'begin') {
       const test = report.test(event.testId);
       if (test) attempts.set(id, report.beginAttempt(test, event));
@@ -480,20 +486,28 @@ export async function reporters(setting, config, values) {
           continue;
         }
         for (const item of spec.attempts ?? []) {
-          const attempt = attempts.get(key(spec.id, item.retry));
-          if (attempt?.done) continue;
+          const id = key(spec.id, item.retry);
+          let attempt = attempts.get(id);
+          const status = native[item.status] ?? item.status;
+          // Shutdown can turn a completed callback into a failed attempt.
+          if (attempt?.done && attempt.result.status === status && item.error !== 'Test host failed during teardown') continue;
           // Without a structured error stderr is the message, so it is no output as well.
           const errors = item.errors?.length ? item.errors : hostError(item);
           const failure = errors ?? (item.error ? [item.stderr || item.error] : []);
           const text = value => value ? [{text:value}] : [];
-          const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
+          const data = {...item, status, errors:failure,
+            unexpected:item.unexpected || item.error === 'Test host failed during teardown', attachments:item.attachments ?? [],
             annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,
             stdout:text(item.stdout), stderr:item.error && !errors ? [] : text(ownOutput(item))};
-          if (attempt) {
-            attempt.done = true;
-            report.endAttempt(attempt, data);
-            attempt.retries?.forEach(onEvent);
-          } else report.replay(test, data);
+          if (attempt) report.endAttempt(attempt, data, !attempt.done);
+          else {
+            attempt = report.replay(test, data);
+            attempts.set(id, attempt);
+          }
+          attempt.done = true;
+          const queued = pending.get(id);
+          pending.delete(id);
+          queued?.forEach(onEvent);
         }
       }
     },

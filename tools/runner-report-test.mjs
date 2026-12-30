@@ -1,5 +1,6 @@
 // Exercise configured projects in disposable directories, through the public host.
 import assert from 'node:assert/strict';
+import { reporters } from '../client/project-report.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -180,5 +181,50 @@ try {
     assert.equal(copies.stats.skipped, 1);
     assert.equal(copies.stats.expected, 2);
   }
+  write('playwright.config.ts', "export default {workers:1, retries:[{count:2,condition:/network/}], reporter:[['json',{outputFile:'status.json'}]]};");
+  write('orders.spec.ts', "import { test } from '@playwright/test'; test.fail('unexpected', () => {});");
+  for (const flags of [[], ['--isolate-tests']]) {
+    const [spec] = run(flags, 1).specs;
+    assert.equal(spec.attempts.length, 1);
+    assert.equal(spec.attempts[0].status, 'unexpectedPass');
+  }
+  write('orders.spec.ts', "import {test} from '@playwright/test'; test.beforeEach(() => {throw Error('setup')}); test.fail('fails',()=>{});");
+  for (const flags of [[], ['--isolate-tests']]) {
+    run(flags, 1);
+    assert.equal(JSON.parse(read('status.json')).stats.unexpected, 1);
+    assert.equal(JSON.parse(read('last.json')).failedTests.length, 1);
+  }
+  // A worker can die before its begin event or after its live completion.
+  write('live.mjs', `import {writeFileSync} from 'node:fs';
+    export default class {
+      events = [];
+      onTestEnd(test, result) { this.events.push([test.id, result.retry]); }
+      onBegin(config, suite) { this.suite = suite; }
+      onEnd() {
+        const results = this.suite.allTests().map(t => t.results.map(r => [r.retry, r.status]));
+        writeFileSync(new URL('actual.json', import.meta.url), JSON.stringify([this.events, results]));
+      }
+    }`);
+  const config = {rootDir:dir, configDir:dir, projects:[{name:'p', id:'p', testDir:dir}], workers:1};
+  const live = await reporters('./live.mjs', config, {lastRun:join(dir,'live-last.json')});
+  const specs = ['lost','late'].map(id => ({id, path:join(dir,'orders.spec.ts'), projectId:'p',
+    definition:{groups:[], annotations:[], title:id, retryRules:[{count:1}]}}));
+  live.begin(specs);
+  const drain = live.follow(join(dir,'journal'), () => specs);
+  const journalEvents = [];
+  for (const [testId,retry] of [['lost',1],['late',0]]) {
+    journalEvents.push({type:'begin',testId,retry},{finished:true,testId,retry,status:'passed',duration:1,details:[]});
+  }
+  write('journal', journalEvents.map(e => JSON.stringify(e)).join('\n') + '\n');
+  drain();
+  specs[0].attempts = [{retry:0,status:'failed',error:'import failed'}, {retry:1,status:'passed'}];
+  specs[1].attempts = [{retry:0,status:'failed',error:'Test host failed during teardown'}];
+  live.progress(specs);
+  await live.finish('failed');
+  const [callbacks, results] = JSON.parse(read('actual.json'));
+  assert.deepEqual(callbacks.filter(([id]) => id === 'lost'), [['lost',0],['lost',1]]);
+  assert.equal(callbacks.filter(([id]) => id === 'late').length,1);
+  assert.deepEqual(results, [[[0,'failed'],[1,'passed']], [[0,'failed']]]);
+  assert.deepEqual(JSON.parse(read('live-last.json')).failedTests,['late']);
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

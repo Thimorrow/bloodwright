@@ -118,6 +118,15 @@ test('a merge writes one blob again and never over its inputs', async t => {
   assert.match(run([pw,'merge-reports','--reporter=blob','merged'],1,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'}).stderr,/Conflicting report destination/);
   assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
   symlinkSync('merged',join(dir,'linked'));
+  assert.match(run([pw,'merge-reports','--reporter=json,perfetto','merged'],1,{
+    PLAYWRIGHT_JSON_OUTPUT_FILE:'linked/new/report.json', PLAYWRIGHT_PERFETTO_OUTPUT_FILE:'merged/new/report.json',
+  }).stderr,/Conflicting report destination/);
+  for (const status of ['interrupted','timedout']) {
+    const folder = join(dir, status);
+    await writeBlob(join(folder, 'report.zip'), {...combined, errors:[], suites:[]}, resolve, {status});
+    writeFileSync(join(dir,'status.cjs'), 'module.exports = class { onEnd(result) { console.log(result.status); } }');
+    assert.equal(run([pw,'merge-reports','--reporter=./status.cjs',folder]).stdout.trim(),status);
+  }
   for (const target of ['merged/report.zip','linked/report.zip'])
     assert.match(run([pw,'merge-reports','--reporter=perfetto','merged'],1,{PLAYWRIGHT_PERFETTO_OUTPUT_FILE:target}).stderr,/Conflicting report destination/);
   assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);

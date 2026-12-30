@@ -286,7 +286,7 @@ class TerminalReporter {
   }
 }
 
-const failed = (test, result) => result.status !== 'skipped' && result.status !== test.expectedStatus;
+const failed = (test, result) => result.status !== 'skipped' && (result.unexpected || result.status !== test.expectedStatus);
 const debug = () => process.env.PW_TEST_DEBUG_REPORTERS;
 
 export class ListReporter extends TerminalReporter {
