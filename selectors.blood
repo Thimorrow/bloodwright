@@ -30,6 +30,15 @@ const SELECT_TAIL: str = r#"
         catch (e) { throw new SyntaxError(e.message) }
     }
     // Inspect parsed engines, including nested selectors, without running a query.
+    const mainEngineNames = new Set(customEngines.filter(e => !e.contentScript).map(e => e.name))
+    probe.usesMainEngine = selector => {
+        if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
+        if (selector.startsWith('handle:') || selector.startsWith('internal:frames=')) return true
+        if (selector.startsWith('ref:')) return false
+        const hasMain = parsed => parsed.parts.some(part =>
+            mainEngineNames.has(part.name) || (part.body?.parsed && hasMain(part.body.parsed)))
+        return hasMain(parse(selector))
+    }
     probe.useUtility = selector => {
         if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
         let isolated = false
@@ -275,14 +284,42 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
-    p.retire_helper("${p.session} utility")
     if engines != previous.engines {
+        p.retire_utility_helpers(p.session)
         p.retire_helper(p.session, true)
-    } else if p.helpers.contains(p.session) {
-        let handle = p.probe()?
-        let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+    } else {
+        if p.helpers.contains(p.session) {
+            let handle = p.probe()?
+            let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+        }
+        p.update_utility_test_id(test_id)?
     }
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
+}
+
+priv fn Page.update_utility_test_id(mut p: Page, test_id: str)
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let prefix = "${p.session} "
+    let suffix = " utility"
+    let handles: Vec<(str, str)> = []
+    for key in p.helpers.keys_view() {
+        if key.starts_with(prefix) && key.ends_with(suffix) && key.len() > prefix.len() + suffix.len() {
+            if p.helpers.get_cloned(key) is .Some(handle) && !handle.starts_with(WARMING) {
+                let frame = key[prefix.len()..key.len() - suffix.len()].clone()
+                handles.push((frame, handle))
+            }
+        }
+    }
+    if handles.is_empty() { return }
+    let saved = p.place()
+    defer p.go_to(saved)
+    for (frame, handle) in handles {
+        if p.utility_worlds.get_cloned("${p.session} $frame") is .Some(world) {
+            p.world = world
+            let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+        }
+    }
 }
 
 // The rarely used part of the DOM library, as a function for probe.extend().
@@ -406,10 +443,12 @@ struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }
 
 // Keep the owner alive until the inspector identifies its actual child.
 // DOM sibling indices can change independently of the browser frame tree.
-fn Page.opaque_query(mut p: Page, selector: str) -> Option<FrameQuery>
+fn Page.opaque_query(mut p: Page, selector: str, utility: bool = false) -> Option<FrameQuery>
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.scope.is_empty() || !selector.contains("internal:control=enter-frame") { return .None }
-    let probe = p.probe()?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let probe = p.active_probe(utility)?
     let raw = p.invoke_reference(probe, "function(){return this.opaqueFrame(${std.json.encode(selector)})}")?
     let .Some(match_id) = remote_result(raw)?.opt_str("objectId")? else { return .None }
     defer p.release_remote(match_id)?

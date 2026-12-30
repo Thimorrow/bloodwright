@@ -522,7 +522,10 @@ priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, fil
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if selector.is_empty() { fail BrowserError { message: "Missing selector for setInputFiles" } }
-    let probe_id = p.probe()?
+    let utility = !p.selector_uses_main_world(selector)?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let probe_id = p.active_probe(utility)?
     let call_fn = "async function(){return ($UPLOAD_RESOLVE_JS).call(this,${std.json.encode(selector)},$file_count,$is_dir,$is_clear,$timeout_ms)}"
     let state = p.invoke(probe_id, call_fn)?
     if state != "ok" {
@@ -532,6 +535,17 @@ priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, fil
     let obj_id = remote_result(reply)?.field("objectId")?.as_str()?
     if obj_id.is_empty() {
         fail BrowserError { message: "Failed to resolve file input element" }
+    }
+    // Firefox scopes object IDs to the execution context. Upload commands
+    // use the frame's main world after the selector probe is restored.
+    if utility && p.engine == "firefox" {
+        defer p.release_remote(obj_id)?
+        let frame = p.current_frame()?
+        let .Some(context) = p.worlds.get_cloned("${p.session} $frame") else {
+            fail BrowserError { message: "Frame was detached" }
+        }
+        let adopted = p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj_id)?
+        return std.json.Cursor.new(adopted).field("remoteObject")?.field("objectId")?.as_str()?
     }
     obj_id
 }

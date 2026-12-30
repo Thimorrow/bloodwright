@@ -157,8 +157,11 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
 // What a user types belongs in a trace, except into a password field. A control
 // which cannot be inspected yet counts as one.
 fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let saved = p.place()
+    defer p.go_to(saved)
     try {
-        let id = p.probe()?
+        let utility = focused || !p.selector_uses_main_world(selector)?
+        let id = p.active_probe(utility)?
         if focused {
             // Keyboard insertion has no selector. Inspect the active control in
             // the isolated world and keep inaccessible targets redacted.
@@ -573,8 +576,10 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
 
 priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
     if shot.call_id.is_empty() || !p.tracing.wants_aria(shot.context) || p.session != shot.page_id { return }
+    let saved = p.place()
+    defer p.go_to(saved)
     let payload: Option<str> = try {
-        let id = p.probe()?
+        let id = p.utility_probe()?
         .Some(p.invoke(id, "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',{boxes:true},'body')}")?)
     } catch {
         BrowserError { .. } => .None,

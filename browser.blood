@@ -812,6 +812,9 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
         let frame = msg.field("params")?.field("frame")?
         if frame.opt_str("parentId")?.is_none() {
             p.retire_helper(source)
+            p.retire_utility_helpers(source)
+            // Native sessions without Runtime.enable receive no context destruction events.
+            if !p.interactive { p.forget_execution_worlds(source, "") }
             p.warm_document_probe(source)?
         }
     }

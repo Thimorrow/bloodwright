@@ -341,6 +341,11 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
         return map.get(id)
     }
 
+    function takeHandles(ids) {
+        try { return ids.map(id => getHandle(id)) }
+        finally { for (let i = 0; i < ids.length; i++) map.delete(ids[i]) }
+    }
+
     function compileFunction(source, evaluate = eval) {
         if (typeof source !== 'string') throw new TypeError('Expected function source')
         const trimmed = source.trim()
@@ -641,7 +646,7 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     if (method === 'handle.evaluate') {
                         result = evaluateCompiled(payload.fn, !!payload.isExpr, hasArg, arg)
                     } else {
-                        const nodes = probe.select(selector)
+                        const nodes = Array.isArray(payload.handleIds) ? takeHandles(payload.handleIds) : probe.select(selector)
                         const all = method === 'handle.locatorEvaluateAll'
                         if (!all && !nodes.length) {
                             if (payload.strict === false) throw Error('Failed to find element matching selector "' + selector + '"')
@@ -732,7 +737,7 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     // Compile the supplied callback in the protocol call, before
                     // awaiting the locator and entering a normal page task.
                     const fn = compileFunction(payload.fn)
-                    const nodes = await selectNodes(probe, selector, strict, timeout, frozen)
+                    const nodes = Array.isArray(payload.handleIds) ? takeHandles(payload.handleIds) : await selectNodes(probe, selector, strict, timeout, frozen)
                     if (nodes.length === 0) {
                         if (!strict) throw new Error('Failed to find element matching selector "' + selector + '"')
                         const reason = frozen ? 'at paused clock' : 'after ' + timeout + ' ms'
@@ -752,7 +757,7 @@ const HANDLE_RUNTIME: str = r#"(function(epoch, root) {
                     return JSON.stringify({ ok: true, value: encode(result) })
                 }
                 if (method === 'handle.locatorEvaluateAll') {
-                    const nodes = probe.select(selector)
+                    const nodes = Array.isArray(payload.handleIds) ? takeHandles(payload.handleIds) : probe.select(selector)
                     const arg = HOP.call(payload, 'arg') ? decode(payload.arg) : undefined
                     const fn = compileFunction(payload.fn)
                     const result = await fn(nodes, arg)
@@ -928,6 +933,7 @@ fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.s
             if p.isolated.get_cloned(key) == .Some(session.clone()) { let _ = p.isolated.remove(key) }
             let _ = p.worlds.remove("$session $frame")
             p.retire_helper("$session $frame")
+            p.retire_helper("$session $frame utility")
             replaced = true
             continue
         }
@@ -1035,7 +1041,7 @@ priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, conten
 
 // Ask the inspector for a reference in the destination world. Supplying only
 // a frame ID resolves its embedding element, including in closed shadow roots.
-priv fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
+fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let child = std.json.encode(frame)
     let ref = if object.is_empty() { "\"frameId\":$child" } else { "\"objectId\":${std.json.encode(object)}" }
@@ -1105,24 +1111,163 @@ priv fn Page.register_resolved_node(mut p: Page, raw: str, probe: str, context: 
     remote_result(answer)?.field("value")?.as_str()?
 }
 
-// Query once in the utility world. Transfer the inspector reference, never
-// a selector or DOM path, back to the main document's handle registry.
-priv fn Page.utility_match(mut p: Page, selector: str, frame: str, context: str) -> Option<str>
+@derive(Copy)
+struct UtilityQuery {
+    strict: bool = true
+    nullable: bool = false
+    single: bool = true
+}
+
+struct AdoptedHandles {
+    descs: Vec<str> = []
+    ids: Vec<str> = []
+    error: str = ""
+}
+
+fn selector_has_snapshot_ref(selector: str) -> bool {
+    selector.contains("aria-ref=") || selector.contains("ref:")
+}
+
+priv fn with_handle_ids(value: str, ids: Vec<str>) -> str {
+    let encoded: Vec<str> = []
+    for id in ids { encoded.push(std.json.encode(id)) }
+    let body = value.trim()
+    let rest = body.strip_prefix("{") ?? "}"
+    if rest.trim() == "}" { return "{\"handleIds\":[${std.text.join(encoded, ",")}]}" }
+    "{\"handleIds\":[${std.text.join(encoded, ",")}],$rest"
+}
+
+fn Page.drop_handle_quiet(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio } {
+    try { let _ = p.run_handle("handle.dispose", "", "{\"id\":${std.json.encode(id)}}")? }
+    catch { _ => std.sys.Stdio.eprintln("adopted handle disposal failed") }
+}
+
+priv fn Page.clear_utility_matches(mut p: Page, helper: str) needs { std.sys.Clock, std.sys.Stdio } {
+    try { let _ = p.invoke(helper, "function(){delete this.__bwMatches;return ''}")? }
+    catch { _ => std.sys.Stdio.eprintln("utility match cleanup failed") }
+}
+
+priv fn Page.adopt_indexed_match(mut p: Page, helper: str, index: u64, frame: str, context: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let raw = p.invoke_reference(helper, "function(){return this.__bwMatches[$index]}")?
+    let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else {
+        fail BrowserError { message: "Element is not attached to the DOM" }
+    }
+    defer p.release_remote(obj)?
+    p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?
+}
+
+// Query once in the utility world. Transfer the inspector references, never
+// a selector or DOM path, back to the main document's execution context.
+priv fn Page.utility_adopt_matches(mut p: Page, selector: str, frame: str, context: str, query: UtilityQuery) -> (Vec<str>, str)
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = p.place()
     defer p.go_to(start)
-    p.world = p.utility_world(frame)?
-    let key = "${p.session} utility"
-    let helper = p.helpers.get_cloned(key) ?? ""
-    if helper.is_empty() {
-        let expr = p.dom_expression_json(true)
-        helper = p.remote_object_json(expr)?
-        p.helpers.insert(key, helper.clone())
+    let helper = p.utility_probe(frame)?
+    let sel = std.json.encode(selector)
+    let strict = if query.strict { "true" } else { "false" }
+    // Return selector errors in the handle protocol so their JS type survives
+    // inspector transports that only report the exception message.
+    if query.single {
+        let source = "function(){try{const nodes=this.select($sel);if($strict&&nodes.length>1)throw new Error('strict mode violation: '+$sel+' resolved to '+nodes.length+' elements');return nodes[0]??null}catch(e){return JSON.stringify({ok:false,error:{e:{n:e.name,m:e.message,s:e.stack}}})}}"
+        let raw = p.invoke_reference(helper, source)?
+        let result = remote_result(raw)?
+        if result.opt_field("value")? is .Some(value) && value.kind()? == .Str { return ([], value.as_str()?) }
+        let .Some(obj) = result.opt_str("objectId")? else { return ([], "") }
+        defer p.release_remote(obj)?
+        return ([p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?], "")
     }
-    let raw = p.invoke_reference(helper, "function(){return this.select(${std.json.encode(selector)})[0] ?? null}")?
+    let source = "function(){try{const nodes=this.select($sel);if($strict&&nodes.length>1)throw new Error('strict mode violation: '+$sel+' resolved to '+nodes.length+' elements');this.__bwMatches=nodes;return String(nodes.length)}catch(e){delete this.__bwMatches;return JSON.stringify({ok:false,error:{e:{n:e.name,m:e.message,s:e.stack}}})}}"
+    let reply = p.invoke(helper, source)?
+    if reply.starts_with("{") { return ([], reply) }
+    defer p.clear_utility_matches(helper)
+    let .Some(count) = (try std.num.parse_u64(reply)).ok() else {
+        fail BrowserError { message: "Unexpected selector match count" }
+    }
+    let adopted: Vec<str> = []
+    for i in 0..count {
+        adopted.push(p.adopt_indexed_match(helper, i, frame, context)?)
+    }
+    (adopted, "")
+}
+
+fn Page.adopt_utility_handles(mut p: Page, selector: str, frame: str, context: str, query: UtilityQuery) -> AdoptedHandles
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let (raws, err) = p.utility_adopt_matches(selector, frame, context, query)?
+    if !err.is_empty() { return AdoptedHandles { error: err } }
+    if raws.is_empty() { return AdoptedHandles {} }
+    let _ = p.run_handle("handle.adopt", "", "{}")?
+    let probe = std.json.encode(p.probe()?)
+    let descs: Vec<str> = []
+    let ids: Vec<str> = []
+    for raw in raws {
+        let desc = p.register_resolved_node(raw, probe, context, true)?
+        ids.push(std.json.Cursor.new(desc).field("id")?.as_str()?)
+        descs.push(desc)
+    }
+    AdoptedHandles { descs, ids }
+}
+
+priv fn is_utility_element_read(op: str) -> bool {
+    op == "isVisible" || op == "isHidden" || op == "isChecked" ||
+    op == "isEnabled" || op == "isDisabled" || op == "isEditable" ||
+    op == "boundingBox"
+}
+
+struct ElementRead {
+    op: str
+    arg_json: str
+}
+
+priv fn Page.utility_read_node(mut p: Page, frame: str, obj: str, read: ElementRead) -> str
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    let util_world = p.utility_world(frame)?
+    let raw = p.resolve_frame_node(frame, ",\"executionContextId\":$util_world", obj)?
+    let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
+    let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else {
+        fail BrowserError { message: "Element is not attached to the DOM" }
+    }
+    let .Some(util_obj) = node.opt_str("objectId")? else {
+        fail BrowserError { message: "Element is not attached to the DOM" }
+    }
+    p.world = util_world.clone()
+    defer p.release_remote(util_obj)?
+    let helper = p.utility_probe(frame)?
+    let argument = "{\"objectId\":${std.json.encode(util_obj)}}"
+    let body = "const op=${std.json.encode(read.op)};const arg=${read.arg_json};if(op==='isChecked')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'checked').matches});if(op==='isVisible'||op==='isHidden'){if(arg&&!el.isConnected)return JSON.stringify({ok:false,error:{e:{n:'Error',m:'Element is not attached to the DOM'}}});return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isVisible'?'visible':'hidden',probe.frameVisible(el)).matches})}if(op==='isEnabled'||op==='isDisabled')return JSON.stringify({ok:true,value:probe.dom.elementState(el,op==='isEnabled'?'enabled':'disabled').matches});if(op==='isEditable')return JSON.stringify({ok:true,value:probe.dom.elementState(el,'editable').matches});const box=probe.boundingBox(el,arg);return JSON.stringify({ok:true,value:box?{o:Object.entries(box),id:1}:null})"
+    let answer = if p.engine == "firefox" {
+        let source = std.json.encode("(probe,el)=>{$body}")
+        p.send_engine("Runtime.callFunction", "{\"executionContextId\":$util_world,\"functionDeclaration\":$source,\"args\":[{\"objectId\":${std.json.encode(helper)}},$argument],\"returnByValue\":true}")?
+    } else {
+        let source = std.json.encode("function(el){const probe=this;$body}")
+        p.call("Runtime.callFunctionOn", "{\"objectId\":${std.json.encode(helper)},\"functionDeclaration\":$source,\"arguments\":[$argument],\"returnByValue\":true}")?
+    }
+    remote_result(answer)?.field("value")?.as_str()?
+}
+
+priv fn Page.utility_element_read(mut p: Page, frame: str, value: str) -> Option<str>
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if p.engine == "chromium" && !p.interactive { return .None }
+    if p.worlds.get_cloned("${p.session} $frame").is_none() { return .None }
+    let cursor = std.json.Cursor.new(value)
+    let op = cursor.str_or("op", "")?
+    if !is_utility_element_read(op) { return .None }
+    let id = cursor.field("id")?.as_str()?
+    let arg_json = if cursor.opt_field("arg")? is .Some(raw_arg) {
+        std.text.from_utf8_slice(raw_arg.raw()?)?
+    } else { "undefined" }
+    let probe = p.probe()?
+    let raw = try {
+        p.invoke_reference(probe, "function(){const el=this.__bh?.getHandle(${std.json.encode(id)});if(!el||typeof el!=='object'||el.nodeType!==1||typeof el.tagName!=='string')return null;return el}")?
+    } catch {
+        BrowserError { .. } => return .None,
+        e => fail e,
+    }
     let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else { return .None }
     defer p.release_remote(obj)?
-    .Some(p.resolve_frame_node(frame, ",\"executionContextId\":$context", obj)?)
+    .Some(p.utility_read_node(frame, obj, ElementRead { op: op, arg_json: arg_json })?)
 }
 
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
@@ -1183,16 +1328,54 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
     if !is_handle_method(method) {
         fail BrowserError { message: "Unsupported handle method: $method" }
     }
-    if method == "handle.elementHandle" && frame.is_none() && !has_frame_control(selector) && std.json.Cursor.new(value).bool_or("checkWorld", false)? {
-        let probe = p.probe()?
-        if p.invoke(probe, "function(){return String(this.useUtility(${std.json.encode(selector)}))}")? == "true" {
-            let main = p.main_frame_id()?
-            let .Some(context) = p.worlds.get_cloned("${p.session} $main") else { fail BrowserError { message: "Execution context was destroyed" } }
-            let _ = p.run_handle("handle.adopt", "", "{}")?
-            let .Some(raw) = p.utility_match(selector, main, context)? else { return r#"{"ok":true,"handle":null}"# }
-            let desc = p.register_resolved_node(raw, std.json.encode(probe), context, true)?
-            return "{\"ok\":true,\"handle\":$desc}"
+    if method == "handle.elementHandle" && !has_frame_control(selector) && (p.engine != "chromium" || p.interactive) {
+        let cursor = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
+        let timeout = cursor.u64_or("timeout", 0)?
+        if timeout == 0 && !p.selector_uses_main_world(selector)? {
+            let strict = cursor.bool_or("strict", true)?
+            let nullable = cursor.bool_or("nullable", false)?
+            let target = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+            let .Some(context) = p.worlds.get_cloned("${p.session} $target") else { fail BrowserError { message: "Execution context was destroyed" } }
+            let adopted = p.adopt_utility_handles(selector, target, context, UtilityQuery { strict, nullable, single: true })?
+            if !adopted.error.is_empty() { return adopted.error }
+            if adopted.descs.is_empty() {
+                if strict && !nullable {
+                    let reason = if p.frozen { "at paused clock" } else { "after $timeout ms" }
+                    return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode("elementHandle $selector: no match $reason")}}}}"
+                }
+                return r#"{"ok":true,"handle":null}"#
+            }
+            return "{\"ok\":true,\"handle\":${adopted.descs[0]}}"
         }
+    }
+    if (method == "handle.locatorEvaluate" || method == "handle.locatorEvaluateHandle" || method == "handle.locatorEvaluateAll" || method == "handle.elementHandles") &&
+        !has_frame_control(selector) && (p.engine != "chromium" || p.interactive) &&
+        selector_has_snapshot_ref(selector) {
+        let cursor = std.json.Cursor.new(if value.is_empty() { "{}" } else { value.clone() })
+        let single = method == "handle.locatorEvaluate" || method == "handle.locatorEvaluateHandle"
+        let timeout = cursor.u64_or("timeout", if single { 3000 } else { 0 })?
+        if (!single || timeout == 0) && !p.selector_uses_main_world(selector)? {
+            let strict = if single { cursor.bool_or("strict", true)? } else { false }
+            let target = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+            let .Some(context) = p.worlds.get_cloned("${p.session} $target") else { fail BrowserError { message: "Execution context was destroyed" } }
+            let adopted = p.adopt_utility_handles(selector, target, context, UtilityQuery { strict, nullable: true, single })?
+            if !adopted.error.is_empty() { return adopted.error }
+            if method == "handle.elementHandles" {
+                return "{\"ok\":true,\"handles\":[${std.text.join(adopted.descs, ",")}]}"
+            }
+            if single && adopted.ids.is_empty() {
+                if !strict {
+                    return "{\"ok\":false,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode("Failed to find element matching selector \"$selector\"")}}}}"
+                }
+                let reason = if p.frozen { "at paused clock" } else { "after $timeout ms" }
+                return "{\"ok\":false,\"missing\":true,\"error\":{\"e\":{\"n\":\"Error\",\"m\":${std.json.encode("Locator $selector matched no elements $reason")}}}}"
+            }
+            return p.run_handle(method, selector, with_handle_ids(value, adopted.ids))?
+        }
+    }
+    if method == "handle.elementRead" {
+        let target = if frame is .Some(id) { id.clone() } else { p.main_frame_id()? }
+        if p.utility_element_read(target, value)? is .Some(reply) { return reply }
     }
     if method == "handle.adopt" { return p.adopt_remote(value)? }
     if method == "handle.scrollIntoViewIfNeeded" { return p.scroll_handle_into_view(value)? }

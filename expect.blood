@@ -454,8 +454,14 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
     let slice_ms = if once { 0 } else if has_slice { opts.u64_or("sliceMs", 1000)? } else { 1000 }
     let aria = if expression == "to.match.aria" { aria_template(opts.field("template")?.as_str()?)? } else { "null" }
     let scripts_disabled = p.scripts_disabled()
+    let main_world = p.selector_uses_main_world(selector)?
+    let utility = expression != "to.have.property" && !main_world
+    let adopt_ref = expression == "to.have.property" && !has_frame_control(selector) &&
+        (p.engine != "chromium" || p.interactive) && selector_has_snapshot_ref(selector) && !main_world
     let start = std.sys.Clock.now()
     let last_outcome: str = ""
+    let saved = p.place()
+    defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     loop {
@@ -470,20 +476,38 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
         // The page cannot wait by itself. Take single observations instead.
         if scripts_disabled { slice = 0 }
         let lost = false
+        let adopted_id = ""
         let outcome = try {
-            let inner = p.descend(selector, "")?
-            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return this.expect(${std.json.encode(inner)},options,$slice,${p.frozen},$scripts_disabled)}"
+            let inner = p.descend(selector, "", utility)?
+            let target = inner.clone()
+            if adopt_ref {
+                let frame_id = p.utility_world_frame("")?
+                if p.worlds.get_cloned("${p.session} $frame_id") is .Some(context) {
+                    let adopted = p.adopt_utility_handles(inner, frame_id, context, UtilityQuery { strict: true, nullable: true, single: true })?
+                    if !adopted.error.is_empty() {
+                        let err_msg = std.json.Cursor.new(adopted.error).field("error")?.field("e")?.str_or("m", "Selector failed")?
+                        fail BrowserError { message: err_msg }
+                    }
+                    if !adopted.ids.is_empty() {
+                        adopted_id = adopted.ids[0].clone()
+                        target = "handle:$adopted_id"
+                    }
+                }
+            }
+            let source = "function(){const options=JSON.parse(${std.json.encode(payload)});if(options.template)options.expectedValue=JSON.parse(${std.json.encode(aria)});return this.expect(${std.json.encode(target)},options,$slice,${p.frozen},$scripts_disabled)}"
             if expression == "to.have.property" && opts.opt_field("propertyWire")?.is_some() {
                 // Initialize the document-local value decoder without registering a handle.
                 let _ = p.handle_command("handle.adopt", "", "{\"wire\":null}")?
             }
-            let id = p.probe()?
+            let id = p.active_probe(utility)?
             p.invoke(id, source)?
         } catch {
             BrowserError { message } => {
+                if !adopted_id.is_empty() { p.drop_handle_quiet(adopted_id); adopted_id = "" }
                 if !context_gone(message) {
                     p.leave_frames(depth)
-                    if !opts.bool_or("structured", false)? || !message.contains("matched elements in multiple frames") { fail BrowserError { message } }
+                    p.go_to(saved)
+                    if !opts.bool_or("structured", false)? || (!message.contains("matched elements in multiple frames") && !message.contains("strict mode violation")) { fail BrowserError { message } }
                     let locator = std.json.encode(opts.str_or("locator", selector)?)
                     fail BrowserError { message: "__blood_expect_failed__:{\"error\":${std.json.encode(message)},\"locator\":$locator}" }
                 }
@@ -491,9 +515,14 @@ fn Page.expect_dom(mut p: Page, selector: str, payload: str) needs { std.sys.Clo
                 lost = true
                 ""
             },
-            _ => ?
+            e => {
+                if !adopted_id.is_empty() { p.drop_handle_quiet(adopted_id) }
+                fail e
+            }
         }
+        if !adopted_id.is_empty() { p.drop_handle_quiet(adopted_id) }
         p.leave_frames(depth)
+        p.go_to(saved)
         if outcome.is_empty() {
             // Either the assertion passed, or a navigation interrupted it.
             if lost {

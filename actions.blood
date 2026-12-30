@@ -658,12 +658,12 @@ fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { 
     p.mouse_move_until(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, c.u64_or("steps", 1)?, deadline)?
 }
 
-priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.probe_action(mut p: Page, function: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = p.probe(true)?
+    let id = if utility { p.utility_probe()? } else { p.probe(true)? }
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
-    if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
+    if !p.hops.is_empty() { return p.frame_action(id, state, options, utility)? }
     let point = std.json.Cursor.new(state)
     if p.quick && point.bool_or("pipeline", false)? {
         p.guard = PressGuard { place: p.place(), probe: id.clone() }
@@ -679,23 +679,23 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
-priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let press = action == "click" || action == "check" || action == "uncheck"
-    let quick = p.quick && press && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
+    let quick = !utility && p.quick && press && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
     let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$timeout_ms,${p.frozen},$quick,${std.json.encode(p.ack_name)})}"
-    p.probe_action(function, expected)?
+    p.probe_action(function, expected, utility)?
 }
 
 // Resolve the frames again on each attempt. They can be attached, replaced or
 // navigated while waiting, and no button has been pressed yet.
-priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     try {
-        let inner = p.descend(selector, "")?
-        p.attempt(inner, action, expected, if timeout_ms < 100 { timeout_ms } else { 100 })?
+        let inner = p.descend(selector, "", utility)?
+        p.attempt(inner, action, expected, if timeout_ms < 100 { timeout_ms } else { 100 }, utility)?
     } catch {
         BrowserError { message } => {
             if !context_gone(message) { fail BrowserError { message } }
@@ -707,20 +707,30 @@ priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: s
     }
 }
 
-fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, retry_in_client: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+@derive(Copy)
+struct ActionWait {
+    retry_in_client: bool = false
+    utility: bool = false
+}
+
+fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, wait: ActionWait = ActionWait {}) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    let utility = wait.utility || selector_has_snapshot_ref(selector)
     let framed = has_frame_control(selector)
     let started = std.sys.Clock.now()
     let remaining = timeout_ms
     let last = ""
     loop {
-        let state = if framed { p.framed_attempt(selector, action, expected, remaining)? } else { p.attempt(selector, action, expected, remaining)? }
+        let state = if framed { p.framed_attempt(selector, action, expected, remaining, utility)? } else { p.attempt(selector, action, expected, remaining, utility)? }
+        p.go_to(saved)
         if state == "ok" || state.starts_with("{") { return state }
         let elapsed = (std.sys.Clock.now() - started) / 1000000
         if p.frozen {
             fail BrowserError { message: "$action $selector: $state at paused clock" }
         }
-        if retry_in_client { return state }
+        if wait.retry_in_client { return state }
         if state != "frame timeout" || last.is_empty() { last = state.clone() }
         if elapsed >= timeout_ms {
             fail BrowserError { message: "$action $selector: $last after $timeout_ms ms" }
@@ -797,14 +807,17 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
         }
     }
     defer { p.ack_expected = ""; p.ack_seen = false }
+    let utility = !p.quick && p.ack_name.is_empty() && !p.selector_uses_main_world(selector)?
+    let wait = ActionWait { retry_in_client: retry_in_client, utility: utility }
     let point = try {
-        if framed.is_empty() { p.wait_for(selector, action, options, timeout, retry_in_client)? }
-        else { p.frame_click(selector, framed, options, timeout, retry_in_client)? }
+        if framed.is_empty() { p.wait_for(selector, action, options, timeout, wait)? }
+        else { p.frame_click(selector, framed, options, timeout, wait)? }
     } catch {
         BrowserError { message } => {
             if message.starts_with("$action $selector: ") && message.ends_with(" after $timeout ms") { return message }
             if context_gone(message) {
                 p.retire_helper(p.session)
+                p.retire_utility_helpers(p.session)
                 return "Document changed before $action"
             }
             fail BrowserError { message }
@@ -826,18 +839,20 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
     let missed = p.commit_click(point, parsed_point.u64_or("clickCount", 1)?, deadline)?
     if !missed.is_empty() { return missed }
     if action == "check" || action == "uncheck" {
-        p.verify_checked(selector)?
+        p.verify_checked(selector, utility)?
     }
     ""
 }
 
-priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.verify_checked(mut p: Page, selector: str, utility: bool = false) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     if has_frame_control(selector) {
         // A listener of the control may have removed or navigated the frame.
-        let kept = try { let _ = p.descend(selector, "")?; true } catch {
+        let kept = try { let _ = p.descend(selector, "", utility)?; true } catch {
             BrowserError { message } => {
                 if message != FRAME_REPLACED { fail BrowserError { message } }
                 false
@@ -846,7 +861,7 @@ priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, s
         }
         if !kept { return }
     }
-    let id = p.probe()?
+    let id = p.active_probe(utility)?
     let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify?.() ?? ''}")?
 }
 
