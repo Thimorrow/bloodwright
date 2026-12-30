@@ -481,16 +481,16 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
     let extra: Vec<str> = []
     let payload: Option<str> = try {
         let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
-        let deadline = std.sys.Clock.now() + 300000000
         let use_cache = p.world.is_empty() && p.scope.is_empty()
         let cached: Option<str> = if use_cache { p.snapshot_helpers.get_cloned(shot.page_id) } else { .None }
         let had_cached = cached.is_some()
         let snap_id: Option<str> = if cached is .Some(id) {
             .Some(id)
         } else if use_cache {
+            let init_deadline = std.sys.Clock.now() + 300000000
             let init_expr = snapshotter_expr()
             let init_req = "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(init_expr)},\"returnByValue\":false}"
-            if snapshot_cdp_result(mut p, init_req, deadline)? is .Some(raw_init) {
+            if snapshot_cdp_result(mut p, init_req, init_deadline)? is .Some(raw_init) {
                 let init_cur = std.json.Cursor.new(raw_init)
                 if init_cur.field("result")?.opt_str("objectId")? is .Some(id) {
                     p.snapshot_helpers.insert(shot.page_id.clone(), id.clone())
@@ -504,6 +504,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
         } else {
             .None
         }
+        let deadline: u64 = 0
         let reply: Option<str> = if snap_id is .Some(id) {
             let request = if shot.selector.is_empty() {
                 let function = "function(){return this.capture($args)}"
@@ -513,6 +514,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
                 let function = "function(probe){let targets;try{targets=new Set(probe.select(${std.json.encode(shot.selector)}))}catch{}return this.capture($args,targets)}"
                 "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"arguments\":[{\"objectId\":${std.json.encode(probe)}}],\"returnByValue\":false}"
             }
+            deadline = std.sys.Clock.now() + 300000000
             try {
                 snapshot_cdp_result(mut p, request, deadline)?
             } catch {
@@ -520,6 +522,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
                     let _ = p.snapshot_helpers.remove(shot.page_id)
                     if had_cached {
                         let fallback = direct_snapshot_request(mut p, shot, args)?
+                        deadline = std.sys.Clock.now() + 300000000
                         snapshot_cdp_result(mut p, fallback, deadline)?
                     } else {
                         .None
@@ -529,6 +532,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
             }
         } else if !use_cache {
             let request = direct_snapshot_request(mut p, shot, args)?
+            deadline = std.sys.Clock.now() + 300000000
             snapshot_cdp_result(mut p, request, deadline)?
         } else {
             .None
