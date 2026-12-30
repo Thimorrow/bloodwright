@@ -717,7 +717,7 @@ fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
-    let utility = wait.utility || selector.starts_with("ref:")
+    let utility = wait.utility || selector_has_snapshot_ref(selector)
     let framed = has_frame_control(selector)
     let started = std.sys.Clock.now()
     let remaining = timeout_ms

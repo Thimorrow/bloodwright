@@ -286,7 +286,7 @@ fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
     // Updating the test-id attribute must not retire that helper.
     if engines != previous.engines {
         p.retire_utility_helpers(p.session)
-        p.retire_helper(p.session)
+        p.retire_helper(p.session, true)
     } else {
         if p.helpers.contains(p.session) {
             let handle = p.probe()?
@@ -396,7 +396,8 @@ priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.
 
 // Drop a helper whose document is gone. One which is still marked as sent ahead
 // has a task nobody else knows, so its reply would stay until the browser exits.
-fn Page.retire_helper(mut p: Page, key: str) {
+fn Page.retire_helper(mut p: Page, key: str, keep_snapshot: bool = false) {
+    if !keep_snapshot { let _ = p.snapshot_helpers.remove(key) }
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
     p.probe_ahead = false
