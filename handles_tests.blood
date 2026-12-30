@@ -198,12 +198,14 @@ test "Chromium start_evaluation and run_handle use a single renderer roundtrip" 
         p.goto(handle_fixture_url("<p>first</p>"))?
 
         // First evaluation initializes __bh inline in the same call.
+        // Because it returns pending:, bh_probes is only recorded once an
+        // evaluation completes without an initialization exception.
         let probe1 = p.probe()?
         assert !p.bh_probes.contains(tab)
         let before_first = p.id
         let raw_first = p.start_evaluation(r#"{"fn":"async () => { await new Promise(r => setTimeout(r, 15)); return 42 }","isExpr":false}"#)?
         assert p.id - before_first == 1
-        assert p.bh_probes.get_cloned(tab) == .Some(probe1.clone())
+        assert !p.bh_probes.contains(tab)
 
         // Repeated evaluation while the first async promise is still in flight
         // also takes a single renderer roundtrip without handle.adopt.
@@ -212,8 +214,10 @@ test "Chromium start_evaluation and run_handle use a single renderer roundtrip" 
         assert p.id - before_second == 1
         let second = finish_eval_reply(mut p, tab, raw_second)?
         assert std.json.Cursor.new(second).field("value")?.as_u64()? == 1
+        assert p.bh_probes.get_cloned(tab) == .Some(probe1.clone())
         let first = finish_eval_reply(mut p, tab, raw_first)?
         assert std.json.Cursor.new(first).field("value")?.as_u64()? == 42
+        assert p.bh_probes.get_cloned(tab) == .Some(probe1.clone())
 
         // Passing a JSHandle and throwing a JS error each take one roundtrip.
         let created = p.handle_command("handle.evaluateHandle", "", r#"{"fn":"() => ({ v: 'ok' })","isExpr":false}"#)?
