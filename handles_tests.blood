@@ -174,3 +174,83 @@ test "Chromium uses a child world announced while its owner is being resolved" {
         assert !p.isolated.contains(key)
     }
 }
+
+fn finish_eval_reply(mut p: Page, tab: str, reply: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let result = reply
+    let deadline = std.sys.Clock.now() + 5000000000
+    while result.starts_with("pending:") {
+        if std.sys.Clock.now() >= deadline { fail BrowserError { message: "Timed out waiting for evaluation" } }
+        let token = result.strip_prefix("pending:") ?? ""
+        result = p.poll_task(tab, token, false)?
+        if result.starts_with("pending:") { std.time.sleep(std.time.millis(2)) }
+    }
+    result
+}
+
+test "Chromium start_evaluation and run_handle use a single renderer roundtrip" {
+    provide { std.sys.Host } {
+        let p = launch(std.sys.Env.var("CHROMIUM") ?? "chromium")?
+        defer p.close()?
+        let context = p.new_context()?
+        let tab = p.new_page(context)?
+        p.goto(handle_fixture_url("<p>first</p>"))?
+
+        // First evaluation initializes __bh inline in the same call.
+        let probe1 = p.probe()?
+        assert !p.bh_probes.contains(tab)
+        let before_first = p.id
+        let raw_first = p.start_evaluation(r#"{"fn":"async () => { await new Promise(r => setTimeout(r, 15)); return 42 }","isExpr":false}"#)?
+        assert p.id - before_first == 1
+        assert p.bh_probes.get_cloned(tab) == .Some(probe1.clone())
+
+        // Repeated evaluation while the first async promise is still in flight
+        // also takes a single renderer roundtrip without handle.adopt.
+        let before_second = p.id
+        let raw_second = p.start_evaluation(r#"{"fn":"() => 1","isExpr":false}"#)?
+        assert p.id - before_second == 1
+        let second = finish_eval_reply(mut p, tab, raw_second)?
+        assert std.json.Cursor.new(second).field("value")?.as_u64()? == 1
+        let first = finish_eval_reply(mut p, tab, raw_first)?
+        assert std.json.Cursor.new(first).field("value")?.as_u64()? == 42
+
+        // Passing a JSHandle and throwing a JS error each take one roundtrip.
+        let created = p.handle_command("handle.evaluateHandle", "", r#"{"fn":"() => ({ v: 'ok' })","isExpr":false}"#)?
+        let handle_id = std.json.Cursor.new(created).field("handle")?.field("id")?.as_str()?
+        let before_handle = p.id
+        let raw_handle = p.start_evaluation("{\"fn\":\"x => x.v\",\"isExpr\":false,\"arg\":{\"h\":${std.json.encode(handle_id)}}}")?
+        assert p.id - before_handle == 1
+        let handle_out = finish_eval_reply(mut p, tab, raw_handle)?
+        assert std.json.Cursor.new(handle_out).field("value")?.as_str()? == "ok"
+
+        let before_err = p.id
+        let raw_err = p.start_evaluation(r#"{"fn":"() => { throw new TypeError('boom') }","isExpr":false}"#)?
+        assert p.id - before_err == 1
+        let err_out = finish_eval_reply(mut p, tab, raw_err)?
+        assert std.json.Cursor.new(err_out).field("ok")?.as_bool()? == false
+        assert err_out.contains("TypeError")
+        assert err_out.contains("boom")
+
+        // Navigation retires the probe and its bh_probes entry.
+        p.goto(handle_fixture_url("<p>second</p>"))?
+        assert !p.bh_probes.contains(tab)
+
+        // Fresh run_handle initializes __bh directly without the probe check.
+        let probe2 = p.probe()?
+        let before_rh = p.id
+        let rh = p.run_handle("handle.evaluate", "", r#"{"fn":"() => 7","isExpr":false}"#)?
+        assert p.id - before_rh == 1
+        assert std.json.Cursor.new(rh).field("value")?.as_u64()? == 7
+        assert p.bh_probes.get_cloned(tab) == .Some(probe2.clone())
+
+        // Old handle from the previous document is rejected.
+        let raw_stale = p.start_evaluation("{\"fn\":\"x => x\",\"isExpr\":false,\"arg\":{\"h\":${std.json.encode(handle_id)}}}")?
+        let stale_out = finish_eval_reply(mut p, tab, raw_stale)?
+        assert std.json.Cursor.new(stale_out).field("ok")?.as_bool()? == false
+
+        // Closing the page clears bh_probes.
+        p.close_page(context, tab)?
+        assert !p.bh_probes.contains(tab)
+    }
+}

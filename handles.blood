@@ -1453,6 +1453,10 @@ priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock,
     ""
 }
 
+priv fn Page.probe_key(p: Page) -> str {
+    if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
+}
+
 // Let Chromium deliver the resolved value in the original protocol reply.
 // Polling a promise stored in the document can lose an already resolved
 // result when the page navigates before the next poll. The pipe stays
@@ -1461,10 +1465,23 @@ fn Page.start_evaluation(mut p: Page, value: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     validate_handle_payload(value)?
-    let _ = p.run_handle("handle.adopt", "", "{}")?
-    let probe = std.json.encode(p.probe()?)
-    let source = "function(){return this.__bh.evaluateDirect(this,${std.json.encode(value)},${p.frozen})}"
-    p.start_task("handle", "Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":${std.json.encode(source)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")?
+    let probe_id = p.probe()?
+    let key = p.probe_key()
+    let probe = std.json.encode(probe_id)
+    let encoded_value = std.json.encode(value)
+    let initialized = p.bh_probes.get_cloned(key) == .Some(probe_id.clone())
+    let source = if initialized {
+        "function(){return this.__bh.evaluateDirect(this,$encoded_value,${p.frozen})}"
+    } else {
+        // p.id strictly increases across all tabs and navigations in this browser.
+        let epoch = std.json.encode("d${p.id}")
+        "function(){if(!this.__bh)this.__bh=this.compile(${std.json.encode(HANDLE_RUNTIME)})($epoch,this);return this.__bh.evaluateDirect(this,$encoded_value,${p.frozen})}"
+    }
+    let result = p.start_task("handle", "Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":${std.json.encode(source)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")?
+    if !initialized && p.helpers.get_cloned(key) == .Some(probe_id.clone()) {
+        p.bh_probes.insert(key, probe_id)
+    }
+    result
 }
 
 fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
@@ -1474,16 +1491,22 @@ fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
     // Always pass it as a quoted value to JSON.parse in the tab.
     validate_handle_payload(value)?
     let probe = p.probe()?
+    let key = p.probe_key()
     let m = std.json.encode(method)
     let s = std.json.encode(selector)
     let v = std.json.encode(value)
-    let fast = "function(){return this.__bh?this.__bh.evaluate(this,$m,$s,$v,${p.frozen}):\"__BH_INIT__\"}"
-    let reply = p.invoke(probe, fast)?
-    if reply != "__BH_INIT__" { return p.handle_preview(probe, method, reply)? }
+    if p.bh_probes.get_cloned(key) == .Some(probe.clone()) {
+        let fast = "function(){return this.__bh?this.__bh.evaluate(this,$m,$s,$v,${p.frozen}):\"__BH_INIT__\"}"
+        let reply = p.invoke(probe, fast)?
+        if reply != "__BH_INIT__" { return p.handle_preview(probe, method, reply)? }
+    }
     // p.id strictly increases across all tabs and navigations in this browser.
     let epoch = std.json.encode("d${p.id}")
     let init = "function(){if(!this.__bh)this.__bh=this.compile(${std.json.encode(HANDLE_RUNTIME)})($epoch,this);return this.__bh.evaluate(this,$m,$s,$v,${p.frozen})}"
     let first = p.invoke(probe, init)?
+    if p.helpers.get_cloned(key) == .Some(probe.clone()) {
+        p.bh_probes.insert(key, probe.clone())
+    }
     p.handle_preview(probe, method, first)?
 }
 
