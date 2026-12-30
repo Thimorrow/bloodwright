@@ -391,6 +391,7 @@ priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.
     let id = p.id + 1
     p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
     p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })
+    let _ = p.bh_probes.remove(session)
     p.helpers.insert(session.clone(), "$WARMING$id")
 }
 
@@ -410,6 +411,7 @@ fn Page.clear_snapshot_cache(mut p: Page, key: str) {
 // has a task nobody else knows, so its reply would stay until the browser exits.
 fn Page.retire_helper(mut p: Page, key: str, keep_snapshot: bool = false) {
     if !keep_snapshot { p.clear_snapshot_cache(key) }
+    let _ = p.bh_probes.remove(key)
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
     p.probe_ahead = false

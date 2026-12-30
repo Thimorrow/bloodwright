@@ -230,6 +230,7 @@ pub struct Page {
     priv clock_ids: Map<str, str>
     priv clock_pending: Map<u64, str>
     priv helpers: Map<str, str>
+    priv bh_probes: Map<str, str>
     priv snapshot_helpers: Map<str, str>
     priv snapshot_nonces: Map<str, str>
     priv snapshot_styles: Map<str, str>
@@ -434,7 +435,7 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
         tracing: TraceStore.in_directory(setup.traces_dir), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
         trace_screencast: Set.new<str>(), trace_css_enabled: Set.new<str>(), css_rev: Map.new<str, u64>(),
-        docs: Map.new<str, Document>(), helpers: Map.new<str, str>(), snapshot_helpers: Map.new<str, str>(),
+        docs: Map.new<str, Document>(), helpers: Map.new<str, str>(), bh_probes: Map.new<str, str>(), snapshot_helpers: Map.new<str, str>(),
         snapshot_nonces: Map.new<str, str>(), snapshot_styles: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
