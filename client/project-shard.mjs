@@ -37,8 +37,8 @@ function groupsOf(specs, fullyParallel, total) {
 
 const skipped = ({type}) => type === 'skip' || type === 'fixme';
 
-// `projects` lists the specs of each project. Returns those of the current shard.
-export function shardSpecs(projects, {current, total}, weights) {
+// Compute the global split once, before setup projects can change the catalog.
+export function shardPlan(projects, {current, total}, weights) {
   const groups = projects.flatMap(({specs, fullyParallel}) => groupsOf(specs, fullyParallel, total));
   // Skipped tests take no time and count only if there is nothing else.
   let sizes = groups.map(group => group.filter(spec => ![...spec.definition.annotations, ...spec.annotated ?? []].some(skipped)).length);
@@ -55,5 +55,22 @@ export function shardSpecs(projects, {current, total}, weights) {
     if (position >= from && position < to) for (const spec of group) kept.add(spec);
     start += sizes[index];
   });
-  return kept;
+  // Only shards with work in this project will run its setup. Keep existing
+  // assignments by test ID. A new group belongs to the shard that owns the
+  // first original test of the project, even if setup removed that test.
+  const assigned = new Map(), first = new Map();
+  for (const group of groups) for (const spec of group) {
+    assigned.set(spec.id, kept.has(spec));
+    if (!first.has(spec.projectId)) first.set(spec.projectId, kept.has(spec));
+  }
+  function refresh(specs, fullyParallel) {
+    const selected = new Set();
+    for (const group of groupsOf(specs, fullyParallel, total)) {
+      const anchor = group.find(spec => assigned.has(spec.id));
+      const here = anchor ? assigned.get(anchor.id) : first.get(group[0].projectId);
+      for (const spec of group) if (assigned.get(spec.id) ?? here) selected.add(spec);
+    }
+    return selected;
+  }
+  return {kept, refresh};
 }

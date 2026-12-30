@@ -188,6 +188,28 @@ try {
     assert.match(empty([], 1).output, /No tests found/);
     assert.doesNotMatch(empty([], 1).output, /destructure/);
 
+    // Each machine starts with the same files. Setup only runs on shards that own B.
+    for (const reporter of [[], ['--reporter=line,./plan.mjs']]) {
+      for (const first of [['a1','a2'], ['a1']]) {
+        const second = first.length === 2 ? ['b1','b2'] : ['b1','b2','b3'];
+        const parts = [1,2].map(n => {
+          const generated = project('generated-' + reporter.length + '-' + first.length + '-' + n, {
+            'playwright.config.mjs':`export default {workers:1, fullyParallel:true, projects:[
+              {name:'A', testMatch:'a.spec.ts'}, {name:'B', testMatch:'b.spec.ts', dependencies:['setup']},
+              {name:'setup', testMatch:'setup.ts'}]};`,
+            'a.spec.ts':load + first.map(say).join(''),
+            'b.spec.ts':load + second.map(say).join(''),
+            'setup.ts':load + `import {appendFileSync} from 'node:fs';
+              test('generate', () => appendFileSync('b.spec.ts', ${JSON.stringify(say('new1') + say('new2'))}));`,
+            'plan.mjs':'export default class { preprocess() {} }',
+          });
+          return generated(['--shard=' + n + '/2', ...reporter]).ran;
+        });
+        assert.deepEqual(parts.flat().sort(), [...first.map(t => 'A ' + t), ...[...second,'new1','new2'].map(t => 'B ' + t)].sort());
+        assert.deepEqual(parts[0].filter(t => !t.includes('new')).sort(), first.length === 2 ? ['A a1','A a2'] : ['A a1','B b1']);
+      }
+    }
+
     // A shard remembers its own failures.
     const broken = project('shard-failure', {'a.spec.ts':load + say('first') + say('second'), 'b.spec.ts':load + say('third') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n"});
     broken(['--shard=2/2'], 1);

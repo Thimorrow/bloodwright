@@ -11,7 +11,7 @@ import { closure, projectPlan, selectProjects, updateModes, workers } from './pr
 import { validateConfig, validateOptions } from './project-config.mjs';
 import { planTest } from './report-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
-import { shardSpecs, shardWeights } from './project-shard.mjs';
+import { shardPlan, shardWeights } from './project-shard.mjs';
 import { plainError, readFailures, reporterEntries, reporters } from './project-report.mjs';
 import { collectResults, discoveredSpecs, focusedItems } from './project-results.mjs';
 import { PLAYWRIGHT_VERSION } from './version.js';
@@ -331,10 +331,15 @@ Playwright projects
         const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
         const order = (a, b) => compare(a.path, b.path) || a.definition.location.line - b.definition.location.line ||
           a.definition.location.column - b.definition.location.column || compare(a.title, b.title);
-        const divide = full.shard && (specs => shardSpecs(projects.map(project => ({fullyParallel:project.fullyParallel,
-          specs:specs.filter(spec => spec.projectId === project.id && !selected.find(entry => entry.project === project)?.dependency)
-            .sort(values.shuffle ? order : () => 0)})), full.shard, weights));
-        const beforeSelection = selected;
+        let split;
+        const divide = full.shard && (specs => {
+          const roots = new Set(selected.filter(entry => !entry.dependency).map(entry => entry.project));
+          split = shardPlan(projects.filter(project => roots.has(project)).map(project => ({
+            fullyParallel:project.fullyParallel,
+            specs:specs.filter(spec => spec.projectId === project.id).sort(values.shuffle ? order : () => 0),
+          })), full.shard, weights);
+          return split.kept;
+        });
         if (divide && !output.preprocesses) {
           const own = selected.filter(entry => !entry.dependency), all = [];
           for (const entry of own) {
@@ -384,9 +389,7 @@ Playwright projects
           collectResults(entry.resultsDir, specs, entry);
           const signature = items => JSON.stringify(items.map(spec => [spec.id, spec.definition]));
           if (signature(previous) === signature(specs)) return;
-          entry.catalog = specs;
-          const partition = divide && !custom && (items => divide(beforeSelection.flatMap(other =>
-            other === entry ? items : (other.catalog ?? []).filter(spec => spec.definition))));
+          const partition = split && (items => split.refresh(items, entry.project.fullyParallel));
           entry.planned = await output.refresh(id, specs, dependencies, partition, failedBefore);
         };
         if (!output.preprocesses) output.begin(catalog, dependencies);
