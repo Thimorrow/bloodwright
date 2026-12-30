@@ -389,10 +389,21 @@ Playwright projects
         };
         if (!output.preprocesses) output.begin(catalog, dependencies);
         else {
+          // Discovery failures have no test object for preprocess to select.
+          // Report them once and do not import the failed modules again.
+          for (const entry of selected) {
+            const errors = entry.catalog?.filter(spec => spec.error && !spec.definition) ?? [];
+            if (!errors.length) continue;
+            entry.discoveryErrors = new Set(errors.map(spec => spec.path));
+            status = 1;
+            output.progress(errors);
+            report.stats.unexpected += errors.length;
+            report.specs.push(...errors.map(spec => ({...spec, outcome:'unexpected', attempts:[]})));
+          }
           unmatched = !catalog.some(spec => !dependencies.has(spec.projectId));
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
             selected = closure(selected, selected.filter(entry => !entry.dependency &&
-              (left.has(entry.project.id) || !entry.listed && entry.deps.length)));
+              (entry.discoveryErrors || left.has(entry.project.id) || !entry.listed && entry.deps.length)));
             return new Set(selected.map(entry => entry.project.id));
           }, divide, failedBefore);
           custom = customShards;
@@ -404,7 +415,7 @@ Playwright projects
         entry.env = Object.assign(Object.create(null), ...[...deps, ...entry.owners].map(dep => dep.env));
         const limited = !values.list && maxFailures > 0 && report.stats.unexpected >= maxFailures && !entry.owners.length;
         const blocked = limited || deps.some(dep => dep.failed);
-        entry.failed = blocked;
+        entry.failed = blocked || Boolean(entry.discoveryErrors);
         if (!values.list && !blocked && deps.length) await refresh?.(entry);
         const job = prepare(entry, values.list || blocked);
         if (!job) continue;
@@ -418,7 +429,8 @@ Playwright projects
           for (const spec of part.specs) Object.assign(spec, {outcome:'skipped', attempts:[]});
           part.stats = {skipped:part.specs.length};
         }
-        const specs = part.specs.map(spec => ({...spec, project:project.name, projectId:project.id}));
+        const specs = part.specs.filter(spec => !entry.discoveryErrors?.has(spec.path))
+          .map(spec => ({...spec, project:project.name, projectId:project.id}));
         collectResults(entry.resultsDir, specs, entry);
         report.specs.push(...specs);
         if (!values.list) for (const [key, count] of Object.entries(part.stats))
@@ -520,6 +532,7 @@ function invocation(entry, {list, refresh, lists, changed, steps, liveFile, conf
   let files = projectFiles({...options, testDir:project.testDir,
     respectGitIgnore: options.respectGitIgnore ?? options.testDir === undefined},
     (_, file) => {
+      if (entry.discoveryErrors?.has(file)) return false;
       if (dependency) return true;
       if (lists.include && !listedFile(lists.include, full.rootDir, file)) return false;
       const matches = paths.filter(p => p.accepts(file));
@@ -536,7 +549,7 @@ function invocation(entry, {list, refresh, lists, changed, steps, liveFile, conf
   const {webServer, ...details} = project;
   const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveQuiet:values.quiet || full.quiet, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
+    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,

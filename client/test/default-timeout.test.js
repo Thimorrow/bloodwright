@@ -59,3 +59,31 @@ test('never drag', async ({ page }) => {
     }
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
+
+test('a slow failure snapshot preserves the timeout and waiting line', {
+  skip:!process.env.CHROMIUM, timeout:20000,
+}, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blood-timeout-snapshot-'));
+  try {
+    writeFileSync(join(dir, 'playwright.config.mjs'), 'export default {workers:1, timeout:5000};');
+    writeFileSync(join(dir, 'snapshot.spec.mjs'), `import {test} from '@playwright/test';
+test('drag', async ({page}) => {
+  await page.setContent('<b>drag</b>');
+  page._failureAriaSnapshot = async () => {
+    await new Promise(resolve => setTimeout(resolve, 650));
+    return 'slow snapshot';
+  };
+  test.setTimeout(1200);
+  await page.dragAndDrop('b', 'i');
+});`);
+    const result = spawnSync(process.execPath, ['client/project-cli.mjs', dir, '--json'], {
+      encoding:'utf8', timeout:15000, env:{...process.env, BLOOD_LAST_FAILED_FILE:join(dir,'last.json')},
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const [spec] = JSON.parse(result.stdout).specs;
+    assert.equal(spec.attempts[0].status, 'timedOut');
+    assert.match(JSON.stringify(spec), /Test timeout of 1200ms exceeded/);
+    assert.match(JSON.stringify(spec), /snapshot\.spec\.mjs:9:/);
+  } finally { rmSync(dir, {recursive:true, force:true}); }
+});

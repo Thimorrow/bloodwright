@@ -95,8 +95,12 @@ export class CallbackClock {
   }
 
   startCleanup() {
+    if (this.cleanup) return;
     const project = this.info.project.timeout ?? this.main.timeout;
-    this.cleanup ??= budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
+    this.cleanup = budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
+    // Failure snapshots run before the first teardown callback. The native
+    // watchdog must stop counting against the expired test deadline now.
+    this.notify(this.debug || this.pausedAt !== undefined ? 0 : Math.min(4294967295, this.cleanup.timeout));
   }
 
   async isolated(kind, location, callback) {
