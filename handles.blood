@@ -1478,8 +1478,16 @@ fn Page.start_evaluation(mut p: Page, value: str) -> str
         "function(){if(!this.__bh)this.__bh=this.compile(${std.json.encode(HANDLE_RUNTIME)})($epoch,this);return this.__bh.evaluateDirect(this,$encoded_value,${p.frozen})}"
     }
     let result = p.start_task("handle", "Runtime.callFunctionOn", "{\"objectId\":$probe,\"functionDeclaration\":${std.json.encode(source)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")?
-    if !initialized && p.helpers.get_cloned(key) == .Some(probe_id.clone()) {
-        p.bh_probes.insert(key, probe_id)
+    if !initialized {
+        if result.starts_with("pending:") {
+            if (try std.num.parse_u64(result.replace("pending:", ""))).ok() is .Some(id) && p.page_tasks.remove(id) is .Some(task) {
+                task.bh_key = key
+                task.bh_probe = probe_id
+                p.page_tasks.insert(id, task)
+            }
+        } else if p.helpers.get_cloned(key) == .Some(probe_id.clone()) {
+            p.bh_probes.insert(key, probe_id)
+        }
     }
     result
 }
