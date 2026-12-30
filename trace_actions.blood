@@ -112,7 +112,7 @@ priv fn Page.seed_trace_frame_size(mut p: Page, context: str, session: str) {
     if width > 0 && height > 0 { p.tracing.set_frame_size(context, width, height) }
 }
 
-fn Page.start_trace_screencast(mut p: Page, context: str, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn Page.start_trace_screencast(mut p: Page, context: str, session: str) fails { std.sys.IoError } {
     if p.engine != "chromium" || session.is_empty() { return }
     if !p.tracing.wants_screenshots(context) || p.tracing.wants_action_screenshots(context) { return }
     if p.video.has_context(context) || p.trace_screencast.contains(session) { return }
@@ -181,7 +181,8 @@ fn Page.enable_trace_css(mut p: Page, context: str, session: str) needs { std.sy
     p.world = ""
     p.scope = ""
     let enabled = try {
-        p.call_all(["DOM.enable", "CSS.enable"])?
+        let _ = p.call("DOM.enable", "{}")?
+        let _ = p.call("CSS.enable", "{}")?
         true
     } catch {
         BrowserError { .. } => false,
@@ -270,7 +271,7 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
                         }
                         if !png.is_empty() {
                             p.tracing.record_screenshot(
-                                TraceScreenshot { context: context.clone(), call_id: "", phase: "screencast", page_id: page },
+                                TraceScreenshot { context: context.clone(), call_id: "", phase: "screencast", page_id: page.clone() },
                                 png.view_of(),
                             )
                         }
@@ -304,7 +305,7 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
     }
     let engine = p.engine.clone()
     let has_ctx = p.contexts.contains(context)
-    let reply = p.tracing.handle_command(engine, has_ctx, pages.clone(), context, method, value)?
+    let reply = p.tracing.handle_command(engine, has_ctx, pages, context, method, value)?
     if p.attachment.connected && (method == "trace.stop" || method == "trace.stopChunk") && !value.is_empty() {
         let path = std.json.Cursor.new(value).str_or("path", "")?
         if !path.is_empty() {
@@ -707,7 +708,7 @@ priv fn snapshotter_expr(nonce: str) -> str {
     "(() => { const run = $DOM_SNAPSHOT_JS; const cache = { originals: new WeakMap(), styleCache: new WeakMap(), sheetCache: new WeakMap(), sentStyles: new Set(), nextStyleId: 1, nonce: ${std.json.encode(nonce)} }; return { capture: (scriptsDisabled, pageId, traceInputs, targets, cssRev) => run(scriptsDisabled, pageId, traceInputs, targets, true, cache, cssRev) }; })()"
 }
 
-priv fn Page.take_style_defs(mut p: Page, page_id: str, json: str) -> str fails { std.json.Bad } {
+priv fn Page.take_style_defs(mut p: Page, page_id: str, move json: str) -> str fails { std.json.Bad } {
     if !json.starts_with("{\"styleDefs\":") { return json }
     let cur = std.json.Cursor.new(json)
     let .Some(field) = cur.next_field()? else { return json }
@@ -727,7 +728,7 @@ priv fn Page.take_style_defs(mut p: Page, page_id: str, json: str) -> str fails 
     json
 }
 
-priv fn Page.expand_style_refs(p: Page, json: str, page_id: str, nonce: str) -> str {
+priv fn Page.expand_style_refs(p: Page, move json: str, page_id: str, nonce: str) -> str {
     if nonce.is_empty() || p.snapshot_styles.is_empty() || !json.contains(nonce) { return json }
     let needle = "\"$nonce"
     let out = std.text.Builder.with_capacity(json.len())
@@ -884,8 +885,8 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
         }
         if raw_payload is .Some(raw_json) && !raw_json.is_empty() {
             if use_cache && p.snapshot_nonces.get_cloned(shot.page_id) is .Some(nonce) && !nonce.is_empty() {
-                let stripped = p.take_style_defs(shot.page_id, raw_json)?
-                .Some(p.expand_style_refs(stripped, shot.page_id, nonce))
+                let stripped = p.take_style_defs(shot.page_id, move raw_json)?
+                .Some(p.expand_style_refs(move stripped, shot.page_id, nonce))
             } else {
                 .Some(raw_json)
             }

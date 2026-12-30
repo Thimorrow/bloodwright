@@ -382,8 +382,8 @@ test('Chromium tracing coexists with CSS coverage in both start and stop orders'
   await page.goto(origin + '/a');
   const covA = await page.coverage.stopCSSCoverage();
   assert.deepEqual(
-    covA.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]),
-    [['/cov.css', ['p { color: red }']]],
+    covA.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]).sort(([a], [b]) => a.localeCompare(b)),
+    [['/a', ['.item { color: red }']], ['/cov.css', ['p { color: red }']]],
   );
   // CSS invalidation must remain active for tracing after coverage stops.
   await page.evaluate(() => { document.getElementById('inline').sheet.cssRules[0].style.color = 'navy'; });
@@ -402,7 +402,7 @@ test('Chromium tracing coexists with CSS coverage in both start and stop orders'
   await context.tracing.stop({path:pathB});
   const covB = await page.coverage.stopCSSCoverage();
   assert.deepEqual(
-    covB.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]),
-    [['/cov.css', ['p { color: red }']]],
+    covB.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]).sort(([a], [b]) => a.localeCompare(b)),
+    [['/b', ['.item { color: red }']], ['/cov.css', ['p { color: red }']]],
   );
 });
