@@ -364,6 +364,16 @@ test('a renderer that crashes while the next page opens only costs the context',
   assert.equal(await page.title(), 'local');
 });
 
+test('a failing context listener reaches the fixture instead of costing the context', options, async t => {
+  const worker = await freshTabs(t);
+  await worker._newWorkerContextForReuse();
+  await worker._releaseReusedContext('Test ended.');
+  worker.once('context', () => assert.fail('listener failed'));
+  await assert.rejects(worker._newWorkerContextForReuse(), /listener failed/);
+  assert.equal(worker.contexts().length, 0);
+  await (await worker._newWorkerContextForReuse()).newPage();
+});
+
 test('a page can open independent tabs while others are prepared', options, async t => {
   const worker = await freshTabs(t);
   for (let i = 0; i < 2; ++i) {

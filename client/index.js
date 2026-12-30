@@ -471,11 +471,12 @@ class Browser {
         context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
         await context._createPage();
         return context;
-      } catch {
-        // The renderer of the previous test can crash until the new page is ready.
+      } catch (error) {
         await this._driver.send('closeContext', {context:context?._id ?? held.id}).catch(() => {});
         if (context) context._discarded = true;
         context?._didClose();
+        // The renderer of the previous test can crash until the new page is ready.
+        if (!/Page crashed$/.test(error.message)) throw error;
       }
       return this.#createContext(false, options, undefined, false, true);
     });
