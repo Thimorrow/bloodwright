@@ -5,7 +5,7 @@ priv fn snapshot_selector(snapshot: str, index: u64) -> str fails { std.json.Bad
     "ref:${element.field("ref")?.as_str()?}"
 }
 
-priv fn stale_click(mut page: Page, selector: str) -> bool needs { std.sys.Clock, std.sys.Stdio }
+priv fn stale_click(mut page: Page, selector: str) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
         page.click(selector)?

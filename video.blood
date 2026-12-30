@@ -109,7 +109,7 @@ fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool n
 // An extension has no second debugger session for recording. Stream the
 // approved page through its existing session to the client's WebM encoder.
 fn Page.extension_video(mut p: Page, context: str, video: std.json.Cursor, start: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if start {
         if !p.video.recording.is_empty() { fail BrowserError { message: "Already recording" } }

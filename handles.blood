@@ -911,7 +911,7 @@ priv fn validate_handle_payload(value: str) fails { BrowserError } {
 // A cross-site renderer may host multiple same-site child frames. Resolve
 // the target session first and the particular execution world inside it second.
 // A frame that changes processes keeps its id, so a cached session can be stale.
-fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = "${p.session} $frame"
     let deadline = std.sys.Clock.now() + 3000000000
@@ -963,7 +963,7 @@ fn Page.enter_handle_frame(mut p: Page, frame: str) needs { std.sys.Clock, std.s
     p.scope = "${p.session} $frame"
 }
 
-priv fn Page.attach_frame(mut p: Page, frame: str, key: str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.attach_frame(mut p: Page, frame: str, key: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // Validate that the requested target is embedded in this page.
     let _ = p.call("DOM.getFrameOwner", "{\"frameId\":${std.json.encode(frame)}}")?
@@ -988,7 +988,7 @@ priv fn Page.attach_frame(mut p: Page, frame: str, key: str) needs { std.sys.Clo
 // Chromium may never answer a command for a renderer that is being swapped
 // out. Ping it and watch for the detachment before sending the real command.
 priv fn Page.frame_session_alive(mut p: Page, session: str, key: str) -> bool
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -1027,7 +1027,7 @@ priv fn Page.frame_session_alive(mut p: Page, session: str, key: str) -> bool
 }
 
 priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, content: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = std.json.encode(std.json.Cursor.new(value).field("id")?.as_str()?)
     let probe = p.probe()?
     let expr = if content { "node && (node.localName==='iframe'||node.localName==='frame') ? node : null" }
@@ -1042,7 +1042,7 @@ priv fn Page.handle_frame_id(mut p: Page, value: str, context_frame: str, conten
 // Ask the inspector for a reference in the destination world. Supplying only
 // a frame ID resolves its embedding element, including in closed shadow roots.
 fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let child = std.json.encode(frame)
     let ref = if object.is_empty() { "\"frameId\":$child" } else { "\"objectId\":${std.json.encode(object)}" }
     if p.engine == "chromium" {
@@ -1061,7 +1061,7 @@ fn Page.resolve_frame_node(mut p: Page, frame: str, world: str, object: str) -> 
 }
 
 priv fn Page.adopt_element(mut p: Page, frame: str, world: str, handle: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved_world = p.world.clone()
     let saved_scope = p.scope.clone()
     defer { p.world = saved_world; p.scope = saved_scope }
@@ -1082,7 +1082,7 @@ priv fn Page.adopt_element(mut p: Page, frame: str, world: str, handle: str) -> 
 }
 
 fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.run_handle("handle.adopt", "", "{}")?
     let probe = std.json.encode(p.probe()?)
     let key = "${p.session} $parent"
@@ -1094,7 +1094,7 @@ fn Page.frame_element(mut p: Page, frame: str, parent: str, handle: Option<str>)
 }
 
 priv fn Page.register_resolved_node(mut p: Page, raw: str, probe: str, context: str, adopting: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let reason = if adopting { "Unable to adopt element handle from a different document" } else { "Frame has been detached." }
     let field = if p.engine == "firefox" { "remoteObject" } else { "object" }
     let .Some(node) = std.json.Cursor.new(raw).opt_field(field)? else { fail BrowserError { message: reason.clone() } }
@@ -1137,18 +1137,18 @@ priv fn with_handle_ids(value: str, ids: Vec<str>) -> str {
     "{\"handleIds\":[${std.text.join(encoded, ",")}],$rest"
 }
 
-fn Page.drop_handle_quiet(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio } {
+fn Page.drop_handle_quiet(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     try { let _ = p.run_handle("handle.dispose", "", "{\"id\":${std.json.encode(id)}}")? }
     catch { _ => std.sys.Stdio.eprintln("adopted handle disposal failed") }
 }
 
-priv fn Page.clear_utility_matches(mut p: Page, helper: str) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn Page.clear_utility_matches(mut p: Page, helper: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     try { let _ = p.invoke(helper, "function(){delete this.__bwMatches;return ''}")? }
     catch { _ => std.sys.Stdio.eprintln("utility match cleanup failed") }
 }
 
 priv fn Page.adopt_indexed_match(mut p: Page, helper: str, index: u64, frame: str, context: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let raw = p.invoke_reference(helper, "function(){return this.__bwMatches[$index]}")?
     let .Some(obj) = remote_result(raw)?.opt_str("objectId")? else {
         fail BrowserError { message: "Element is not attached to the DOM" }
@@ -1160,7 +1160,7 @@ priv fn Page.adopt_indexed_match(mut p: Page, helper: str, index: u64, frame: st
 // Query once in the utility world. Transfer the inspector references, never
 // a selector or DOM path, back to the main document's execution context.
 priv fn Page.utility_adopt_matches(mut p: Page, selector: str, frame: str, context: str, query: UtilityQuery) -> (Vec<str>, str)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = p.place()
     defer p.go_to(start)
     let helper = p.utility_probe(frame)?
@@ -1192,7 +1192,7 @@ priv fn Page.utility_adopt_matches(mut p: Page, selector: str, frame: str, conte
 }
 
 fn Page.adopt_utility_handles(mut p: Page, selector: str, frame: str, context: str, query: UtilityQuery) -> AdoptedHandles
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (raws, err) = p.utility_adopt_matches(selector, frame, context, query)?
     if !err.is_empty() { return AdoptedHandles { error: err } }
     if raws.is_empty() { return AdoptedHandles {} }
@@ -1220,7 +1220,7 @@ struct ElementRead {
 }
 
 priv fn Page.utility_read_node(mut p: Page, frame: str, obj: str, read: ElementRead) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
     let util_world = p.utility_world(frame)?
@@ -1248,7 +1248,7 @@ priv fn Page.utility_read_node(mut p: Page, frame: str, obj: str, read: ElementR
 }
 
 priv fn Page.utility_element_read(mut p: Page, frame: str, value: str) -> Option<str>
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" && !p.interactive { return .None }
     if p.worlds.get_cloned("${p.session} $frame").is_none() { return .None }
     let cursor = std.json.Cursor.new(value)
@@ -1271,7 +1271,7 @@ priv fn Page.utility_element_read(mut p: Page, frame: str, value: str) -> Option
 }
 
 pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method != "handle.inFrame" { return p.scoped_handle(method, selector, value, .None)? }
     let scope = std.json.Cursor.new(selector)
@@ -1305,7 +1305,7 @@ pub fn Page.handle_command(mut p: Page, method: str, selector: str, value: str) 
 }
 
 priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, frame: Option<str>) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method.starts_with("handle.read.") {
         let read = method.strip_prefix("handle.read.") ?? ""
@@ -1383,7 +1383,7 @@ priv fn Page.scoped_handle(mut p: Page, method: str, selector: str, value: str, 
 }
 
 priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     validate_handle_payload(value)?
     let id = std.json.Cursor.new(value).field("id")?.as_str()?
@@ -1434,7 +1434,7 @@ priv fn Page.scroll_handle_into_view(mut p: Page, value: str) -> str
 }
 
 // Give a value from a console message the handle ID that the client chose.
-priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.adopt_remote(mut p: Page, value: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = std.json.Cursor.new(value)
     let .Some(object) = params.opt_str("objectId")? else { return p.run_handle("handle.adopt", "", value)? }
@@ -1462,7 +1462,7 @@ priv fn Page.probe_key(p: Page) -> str {
 // result when the page navigates before the next poll. The pipe stays
 // available for bindings, routes and other actions via PageTask.
 fn Page.start_evaluation(mut p: Page, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     validate_handle_payload(value)?
     let probe_id = p.probe()?
@@ -1493,7 +1493,7 @@ fn Page.start_evaluation(mut p: Page, value: str) -> str
 }
 
 fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The full argument can be much deeper than Blood's JSON cursor limit.
     // Always pass it as a quoted value to JSON.parse in the tab.
@@ -1520,7 +1520,7 @@ fn Page.run_handle(mut p: Page, method: str, selector: str, value: str) -> str
 
 // Only inspector descriptors distinguish a Proxy from its wrapped object.
 // Request the descriptor for ambiguous handles, then release the extra remote.
-priv fn Page.handle_preview(mut p: Page, probe: str, method: str, reply: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.handle_preview(mut p: Page, probe: str, method: str, reply: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method != "handle.poll" && method != "handle.evaluateHandle" && method != "handle.callHandle" && method != "handle.locatorEvaluateHandle" { return reply.clone() }
     let .Some(desc) = std.json.Cursor.new(reply).opt_field("handle")? else { return reply.clone() }

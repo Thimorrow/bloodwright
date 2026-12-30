@@ -171,7 +171,7 @@ pub fn build_keyup_params(engine: str, desc: KeyDescription, modifiers: u8) -> s
     "{\"type\":\"keyUp\",\"modifiers\":$modifiers,\"key\":$key,\"windowsVirtualKeyCode\":${desc.key_code_without_location},\"code\":$code,\"location\":${desc.location},\"isKeypad\":$is_keypad}"
 }
 
-pub fn Page.keyboard_down(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.keyboard_down(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let state = p.input_state()
     let current_mods = compute_modifiers(state.pressed_keys)
@@ -196,7 +196,7 @@ pub fn Page.keyboard_down(mut p: Page, key: str) needs { std.sys.Clock, std.sys.
     p.save_input_state(state)
 }
 
-pub fn Page.keyboard_up(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.keyboard_up(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let state = p.input_state()
     let current_mods = compute_modifiers(state.pressed_keys)
@@ -213,12 +213,12 @@ pub fn Page.keyboard_up(mut p: Page, key: str) needs { std.sys.Clock, std.sys.St
     p.save_input_state(state)
 }
 
-pub fn Page.keyboard_insert_text(mut p: Page, text: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.keyboard_insert_text(mut p: Page, text: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Input.insertText", "{\"text\":${std.json.encode(text)}}")?
 }
 
-pub fn Page.keyboard_press(mut p: Page, key: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.keyboard_press(mut p: Page, key: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let tokens = split_key_combo(key)
     for token in tokens {
@@ -242,7 +242,7 @@ pub fn Page.keyboard_press(mut p: Page, key: str, delay_ms: u64) needs { std.sys
     }
 }
 
-pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     for ch in std.text.chars(text) {
         let piece = ""
@@ -256,7 +256,7 @@ pub fn Page.keyboard_type(mut p: Page, text: str, delay_ms: u64) needs { std.sys
     }
 }
 
-pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.mouse_move(mut p: Page, x: f64, y: f64, steps: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.mouse_move_until(x, y, steps, 0)?
 }
@@ -266,7 +266,7 @@ fn Page.pointer_free(mut p: Page) -> bool {
     state.buttons == 0 && state.drag_data.is_empty() && state.pressed_keys.is_empty()
 }
 
-fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64, pipeline: bool = false) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u64, pipeline: bool = false) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target_x = normalize_f64(x, "x")?
     let target_y = normalize_f64(y, "y")?
@@ -307,7 +307,7 @@ fn Page.mouse_move_until(mut p: Page, x: f64, y: f64, steps: u64, deadline_ms: u
     }
 }
 
-pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.press_mouse(button, click_count, false)?
 }
@@ -315,7 +315,7 @@ pub fn Page.mouse_down(mut p: Page, button: str, click_count: u64) needs { std.s
 // Press without waiting, for a release which follows immediately. Chromium
 // handles input in order and answers the release after the press. The result
 // is for finish_press() and press_rejected(). It is 0 after an ordinary press.
-fn Page.mouse_down_ahead(mut p: Page, button: str, click_count: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+fn Page.mouse_down_ahead(mut p: Page, button: str, click_count: u64) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // A release which ends a native drag is a different command.
     let ahead = p.engine == "chromium" && !p.is_blood && !p.mcp_dialogs && p.input_state().drag_data.is_empty()
@@ -334,7 +334,7 @@ fn Page.finish_press(mut p: Page, press: u64) fails { BrowserError, std.json.Bad
 // The page went away before the release was acknowledged. Its closing can
 // overtake the answer to a delivered press, but a page which was closed before
 // the press rejects it. Any call to the browser itself returns after that.
-fn Page.press_rejected(mut p: Page, press: u64) -> bool needs { std.sys.Clock, std.sys.Stdio }
+fn Page.press_rejected(mut p: Page, press: u64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.quiet.contains(press) { let _ = p.call("Browser.getVersion", "{}")? }
     let _ = p.quiet.remove(press)
@@ -344,7 +344,7 @@ fn Page.press_rejected(mut p: Page, press: u64) -> bool needs { std.sys.Clock, s
     }
 }
 
-priv fn Page.press_mouse(mut p: Page, button: str, click_count: u64, ahead: bool) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.press_mouse(mut p: Page, button: str, click_count: u64, ahead: bool) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let btn = validate_button(button)?
     if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
@@ -368,7 +368,7 @@ priv fn Page.press_mouse(mut p: Page, button: str, click_count: u64, ahead: bool
     press
 }
 
-pub fn Page.mouse_up(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.mouse_up(mut p: Page, button: str, click_count: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let btn = validate_button(button)?
     if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
@@ -397,7 +397,7 @@ pub fn Page.mouse_click(
     click_count: u64,
     delay_ms: u64,
     steps: u64,
-) needs { std.sys.Clock, std.sys.Stdio }
+) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let btn = validate_button(button)?
     if click_count == 0 { fail BrowserError { message: "clickCount must be at least 1" } }
@@ -410,7 +410,7 @@ pub fn Page.mouse_click(
     }
 }
 
-pub fn Page.mouse_wheel(mut p: Page, delta_x: f64, delta_y: f64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.mouse_wheel(mut p: Page, delta_x: f64, delta_y: f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let dx = normalize_f64(delta_x, "deltaX")?
     let dy = normalize_f64(delta_y, "deltaY")?
@@ -425,7 +425,7 @@ pub fn Page.mouse_wheel(mut p: Page, delta_x: f64, delta_y: f64) needs { std.sys
     let _ = p.call("Input.dispatchMouseEvent", params)?
 }
 
-pub fn Page.touchscreen_tap(mut p: Page, x: f64, y: f64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.touchscreen_tap(mut p: Page, x: f64, y: f64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let tx = normalize_f64(x, "x")?
     let ty = normalize_f64(y, "y")?
@@ -446,7 +446,7 @@ pub fn Page.touchscreen_tap(mut p: Page, x: f64, y: f64) needs { std.sys.Clock, 
 }
 
 /// Public driver integration point for commands whose method starts with "input.".
-pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let payload = if value.is_empty() { "{}" } else { value }
     let c = std.json.Cursor.new(payload)
@@ -517,7 +517,7 @@ pub fn Page.input_command(mut p: Page, method: str, value: str) -> str needs { s
 
 // Keep the modifier change and the trusted click in one driver operation.
 // Restore the exact keys the caller held, including right-hand modifiers.
-priv fn Page.set_click_modifiers(mut p: Page, wanted: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.set_click_modifiers(mut p: Page, wanted: Vec<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let before = p.input_state().pressed_keys
     for code in before {
@@ -528,7 +528,7 @@ priv fn Page.set_click_modifiers(mut p: Page, wanted: Vec<str>) needs { std.sys.
     }
 }
 
-fn Page.modified_click(mut p: Page, selector: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.modified_click(mut p: Page, selector: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let keys: Vec<str> = []
     let modifiers = std.json.Cursor.new(value).field("modifiers")?

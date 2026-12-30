@@ -102,13 +102,13 @@ const CONTROL: str = r#"(async function(selector, action, arg, force, frozen, ar
     } finally { observer.disconnect() }
 })"#
 
-fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64 = 35) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.control_step(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64 = 35) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.control_attempt(selector, action, value, force, timeout)?
 }
 
 fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, force: bool, timeout: u64) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let utility = action != "dispatchEvent" &&
         !(action == "selectOption" && value.contains("\"handle\":")) &&
         !p.selector_uses_main_world(selector)?
@@ -182,7 +182,7 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
 
 // A locator created on a child frame needs that document's injected script.
 // Replace the full list in one operation so hiding one locator keeps the rest.
-fn Page.set_highlights(mut p: Page, frame: str, items: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.set_highlights(mut p: Page, frame: str, items: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let home = p.session.clone()
     defer { p.session = home; p.world = ""; p.scope = "" }

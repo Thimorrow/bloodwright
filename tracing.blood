@@ -1961,7 +1961,7 @@ fn TraceStore.record_log(
 
 // Where the viewport is scrolled to, as a clip for a screenshot needs it. An
 // open dialog blocks the answer, so give up quickly.
-priv fn Page.trace_scroll_offset(mut p: Page) -> Option<(f64, f64)> needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.trace_scroll_offset(mut p: Page) -> Option<(f64, f64)> needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -1990,7 +1990,7 @@ priv fn Page.trace_scroll_offset(mut p: Page) -> Option<(f64, f64)> needs { std.
 
 // Screencast frames are JPEG, scaled to fit 800x800 like Playwright's. Action
 // screenshots stay PNG, and then serve as the frames too.
-priv fn Page.trace_capture_params(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.trace_capture_params(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(tab) = p.tabs.get_view(p.session) else { return r#"{"format":"png"}"# }
     let context = tab.context.clone()
@@ -2042,7 +2042,7 @@ priv const FIT_FIREFOX_TRACE: str = r#"(async data => {
     } finally { bitmap.close(); }
 })"#
 
-priv fn Page.fit_firefox_trace(mut p: Page, data: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.fit_firefox_trace(mut p: Page, data: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let world = p.utility_world("")?
     let expr = "$FIT_FIREFOX_TRACE(${std.json.encode(data)})"
@@ -2050,7 +2050,7 @@ priv fn Page.fit_firefox_trace(mut p: Page, data: str) -> str needs { std.sys.Cl
     remote_result(raw)?.field("value")?.as_str()?
 }
 
-fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio }
+fn capture_trace_png(mut p: Page) -> Vec<u8> needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // A click can start a navigation too. Chromium can drop the capture
     // response during the commit. A diagnostic frame must not stall input.

@@ -14,18 +14,18 @@ fn init_script_params(source: str, immediate: bool) -> str {
     "{\"source\":${std.json.encode(source)}$run}"
 }
 
-fn Page.register_script(mut p: Page, source: str, immediate: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.register_script(mut p: Page, source: str, immediate: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let reply = p.call(ADD_INIT_SCRIPT, init_script_params(source, immediate))?
     std.json.Cursor.new(reply).field("identifier")?.as_str()?
 }
 
-fn Page.unregister_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.unregister_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${std.json.encode(identifier)}}")?
 }
 
-fn Page.add_init_script(mut p: Page, source: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.add_init_script(mut p: Page, source: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         let token = p.register_script(source, false)?
@@ -41,7 +41,7 @@ fn Page.add_init_script(mut p: Page, source: str) -> str needs { std.sys.Clock, 
     "$index"
 }
 
-fn Page.remove_init_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.remove_init_script(mut p: Page, identifier: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         let kept: Vec<ChromiumScript> = []
@@ -60,7 +60,7 @@ fn Page.remove_init_script(mut p: Page, identifier: str) needs { std.sys.Clock, 
     p.install_init_scripts(cleaned)?
 }
 
-fn Page.install_init_scripts(mut p: Page, scripts: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.install_init_scripts(mut p: Page, scripts: Vec<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let list: Vec<str> = ["{\"script\":\"\",\"worldName\":${std.json.encode(UTILITY_WORLD)}}"]
@@ -82,7 +82,7 @@ struct ContextScript { key: str, source: str }
 struct Preload { key: str, request: u64 = 0, identifier: str = "" }
 
 fn Page.set_context_scripts(mut p: Page, context: str, scripts: Vec<ContextScript>)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let list: Vec<InitScript> = []
@@ -99,7 +99,7 @@ fn Page.set_context_scripts(mut p: Page, context: str, scripts: Vec<ContextScrip
 }
 
 fn Page.context_script(mut p: Page, context: str, key: str, source: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let scripts: Vec<ContextScript> = p.context_scripts.get_cloned(context) ?? []
     let known = false
@@ -118,7 +118,7 @@ fn Page.context_script(mut p: Page, context: str, key: str, source: str) -> str
 }
 
 fn Page.remove_context_script(mut p: Page, context: str, key: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(scripts) = p.context_scripts.get_cloned(context) else { return }
     let keep: Vec<ContextScript> = []

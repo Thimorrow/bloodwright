@@ -66,7 +66,7 @@ export function ariaBaseline(info, expected, isNot, callsite) {
     if (isNot || !(generate || mode === 'changed')) return false;
     let message;
     if (inline) {
-      appendFileSync(info._rebaselines, JSON.stringify({...sourceLocation(callsite), snapshot:received}) + '\n');
+      appendFileSync(info._rebaselines, JSON.stringify({...sourceLocation(callsite?.()), snapshot:received}) + '\n');
       message = 'A snapshot is not provided, generating new baseline.';
     } else {
       writeSnapshot(path, received);

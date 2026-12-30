@@ -8,7 +8,7 @@ priv const FORM_TOOLS: str = r#",
 fn reference_form_tools() -> str { FORM_TOOLS.replace("\n", "") }
 
 priv fn Page.reference_set_checked(mut p: Page, selector: str, checked: bool, timeout: u64)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let wanted = if checked { "true" } else { "false" }
     if p.read_element(selector, "isChecked")? == wanted { return }
     let _ = p.wait_for(selector, "click", "", timeout)?
@@ -22,7 +22,7 @@ priv fn Page.reference_set_checked(mut p: Page, selector: str, checked: bool, ti
 // Fields are applied in order. A failure stops the form and leaves the earlier
 // fields filled, like the same sequence of locator calls.
 fn Page.reference_fill_form(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let timeout = config.u64_or("timeout", 10000)?
     let fields = args.field("fields")?
     let code: Vec<str> = []

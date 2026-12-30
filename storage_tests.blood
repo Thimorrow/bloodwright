@@ -1,7 +1,7 @@
 namespace playwright
 
 priv fn storage_err(mut p: Page, context: str, method: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
         let _ = p.storage_command(context, method, value)?

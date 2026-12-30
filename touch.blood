@@ -1,6 +1,6 @@
 namespace playwright
 
-fn Page.enable_touch(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.enable_touch(mut p: Page, context: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let params = "{\"browserContextId\":${std.json.encode(context)},\"hasTouch\":true}"
@@ -127,7 +127,7 @@ priv fn Page.touch_modifier_keys(p: Page) -> Vec<str> {
     keys
 }
 
-priv fn Page.set_touch_modifiers(mut p: Page, desired: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.set_touch_modifiers(mut p: Page, desired: Vec<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let current = p.touch_modifier_keys()
     for key in current {
@@ -139,7 +139,7 @@ priv fn Page.set_touch_modifiers(mut p: Page, desired: Vec<str>) needs { std.sys
 }
 
 priv fn Page.dispatch_element_tap(mut p: Page, x: f64, y: f64, options: std.json.Cursor)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(modifiers) = options.opt_field("modifiers")? else { return p.touchscreen_tap(x, y)? }
     let previous = p.touch_modifier_keys()
     let requested: Vec<str> = []
@@ -165,7 +165,7 @@ priv fn Page.dispatch_element_tap(mut p: Page, x: f64, y: f64, options: std.json
 
 priv const STOP_TAP: str = "function(){const stop=this.stopTap; delete this.stopTap; return stop?.() ?? ''}"
 
-priv fn Page.stop_tap(mut p: Page, id: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.stop_tap(mut p: Page, id: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     try { p.invoke_with_gesture(id, STOP_TAP, false)? } catch {
         BrowserError { message } => {
@@ -181,7 +181,7 @@ priv fn Page.queue_chromium_tap_cleanup(mut p: Page, id: str) fails { std.sys.Io
     p.send_quietly(p.session, "Runtime.callFunctionOn", params)?
 }
 
-priv fn Page.stop_chromium_tap(mut p: Page, id: str, navigations: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.stop_chromium_tap(mut p: Page, id: str, navigations: u64) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // CDP can delay evaluation on the old document during navigation. Keep
     // the queued cleanup, but only wait for its result while the page is idle.
@@ -211,7 +211,7 @@ priv fn Page.stop_chromium_tap(mut p: Page, id: str, navigations: u64) -> str ne
     ""
 }
 
-priv fn Page.cancel_tap_interceptor(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn Page.cancel_tap_interceptor(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     try {
         if p.engine == "chromium" {
             p.queue_chromium_tap_cleanup(id)?
@@ -226,7 +226,7 @@ priv fn Page.cancel_tap_interceptor(mut p: Page, id: str) needs { std.sys.Clock,
     }
 }
 
-fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.tap_step(mut p: Page, selector: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.page_has_touch(p.session) {
         fail BrowserError { message: "The page does not support tap. Use hasTouch context option to enable touch support." }

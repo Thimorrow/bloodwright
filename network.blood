@@ -28,7 +28,7 @@ fn resource_type(event: std.json.Cursor) -> str fails { std.json.Bad } {
     }
 }
 
-fn Page.response_body(mut p: Page, id: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+fn Page.response_body(mut p: Page, id: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let params = "{\"requestId\":${std.json.encode(id)}}"
     let result = if p.engine == "chromium" { p.call("Network.getResponseBody", params)? }
@@ -524,7 +524,7 @@ fn McpRoutes.intercept(mut r: McpRoutes, engine: str, source: str, id: str, even
 
 // Keep context headers separate from opener-only overrides. A new target
 // must have them before its first navigation leaves the browser.
-fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.sys.Stdio, std.sys.Clock }
+fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     let headers = std.json.decode<Vec<Header>>(value)?
@@ -537,7 +537,7 @@ fn Page.set_context_headers(mut p: Page, context: str, value: str) needs { std.s
     }
 }
 
-fn Page.set_http_headers(mut p: Page, value: str) needs { std.sys.Stdio, std.sys.Clock }
+fn Page.set_http_headers(mut p: Page, value: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let headers = std.json.decode<Vec<Header>>(value)?
     let encoded = if p.engine == "firefox" { std.json.encode(headers) } else { header_object(headers) }
@@ -582,7 +582,7 @@ fn Page.inherit_context_routes(mut p: Page, opener: str, session: str) fails { s
     }
 }
 
-fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clock }
+fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let config = std.json.Cursor.new(options)
     let context = config.field("context")?.as_bool()?
@@ -624,7 +624,7 @@ fn Page.set_routes(mut p: Page, options: str) needs { std.sys.Stdio, std.sys.Clo
     else { let _ = p.routing.remove(p.session) }
 }
 
-fn Page.replace_mcp_routes(mut p: Page, state: AgentState, args: std.json.Cursor) needs { std.sys.Stdio, std.sys.Clock }
+fn Page.replace_mcp_routes(mut p: Page, state: AgentState, args: std.json.Cursor) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let routes = McpRoutes.new()
     routes.allowed = p.mcp_routes.allowed.clone()
@@ -653,7 +653,7 @@ priv const ROUTE_LOOKAHEAD_BYTES: u64 = 1048576
 // CDP Fetch labels both fetch() and XMLHttpRequest as XHR. Network has the
 // actual type, but its event can be queued behind the pause. Look ahead only
 // in that case, leaving replies and events intact for the main dispatcher.
-fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.Clock }
+fn Page.xhr_kind(mut p: Page, source: str, id: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.json.Bad } {
     if id.is_empty() { return "xhr" }
     if p.route_types.get_cloned("$source $id") is .Some(kind) { return kind }
@@ -704,7 +704,7 @@ fn is_cors_preflight(req: std.json.Cursor) -> bool fails { std.json.Bad } {
 
 // A pause may arrive in the middle of any command. The reply uses its own ID.
 fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
     let request_id = event.field("requestId")?.as_str()?
     if !p.storage_session.is_empty() && source == p.storage_session {
         return p.route_reply(source, target, request_id, std.json.Cursor.new(STORAGE_RESPONSE))?
@@ -776,7 +776,7 @@ fn Page.intercept(mut p: Page, source: str, event: std.json.Cursor, target: str)
     }
 }
 
-fn Page.mcp_route_sync(mut p: Page) needs { std.sys.Stdio, std.sys.Clock }
+fn Page.mcp_route_sync(mut p: Page) needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let enabled = !p.mcp_routes.is_empty()
     let sessions: Vec<str> = []
@@ -791,7 +791,7 @@ fn Page.mcp_route_sync(mut p: Page) needs { std.sys.Stdio, std.sys.Clock }
 }
 
 fn Page.mcp_route_add(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let file_body = ""
     if args.opt_str("bodyFile")? is .Some(name) {
         let paths = reference_client_paths(config, std.json.Cursor.new("[${std.json.encode(name)}]"))?
@@ -804,7 +804,7 @@ fn Page.mcp_route_add(mut p: Page, config: std.json.Cursor, args: std.json.Curso
 }
 
 fn Page.mcp_route_remove(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let pattern = args.str_or("pattern", "")?
     let message = p.mcp_routes.remove(pattern)
     p.mcp_route_sync()?
@@ -899,7 +899,7 @@ fn Page.route_reply(mut p: Page, source: str, target: str, id: str, reply: std.j
 
 // Chromium sometimes evicts a static response from the inspector. Read it
 // through the browser cache in the original frame and close the stream.
-fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let c = std.json.Cursor.new(value)
     let url = c.field("url")?.as_str()?
@@ -913,7 +913,7 @@ fn Page.static_body(mut p: Page, value: str) -> str needs { std.sys.Stdio, std.s
 
 // Each IO.read chunk has its own encoding. Close the handle even if a
 // read fails or exceeds the driver's bounded JSON response size.
-fn Page.read_protocol_stream(mut p: Page, stream: str, label: str) -> str needs { std.sys.Stdio, std.sys.Clock }
+fn Page.read_protocol_stream(mut p: Page, stream: str, label: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let handle = "{\"handle\":${std.json.encode(stream)}}"
     defer { let _ = p.call("IO.close", handle)? }

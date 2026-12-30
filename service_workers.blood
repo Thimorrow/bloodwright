@@ -282,7 +282,7 @@ priv fn Page.sw_send(mut p: Page, session: str, method: str, params: str, run: u
 }
 
 fn Page.sw_observe(mut p: Page, session: str, msg: std.json.Cursor)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
     let .Some(sw) = p.sw.targets.get_cloned(session) else { return }
     let method = msg.str_or("method", "")?
     if method.is_empty() { return }
@@ -405,7 +405,7 @@ priv fn Page.sw_challenge(mut p: Page, source: str, context: str, event: std.jso
 }
 
 priv fn Page.sw_intercept(mut p: Page, source: str, context: str, event: std.json.Cursor)
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError, BrowserError } {
     let request_id = event.field("requestId")?.as_str()?
     if p.answers_challenges(context) {
         let net_id = event.str_or("networkId", request_id)?
@@ -462,7 +462,7 @@ fn Page.sw_resume_route(mut p: Page, context: str, session: str, payload: str)
 }
 
 fn Page.sw_response_body(mut p: Page, context: str, session: str, request_id: str) -> str
-    needs { std.sys.Stdio, std.sys.Clock } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.sys.IoError, BrowserError, std.Malformed } {
     let .Some(sw) = p.sw.targets.get_view(session) else { fail BrowserError { message: SW_CLOSED } }
     if sw.context != context { fail BrowserError { message: "Service worker belongs to another context" } }
     let active = p.session.clone()
@@ -472,7 +472,7 @@ fn Page.sw_response_body(mut p: Page, context: str, session: str, request_id: st
 }
 
 fn Page.sw_command(mut p: Page, context: str, command: ServiceWorkerCommand) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
     let ServiceWorkerCommand { key, method, value } = command
     if method == "sw.events" {
         if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }

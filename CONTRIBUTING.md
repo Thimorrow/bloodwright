@@ -23,7 +23,7 @@ Use Node.js 25.9.0 (see [.node-version](.node-version)), npm and Python 3. Nativ
 
 | Area | Start here | Focused check |
 | --- | --- | --- |
-| Test discovery and scheduling | `runner/`, `client/spec-host.mjs` | Run the browser-free example below |
+| Test discovery and scheduling | `runner/`, `client/spec-worker.mjs` | Run the browser-free example below |
 | Launch options and browser connections | `client/attachment.js`, `attach.blood` | Run the browser example below |
 | HTTP client | `api/` | `(cd api && BLOOD_NO_VERDICT_CACHE=1 blood test)` |
 

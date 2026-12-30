@@ -42,7 +42,7 @@ fn Page.context_service_workers(p: Page, context: str) -> Vec<str> {
     sessions
 }
 
-priv fn Page.apply_page_offline(mut p: Page, session: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.apply_page_offline(mut p: Page, session: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let active = p.session.clone()
     p.session = session.clone()
@@ -59,7 +59,7 @@ priv fn Page.apply_page_offline(mut p: Page, session: str, offline: bool) needs 
     }
 }
 
-fn Page.apply_initial_offline(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.apply_initial_offline(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(offline) = p.offline_states.get_cloned(context) else { return }
     // WebKit retains its network state after a context's last page closes.
@@ -73,7 +73,7 @@ fn Page.apply_initial_offline(mut p: Page, context: str, session: str) needs { s
     }
 }
 
-priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let sessions = p.context_service_workers(context)
     for session in p.tabs.keys_view() {
@@ -101,7 +101,7 @@ priv fn Page.update_offline_pages(mut p: Page, context: str, offline: bool) need
     }
 }
 
-fn Page.set_offline(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.set_offline(mut p: Page, context: str, offline: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     if p.engine == "firefox" {

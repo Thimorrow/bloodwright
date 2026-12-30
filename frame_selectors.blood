@@ -13,7 +13,7 @@ struct PressGuard { place: FramePlace = FramePlace {}, probe: str = "" }
 
 // Stop watching. The reply is empty unless the press missed its target. A
 // navigation since the count in `before` means that the press arrived.
-fn Page.release_press(mut p: Page, before: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.release_press(mut p: Page, before: u64) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let guard = p.guard.clone()
     let here = p.place()
@@ -152,7 +152,7 @@ fn Page.current_frame(p: Page) -> str fails { BrowserError } {
 
 // Enter one of the owners collected by FRAME_ROUTE. The child cannot see its
 // embedding elements, so tell it whether all of them are visible.
-priv fn Page.hop(mut p: Page, index: u64, utility: bool = false) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.hop(mut p: Page, index: u64, utility: bool = false) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let probe = p.active_probe(utility)?
     let raw = p.invoke_reference(probe, "function(){this.owner=this.boundaries?.[$index];return this.owner?.isConnected?this.owner:null}")?
@@ -167,7 +167,7 @@ priv fn Page.hop(mut p: Page, index: u64, utility: bool = false) needs { std.sys
     let _ = p.invoke(inner, "function(){this.outerVisible=${visible == "true"};return ''}")?
 }
 
-priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let desc = p.frame_element(frame, p.current_frame()?, .None)?
     let id = std.json.encode(std.json.Cursor.new(desc).field("id")?.as_str()?)
@@ -179,12 +179,12 @@ priv fn Page.hop_into(mut p: Page, frame: str) needs { std.sys.Clock, std.sys.St
 // Move to the document that contains the selected elements and return the
 // selector to use there. The caller must call leave_frames afterwards.
 // Nothing is dispatched to the page here, so a lost frame can be retried.
-fn Page.descend(mut p: Page, selector: str, root: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.descend(mut p: Page, selector: str, root: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.descend_in_world(selector, root, false, utility)?
 }
 
-priv fn Page.descend_in_world(mut p: Page, selector: str, root: str, target_world: bool, utility: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.descend_in_world(mut p: Page, selector: str, root: str, target_world: bool, utility: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !has_frame_control(selector) { return selector.clone() }
     let depth = p.hops.len()
@@ -201,7 +201,7 @@ priv fn Page.descend_in_world(mut p: Page, selector: str, root: str, target_worl
     }
 }
 
-priv fn Page.follow(mut p: Page, selector: str, root: str, target_world: bool = false, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.follow(mut p: Page, selector: str, root: str, target_world: bool = false, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !has_frame_control(selector) { return selector.clone() }
     if selector.starts_with(FRAME_CHAIN) {
@@ -270,7 +270,7 @@ priv const FRAME_AT: str = r#"(function(path) {
 })"#
 
 fn Page.frame_click(mut p: Page, selector: str, path: str, options: str, timeout: u64, wait: ActionWait) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
     let depth = p.hops.len()
@@ -316,7 +316,7 @@ priv const OUTER_POINT: str = r#"(function(point, options) {
     return JSON.stringify({...point, x:result.x, y:result.y})
 })"#
 
-fn Page.outer_point(mut p: Page, local: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.outer_point(mut p: Page, local: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let here = p.place()
     defer p.go_to(here)
@@ -336,7 +336,7 @@ fn Page.outer_point(mut p: Page, local: str, options: str, utility: bool = false
 
 // Trusted input always goes through the top-level page. The renderer that
 // owns the element still decides whether it received the pointer.
-fn Page.frame_action(mut p: Page, probe: str, local: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.frame_action(mut p: Page, probe: str, local: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = p.outer_point(local, options, utility)?
     if target.starts_with("{") {
@@ -359,7 +359,7 @@ fn Page.frame_action(mut p: Page, probe: str, local: str, options: str, utility:
 }
 
 priv fn Page.utility_owner_visible(mut p: Page, child: str, parent: str, owner_world: str) -> bool
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
@@ -382,7 +382,7 @@ priv fn Page.utility_owner_visible(mut p: Page, child: str, parent: str, owner_w
 }
 
 priv fn Page.set_utility_outer_visible(mut p: Page, frame: str, visible: bool)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let saved = p.place()
     defer p.go_to(saved)
@@ -392,7 +392,7 @@ priv fn Page.set_utility_outer_visible(mut p: Page, frame: str, visible: bool)
 
 // A handle command names its frame directly. Compute the visibility of the
 // embedding elements from the main document down to that frame.
-fn Page.sync_outer_visibility(mut p: Page, chain: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.sync_outer_visibility(mut p: Page, chain: Vec<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let parent = p.main_frame_id()?
     let use_utility = p.engine != "chromium" || p.interactive
@@ -420,7 +420,7 @@ fn Page.sync_outer_visibility(mut p: Page, chain: Vec<str>) needs { std.sys.Cloc
 // that frame, because its handles are only valid there. Page code can outlive
 // one command, so later polls must return to the same execution world.
 fn Page.run_framed_handle(mut p: Page, method: str, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = p.place()
     if method == "handle.poll" || method == "handle.cancelWait" {
@@ -457,7 +457,7 @@ fn Page.run_framed_handle(mut p: Page, method: str, selector: str, value: str) -
 // The first polls can precede the frame. Stop their loop in the document
 // that received them, once the condition moves into the frame itself.
 priv fn Page.framed_wait(mut p: Page, start: FramePlace, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = std.json.Cursor.new(value).field("key")?.as_str()?
     if p.framed_runs.remove(key).is_none() {

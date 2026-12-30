@@ -39,7 +39,7 @@ priv const WATCH: str = r#"((selector, expected) => {
     }
 })"#
 
-pub fn Page.watch_texts(mut p: Page, selector: str, expected: Vec<str>) -> TextWatch needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.watch_texts(mut p: Page, selector: str, expected: Vec<str>) -> TextWatch needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Text sequences require a running clock" } }
     let expression = "$WATCH(${std.json.encode(selector)},${std.json.encode(expected)})"
@@ -47,14 +47,14 @@ pub fn Page.watch_texts(mut p: Page, selector: str, expected: Vec<str>) -> TextW
     TextWatch { id }
 }
 
-pub fn Page.finish_texts(mut p: Page, watch: TextWatch, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.finish_texts(mut p: Page, watch: TextWatch, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Text sequences require a running clock" } }
     let status = p.invoke(watch.id, "function(){return this.wait($timeout_ms)}")?
     if status != "ok" { fail BrowserError { message: status } }
 }
 
-pub fn Page.stop_watching(mut p: Page, move watch: TextWatch) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.stop_watching(mut p: Page, move watch: TextWatch) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     defer p.release_remote(watch.id)?
     let _ = p.invoke(watch.id, "function(){return this.stop()}")?

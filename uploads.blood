@@ -358,7 +358,7 @@ priv fn Page.upload_doc(p: Page) -> Document fails { BrowserError } {
 }
 
 priv fn Page.upload_release_quiet(mut p: Page, object_id: str)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     // Best-effort remote handle release after navigation or target close.
     let _ = try { p.upload_release_object(object_id)? } catch {
         BrowserError { message } => { std.sys.Stdio.eprintln("upload release skipped: $message") },
@@ -370,13 +370,13 @@ priv fn Page.upload_release_quiet(mut p: Page, object_id: str)
 
 // Keep the remote object in its original execution world for inspector calls.
 fn Page.invoke_reference(mut p: Page, object_id: str, function: str, gesture: bool = true) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.invoke_object(object_id, function, false, false, gesture)?
 }
 
 priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by_value: bool, await_promise: bool, gesture: bool = true) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "firefox" {
         let doc = p.upload_doc()?
@@ -397,7 +397,7 @@ priv fn Page.invoke_object(mut p: Page, object_id: str, function: str, return_by
 }
 
 priv fn Page.upload_release_object(mut p: Page, object_id: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if object_id.is_empty() { return }
     if p.engine == "firefox" {
@@ -519,7 +519,7 @@ priv fn upload_counts(req: UploadRequest) -> (u64, bool, bool) {
 }
 
 priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, file_count: u64, is_dir: bool, is_clear: bool, timeout_ms: u64) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if selector.is_empty() { fail BrowserError { message: "Missing selector for setInputFiles" } }
     let utility = !p.selector_uses_main_world(selector)?
@@ -551,7 +551,7 @@ priv fn Page.resolve_upload_object_from_selector(mut p: Page, selector: str, fil
 }
 
 priv fn Page.resolve_upload_object_from_chooser(mut p: Page, req: UploadRequest, selector: str) -> (str, bool)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (file_count, is_dir, is_clear) = upload_counts(req)
     let raw_obj = ""
@@ -604,7 +604,7 @@ priv fn Page.resolve_upload_object_from_chooser(mut p: Page, req: UploadRequest,
 }
 
 priv fn Page.cancel_dir_wait_quiet(mut p: Page, object_id: str)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     let _ = try {
         let _ = p.invoke_object(
             object_id,
@@ -621,7 +621,7 @@ priv fn Page.cancel_dir_wait_quiet(mut p: Page, object_id: str)
 }
 
 priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str>, is_dir: bool, timeout_ms: u64)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let encoded_paths = std.json.encode(paths)
     let encoded_obj = std.json.encode(object_id)
@@ -671,7 +671,7 @@ priv fn Page.apply_native_file_paths(mut p: Page, object_id: str, paths: Vec<str
 }
 
 priv fn Page.apply_memory_payloads(mut p: Page, object_id: str, payloads: Vec<UploadPayload>)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let encoded_payloads = encode_payloads_json(payloads)
     let js = "function(){const payloads=$encoded_payloads;const dt=new DataTransfer();for(const f of payloads){const bin=atob(f.buffer);const bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);const opts={type:f.mimeType};if(typeof f.lastModifiedMs==='number')opts.lastModified=f.lastModifiedMs;dt.items.add(new File([bytes],f.name,opts))}this.files=dt.files;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'}"
@@ -683,7 +683,7 @@ priv fn Page.apply_memory_payloads(mut p: Page, object_id: str, payloads: Vec<Up
 }
 
 priv fn Page.apply_upload(mut p: Page, object_id: str, req: UploadRequest) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if req.kind is .Clear {
         let empty: Vec<UploadPayload> = []
@@ -702,7 +702,7 @@ priv fn Page.apply_upload(mut p: Page, object_id: str, req: UploadRequest) -> st
 }
 
 priv fn Page.set_intercept_file_chooser(mut p: Page, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let enabled = if value.is_empty() {
         fail BrowserError { message: "Missing enabled flag for upload.setInterceptFileChooser" }
@@ -724,7 +724,7 @@ priv fn Page.set_intercept_file_chooser(mut p: Page, value: str) -> str
 }
 
 priv fn Page.release_chooser(mut p: Page, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let c = std.json.Cursor.new(value)
     let object_id = c.str_or("objectId", "")?
@@ -746,7 +746,7 @@ priv fn Page.release_chooser(mut p: Page, value: str) -> str
 }
 
 priv fn Page.resolve_chooser_element(mut p: Page, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let c = std.json.Cursor.new(value)
     let timeout_ms = validate_timeout(c.u64_or("timeout", UPLOAD_DEFAULT_TIMEOUT_MS)?)?
@@ -787,7 +787,7 @@ priv fn Page.resolve_chooser_element(mut p: Page, selector: str, value: str) -> 
 
 /// Entry point for all `upload.*` driver methods.
 pub fn Page.upload_command(mut p: Page, method: str, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method == "upload.setInputFiles" {
         let req = parse_upload_request(value, false)?

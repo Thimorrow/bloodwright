@@ -1,11 +1,11 @@
 namespace playwright
 
-pub fn Page.press_key(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.press_key(mut p: Page, key: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.keyboard_press(key, 0)?
 }
 
-pub fn Page.press(mut p: Page, selector: str, key: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.press(mut p: Page, selector: str, key: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.wait_for(selector, "keyboard", "", 3000)?
     p.press_key(key)?

@@ -27,6 +27,8 @@ pub struct InspectorStore {
     priv scripts: Map<str, ScriptCoverage>
     priv styles: Map<str, StyleCoverage>
     priv sources: Map<u64, SourceRequest>
+    // A browser session has attached to a target, which can be any tab.
+    reaches_tabs: bool = false
 }
 
 fn InspectorStore.new() -> InspectorStore {
@@ -94,9 +96,11 @@ fn Page.forget_inspector(mut p: Page, page: str) {
     p.drop_sources(page, true)
 }
 
-fn Page.attach_inspector(mut p: Page, context: str, page: str, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.attach_inspector(mut p: Page, context: str, page: str, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { fail BrowserError { message: "CDP session is only available in Chromium" } }
+    // This session can change the browser or the tab in ways the driver does not know of.
+    p.downloads.shared = true
     if page.is_empty() {
         let reply = p.call("Target.attachToBrowserTarget", "{}")?
         let session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
@@ -117,13 +121,14 @@ fn Page.attach_inspector(mut p: Page, context: str, page: str, frame: str) -> st
         }
         target = frame.clone()
     }
+    if p.tabs.get_cloned(page) is .Some(tab) { tab.shared = true; p.tabs.insert(page.clone(), tab) }
     let reply = p.call("Target.attachToTarget", "{\"targetId\":${std.json.encode(target)},\"flatten\":true}")?
     let session = std.json.Cursor.new(reply).field("sessionId")?.as_str()?
     p.inspector.sessions.insert(session.clone(), page.clone())
     session
 }
 
-fn Page.inspector_command(mut p: Page, method: str, session: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.inspector_command(mut p: Page, method: str, session: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if method == "cdp.poll" {
         // Bound the time other commands wait behind a busy session.
@@ -178,6 +183,7 @@ fn Page.observe_inspector(mut p: Page, source: str, method: str, msg: std.json.C
     if !source.is_empty() && (p.inspector.sessions.contains(source) || p.inspector.ignored.contains(source)) {
         // A client can attach further targets, but only its own session is exposed.
         if method == "Target.attachedToTarget" {
+            if p.inspector.sessions.get_cloned(source) == .Some("") { p.inspector.reaches_tabs = true }
             let _ = p.inspector.ignored.insert(msg.field("params")?.field("sessionId")?.as_str()?)
         } else if method == "Target.detachedFromTarget" {
             let _ = p.inspector.ignored.remove(msg.field("params")?.field("sessionId")?.as_str()?)
@@ -268,7 +274,7 @@ priv fn Page.observe_coverage(mut p: Page, source: str, method: str, msg: std.js
     }
 }
 
-priv fn Page.call_all(mut p: Page, methods: Vec<str>) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.call_all(mut p: Page, methods: Vec<str>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     for method in methods { let _ = p.call(method, "{}")? }
 }
@@ -276,7 +282,7 @@ priv fn Page.call_all(mut p: Page, methods: Vec<str>) needs { std.sys.Clock, std
 // Chromium can deliver the load notification before its first style update.
 // Flush layout on the document we are about to leave, then drain source
 // requests already sent on this session while their sheet ids are valid.
-fn Page.flush_style_coverage(mut p: Page, leaving: bool) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.flush_style_coverage(mut p: Page, leaving: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let page = p.session.clone()
     let .Some(styles) = p.inspector.styles.get_view(page) else { return }
@@ -295,7 +301,7 @@ fn Page.flush_style_coverage(mut p: Page, leaving: bool) needs { std.sys.Clock, 
 }
 
 // Runs on the page's own session, so a client session keeps its own domains.
-fn Page.coverage_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.coverage_command(mut p: Page, method: str, value: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { fail BrowserError { message: "Coverage is only available in Chromium" } }
     let page = p.session.clone()

@@ -6,7 +6,7 @@ The executable built from [main.blood](main.blood) owns one browser. The browser
 | --- | --- | --- |
 | Commands | [pw](pw) | Build, install, test and compare |
 | Test scheduling | [runner/main.blood](runner/main.blood) | Discovery, filters, attempts, timeout and reports |
-| Test callbacks | [client/spec-host.mjs](client/spec-host.mjs) | Load user TypeScript and inject fixtures |
+| Test callbacks | [client/spec-host.mjs](client/spec-host.mjs), [client/spec-worker.mjs](client/spec-worker.mjs) | Load user TypeScript and inject fixtures |
 | Compatibility client | [client/index.js](client/index.js) | Browser, context, page and locator interfaces |
 | Standard I/O | [driver.blood](driver.blood) | Serialized commands and replies |
 | Agent tools | [agent.blood](agent.blood), [mcp.blood](mcp.blood), [mcp_reference.blood](mcp_reference.blood) | Batch commands and optional local MCP tools with inline results |
@@ -28,7 +28,7 @@ A CDP connection reads the frame tree of each existing page because its frames m
 
 Chromium tabs use focus emulation so that background pages can run the animation frames needed for actionability checks. Closing a context accepts pending beforeunload dialogs so Chromium can finish the unload during teardown.
 
-Each TypeScript test gets an isolated context. A context can contain multiple tabs sharing storage. Page helpers are tied to the document and must be invalidated at navigation; the hot path injects only the core DOM probe and loads highlight/multi-language codegen helpers on demand. Browser messages can interleave with command results; on POSIX hosts, the driver reads browser output through a private FIFO into the same channel as client commands so idle waits wake immediately without polling. The Chromium path associates completion with the correct navigation loader.
+Each TypeScript test gets an isolated context. A context can contain multiple tabs sharing storage. Page helpers are tied to the document and must be invalidated at navigation; the hot path injects only the core DOM probe and loads highlight/multi-language codegen helpers on demand. Browser messages can interleave with command results; on POSIX hosts, the browser writes to a private FIFO and the driver waits for it and its standard input in one poll, without reader threads. The Chromium path associates completion with the correct navigation loader.
 
 The `bench/` dependency tree is for tools and upstream comparisons. It is separate from the driver. To compare the implementations use the [benchmark guide](bench/README.md).
 

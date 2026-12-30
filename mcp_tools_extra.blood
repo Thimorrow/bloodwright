@@ -142,7 +142,7 @@ priv const EVALUATE_BODY: str = r#"
 }"#
 
 fn Page.reference_evaluate(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let source = args.field("function")?.as_str()?
     let format = args.str_or("format", "default")?
     let filename = args.str_or("filename", "")?
@@ -182,7 +182,7 @@ fn Page.reference_evaluate(mut p: Page, config: std.json.Cursor, args: std.json.
 // Back navigation has no reply to wait on for every engine. Let the commit
 // arrive, then wait for the new document to finish loading.
 fn Page.reference_back(mut p: Page, config: std.json.Cursor)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.start_history("goBack")? { return }
     let settled = std.sys.Clock.now() + 500000000
     while std.sys.Clock.now() < settled {
@@ -214,7 +214,7 @@ priv fn reference_number(args: std.json.Cursor, key: str) -> (f64, str) fails { 
 }
 
 fn Page.reference_pointer(mut p: Page, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if name == "browser_mouse_move_xy" {
         let (x, shown_x) = reference_number(args, "x")?
         let (y, shown_y) = reference_number(args, "y")?
@@ -279,7 +279,7 @@ priv fn reference_image_type(name: str) -> str {
 // Returns a whole MCP reply, because a screenshot can carry an image block. As
 // upstream, only a screenshot without a filename is attached to the reply.
 fn Page.reference_screenshot(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = reference_element(args)?
     let element = args.str_or("element", "")?

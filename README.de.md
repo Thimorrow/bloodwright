@@ -90,7 +90,7 @@ Geprüft mit Blood 0.0.24, Node 25.9.0 und Python 3 auf macOS mit Apple Silicon.
 | Eingaben und Locators | [Aktionen](actions.blood), [Tastatur](keyboard.blood), [Touch](touch.blood), [Selektoren](selectors.blood). JavaScript im Tab liest das DOM und prüft das Ziel vor dem Klick. |
 | Netzwerk | [Anfragen und Eingriffe](network.blood) in allen drei Browsern, [Downloads](downloads.blood), [WebSockets](websockets.blood), [Antworten](client/network.js) und [Routen](client/routes.js) |
 | Testausführung | [Nativer Runner](runner/README.md), eigenes JSON-Berichtsformat, optional mit Browserwiederverwendung |
-| TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-host.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |
+| TypeScript | [Client](client/README.md) mit Deklarationen und [Test-Host](client/spec-worker.mjs). Node lädt die Testdateien, Hooks und Callbacks. Die Modulauflösung wird nur im Kindprozess umgeleitet. |
 | Kontrolle | Microsoft Playwright wird zum Beschaffen der Browser und zum Vergleich verwendet. Die native Demo benötigt nur Blood und Chromium. |
 
 ## Stand und Grenzen

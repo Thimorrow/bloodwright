@@ -176,7 +176,7 @@ test "Chromium uses a child world announced while its owner is being resolved" {
 }
 
 fn finish_eval_reply(mut p: Page, tab: str, reply: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let result = reply.clone()
     let deadline = std.sys.Clock.now() + 5000000000

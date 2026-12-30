@@ -13,7 +13,7 @@ priv const REFERENCE_TOOLS: str = r#"
 {"name":"browser_wait_for","inputSchema":{"type":"object","properties":{"text":{"type":"string"},"textGone":{"type":"string"},"time":{"type":"integer"}}}}
 "#
 
-fn Page.reference_tools(mut p: Page, config: str) -> str needs { std.sys.Clock, std.sys.Stdio } fails { std.json.Bad, std.Malformed } {
+fn Page.reference_tools(mut p: Page, config: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.json.Bad, std.Malformed } {
     let list = REFERENCE_TOOLS.replace("\n", "")
     let opts = std.json.Cursor.new(config)
     if opts.bool_or("inlineOnly", false)? {
@@ -105,7 +105,7 @@ priv fn reference_result(text: str, error: bool) -> str {
 }
 
 fn reference_call(mut p: Page, mut state: AgentState, params: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll } {
     try {
         let args = if params.opt_field("arguments")? is .Some(input) {
             std.text.from_utf8_slice(input.raw()?)?
@@ -155,7 +155,7 @@ fn reference_call(mut p: Page, mut state: AgentState, params: std.json.Cursor) -
 
 // Handle what the browser sent since the last call. Returns the address of the
 // current tab if it is gone, after selecting another one.
-priv fn Page.reference_sync(mut p: Page, mut state: AgentState, allow_empty: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+priv fn Page.reference_sync(mut p: Page, mut state: AgentState, allow_empty: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.browser_command("browser.poll", "")?
     let remaining: Vec<ReferenceTab> = []
@@ -195,7 +195,7 @@ priv fn Page.reference_sync(mut p: Page, mut state: AgentState, allow_empty: boo
 // The WebMCP tools which the page itself registers, as (count, listing). Every
 // name, description and schema is page text.
 priv fn Page.reference_webmcp(mut p: Page, config: std.json.Cursor) -> (u64, str)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !config.bool_or("webmcp", true)? { return (0, "") }
     let .Some(args) = config.opt_field("launchArgs")? else { return (0, "") }
     if !args.decode<Vec<str>>()?.contains("--enable-features=WebMCP") { return (0, "") }
@@ -221,7 +221,7 @@ priv const REFERENCE_WEBMCP: str = r#"(async () => {
 
 // The harness validates context settings before launch. The agent has already
 // opened a plain context, so replace it once, before the first tool runs.
-priv fn Page.reference_start(mut p: Page, mut state: AgentState) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+priv fn Page.reference_start(mut p: Page, mut state: AgentState) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let config = std.json.Cursor.new(state.reference)
     if config.bool_or("started", false)? { return }
@@ -528,7 +528,7 @@ priv fn reference_click_options(lang: str, double: bool, button: str, modifiers:
 
 // The locator of a resolved selector in the chosen language.
 priv fn Page.reference_named(mut p: Page, lang: str, selector: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.probe()?
     let load = if p.interactive && lang != "javascript" && lang != "typescript" { "this.extend(${dom_extension()});" } else { "" }
     p.invoke(id, "function(){${load}return this.dom.utils.asLocator(${std.json.encode(lang)},${std.json.encode(selector)})}")?
@@ -536,7 +536,7 @@ priv fn Page.reference_named(mut p: Page, lang: str, selector: str) -> str
 
 // "page.<locator>" for a target from reference_target.
 priv fn Page.reference_subject(mut p: Page, lang: str, info: str, display: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if lang == "typescript" { return "page.$display" }
     if !info.starts_with("aria-ref=") { return "page.${p.reference_named(lang, info)?}" }
     let found = p.control_step(info, "ariaSnapshotRef", "{}", false)?
@@ -545,7 +545,7 @@ priv fn Page.reference_subject(mut p: Page, lang: str, info: str, display: str) 
 
 // The same for any selector, named by a generated one.
 priv fn Page.reference_found(mut p: Page, lang: str, query: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if lang == "typescript" { return "page.${p.reference_locator(query)?}" }
     let found = p.control_step(query, "ariaSnapshotRef", "{}", false)?
     "page.${p.reference_named(lang, std.json.Cursor.new(found).field("selector")?.as_str()?)?}"
@@ -572,7 +572,7 @@ fn reference_code(result: str, code: str) -> str {
 }
 
 priv fn Page.reference_cookie(mut p: Page, context: str, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if name == "browser_cookie_clear" {
         let _ = p.storage_command(context, "storage.clearCookies", "{}")?
         return reference_code("", "await page.context().clearCookies();")
@@ -639,7 +639,7 @@ priv fn Page.reference_cookie(mut p: Page, context: str, name: str, args: std.js
 }
 
 priv fn Page.reference_webstorage(mut p: Page, area: str, action: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if action == "list" {
         let items = p.eval_string("Array.from({length:$area.length},(_,i)=>$area.key(i)).map(k=>k+'='+$area.getItem(k)).join('\\n')")?
         return reference_code(if items.is_empty() { "No $area items found" } else { items }, "await page.$area.items();")
@@ -688,7 +688,7 @@ fn reference_filename(name: str) fails { BrowserError } {
 }
 
 priv fn Page.reference_pdf(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let name = args.str_or("filename", "page-${std.sys.Clock.now()}.pdf")?
     reference_filename(name)?
@@ -701,7 +701,7 @@ priv fn Page.reference_pdf(mut p: Page, args: std.json.Cursor) -> str
 }
 
 priv fn Page.reference_goto(mut p: Page, url: str, timeout: u64)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { fail BrowserError { message: "Custom navigation deadlines require Chromium" } }
     let deadline = std.sys.Clock.now() + timeout * 1000000
     let response = p.start_goto(url)?
@@ -732,7 +732,7 @@ fn reference_quote(text: str) -> str {
 }
 
 priv fn Page.reference_snapshot(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = args.str_or("target", "")?
     let selector = if target.is_empty() { "body, frameset, :root:not(html) >> nth=0" } else { "aria-ref=$target" }
     let boxes = args.bool_or("boxes", config.bool_or("boxes", false)?)?
@@ -746,7 +746,7 @@ priv fn Page.reference_snapshot(mut p: Page, config: std.json.Cursor, args: std.
 }
 
 fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> (str, str)
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let target = args.field("target")?.as_str()?
     let attribute = config.str_or("testId", "data-testid")?
     let saved = p.place()
@@ -773,7 +773,7 @@ fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cu
 }
 
 priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (info, display) = p.reference_target(config, args)?
     let button = args.str_or("button", "left")?
     let double = args.bool_or("doubleClick", false)?
@@ -817,7 +817,7 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
 // Only the conformance process owns additional tabs. Named profiles are
 // ephemeral browser contexts and never refer to a directory on disk.
 priv fn Page.reference_tabs(mut p: Page, mut state: AgentState, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if state.reference_tabs.is_empty() && !p.session.is_empty() {
         state.reference_tabs.push(ReferenceTab { context: state.context.clone(), session: p.session.clone(), label: "default" })
@@ -920,7 +920,7 @@ priv fn Page.reference_tabs(mut p: Page, mut state: AgentState, config: std.json
 }
 
 priv fn Page.reference_tab_lines(mut p: Page, tabs: Vec<ReferenceTab>) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let lines: Vec<str> = []
     for i in 0..tabs.len() {
@@ -934,7 +934,7 @@ priv fn Page.reference_tab_lines(mut p: Page, tabs: Vec<ReferenceTab>) -> str
 }
 
 priv fn Page.reference_tool(mut p: Page, mut session: AgentState, config: std.json.Cursor, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let code = ""
     let lang = reference_language(config)?
@@ -1270,7 +1270,7 @@ priv fn reference_fill_args(config: std.json.Cursor, args: std.json.Cursor) -> s
 // Resolve each condition on the current document so navigation won't leave a
 // long timer running inside a discarded realm.
 priv fn Page.reference_wait(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let text = args.opt_str("text")?
     let gone = args.opt_str("textGone")?
     let seconds = args.u64_or("time", 0)?
@@ -1346,7 +1346,7 @@ priv const REFERENCE_FIND: str = r#"(function(snapshot, {text,regex,maxResults=1
 })"#
 
 priv fn Page.reference_mouse(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let x = args.field("x")?
     let y = args.field("y")?
     let button = args.str_or("button", "left")?
@@ -1363,13 +1363,13 @@ priv fn Page.reference_mouse(mut p: Page, args: std.json.Cursor) -> str
 }
 
 priv fn Page.reference_locator(mut p: Page, selector: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let locator = p.control_step(selector, "ariaSnapshotRef", "{}", false)?
     std.json.Cursor.new(locator).field("display")?.as_str()?
 }
 
 priv fn Page.reference_assertion(mut p: Page, config: std.json.Cursor, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if name == "browser_verify_element_visible" || name == "browser_verify_text_visible" {
         let selector = ""
         let missing = ""
@@ -1422,7 +1422,7 @@ priv fn Page.reference_assertion(mut p: Page, config: std.json.Cursor, name: str
 }
 
 priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let previous = std.json.Cursor.new(state.media)
     let options: Vec<str> = []
@@ -1451,7 +1451,7 @@ priv fn Page.reference_media(mut p: Page, mut state: AgentState, args: std.json.
 }
 
 priv fn Page.reference_select(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (selector, locator) = p.reference_target(config, args)?
     let lang = reference_language(config)?
     let subject = p.reference_subject(lang, selector, locator)?
@@ -1515,7 +1515,7 @@ priv fn Page.web_enabled(p: Page, config: std.json.Cursor) -> bool fails { std.j
 
 // Enabling the domain enumerates the current document and its child frames.
 // Never carry a registration across navigations or tab changes.
-priv fn Page.web_refresh(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.web_refresh(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, BrowserError, std.Malformed, std.sys.IoError } {
     if !p.web_sessions.contains(p.session) {
         let _ = p.call("WebMCP.enable", "{}")?
@@ -1525,7 +1525,7 @@ priv fn Page.web_refresh(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     }
 }
 
-priv fn Page.web_invoke(mut p: Page, name: str, args: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.web_invoke(mut p: Page, name: str, args: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.json.Bad, BrowserError, std.Malformed, std.sys.IoError } {
     p.web_refresh()?
     let params = ""

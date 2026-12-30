@@ -18,7 +18,7 @@ fn fixture_url(html: str) -> str {
     url
 }
 
-fn rejection(mut page: Page, selector: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn rejection(mut page: Page, selector: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
         page.wait_for(selector, "click", "", 60)?

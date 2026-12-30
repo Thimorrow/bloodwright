@@ -28,7 +28,7 @@ const stored = page => page.evaluate(async () => ({
   databases:(await indexedDB.databases()).length, caches:(await caches.keys()).length,
 }));
 
-test('a reused context keeps its identity but none of the previous test', options, async () => {
+test('a reused context keeps none of the previous test', options, async () => {
   const first = await browser._newWorkerContextForReuse({userAgent:'one'});
   const page = await first.newPage();
   await first.addInitScript(() => { window.injected = true; });
@@ -59,7 +59,6 @@ test('a reused context keeps its identity but none of the previous test', option
 
   const second = await browser._newWorkerContextForReuse({userAgent:'two'});
   assert.notEqual(second, first);
-  assert.equal(second._guid, first._guid);
   assert.equal(second.pages().length, 1);
   const [next] = second.pages();
   for (const url of [origin, other]) {
@@ -190,8 +189,8 @@ test('evaluation arguments and result values in traces require a separate opt-in
   }
 });
 
-const freshTabs = async t => {
-  const settings = {BLOOD_FRESH_TAB:'1', PW_TEST_REUSE_CONTEXT:'1', TEST_WORKER_INDEX:'0'};
+const freshTabs = async (t, fresh = '1') => {
+  const settings = {BLOOD_FRESH_TAB:fresh, PW_TEST_REUSE_CONTEXT:'1', TEST_WORKER_INDEX:'0'};
   const previous = Object.keys(settings).map(key => [key, process.env[key]]);
   Object.assign(process.env, settings);
   t.after(() => {
@@ -209,12 +208,12 @@ const freshTabs = async t => {
 test('a worker can prepare a new tab without ever returning a used target', options, async t => {
   const worker = await freshTabs(t);
   const ids = new Set();
-  let contextId, lastPage;
+  const contexts = new Set();
+  let lastPage;
   for (let i = 0; i < 5; ++i) {
     const viewport = {width:800 + i, height:610};
     const context = await worker._newWorkerContextForReuse({viewport});
-    contextId ??= context._guid;
-    assert.equal(context._guid, contextId);
+    contexts.add(context._guid);
     const page = context.pages()[0] ?? await context.newPage();
     assert.deepEqual(context.pages(), [page]);
     if (lastPage) {
@@ -239,7 +238,7 @@ test('a worker can prepare a new tab without ever returning a used target', opti
     });
     if (i === 1) {
       const otherContext = await worker.newContext();
-      assert.notEqual(otherContext._guid, contextId);
+      assert.ok(!contexts.has(otherContext._guid));
       const extra = await otherContext.newPage();
       await extra.goto(origin);
       assert.equal(await extra.evaluate(() => localStorage.length), 0);
@@ -248,6 +247,7 @@ test('a worker can prepare a new tab without ever returning a used target', opti
     lastPage = page;
     await worker._releaseReusedContext('Test ended.');
   }
+  assert.equal(contexts.size, 1);
 });
 
 test('prepared tabs share a renderer but nothing that a page stored', options, async t => {
@@ -316,12 +316,16 @@ for (const [name, spoil] of [
   ...process.platform === 'win32' ? [] : [['stopped', async (page, worker) => {
     // A crash that is still being written to disk looks the same.
     const root = await worker.newBrowserCDPSession();
-    const {processInfo} = await root.send('SystemInfo.getProcessInfo');
-    for (const {type, id} of processInfo) if (type === 'renderer') process.kill(id, 'SIGSTOP');
+    const times = async () => new Map((await root.send('SystemInfo.getProcessInfo')).processInfo.filter(({type}) => type === 'renderer').map(({id, cpuTime}) => [id, cpuTime]));
+    // The next test's tab has a renderer of its own. Only this page's is busy.
+    const before = await times();
+    await page.evaluate(() => { const end = performance.now() + 100; while (performance.now() < end); });
+    const used = [...await times()].map(([id, time]) => [time - (before.get(id) ?? 0), id]).sort(([a], [b]) => b - a);
+    process.kill(used[0][1], 'SIGSTOP');
   }]],
-]) {
-  test(`a ${name} page does not reach the tabs prepared for later tests`, options, async t => {
-    const worker = await freshTabs(t);
+]) for (const fresh of ['1', '0']) {
+  test(`a ${name} page does not reach the tabs ${fresh === '1' ? 'prepared' : 'kept'} for later tests`, options, async t => {
+    const worker = await freshTabs(t, fresh);
     for (let i = 0; i < 4; ++i) {
       hooks.testsAhead = 3 - i;
       const start = performance.now();
@@ -336,7 +340,7 @@ for (const [name, spoil] of [
   });
 }
 
-test('a renderer that crashes while the next page opens only costs the context', options, async t => {
+test('renderers that crash between two tests only cost the context', options, async t => {
   const worker = await freshTabs(t);
   hooks.testsAhead = 2;
   const first = await worker._newWorkerContextForReuse();
@@ -348,7 +352,7 @@ test('a renderer that crashes while the next page opens only costs the context',
   const send = worker._driver.send;
   let crashes = 0;
   worker._driver.send = async function(method, ...args) {
-    if (method === 'newPage' && !crashes++) {
+    if (method === 'context.reset' && !crashes++) {
       for (const {type, id} of processInfo) if (type === 'renderer') process.kill(id, 'SIGKILL');
       await new Promise(resolve => setTimeout(resolve, 200));
     }

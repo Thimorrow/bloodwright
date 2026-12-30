@@ -12,7 +12,7 @@ priv fn rpc_result(id: str, result: str) -> str {
 }
 
 priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, std.Malformed } {
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll } fails { std.json.Bad, std.Malformed } {
     let source = std.json.Cursor.new(line)
     source.skip_value()?
     if !source.at_end() { return rpc_error("null", -32700, "Parse error") }
@@ -56,6 +56,6 @@ priv fn rpc_request(mut p: Page, mut state: AgentState, line: str) -> str
     rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"isError\":${!reply.ok}}")
 }
 
-fn mcp_reply(mut p: Page, mut state: AgentState, line: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+fn mcp_reply(mut p: Page, mut state: AgentState, line: str) -> str needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll } {
     rpc_request(mut p, mut state, line) ?? rpc_error("null", -32700, "Parse error")
 }

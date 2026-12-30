@@ -2,7 +2,7 @@ namespace playwright
 
 // Each driver context owns a private directory. Only the engine-generated
 // identifier is a path component. URLs and suggested names stay metadata.
-struct DownloadDirectory { path: str, public_path: str, accept: bool, owned: bool }
+struct DownloadDirectory { path: str, public_path: str, accept: bool, owned: bool, root: str }
 struct DownloadRecord {
     context: str
     page: str
@@ -19,6 +19,8 @@ struct DownloadStore {
     items: Map<str, DownloadRecord>
     resolved_roots: Map<str, str>
     mcp_mode: bool = false
+    // A client with a CDP session of its own can change the browser's settings.
+    shared: bool = false
     mcp_order: Vec<str> = []
 }
 
@@ -27,6 +29,13 @@ fn DownloadStore.new() -> DownloadStore {
         dirs: Map.new<str, DownloadDirectory>(),
         items: Map.new<str, DownloadRecord>(),
         resolved_roots: Map.new<str, str>(),
+    }
+}
+
+// The same context runs another test. Keep its directory unless it was used.
+fn DownloadStore.reset_context(mut store: DownloadStore, context: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    for id in store.items.keys_view() {
+        if store.items.get_view(id) is .Some(item) && item.context == context { return store.close_context(context)? }
     }
 }
 
@@ -76,11 +85,16 @@ fn DownloadStore.clear(store: DownloadStore) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let accept = options.bool_or("acceptDownloads", true)?
     let flat = options.bool_or("downloadsFlat", false)?
     let root = options.str_or("downloadsPath", p.profile.path())?
+    // A context which runs one test after another keeps an unused directory.
+    if p.downloads.dirs.get_cloned(context) is .Some(kept) {
+        if !p.downloads.shared && kept.root == root && kept.accept == accept && kept.owned == !flat && std.sys.Fs.exists(kept.path)? { return }
+        p.downloads.close_context(context)?
+    }
     // The caller may have deleted the directory since the last context.
     let resolved = if p.downloads.resolved_roots.get_cloned(root) is .Some(cached) && std.sys.Fs.exists(cached)? {
         cached
@@ -102,7 +116,7 @@ fn Page.setup_downloads(mut p: Page, context: str, options: std.json.Cursor) nee
         std.sys.Fs.create_dir_mode(dir_path, 448)?
         (dir_path, pub_path)
     }
-    p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept, owned: !flat })
+    p.downloads.dirs.insert(context.clone(), DownloadDirectory { path: path.clone(), public_path, accept, owned: !flat, root })
     let ctx = "\"browserContextId\":${std.json.encode(context)}"
     let dest = std.json.encode(if std.os.windows() { path.replace("/", "\\") } else { path.clone() })
     if p.engine == "chromium" {
@@ -213,7 +227,7 @@ struct DownloadCommand { method: str, id: str, value: str }
 // Return to the command queue between polls so cancel and close can interrupt
 // a waiting path/saveAs even when the network transfer stalls indefinitely.
 fn Page.download_command(mut p: Page, context: str, command: DownloadCommand) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let DownloadCommand { method, id, value } = command
     let .Some(item) = p.downloads.items.get_cloned(id) else {

@@ -188,7 +188,8 @@ function browserFailure(spec, expected, observation, reason, timedOut, callsite)
   if (log.length) lines.push('', 'Call log:', ...log.map(line => '  - ' + line));
   const message = lines.join('\n') + '\n';
   const error = new Error(message);
-  if (callsite) error.stack = error.toString() + '\n' + callsite;
+  const site = callsite?.();
+  if (site) error.stack = error.toString() + '\n' + site;
   error.matcherResult = {name, expected, actual: received, message, pass: isNot, log,
     timeout: timedOut ? timeout : undefined, ariaSnapshot: observation?.ariaSnapshot};
   return error;
@@ -697,11 +698,13 @@ function display(value, parents = new Set(), budget = {remaining:300}) {
 
 // The step context adds frames of its own between a matcher and its caller.
 const innerFrames = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
+// Formatting a stack takes longer than most assertions compute, so leave that to a failure.
 function callerFrame() {
   const limit = Error.stackTraceLimit;
   try {
     Error.stackTraceLimit = 30;
-    return new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
+    const caller = new Error();
+    return () => String(caller.stack).split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
   } finally { Error.stackTraceLimit = limit; }
 }
 
@@ -871,7 +874,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
         return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout))
           .catch(error => {
             // Report the assertion instead of the client's own frames.
-            if (error?.matcherResult && frame) error.stack = error.toString() + '\n' + frame;
+            if (error?.matcherResult && frame()) error.stack = error.toString() + '\n' + frame();
             throw error;
           });
       }

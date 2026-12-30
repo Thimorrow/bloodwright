@@ -14,7 +14,7 @@ struct PageTask {
 }
 
 fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_session: Option<str> = .None) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.id + 1
     if p.engine == "webkit" {
@@ -86,7 +86,7 @@ fn Page.forget_tasks(mut p: Page, page: str, keep_finished: bool = false) {
 }
 
 fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let .Some(id) = (try std.num.parse_u64(token)).ok() else { fail BrowserError { message: "Invalid page operation" } }
     let .Some(task) = p.page_tasks.get_view(id) else { fail BrowserError { message: "Unknown page operation" } }
@@ -108,7 +108,7 @@ fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
 // Read an existing world without implicitly attaching a frame or waiting for
 // the next document. A stale context must never select the new main world.
 fn Page.raw_evaluate(mut p: Page, frame: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
     let key = "${p.session} $target"

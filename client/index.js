@@ -392,27 +392,30 @@ class Browser {
   async #openContext(owned, options, defaults, certificates, reused, withPage, workerFixture) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
-    if ((workerFixture || reused) && process.env.BLOOD_FRESH_TAB === '1' && !certificates && !this._remote && !this._shared)
+    if ((workerFixture || reused) && !certificates && !this._remote && !this._shared)
       settings.prefetchTabs = hooks.testsAhead ?? 1;
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    const canCombine = withPage && !reused && !credentials && !headers?.length &&
+    const plain = !credentials && !headers?.length &&
       options.storageState === undefined && options.permissions === undefined &&
       options.geolocation === undefined && options.javaScriptEnabled !== false &&
       options.bypassCSP === undefined && !options.offline && options.serviceWorkers !== 'block' &&
       process.env.PWDEBUG !== 'console' && process.env.BLOOD_UPSTREAM_REFERENCE !== '1' &&
       !options.recordVideo && !certificates && !options.proxy && !this._proxy && !this._shared && !this._remote;
+    const canCombine = withPage && !reused && plain;
     let id, initialPageId;
     if (canCombine) {
       const created = JSON.parse(await this._driver.send('newContextAndPage', {value}));
       id = created.context;
       initialPageId = created.page;
     } else {
-      if (reused && await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})}) === 'stale') {
+      if (reused) {
+        const next = JSON.parse(await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins, page:plain})}));
+        id = next.context;
+        initialPageId = next.page;
         // A page of the previous test may still run, so its context cannot be reused.
-        await this._driver.send('closeContext', {context:reused.id});
-        reused = undefined;
+        if (!id) await this._driver.send('closeContext', {context:reused.id});
       }
-      id = reused?.id ?? await this._driver.send('newContext', {value});
+      id ||= await this._driver.send('newContext', {value});
     }
     const context = apply(new BrowserContext(this, id, owned));
     try {
@@ -453,8 +456,8 @@ class Browser {
     }
   }
 
-  // One context for consecutive tests. It keeps its identity in the browser, but
-  // starts each time without pages, cookies, storage or permissions.
+  // The context of the last test. The driver returns this one or another for the
+  // next test, always without pages, cookies, storage or permissions.
   #reusable;
   async _newWorkerContextForReuse(options = {}) {
     const merged = {...this.#defaults()?.options, ...options};
@@ -469,7 +472,7 @@ class Browser {
       let context;
       if (usable) try {
         context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
-        await context._createPage();
+        if (!context._pages.size) await context._createPage();
         return context;
       } catch (error) {
         await this._driver.send('closeContext', {context:context?._id ?? held.id}).catch(() => {});
@@ -1533,7 +1536,7 @@ class Page extends Queries {
         progress.check();
         const remaining = timeout ? Math.max(1, Math.ceil(end - performance.now())) : 0;
         const slice = timeout ? Math.min(interval, remaining) : interval;
-        if (process.env.BLOOD_CLICK_ACK === '1' && method === 'click' && !frame &&
+        if (process.env.BLOOD_CLICK_ACK === '1' && ['click', 'check', 'uncheck'].includes(method) && !frame &&
             !params.force && !params.trial && !params.resume && !params.modifiers &&
             (params.button ?? 'left') === 'left' && (params.clickCount ?? 1) === 1)
           params = {...params, receipt:randomUUID()};
