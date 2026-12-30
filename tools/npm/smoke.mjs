@@ -28,9 +28,9 @@ try {
   run('install','chromium');
   run('cli','--version');
   assert.equal(spawnSync(bin,['mcp','chromium','--origin','https://example.com:443'],options).status,2);
-  assert.match(run('test','--browser','all','--workers','2','--reuse-browser','guest.spec.ts'), /6 passed, 0 failed/);
+  assert.match(run('test','--browser','all','--workers','2','--reuse-browser','guest.spec.ts'), /6 passed \(/);
   writeFileSync(join(cwd,'playwright.config.ts'),"import {defineConfig} from '@playwright/test'; export default defineConfig({testDir:'.'});");
-  assert.match(run('test','guest.spec.ts'), /2 passed, 0 failed/);
+  assert.match(run('test','guest.spec.ts'), /2 passed \(/);
 } finally {
   rmSync(cwd,{recursive:true,force:true});
 }

@@ -42,7 +42,7 @@ try {
     run(cli + 'cli close');
   }
   assert.match(run(cli + 'test --list guest.spec.ts'), /Total: 2 tests/);
-  assert.match(run(cli + 'test --browser all --workers 2 --reuse-browser guest.spec.ts'), /6 passed, 0 failed/);
+  assert.match(run(cli + 'test --browser all --workers 2 --reuse-browser guest.spec.ts'), /6 passed \(/);
   writeFileSync(join(cwd,'failure.spec.ts'), "import {test,expect} from '@playwright/test'; test('fails',()=>expect(1).toBe(2));");
   assert.match(run(cli + 'test failure.spec.ts', 1), /1 failed/);
   writeFileSync(join(cwd,'server.cjs'), `
@@ -59,7 +59,7 @@ try {
       gracefulShutdown:{signal:'SIGTERM', timeout:500},
     }});
   `);
-  assert.match(run(cli + 'test guest.spec.ts'), /2 passed, 0 failed/);
+  assert.match(run(cli + 'test guest.spec.ts'), /2 passed \(/);
   const probe = createServer();
   probe.listen(Number(readFileSync(join(cwd,'port.txt'), 'utf8')), '127.0.0.1');
   await once(probe, 'listening');
