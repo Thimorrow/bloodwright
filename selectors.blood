@@ -394,10 +394,22 @@ priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.
     p.helpers.insert(session.clone(), "$WARMING$id")
 }
 
+fn Page.clear_snapshot_cache(mut p: Page, key: str) {
+    let _ = p.snapshot_helpers.remove(key)
+    let _ = p.snapshot_nonces.remove(key)
+    if p.snapshot_styles.is_empty() { return }
+    let prefix = "$key "
+    let stale: Vec<str> = []
+    for entry in p.snapshot_styles.keys_view() {
+        if entry.starts_with(prefix) { stale.push(entry.clone()) }
+    }
+    for entry in stale { let _ = p.snapshot_styles.remove(entry) }
+}
+
 // Drop a helper whose document is gone. One which is still marked as sent ahead
 // has a task nobody else knows, so its reply would stay until the browser exits.
 fn Page.retire_helper(mut p: Page, key: str, keep_snapshot: bool = false) {
-    if !keep_snapshot { let _ = p.snapshot_helpers.remove(key) }
+    if !keep_snapshot { p.clear_snapshot_cache(key) }
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
     p.probe_ahead = false

@@ -38,6 +38,10 @@ fn InspectorStore.new() -> InspectorStore {
     }
 }
 
+fn InspectorStore.has_styles(store: InspectorStore, page: str) -> bool {
+    store.styles.contains(page)
+}
+
 priv const CLOSED: str = "Target page, context or browser has been closed"
 
 priv fn raw_json(value: std.json.Cursor) -> str fails { std.json.Bad, BrowserError } {
@@ -325,12 +329,19 @@ fn Page.coverage_command(mut p: Page, method: str, value: str) -> str needs { st
         p.inspector.styles.insert(page.clone(), StyleCoverage {
             reset: std.json.Cursor.new(value).bool_or("resetOnNavigation", true)?, sheets: Map.new<str, StyleSheet>()
         })
-        try { p.call_all(["DOM.enable", "CSS.enable", "CSS.startRuleUsageTracking"])? } catch {
+        let steps: Vec<str> = if p.trace_css_enabled.contains(page) {
+            ["CSS.disable", "CSS.enable", "CSS.startRuleUsageTracking"]
+        } else {
+            ["DOM.enable", "CSS.enable", "CSS.startRuleUsageTracking"]
+        }
+        try { p.call_all(steps)? } catch {
             e => {
                 let _ = p.inspector.styles.remove(page)
                 p.drop_sources(page, true)
-                p.send_quietly(page, "CSS.disable", "{}")?
-                p.send_quietly(page, "DOM.disable", "{}")?
+                if !p.trace_css_enabled.contains(page) {
+                    p.send_quietly(page, "CSS.disable", "{}")?
+                    p.send_quietly(page, "DOM.disable", "{}")?
+                }
                 fail e
             }
         }
@@ -350,7 +361,9 @@ fn Page.coverage_command(mut p: Page, method: str, value: str) -> str needs { st
         if !p.inspector.styles.contains(page) { return "[]" }
         p.flush_style_coverage(false)?
         let usage = p.call("CSS.stopRuleUsageTracking", "{}")?
-        p.call_all(["CSS.disable", "DOM.disable"])?
+        if !p.trace_css_enabled.contains(page) {
+            p.call_all(["CSS.disable", "DOM.disable"])?
+        }
         let .Some(state) = p.inspector.styles.remove(page) else { return "[]" }
         p.drop_sources(page, true)
         return style_entries(usage, state)?

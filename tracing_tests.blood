@@ -680,3 +680,48 @@ test "the next evaluation can reference the preceding completed DOM change" {
         assert trace.contains(r#""html":[[1,3]]"#)
     }
 }
+
+test "has_screencast_frame tracks per-page frames and resets per chunk" {
+    provide { std.sys.Host } {
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p1", "p2"], "ctx-sc", "trace.start", r#"{"screenshots":true}"#)?
+        assert !store.has_screencast_frame("ctx-sc", "p1")
+        assert !store.has_screencast_frame("ctx-sc", "p2")
+        store.record_screenshot(TraceScreenshot { context: "ctx-sc", call_id: "", phase: "screencast", page_id: "p1" }, make_test_png(100, 100).view_of())
+        assert store.has_screencast_frame("ctx-sc", "p1")
+        assert !store.has_screencast_frame("ctx-sc", "p2")
+        let _ = store.handle_command("chromium", true, ["p1", "p2"], "ctx-sc", "trace.startChunk", "{}")?
+        assert !store.has_screencast_frame("ctx-sc", "p1")
+        assert !store.has_screencast_frame("ctx-sc", "p2")
+        let _ = store.handle_command("chromium", true, [], "ctx-sc", "trace.stop", "{}")?
+    }
+}
+
+test "large HEAD style nodes are delta-referenced across before, action, and after snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-style-delta")?
+        defer dir.close()?
+        let store = TraceStore.new()
+        let _ = store.handle_command("chromium", true, ["p"], "ctx-sd", "trace.start", r#"{"snapshots":{"dom":true}}"#)?
+        let css = ".a{color:red}.b{color:blue}.c{color:green}.d{color:yellow}.e{color:orange}.f{color:purple}.g{color:pink}.h{color:brown}.i{color:black}.j{color:white}.k{color:gray}.l{color:cyan}.m{color:magenta}.n{color:lime}.o{color:navy}.p{color:teal}.q{color:maroon}.r{color:olive}.s{color:silver}.t{color:gold}"
+        assert css.len() >= 256
+        let before_payload = "{\"html\":[\"HTML\",{},[\"HEAD\",{},[\"BASE\",{\"href\":\"http://localhost/\"}],[\"STYLE\",{},\"$css\"]],[\"BODY\",{},[\"BUTTON\",{},\"Go\"]]]}"
+        let action_payload = "{\"html\":[\"HTML\",{},[\"HEAD\",{},[\"BASE\",{\"href\":\"http://localhost/\"}],[\"STYLE\",{},\"$css\"]],[\"BODY\",{},[\"BUTTON\",{\"__playwright_target__\":\"\"},\"Go\"]]]}"
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx-sd", call_id: "c1", page_id: "p", frame_id: "f", phase: "before", payload_json: before_payload.clone(),
+        })
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx-sd", call_id: "c1", page_id: "p", frame_id: "f", phase: "action", payload_json: action_payload,
+        })
+        store.record_frame_snapshot(TraceFrameSnapshot {
+            context: "ctx-sd", call_id: "c1", page_id: "p", frame_id: "f", phase: "after", payload_json: before_payload,
+        })
+        let path = "${dir.path()}/style-delta.zip"
+        let _ = store.handle_command("chromium", true, [], "ctx-sd", "trace.stop", "{\"path\":${std.json.encode(path)}}")?
+        let trace = zip_text(read_zip_entries(std.sys.Fs.read(path)?.view_of())?, "trace.trace")?
+        // Post-order index in snapshot 0:
+        // 0: BASE, 1: css text, 2: STYLE, 3: HEAD, 4: "Go", 5: BUTTON, 6: BODY, 7: HTML
+        assert trace.contains("[[1,2]]")
+        assert trace.contains("[[2,2]]")
+    }
+}

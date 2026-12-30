@@ -10,6 +10,10 @@ priv struct ContextTrace {
     styles: Map<str, str>
     dom_base: Option<TraceDomBase> = .None
     dom_distance: u64 = 1
+    style_base_frame: str = ""
+    style_base_distance: u64 = 1
+    style_base_children: Map<str, u64>
+    screencast_pages: Set<str>
     stack_files: Vec<str> = []
     stacks: Vec<str> = []
     title: str
@@ -151,6 +155,13 @@ fn TraceStore.is_recording(t: TraceStore, context: str) -> bool {
 fn TraceStore.wants_screenshots(t: TraceStore, context: str) -> bool {
     if t.contexts.get_view_str(context) is .Some(ctx) {
         return ctx.recording && ctx.want_screenshots
+    }
+    false
+}
+
+fn TraceStore.has_screencast_frame(t: TraceStore, context: str, page_id: str) -> bool {
+    if t.contexts.get_view_str(context) is .Some(ctx) {
+        return ctx.screencast_pages.contains(page_id)
     }
     false
 }
@@ -476,6 +487,11 @@ priv fn close_all_groups(mut ctx: ContextTrace) needs { std.sys.Clock } {
 
 priv fn reset_chunk_state(mut ctx: ContextTrace) {
     ctx.dom_base = .None
+    ctx.dom_distance = 1
+    ctx.style_base_frame = ""
+    ctx.style_base_distance = 1
+    ctx.style_base_children = Map.new<str, u64>()
+    ctx.screencast_pages = Set.new<str>()
     ctx.written = []
     ctx.saved = Map.new<str, bool>()
     ctx.stack_files = []
@@ -696,6 +712,8 @@ priv fn handle_start(
         engine: engine.clone(),
         sdk_language: c.str_or("sdkLanguage", "javascript")?,
         styles: Map.new<str, str>(),
+        style_base_children: Map.new<str, u64>(),
+        screencast_pages: Set.new<str>(),
         saved: Map.new<str, bool>(),
         trace_name,
         output_base: c.str_or("outputBase", "")?,
@@ -1413,6 +1431,7 @@ fn TraceStore.record_screenshot(
         emit_line(mut ctx.trace_buf, line)
     }
     if !is_action || ctx.want_screenshots {
+        if !shot.page_id.is_empty() { let _ = ctx.screencast_pages.insert(shot.page_id.clone()) }
         let (w, h) = if jpeg { parse_jpeg_size(png_bytes) } else { parse_png_size(png_bytes) }
         // A scaled frame still reports the size of the page it shows.
         let width = if jpeg && ctx.frame_width > 0 { ctx.frame_width } else { w }
@@ -1460,21 +1479,32 @@ priv fn trace_node_count(node: std.json.Cursor, depth: u64) -> u64 fails { std.j
     count
 }
 
-priv fn encode_trace_node(node: std.json.Cursor, parent: str, prior: Option<TraceDomBase>, distance: u64, mut base: TraceDomBase, depth: u64) -> str fails { std.json.Bad } {
+priv struct StyleBase {
+    same: bool
+    distance: u64
+    children: Map<str, u64>
+    fresh: Map<str, u64>
+}
+
+priv fn encode_trace_node(node: std.json.Cursor, parent: str, prior: Option<TraceDomBase>, distance: u64, mut base: TraceDomBase, mut styles: StyleBase, depth: u64) -> str fails { std.json.Bad } {
     let raw = std.text.from_utf8_lossy(node.raw()?)
     if depth > 70 || node.kind()? != .Array {
         base.count += 1
         return raw
     }
-    // Preserve the head and document metadata inline. Comparing disjoint
-    // body children avoids keeping a copy of every overlapping subtree.
+    let head_style = parent == "HEAD" && raw.len() >= 256
+    if head_style && styles.same && styles.children.get_cloned(raw) is .Some(index) {
+        return "[[${styles.distance},$index]]"
+    }
+    // Comparing disjoint body children avoids keeping a copy of every overlapping subtree.
     let candidate = parent == "BODY" && raw.len() >= 16
     if candidate && prior is .Some(prev) && prev.children.get_cloned(raw) is .Some(index) {
         return "[[$distance,$index]]"
     }
     if !parent.is_empty() && parent != "HTML" {
         base.count += trace_node_count(node, depth)?
-        if candidate { base.children.insert(raw.clone(), base.count - 1) }
+        if head_style { styles.fresh.insert(raw.clone(), base.count - 1) }
+        else if candidate { base.children.insert(raw.clone(), base.count - 1) }
         return raw
     }
     let items = std.json.Cursor.new(raw)
@@ -1484,7 +1514,7 @@ priv fn encode_trace_node(node: std.json.Cursor, parent: str, prior: Option<Trac
     parts.push(std.json.encode(name))
     if items.next_elem()? is .Some(attrs) { parts.push(std.text.from_utf8_lossy(attrs.raw()?)) }
     while items.next_elem()? is .Some(child) {
-        parts.push(encode_trace_node(child, name, prior, distance, mut base, depth + 1)?)
+        parts.push(encode_trace_node(child, name, prior, distance, mut base, mut styles, depth + 1)?)
     }
     base.count += 1
     "[${std.text.join(parts, ",")}]"
@@ -1494,18 +1524,53 @@ priv fn encode_trace_dom(mut ctx: ContextTrace, frame: str, html: str) -> str {
     if ctx.dom_base is .Some(prev) && prev.frame == frame && prev.html == html && prev.count > 0 {
         let ref = "[[${ctx.dom_distance},${prev.count - 1}]]"
         ctx.dom_distance += 1
+        if ctx.style_base_frame == frame { ctx.style_base_distance += 1 }
         return ref
     }
     let prior = std.mem.take(mut ctx.dom_base)
     let distance = ctx.dom_distance
     ctx.dom_distance = 1
-    if html.len() > 1048576 { return html.clone() }
+    if html.len() > 1048576 {
+        ctx.style_base_frame = ""
+        ctx.style_base_distance = 1
+        ctx.style_base_children = Map.new<str, u64>()
+        return html.clone()
+    }
+    let style_frame = std.mem.take(mut ctx.style_base_frame)
+    let style_dist = ctx.style_base_distance
+    let style_children = std.mem.replace(mut ctx.style_base_children, Map.new<str, u64>())
+    let styles = StyleBase {
+        same: style_frame == frame,
+        distance: style_dist,
+        children: move style_children,
+        fresh: Map.new<str, u64>(),
+    }
     let base = TraceDomBase { frame: frame.clone(), html: html.clone(), children: Map.new<str, u64>() }
     let same_frame = if prior is .Some(old) { old.frame == frame } else { false }
     let encoded = try {
-        encode_trace_node(std.json.Cursor.new(html), "", if same_frame { prior } else { .None }, distance, mut base, 0)?
-    } catch { std.json.Bad { .. } => return html.clone() }
+        encode_trace_node(std.json.Cursor.new(html), "", if same_frame { prior } else { .None }, distance, mut base, mut styles, 0)?
+    } catch {
+        std.json.Bad { .. } => {
+            ctx.style_base_frame = ""
+            ctx.style_base_distance = 1
+            ctx.style_base_children = Map.new<str, u64>()
+            return html.clone()
+        }
+    }
     ctx.dom_base = .Some(move base)
+    if !styles.fresh.is_empty() {
+        ctx.style_base_frame = frame.clone()
+        ctx.style_base_distance = 1
+        ctx.style_base_children = move styles.fresh
+    } else if styles.same {
+        ctx.style_base_frame = frame.clone()
+        ctx.style_base_distance = style_dist + 1
+        ctx.style_base_children = move styles.children
+    } else {
+        ctx.style_base_frame = ""
+        ctx.style_base_distance = 1
+        ctx.style_base_children = Map.new<str, u64>()
+    }
     encoded
 }
 
