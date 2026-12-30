@@ -87,10 +87,11 @@ function withDefaults(argv) {
   ];
 }
 
-// Every run starts with empty artifact folders.
-function clearOutput({outputDir, testDir}, dir) {
-  if ([cwd, dir, testDir].some(path => (path + sep).startsWith(outputDir + sep))) return;
+// Every run starts with empty artifact folders, unless one holds the tests of any project.
+function clearOutput({outputDir}, sources) {
   if (!exists(outputDir)?.isDirectory()) return;
+  const target = realpathSync.native(outputDir) + sep;
+  if (sources.some(path => (path + sep).startsWith(outputDir + sep) || exists(path) && (realpathSync.native(path) + sep).startsWith(target))) return;
   for (const name of readdirSync(outputDir)) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
 
@@ -278,7 +279,7 @@ Playwright projects
     }, globalTimeout) : undefined;
     try {
       await using resources = new AsyncDisposableStack();
-      if (!values.list) for (const {project} of plan) clearOutput(project, dir);
+      if (!values.list) for (const {project} of plan) clearOutput(project, [cwd, dir, ...projects.map(({testDir}) => testDir)]);
       if (!values.list) await setup(full, config.webServer, plan, resources, controller.signal,
         values.json ? (_, text) => process.stderr.write(text) : output.onOutput);
       phase = 'test suite';

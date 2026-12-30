@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -205,12 +205,32 @@ try {
     twins([], 1);
     assert.deepEqual(readdirSync(join(dir, 'twins/test-results/a-a-b')).filter(name => name === 'proof'), ['proof']);
 
+    // So do files whose paths look the same, also when they run at once.
+    const writes = "import { existsSync, writeFileSync } from 'node:fs';\ntest('same', async ({}, info) => { const own = info.outputPath('own'); expect(existsSync(own)).toBe(false); writeFileSync(own, info.file); await new Promise(resolve => setTimeout(resolve, 300)); });\n";
+    const paths = project('paths', {'playwright.config.mjs':'export default {workers:2};', 'a-b.spec.ts':load + writes, 'a/b.spec.ts':load + writes});
+    paths();
+    const folders = readdirSync(join(dir, 'paths/test-results')).filter(name => name.startsWith('a-b-same'));
+    assert.equal(folders.length, 2);
+    assert.equal(new Set(folders.map(name => readFileSync(join(dir, 'paths/test-results', name, 'own'), 'utf8'))).size, 2);
+
+    // An artifact folder which holds the tests of another project is not emptied, also not through a link.
+    const sources = project('sources', {'playwright.config.mjs':"export default {workers:1, projects:[{name:'one', testDir:'one', outputDir:'two'}, {name:'three', testDir:'one', outputDir:'link'}, {name:'two', testDir:'two', outputDir:'out'}]};",
+      'one/a.spec.ts':load + say('a'), 'two/b.spec.ts':load + say('b'), 'out/old.txt':'old'});
+    symlinkSync('two', join(dir, 'sources/link'));
+    assert.deepEqual(sources(['--project=one', '--project=three']).ran, ['one a', 'three a']);
+    assert.ok(existsSync(join(dir, 'sources/out/old.txt')));
+    assert.deepEqual(sources(['--project=two']).ran, ['two b']);
+    assert.ok(!existsSync(join(dir, 'sources/out/old.txt')));
+
     // A reporter which looks at the plan changes neither the shards nor their failures.
-    const observed = project('planned', {'plan.mjs':'export default class { preprocess() {} }', 'a.spec.ts':load + say('good') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n",
-      'playwright.config.mjs':"export default {workers:1, fullyParallel:true, reporter:[['line'], ['./plan.mjs']]};"});
-    observed(['--shard=2/2'], 1);
-    assert.deepEqual(observed(['--shard=2/2', '--last-failed'], 1).ran, ['bad']);
-    assert.match(observed(['--shard=1/2', '--grep=nothing'], 1).output, /No tests found/);
+    const observed = project('planned', {'plan.mjs':"export default class { preprocess() { console.log('%%planned'); } }", 'a.spec.ts':load + say('good') + "test('bad', () => { console.log('%%bad'); throw Error('no'); });\n",
+      'playwright.config.mjs':"export default {workers:1, fullyParallel:true, };"});
+    const both = '--reporter=line,./plan.mjs';
+    assert.deepEqual(observed([both, '--shard=2/2'], 1).ran, ['planned', 'bad']);
+    assert.deepEqual(observed([both, '--shard=2/2', '--last-failed'], 1).ran, ['planned', 'bad']);
+    const nothing = observed([both, '--shard=1/2', '--grep=nothing'], 1);
+    assert.deepEqual(nothing.ran, ['planned']);
+    assert.match(nothing.output, /No tests found/);
 
     const weights = project('weights', {'playwright.config.mjs':"process.env.PWTEST_SHARD_WEIGHTS = '0:0'; export default {};", 'a.spec.ts':load + say('first')});
     assert.match(weights(['--shard=1/2'], 1).output, /needs at least one positive weight/);
@@ -245,6 +265,25 @@ try {
           await new Promise(resolve => setTimeout(resolve, 900));
         });`});
     assert.deepEqual(owned(['--reporter=./owner.mjs']).ran.sort(), ['late-child starts', 'late-own waits', 'late-timer starts']);
+
+    // A failed test keeps its own stderr, without the errors which its host prints.
+    const loud = project('loud', {'a.spec.ts':load + "test('loud', () => { console.error('%%mine'); throw Error('%%no'); });\n",
+      'errors.mjs':"export default class { onTestEnd(test, {stderr, errors}) { process.stdout.write('\\n%%' + JSON.stringify([stderr.join(''), errors.length]) + '\\n'); } }"});
+    for (const args of [[], ['--isolate-tests']])
+      assert.deepEqual(loud(['--reporter=./errors.mjs', ...args], 1).ran.at(-1), JSON.stringify(['%%mine\n', 1]));
+
+    // Many children do not leave files open.
+    const many = project('many', {'a.spec.ts':load + `import { spawn, spawnSync } from 'node:child_process';
+      import { readdirSync } from 'node:fs';
+      test('many', async () => {
+        const open = () => readdirSync('/dev/fd').length, before = open();
+        for (let i = 0; i < 20; ++i) {
+          spawnSync('true', {stdio:'inherit'});
+          await new Promise(resolve => spawn('true', {stdio:'inherit'}).once('close', resolve));
+        }
+        expect(open() - before).toBeLessThan(10);
+      });`});
+    many();
 
     // A failure ends its serial group and a broken beforeAll its own group, although a new worker runs the next tests.
     const fails = (title, body = "throw Error('no');") => "test('" + title + "', ({}, info) => { console.log('%%" + title + "' + info.retry); " + body + ' });\n';

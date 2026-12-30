@@ -142,7 +142,8 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
     raw
 }
 
-fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+// A caller with its own limit does not wait for the answer to a dialog either.
+fn Page.send_engine(mut p: Page, method: str, params: str, limit: u64 = ENGINE_TIMEOUT) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -165,7 +166,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     }
     let outer = p.id
     p.write_pipe(request)?
-    let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
+    let deadline = std.sys.Clock.now() + limit
     let epoch = p.epoch
     let active = p.session.clone()
     // A subframe can navigate without changing the top document's epoch.
@@ -173,7 +174,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str) -> str needs { std.sy
     let frame_scope = if p.engine == "webkit" && method == "Runtime.callFunctionOn" { p.scope.clone() } else { "" }
     let frame_world: Option<str> = if frame_scope.is_empty() { .None } else { p.worlds.get_cloned(frame_scope) }
     loop {
-        if !p.open_dialogs.is_empty() { deadline = std.sys.Clock.now() + 40000000000 }
+        if !p.open_dialogs.is_empty() && limit == ENGINE_TIMEOUT { deadline = std.sys.Clock.now() + 40000000000 }
         let raw = p.next_message(deadline)?
         if method.starts_with("Runtime.") && p.has_crashed(active) { fail BrowserError { message: "Page crashed" } }
         if active != p.session && !method.starts_with("Browser.") && !method.starts_with("Playwright.") && method != "Page.close" {

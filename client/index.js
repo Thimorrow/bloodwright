@@ -1231,6 +1231,8 @@ class Page extends Queries {
   async #navigate(method, value, options) {
     if (method === 'goto' && typeof value === 'string' && /^\s*(?:view-source:)?(?:chrome|edge):/i.test(value))
       await checkWebUI(this, value);
+    const call = {};
+    const traced = () => this._navigationCall === call && (this._context._liveSnapshot || this._context.tracing._recording);
     return this.#withNavigationTimeout(this[method], options, this.#followRedirect(async (wait, check) => {
       let generation, navigations, previous, aborted, previousDownload, committedRequest;
       const started = await this._driver.run(() => {
@@ -1241,10 +1243,14 @@ class Page extends Queries {
         aborted = this._navigationAborted;
         previousDownload = this._downloadRequest;
         const referer = method === 'goto' ? navigationReferer(this, options?.referer) : '';
+        this._navigationCall = call;
         return this.#send(method, referer, value);
       });
       const result = await this.#finishTask(started, check);
-      if (result === 'empty') return null;
+      if (result === 'empty') {
+        if (traced()) await this.#request('page.navigationSnapshot');
+        return null;
+      }
       if (result.startsWith('navigation:')) {
         const loader = result.slice('navigation:'.length);
         let committed = false;
@@ -1306,9 +1312,13 @@ class Page extends Queries {
         // Older line-protocol drivers return a completed URL directly.
         committedRequest = this._documentRequest;
       }
-      if (this._context._liveSnapshot || this._context.tracing._snapshots) await this.#request('page.navigationSnapshot');
+      if (traced()) await this.#request('page.navigationSnapshot');
       return committedRequest?.existingResponse() ?? null;
-    }));
+    })).catch(error => {
+      // A blocked page must not delay the error of the navigation.
+      if (traced() && !this.isClosed()) this.#request('page.navigationSnapshot', '', error.message).catch(() => {});
+      throw error;
+    });
   }
   async _applyHeaders(contextHeaders = this._context._headers, pageHeaders = this._headers) {
     if (this._driver.engine === 'firefox') contextHeaders = [];

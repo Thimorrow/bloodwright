@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { diagnosticText } from './diagnostics.mjs';
 import { maxRetries } from './project-config.mjs';
 import { packageRoot } from './project-files.mjs';
 import { followEvents } from './report-live.mjs';
@@ -66,6 +67,7 @@ export function reportTarget(name, options = {}, dir) {
   if (name === 'json' || name === 'junit') return outputPath(name, options, dir);
   if (name === 'html') return outputFolder('playwright-report', dir, options.outputFolder);
   if (name === 'blob') return blobPath(dir, options);
+  if (name === 'perfetto') return perfettoPath(process.env, dir, options.outputFile, process.cwd());
 }
 
 // Reports which are written once, from the finished data.
@@ -326,6 +328,12 @@ function hostError({status, error, timeout}) {
   if (exit) return ['Error: ' + exit];
 }
 
+// The host of an isolated test prints its errors after the output of the test.
+function ownOutput({stderr, errors}) {
+  const printed = errors?.length ? errors.map(diagnosticText).join('\n\n') : '';
+  return printed && stderr?.trimEnd().endsWith(printed.trimEnd()) ? stderr.trimEnd().slice(0, -printed.trimEnd().length) : stderr;
+}
+
 const native = {expectedFailure:'failed', unexpectedPass:'passed'};
 
 // Build the observable tree from the metadata which discovery left behind.
@@ -454,11 +462,13 @@ export async function reporters(setting, config, values) {
         for (const item of spec.attempts ?? []) {
           const attempt = attempts.get(key(spec.id, item.retry));
           if (attempt?.done) continue;
-          const failure = item.errors?.length ? item.errors : hostError(item) ?? (item.error ? [item.stderr || item.error] : []);
+          // Without a structured error stderr is the message, so it is no output as well.
+          const errors = item.errors?.length ? item.errors : hostError(item);
+          const failure = errors ?? (item.error ? [item.stderr || item.error] : []);
           const text = value => value ? [{text:value}] : [];
           const data = {...item, status:native[item.status] ?? item.status, errors:failure, attachments:item.attachments ?? [],
             annotations:item.annotations ?? test.annotations, expectedStatus:item.expectedStatus ?? test.expectedStatus,
-            stdout:text(item.stdout), stderr:item.error ? [] : text(item.stderr)};
+            stdout:text(item.stdout), stderr:item.error && !errors ? [] : text(ownOutput(item))};
           if (attempt) {
             attempt.done = true;
             report.endAttempt(attempt, data);
