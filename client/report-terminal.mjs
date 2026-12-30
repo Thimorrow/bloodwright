@@ -1,7 +1,7 @@
 // Terminal reporters for live runs and merged reports. Adapted from Playwright 1.66.1,
 // packages/playwright/src/reporters/{base,list,line,dot,github,failures,listModeReporter}.ts.
 // Copyright (c) Microsoft Corporation. Apache-2.0. See LICENSE and NOTICE.
-import { join, relative, sep } from 'node:path';
+import { relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters as strip } from 'node:util';
 
@@ -59,15 +59,17 @@ function suffix(text, width) {
 
 // Keep the end of a title, which names the test, and every control sequence.
 function fit(line, width, prefix = '') {
-  width -= strip(prefix).length;
-  if (textWidth(line) <= width) return line;
+  width -= textWidth(strip(prefix));
+  if (textWidth(strip(line)) <= width) return line;
+  const marker = width > 0 ? '…' : '';
+  width = Math.max(0, width - 1);
   const parts = line.split(/(\x1b\[[\d;]*[A-Za-z])/);
   for (let i = parts.length - 1; i >= 0; i -= 2) {
     const text = suffix(parts[i], width);
-    parts[i] = text.length < parts[i].length ? '…' + suffix(parts[i], width - 1) : text;
-    width -= textWidth(parts[i]);
+    width = text.length < parts[i].length ? 0 : width - textWidth(text);
+    parts[i] = text;
   }
-  return parts.join('');
+  return marker + parts.join('');
 }
 
 export function errorStack(stack) {
@@ -154,7 +156,7 @@ class TerminalReporter {
   onTestEnd(test, result) {
     const project = test.titlePath()[1];
     const file = (project ? '[' + project + '] › ' : '') + relative(process.cwd(), test.location.file);
-    const entry = this.files.get(file) ?? {duration:0, workers:new Set()};
+    const entry = this.files.get(file) ?? {duration:0, workers:new Set(), source:test.location.file};
     entry.duration += result.duration;
     entry.workers.add(result.workerIndex);
     this.files.set(file, entry);
@@ -244,7 +246,7 @@ class TerminalReporter {
     if (!limit) return [];
     // A file served by several workers already runs in parallel.
     return [...this.files].filter(([, entry]) => entry.workers.size === 1 && entry.duration > limit.threshold)
-      .map(([file, entry]) => [file, entry.duration]).sort((a, b) => b[1] - a[1]).slice(0, limit.max || undefined);
+      .map(([file, entry]) => [file, entry.duration, entry.source]).sort((a, b) => b[1] - a[1]).slice(0, limit.max || undefined);
   }
   summary() {
     const {colors} = this.screen;
@@ -583,9 +585,8 @@ export class GitHubReporter extends TerminalReporter {
   onEnd(result) {
     super.onEnd(result);
     for (const test of this.neverRetried()) this.annotate(test);
-    for (const [name, ms] of this.slowTests()) {
-      const file = workspacePath(join(process.cwd(), name));
-      this.log('warning', file + ' took ' + duration(ms), {title:'Slow Test', file});
+    for (const [name, ms, source] of this.slowTests()) {
+      this.log('warning', name + ' took ' + duration(ms), {title:'Slow Test', file:workspacePath(source)});
     }
     this.log('notice', this.summary().text, {title:'🎭 Playwright Run Summary'});
   }

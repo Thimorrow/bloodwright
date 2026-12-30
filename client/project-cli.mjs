@@ -360,9 +360,12 @@ Playwright projects
           entry.catalog ??= specs;
           entry.planned = {};
           for (const spec of specs) if (failedBefore.has(spec.id)) planTest(entry.planned, spec);
-          if (entry.listed) entry.listed.specs = specs.filter(spec => entry.planned[spec.path]?.[spec.title]?.[spec.repeat ?? 0]);
+          if (entry.listed) entry.listed.specs = specs.filter(spec => spec.error || entry.planned[spec.path]?.[spec.title]?.[spec.repeat ?? 0]);
         }
-        if (failedBefore && !output.preprocesses) selected = closure(selected, selected.filter(entry => !entry.dependency && Object.keys(entry.planned).length));
+        if (failedBefore && !output.preprocesses) {
+          selected = closure(selected, selected.filter(entry => !entry.dependency &&
+            (entry.listed?.status || entry.listed?.specs.length)));
+        }
         const catalog = [];
         for (const entry of selected) {
           const listed = await listProject(entry);
@@ -387,19 +390,22 @@ Playwright projects
           const partition = split && (items => split.refresh(values.shuffle ? [...items].sort(order) : items, entry.project.fullyParallel));
           entry.planned = await output.refresh(id, specs, dependencies, partition, failedBefore);
         };
-        if (!output.preprocesses) output.begin(catalog, dependencies);
-        else {
+        if (failedBefore || output.preprocesses) {
           // Discovery failures have no test object for preprocess to select.
           // Report them once and do not import the failed modules again.
           for (const entry of selected) {
+            if (entry.listed?.status) status = 1;
             const errors = entry.catalog?.filter(spec => spec.error && !spec.definition) ?? [];
             if (!errors.length) continue;
             entry.discoveryErrors = new Set(errors.map(spec => spec.path));
             status = 1;
             output.progress(errors);
-            report.stats.unexpected += errors.length;
-            report.specs.push(...errors.map(spec => ({...spec, outcome:'unexpected', attempts:[]})));
+            if (!values.list) report.stats.unexpected += errors.length;
+            report.specs.push(...(values.list ? errors : errors.map(spec => ({...spec, outcome:'unexpected', attempts:[]}))));
           }
+        }
+        if (!output.preprocesses) output.begin(catalog, dependencies);
+        else {
           unmatched = !catalog.some(spec => !dependencies.has(spec.projectId));
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
             selected = closure(selected, selected.filter(entry => !entry.dependency &&
@@ -549,7 +555,7 @@ function invocation(entry, {list, refresh, lists, changed, steps, liveFile, conf
   const {webServer, ...details} = project;
   const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
+    ...details, cwd, workerCount, claimDir:runtime, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,

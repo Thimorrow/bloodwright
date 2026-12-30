@@ -202,7 +202,7 @@ try {
       onBegin(config, suite) { this.suite = suite; }
       onEnd() {
         const results = this.suite.allTests().map(t => t.results.map(r => [r.retry, r.status]));
-        writeFileSync(new URL('actual.json', import.meta.url), JSON.stringify([this.events, results]));
+        writeFileSync(new URL('actual.json', import.meta.url), JSON.stringify([this.events, results, this.suite.allTests().flatMap(t => t.results.flatMap(r => r.stdout))]));
       }
     }`);
   const config = {rootDir:dir, configDir:dir, projects:[{name:'p', id:'p', testDir:dir}], workers:1};
@@ -226,5 +226,26 @@ try {
   assert.equal(callbacks.filter(([id]) => id === 'late').length,1);
   assert.deepEqual(results, [[[0,'failed'],[1,'passed']], [[0,'failed']]]);
   assert.deepEqual(JSON.parse(read('live-last.json')).failedTests,['late']);
+  for (const status of ['interrupted','timedout']) {
+    const stopped = await reporters('./live.mjs', config, {});
+    stopped.begin(specs);
+    const stop = stopped.follow(join(dir,'journal'), () => specs);
+    const events = [
+      {type:'begin',testId:'late',retry:0},
+      {type:'begin',testId:'lost',retry:1},
+      {testId:'lost',retry:1,stream:'stdout',text:'retry output'},
+      {testId:'lost',retry:1,finished:true,status:'passed',duration:1,details:[]},
+      {type:'begin',testId:'late',retry:1},
+      {type:'begin',testId:'late',retry:2},
+      {type:'begin',testId:'unknown',retry:1},
+    ];
+    write('journal', events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    stop();
+    await stopped.finish(status);
+    const [ends, attempts, output] = JSON.parse(read('actual.json'));
+    assert.deepEqual(output, ['retry output']);
+    assert.equal(ends.length, 5);
+    assert.deepEqual(attempts, [[[0,'interrupted'],[1,'passed']], [[0,'interrupted'],[1,'interrupted'],[2,'interrupted']]]);
+  }
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

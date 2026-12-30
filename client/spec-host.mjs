@@ -1,6 +1,7 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
 import { isUtf8 } from 'node:buffer';
+import { StringDecoder } from 'node:string_decoder';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1060,8 +1061,10 @@ class WorkerSession {
             // Titles such as "a b" and "a-b" share one name, and so do a-b.spec.ts and a/b.spec.ts.
             // The first test of a run keeps it, later ones get their own, so that no test removes the files of another.
             const base = output;
+            mkdirSync(dirname(base), {recursive:true});
+            const namespace = realpathSync(dirname(base));
             for (let n = 0; ; ++n) {
-              const claim = join(project.resultsDir, 'output-' + basename(output));
+              const claim = join(project.claimDir ?? project.resultsDir, 'output-' + fileHash(join(namespace, basename(output))));
               try { writeFileSync(claim, info.testId, {flag:'wx'}); break; }
               catch (error) {
                 if (error.code !== 'EEXIST') throw error;
@@ -1615,6 +1618,13 @@ async function serve() {
   let activeOutput, session;
   // Late output still belongs to the attempt which caused it.
   const owners = new WeakMap();
+  // Keep the journal byte-exact. Only the compact report decodes chunks to text.
+  const decoders = new WeakMap();
+  function flushText(output) {
+    for (const [stream, decoder] of Object.entries(decoders.get(output) ?? {}))
+      output[stream] += decoder.end().slice(0, Math.max(0, 262144 - output[stream].length));
+    decoders.delete(output);
+  }
   for (const stream of ['stdout', 'stderr']) {
     const original = process[stream].write.bind(process[stream]);
     process[stream].write = (chunk, encoding, callback) => {
@@ -1634,7 +1644,10 @@ async function serve() {
       if (!inline && current && current[stream].length < 262144) {
         const remaining = 262144 - current[stream].length;
         const bounded = typeof chunk === 'string' ? chunk.slice(0, remaining) : chunk.subarray(0, remaining);
-        current[stream] += typeof bounded === 'string' ? bounded : Buffer.from(bounded).toString();
+        if (!decoders.has(current)) decoders.set(current, {});
+        const decoder = decoders.get(current)[stream] ??= new StringDecoder('utf8');
+        const text = typeof bounded === 'string' ? decoder.end() + bounded : decoder.write(bounded);
+        current[stream] += text.slice(0, remaining);
         const owner = owners.get(current) ?? session?.attemptInfo;
         if (!project?.liveQuiet) journal({stream, testId:owner?.testId, retry:owner?.retry, ...streamData(bounded, encoding)});
       }
@@ -1762,10 +1775,12 @@ async function serve() {
         }
         output.ok = result.ok;
         if (result.status) output.status = result.status;
+        flushText(output);
         if (!inline && result.errors.length > 0) {
           output.stderr += formatErrors(result.errors);
         }
       } catch (err) {
+        flushText(output);
         output.ok = false;
         output.stderr += inspect(err, { depth: 4 }).slice(0, 65536);
         if (project) writeFileSync(recordPath(project.resultsDir, resolvePath(file ?? specFile), engine, testTitle, repeat ?? 0, testRetry),

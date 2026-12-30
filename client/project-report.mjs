@@ -512,11 +512,28 @@ export async function reporters(setting, config, values) {
       }
     },
     finish(status) {
-      // A stopped run leaves attempts open.
-      if (status === 'interrupted' || status === 'timedout') for (const attempt of attempts.values()) if (!attempt.done) {
-        attempt.done = true;
-        report.endAttempt(attempt, {status:'interrupted', expectedStatus:attempt.test.expectedStatus, annotations:attempt.test.annotations,
-          duration:Date.now() - attempt.result.startTime});
+      if (status === 'interrupted' || status === 'timedout') {
+        const interrupt = attempt => {
+          if (attempt.done) return;
+          attempt.done = true;
+          report.endAttempt(attempt, {status:'interrupted', expectedStatus:attempt.test.expectedStatus,
+            annotations:attempt.test.annotations, duration:Date.now() - attempt.result.startTime});
+        };
+        for (const attempt of attempts.values()) interrupt(attempt);
+        // No scheduler result will arrive now. Fill missing predecessors before
+        // replaying each retry, so its events cannot be queued a second time.
+        const queues = [...pending].sort((a, b) => a[1][0].retry - b[1][0].retry);
+        pending.clear();
+        for (const [id, events] of queues) {
+          const {testId, retry} = events[0];
+          const test = report.test(testId);
+          if (!test) continue;
+          if (!attempts.has(id)) attempts.set(id, report.beginAttempt(test, {retry:retry - 1, workerIndex:-1, parallelIndex:-1}));
+          interrupt(attempts.get(id));
+          events.forEach(onEvent);
+          const current = attempts.get(key(testId, retry));
+          if (current) interrupt(current);
+        }
       }
       return report.end(status);
     },
