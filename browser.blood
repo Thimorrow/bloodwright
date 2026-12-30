@@ -273,6 +273,14 @@ pub struct Page {
     priv frame_commits: u64 = 0
     priv frozen: bool = false
     priv tick_done: bool = false
+    priv prefetch_tab: bool = false
+    priv fixture_context: str = ""
+    // Blank tabs of the fixture context, see start_blank().
+    priv blanks: Vec<str> = []
+    priv tabs_ahead: u64 = 0
+    priv blank_calls: Map<u64, bool> = Map.new<u64, bool>()
+    // Contexts in which a closed page may still run scripts.
+    priv unsettled: Set<str> = Set.new<str>()
     priv warm_from_first: bool = false
     priv is_blood: bool = false
     priv probe_ahead: bool = false
@@ -365,6 +373,22 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         cmd.args.push("--disable-frame-rate-limit")
         cmd.args.push("--run-all-compositor-stages-before-draw")
     }
+    let prefetch_tab = backend == "chromium" && std.sys.Env.var("BLOOD_FRESH_TAB") == .Some("1") &&
+        std.sys.Env.var("PW_TEST_REUSE_CONTEXT") == .Some("1") && std.sys.Env.var("TEST_WORKER_INDEX").is_some() &&
+        !setup.headed && !setup.connects() && !setup.persistent && !setup.ignore_all_default_args &&
+        setup.args.is_empty() && setup.ignore_default_args.is_empty()
+    // A soft renderer limit lets same-site tabs share a process. Chromium
+    // still decides when isolation requires additional renderer processes.
+    if prefetch_tab {
+        cmd.args.push("--renderer-process-limit=1")
+        // Saves one process per worker. Chromium does not sandbox the network
+        // service on Linux, so this only applies there.
+        if std.os.linux() {
+            for i in 0..cmd.args.len() {
+                if cmd.args[i].starts_with("--enable-features=") { cmd.args[i].push(",NetworkServiceInProcess2") }
+            }
+        }
+    }
     let attachment = try { setup.apply(engine, dir.path(), mut cmd, backend)? } catch {
         e => {
             dir.close_quiet()
@@ -392,6 +416,7 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         proxy: setup.proxy.clone(), context_proxies: Map.new<str, ProxySettings>(), proxies_loopback,
         process, engine, attachment, reference_proxy, profile: dir, downloads: DownloadStore.new(),
         warm_from_first, is_blood, fast_frames, headed,
+        prefetch_tab,
         quick: backend == "chromium" && !fast_frames && std.sys.Env.var("BLOOD_ADAPTIVE_CLICKS") == .Some("1"),
         ack_name: if backend == "chromium" { std.sys.Env.var("BLOOD_CLICK_BINDING") ?? "" } else { "" },
         page_tasks: Map.new<u64, PageTask>(),
@@ -688,6 +713,10 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     }
     let id = header.id
     if p.spare.waiting != 0 && id == p.spare.waiting { return p.advance_spare(msg)? }
+    if p.blank_calls.remove(id).is_some() {
+        if msg.opt_field("result")? is .Some(result) { p.blanks.push(result.field("targetId")?.as_str()?) }
+        return
+    }
     if p.quiet.remove(id) {
         if p.task_reply(msg)? { return }
         p.record_clock_script(id, msg)?

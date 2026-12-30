@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+### Fixes
+
+- With `PW_TEST_REUSE_CONTEXT=1`, scripts of a finished test stop before the next test's storage is cleared. Timers on large pages could previously write cookies and `localStorage` into the next test. If a test closes a page itself, the next test gets a new context.
+
 ### Build
 
 - Updated the driver, runner and API service to Blood 0.0.26. The API service now decodes Brotli responses before sending them to the JavaScript client.
 
 ### Performance
 
+- With `PW_TEST_REUSE_CONTEXT=1 BLOOD_FRESH_TAB=1`, the driver opens several blank tabs at once so that later tests share a warm renderer. Each test still gets its own tab. The next test gets a new context if the renderer has crashed or does not answer. On Linux this mode runs Chromium's network service inside the browser process.
 - The runner can prepare the first private Chromium context during startup. Positive text assertions with a single expected value now observe DOM changes during the first two retry intervals when the timeout is at least 2500 ms or unlimited (0) and no abort signal or locator handler is present.
 - Added experimental Chromium options `BLOOD_ADAPTIVE_CLICKS=1` for stationary targets and `BLOOD_CLICK_ACK=1` for browser-side click confirmation. Both are off by default. `BLOOD_PREBUILT=1 ./pw test` skips the build check for prebuilt benchmark runs.
 
