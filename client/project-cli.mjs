@@ -555,7 +555,7 @@ function invocation(entry, {list, refresh, lists, changed, steps, liveFile, conf
   const {webServer, ...details} = project;
   const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, workerCount, claimDir:runtime, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
+    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,

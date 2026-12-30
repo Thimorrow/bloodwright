@@ -102,3 +102,33 @@ test('GitHub slow test warnings use a real path and a labeled message', async ()
   assert.equal(warnings[0].file,'a.spec.ts');
   assert.match(warnings[0].message,/\[desktop\]/);
 });
+
+test('list cursor counts visible cells across styled output and wrapping', async () => {
+  const {ListReporter} = await import('../report-terminal.mjs');
+  const reporter = new ListReporter();
+  reporter.screen.ttyWidth = 10;
+  reporter.track('\x1b[31mhi\x1b[0m\n');
+  assert.deepEqual([reporter.row, reporter.column], [1,0]);
+  reporter.track('123456789');
+  reporter.track('\x1b[33m💡\x1b[0m');
+  assert.deepEqual([reporter.row, reporter.column], [2,2]);
+  reporter.track('e\u0301\r\n\x1b[0m');
+  assert.deepEqual([reporter.row, reporter.column, reporter.partial], [3,0,false]);
+});
+
+test('artifact reservation respects aliases of an existing destination', t => {
+  const {write,run} = project(t, "reporter:[['json',{outputFile:'results.json'}]]");
+  write('a.spec.mjs', `import {test} from '@playwright/test';
+    import {existsSync,symlinkSync,writeFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    test('Login',({},info)=>{
+      writeFileSync(info.outputPath('marker'),'first');
+      // Model a case-insensitive lookup on case-sensitive test machines.
+      const alias = join(info.project.outputDir,'a-login');
+      if (!existsSync(alias)) symlinkSync(info.outputDir,alias,'junction');
+    });
+    test('login',({},info)=>writeFileSync(info.outputPath('marker'),'second',{flag:'wx'}));`);
+  const {status,report} = run();
+  assert.equal(status,0,JSON.stringify(report.errors));
+  assert.equal(report.stats.expected,2);
+});

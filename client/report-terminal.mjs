@@ -42,7 +42,8 @@ export function duration(ms) {
   return (ms / 86400000).toFixed(1) + 'd';
 }
 
-const segments = text => [...new Intl.Segmenter(undefined, {granularity:'grapheme'}).segment(text)];
+const graphemes = new Intl.Segmenter(undefined, {granularity:'grapheme'});
+const segments = text => [...graphemes.segment(text)];
 const wide = /^(?:\p{Emoji_Presentation}|\p{Script=Han}|\p{Script=Hangul}|\p{Script=Hiragana}|\p{Script=Katakana}|[\u3000-\u303e\uff01-\uff60\uffe0-\uffe6])/u;
 const cells = segment => wide.test(segment) ? 2 : 1;
 const textWidth = text => segments(text).reduce((n, {segment}) => n + cells(segment), 0);
@@ -333,12 +334,26 @@ export class ListReporter extends TerminalReporter {
   }
   // Follow the cursor across output of the tests to know which row to update.
   track(text) {
-    this.partial = !text.endsWith('\n');
-    if (!this.screen.ttyWidth) return;
-    for (const char of text) {
-      if (char !== '\n' && ++this.column <= this.screen.ttyWidth) continue;
-      this.column = 0;
-      ++this.row;
+    const visible = strip(text);
+    if (!visible) return;
+    this.partial = !visible.endsWith('\n');
+    const width = this.screen.ttyWidth;
+    if (!width) return;
+    for (const {segment} of graphemes.segment(visible)) {
+      if (segment === '\n' || segment === '\r\n') {
+        this.column = 0;
+        ++this.row;
+      } else if (segment === '\r') this.column = 0;
+      else if (segment === '\b') this.column = Math.max(0, this.column - 1);
+      else if (segment === '\t') this.column = Math.min(width, this.column + 8 - this.column % 8);
+      else if (!/[\x00-\x1f\x7f-\x9f]/.test(segment)) {
+        const size = cells(segment);
+        if (this.column + size > width) {
+          this.column = 0;
+          ++this.row;
+        }
+        this.column += size;
+      }
     }
   }
   put(entity, text, prefix) {

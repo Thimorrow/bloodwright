@@ -1057,23 +1057,21 @@ class WorkerSession {
           }
         } else {
           if (project) {
-            output = attemptDirectory(info, project, specFile);
-            // Titles such as "a b" and "a-b" share one name, and so do a-b.spec.ts and a/b.spec.ts.
-            // The first test of a run keeps it, later ones get their own, so that no test removes the files of another.
-            const base = output;
+            // Reserve the destination itself. The filesystem decides which
+            // spellings alias one another, even across projects and workers.
+            const base = attemptDirectory(info, project, specFile);
             mkdirSync(dirname(base), {recursive:true});
-            const namespace = realpathSync(dirname(base));
             for (let n = 0; ; ++n) {
-              const claim = join(project.claimDir ?? project.resultsDir, 'output-' + fileHash(join(namespace, basename(output))));
-              try { writeFileSync(claim, info.testId, {flag:'wx'}); break; }
+              const suffix = n ? '-' + fileHash(info.testId).slice(0, 5) + (n > 1 ? '-' + (n - 1) : '') : '';
+              const candidate = base + suffix;
+              try { mkdirSync(candidate); }
               catch (error) {
-                if (error.code !== 'EEXIST') throw error;
-                if (readFileSync(claim, 'utf8') === info.testId) break;
-                output = base + '-' + fileHash(info.testId).slice(0, 5) + (n ? '-' + n : '');
+                if (error.code === 'EEXIST') continue;
+                throw error;
               }
+              info._ownOutput = output = candidate;
+              break;
             }
-            info._ownOutput = output;
-            mkdirSync(output, {recursive:true});
           } else {
             const root = resolvePath('test-results'), label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
             mkdirSync(root, {recursive:true});
