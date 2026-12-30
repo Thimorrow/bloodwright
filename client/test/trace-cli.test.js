@@ -292,6 +292,27 @@ async function createSyntheticZip(dir) {
   return { zipPath, reqSha, resSha, pngBytes, attachmentBytes, cssBody };
 }
 
+test('a browser action keeps the source stack of its matching runner step', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'bw-trace-stack-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const zip = new ZipWriter();
+  const stack = [{file:'a.spec.ts', line:12, column:3}];
+  for (const [file, kind] of [['test.trace','Test'], ['0-trace.trace','Frame']]) {
+    const events = [
+      {type:'context-options', version:8, origin:kind === 'Test' ? 'testRunner' : 'library', wallTime:1, monotonicTime:0},
+      {type:'before', callId:'click@1', startTime:1, class:kind, method:'click', stack:kind === 'Test' ? stack : undefined},
+      {type:'after', callId:'click@1', endTime:2, error:{message:'timed out'}},
+    ];
+    await zip.add(file, Buffer.from(events.map(event => JSON.stringify(event)).join('\n')));
+  }
+  const path = join(dir, 'trace.zip');
+  writeFileSync(path, Buffer.concat([...zip.output()]));
+  await openTrace(path, dir);
+  const {model} = await loadTrace(dir);
+  assert.equal(model.actions.length, 1);
+  assert.deepEqual(model.errorDescriptors[0].stack, stack);
+});
+
 function writeDiagnosticTrace(dir) {
   const tracePath = join(dir, 'diagnostic.trace');
   writeFileSync(tracePath, [

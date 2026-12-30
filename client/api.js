@@ -12,13 +12,13 @@ import { hooks } from './instrumentation.js';
 import { BrowserCookies, cookieChanges, CookieJar, loadStorageState } from './api-cookies.js';
 import { acquirePool } from './api-worker.js';
 import { normalizeProxySettings } from './proxy.js';
+import { PLAYWRIGHT_VERSION } from './version.js';
 
 const DEFAULT_API_DRIVER = fileURLToPath(new URL('../api/api', import.meta.url));
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_REDIRECTS = 20;
 
-// The Playwright release this client is compatible with.
-export const PLAYWRIGHT_VERSION = '1.66.1';
+export { PLAYWRIGHT_VERSION };
 const CLOSED_MESSAGE = 'Target page, context or browser has been closed';
 
 function hasHeaderCI(headers, targetName) {

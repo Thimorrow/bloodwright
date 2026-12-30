@@ -78,6 +78,8 @@ struct ProjectTitle {
     locks: Vec<str>
     worker: str
     unit: str = ""
+    retries: Option<u32> = .None
+    repeats: Vec<u64> = []
 }
 
 @derive(std.Json)
@@ -132,8 +134,9 @@ fn append_project_jobs(options: Options, move files: Vec<ProjectFile>, mut jobs:
         for engine in engines {
             for repeat in 0..options.repeat_each.to_u64() {
                 for title in file.titles {
+                    if !title.repeats.is_empty() && !title.repeats.contains(repeat) { continue }
                     if selected(options, file.path, title.title) {
-                        jobs.push(.Run {repeat, path:file.path.clone(), browser:engine.clone(),
+                        jobs.push(.Run {repeat, retries:title.retries, path:file.path.clone(), browser:engine.clone(),
                             title:title.title.clone(), locks:title.locks.clone(), worker:title.worker.clone(),
                             unit:if options.file_workers { "" } else { title.unit.clone() }})
                     }
@@ -147,6 +150,19 @@ priv fn project_jobs(options: Options) -> Vec<Job> needs { std.sys.Process, std.
     let jobs: Vec<Job> = []
     let paths = project_paths(options, mut jobs)
     if paths.is_empty() { return move jobs }
+    // Isolated tests must not share module state during discovery either.
+    if !options.reuse_browser {
+        for file in paths {
+            let files = try { file_catalog([file.clone()])? } catch {
+                std.sys.IoError {kind, path} => {
+                    jobs.push(.DiscoveryError {path:file.clone(), error:if path.is_empty() { kind.message() } else { path.clone() }})
+                    continue
+                }
+            }
+            append_project_jobs(options, move files, mut jobs)
+        }
+        return move jobs
+    }
     let files = try { file_catalog(paths)? } catch {
         std.sys.IoError {kind, path} => {
             jobs.push(.DiscoveryError {path:paths[0].clone(), error:if path.is_empty() { kind.message() } else { path.clone() }})

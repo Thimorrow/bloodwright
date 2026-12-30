@@ -13,37 +13,6 @@ function cases(suite, prefix = []) {
 const duration = test => test.results.reduce((n, r) => n + r.duration, 0);
 const message = error => error ? diagnosticText(error) : '';
 
-export function junitReport(report, options = {}) {
-  const groups = report.suites.map(s => ({name:s.file, tests:cases(s)}));
-  if (report.errors.length) groups.push({name:'Run errors',tests:report.errors.map(error =>
-    ({title:error.message, status:'unexpected', results:[{error, duration:0, stdout:[],stderr:[],attachments:[]}]}))});
-  const attrs = tests => 'tests="' + tests.length + '" failures="' + tests.filter(t => t.status === 'unexpected').length +
-    '" skipped="' + tests.filter(t => t.status === 'skipped').length + '" errors="0"';
-  const lines = ['<?xml version="1.0" encoding="UTF-8"?>',
-    '<testsuites ' + attrs(groups.flatMap(g => g.tests)) + ' time="' + report.stats.duration/1000 + '">'];
-  for (const {name, tests} of groups) {
-    lines.push('<testsuite name="' + escape(name) + '" ' + attrs(tests) + ' time="' + tests.reduce((n,t) => n+duration(t),0)/1000 + '">');
-    for (const test of tests) {
-      const prefix = options.includeProjectInTestName && test.projectName ? '[' + test.projectName + '] ' : '';
-      lines.push('<testcase name="' + escape(prefix+test.title) + '" classname="' + escape(name) + '" time="' + duration(test)/1000 + '">');
-      if (test.status === 'skipped') lines.push('<skipped/>');
-      if (test.status === 'unexpected') {
-        const error = test.results.at(-1)?.error;
-        lines.push('<failure message="' + escape(error?.message ?? test.title) + '">' + escape(message(error)) + '</failure>');
-      }
-      for (const type of ['out','err']) {
-        const text = test.results.flatMap(r => r['std' + type].map(v => v.text));
-        if (type === 'out') for (const r of test.results)
-          for (const a of r.attachments) if (a.path) text.push('\n[[ATTACHMENT|' + a.path + ']]\n');
-        if (text.length) lines.push('<system-' + type + '>' + escape(text.join('')) + '</system-' + type + '>');
-      }
-      lines.push('</testcase>');
-    }
-    lines.push('</testsuite>');
-  }
-  return [...lines,'</testsuites>',''].join('\n');
-}
-
 const labels = {unexpected:'Failed', flaky:'Flaky', skipped:'Skipped', expected:'Passed'};
 function attachment(item) {
   // No file: links, external fetches, or active markup from test attachments.

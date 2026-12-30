@@ -631,6 +631,18 @@ export async function loadTrace(cwd = process.cwd()) {
   if (startTime === Infinity) startTime = 0;
   if (endTime === -Infinity) endTime = startTime;
 
+  // The runner lists browser actions among its steps. Both carry the same identifier.
+  const browserActions = new Map(actionsList.filter(action => action.class !== 'Test').map(action => [action.callId, action]));
+  const kept = actionsList.filter(action => {
+    const twin = action.class === 'Test' && browserActions.get(action.callId);
+    if (!twin) return true;
+    if (!twin.stack?.length && action.stack?.length) twin.stack = action.stack;
+    for (const key of ['parentId', 'error', 'attachments']) twin[key] ??= action[key];
+    return false;
+  });
+  actionsList.length = 0;
+  for (const action of kept) actionsList.push(action);
+
   // Map snapshotName -> snapshot index for fast phase lookup.
   // Keep the first (main frame) snapshot when multiple frames share a phase,
   // or prefer `isMainFrame: true` if explicitly marked.

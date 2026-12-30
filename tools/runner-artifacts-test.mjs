@@ -43,9 +43,9 @@ try {
   const first = run([]);
   assert.deepEqual(first.stats,{expected:2, unexpected:0, flaky:1});
   const [failed, passed] = first.specs[0].attempts;
-  assert.deepEqual(failed.attachments.map(a => a.name), ['trace','screenshot']);
+  assert.deepEqual(failed.attachments.map(a => a.name), ['screenshot','error-context','trace']);
   for (const attempt of [passed,...first.specs.slice(1).flatMap(s => s.attempts)]) assert.deepEqual(attempt.attachments, []);
-  const [trace, image] = failed.attachments;
+  const [image, , trace] = failed.attachments;
   assert.deepEqual(readFileSync(image.path).subarray(0,8),Buffer.from('89504e470d0a1a0a','hex'));
   execFileSync('python3',['-c', [
     'import json,sys,zipfile',
@@ -56,10 +56,10 @@ try {
     ' assert any(event["type"]=="screencast-frame" for event in events)',
   ].join('\n'),trace.path]);
   const json = JSON.parse(readFileSync(join(dir,'results.json'),'utf8'));
-  assert.equal(json.suites[0].suites[0].specs[0].tests[0].results[0].attachments[0].path,trace.path);
+  assert.equal(json.suites[0].suites[0].specs[0].tests[0].results[0].attachments[2].path,trace.path);
   assert.match(readFileSync(join(dir,'report/index.html'),'utf8'), /download="trace.zip"/);
   const retry = run(['--reuse-browser','--trace=on-first-retry','--output=retry','-g','retry without']);
-  assert.deepEqual(retry.specs[0].attempts.map(a=>a.attachments.map(f=>f.name)), [['screenshot'],['trace']]);
+  assert.deepEqual(retry.specs[0].attempts.map(a=>a.attachments.map(f=>f.name)), [['screenshot','error-context'],['trace']]);
   assert.equal(readdirSync(join(dir,'retry')).length,2);
   // Both changes of worker options must take effect, including the
   // transition back to a normal context in the same spec file.
@@ -146,20 +146,28 @@ try {
   const manual = run([]);
   const archives = manual.specs[0].attempts[0].attachments.filter(a => a.name === 'trace');
   // The fixture, browser.newContext() and browser.newPage() each own a context.
-  assert.equal(archives.length,3);
-  assert.equal(new Set(archives.map(a => a.path)).size,3);
+  // Like Playwright, one archive carries the recordings of all of them.
+  assert.equal(archives.length,1);
   execFileSync('python3',['-c', [
     'import json,sys,zipfile',
     'pages=set()',
-    'for path in sys.argv[1:]:',
-    ' with zipfile.ZipFile(path) as archive:',
-    '  assert archive.testzip() is None',
-    '  events=[json.loads(line) for line in archive.read("trace.trace").splitlines()]',
-    '  actions=[e for e in events if e.get("method") == "evaluateExpression"]',
+    'with zipfile.ZipFile(sys.argv[1]) as archive:',
+    ' assert archive.testzip() is None',
+    ' read=lambda name: [json.loads(line) for line in archive.read(name).splitlines()]',
+    ' for n in range(3):',
+    '  actions=[e for e in read(f"{n}-trace.trace") if e.get("method") == "evaluateExpression"]',
     '  assert len(actions) == 1',
     '  pages.add(actions[0]["pageId"])',
+    ' steps={e["callId"]: e for e in read("test.trace") if e["type"] == "before"}',
+    ' hooks=[e["callId"] for e in steps.values() if e.get("title") == "Before Hooks"]',
+    ' assert len(hooks) == 1 and any(e.get("parentId") == hooks[0] for e in steps.values())',
     'assert len(pages) == 3',
-  ].join('\n'), ...archives.map(a => a.path)]);
+  ].join('\n'), archives[0].path]);
+  // The trace commands list an action of both recordings once.
+  const cli = (...args) => execFileSync(process.execPath, [join(process.cwd(),'client/cli/main.js'),'trace',...args], {cwd:dir, encoding:'utf8'});
+  cli('open', archives[0].path);
+  const listed = JSON.parse(cli('actions','--json')).filter(action => action.title.startsWith('Evaluate'));
+  assert.equal(listed.length,3,JSON.stringify(listed));
   // Videos and proxies reach the context fixture in every installed browser.
   const engines = ['chromium','firefox','webkit'].filter(name => process.env[name.toUpperCase()]);
   writeFileSync(join(dir,'playwright.config.ts'), `
@@ -195,9 +203,9 @@ try {
   assert.deepEqual(recorded.stats, {expected:engines.length, unexpected:0, flaky:engines.length});
   for (const {title, attempts} of recorded.specs) {
     const [failed, passed] = attempts.map(a => a.attachments);
-    assert.deepEqual(failed.map(a => a.name), title === 'two pages' ? ['video','video'] : []);
+    assert.deepEqual(failed.map(a => a.name), title === 'two pages' ? ['video','video','error-context'] : []);
     assert.deepEqual(passed ?? [], []);
-    for (const {path, contentType} of failed) {
+    for (const {path, contentType} of failed.slice(0, 2)) {
       assert.equal(contentType, 'video/webm');
       assert.equal(readFileSync(path).subarray(0,4).toString('hex'), '1a45dfa3');
     }

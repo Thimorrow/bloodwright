@@ -121,12 +121,13 @@ export async function writeBlob(file, report, local, run) {
         emit('onAttach', {...key, attachments});
       }
       emit('onTestEnd', {test:{testId, expectedStatus:test.expectedStatus, annotations:test.annotations,
-        timeout:projects.find(p => p.id === test.projectId).timeout}, result:{id, status, duration, errors, annotations:result.annotations}});
+        timeout:projects.find(p => p.id === test.projectId).timeout}, result:{id, status, duration, errors, unexpected:result.unexpected, annotations:result.annotations}});
     }
   }
-  for (const error of report.errors) emit('onError', {error});
+  for (const {worker, ...error} of report.errors)
+    emit('onError', {error, workerInfo:worker && {workerIndex:worker.workerIndex, parallelIndex:worker.parallelIndex, projectId:worker.project.id, projectName:worker.project.name}});
   emit('onEnd', {result:{startTime:Date.parse(report.stats.startTime), duration:report.stats.duration,
-    status:report.stats.unexpected || report.errors.length ? 'failed' : 'passed'}});
+    status:run?.status ?? report.runStatus ?? (report.stats.unexpected || report.errors.length ? 'failed' : 'passed')}});
   zip.addBuffer(Buffer.from(messages.join('\n') + '\n'), 'report.jsonl');
   mkdirSync(dirname(file), {recursive:true});
   const done = pipeline(zip.outputStream, createWriteStream(file));
@@ -202,6 +203,8 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
   const machines = [], projects = [], usedProjectIds = new Set(), suites = [], errors = [], seen = new Set();
   const stats = {expected:0, unexpected:0, flaky:0, skipped:0};
   const streams = {stdout:[], stderr:[]};
+  let runStatus = 'passed';
+  const severity = ['passed', 'interrupted', 'timedout', 'failed'];
   let start = Infinity, end = -Infinity, attemptOrder = 0, workers = 0, workerIndexes = 0, rootDir, mergedConfig, primaryPathSep;
   for (const file of files) {
     status('extracting: ' + (outputDir ? relative(dirname(outputDir), file) : basename(file)));
@@ -300,6 +303,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       }
     }
     let begun = false;
+    const own = new Map();
     for (const {method, params:p} of events.slice(2, -1)) {
       if (method === 'onProject' && !begun) {
         const {suites, webServer: _webServer, ...project} = p.project;
@@ -313,15 +317,23 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
         if (project.snapshotDir) project.snapshotDir = resolveDir(rootDir, project.snapshotDir);
         project.webServer = [];
         projects.push(project);
+        own.set(baseId, project);
         collect(suites, null, project);
       } else if (method === 'onBegin' && !begun) begun = true;
       else if (method === 'onError') {
         const err = patchError(p.error, foreign, sourceRoot, override);
+        // IDs in the archive precede any suffix added to avoid a collision across shards.
+        const project = p.workerInfo && (p.workerInfo.projectId !== undefined
+          ? own.get(p.workerInfo.projectId)
+          : [...own.values()].find(project => project.name === p.workerInfo.projectName));
+        const workerIndex = p.workerInfo?.workerIndex >= 0 ? p.workerInfo.workerIndex + firstWorker : p.workerInfo?.workerIndex;
+        if (workerIndex >= 0) workerIndexes = Math.max(workerIndexes, workerIndex + 1);
+        const worker = project && {worker:{workerIndex, parallelIndex:p.workerInfo.parallelIndex, project}};
         errors.push(errorPrefix ? {
-          ...err,
+          ...err, ...worker,
           ...(err.message !== undefined && {message:errorPrefix + err.message}),
           ...(err.stack !== undefined && {stack:errorPrefix + err.stack}),
-        } : err);
+        } : {...err, ...worker});
       } else if (method === 'onStdIO' && !p.testId && !p.resultId && ['stdout','stderr'].includes(p.type)) {
         streams[p.type].push(p.isBase64 ? {buffer:p.data} : {text:p.data});
       } else if (method === 'onTestBegin' && begun) {
@@ -348,6 +360,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
           const patchedErrors = (errors ?? []).map(error => patchError(error, foreign, sourceRoot, override));
           const annotations = patchAnnotations(p.result.annotations ?? p.test.annotations ?? test.annotations, foreign, sourceRoot, override);
           if (attachments?.length) materializeAttachments(attachments, result);
+          if (p.result.unexpected) result.unexpected = true;
           Object.assign(result, {status, duration, errors:patchedErrors, error:patchedErrors[0], annotations});
           Object.assign(test, {expectedStatus:p.test.expectedStatus, annotations});
           active.delete(id);
@@ -380,6 +393,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
     }
     if (!begun || active.size || steps.size) throw Error('Incomplete blob events');
     const run = events.at(-1).params.result;
+    if (severity.indexOf(run.status) > severity.indexOf(runStatus)) runStatus = run.status;
     machines.push({startTime:run.startTime, duration:run.duration, tag:settings.tags ?? [],
       shardIndex:meta.params.shard?.current ?? settings.shard?.current});
     start = Math.min(start, run.startTime);
@@ -397,7 +411,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       webServer: null,
       ...(primaryPathSep && {pathSeparator: primaryPathSep}),
     },
-    suites, errors, machines, ...streams,
+    suites, errors, machines, runStatus, ...streams,
     stats:{...stats, startTime:new Date(start).toISOString(), duration:end - start},
   };
   for (const {spec, test} of cases(report)) {
@@ -408,7 +422,7 @@ export async function mergeBlobs(files, outputDir, {rootDir:override, onStatus, 
       continue;
     }
     const attempts = test.results.filter(r => r.status !== 'skipped' && r.status !== 'interrupted');
-    const matches = attempts.filter(r => r.status === test.expectedStatus).length;
+    const matches = attempts.filter(r => !r.unexpected && r.status === test.expectedStatus).length;
     test.status = !attempts.length ? 'skipped' : !matches ? 'unexpected' : matches === attempts.length ? 'expected' : 'flaky';
     if (test.status === 'unexpected') spec.ok = false;
     ++report.stats[test.status];

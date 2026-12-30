@@ -363,9 +363,19 @@ function buildTestRunnerTrace(info, result, effective, existingNames, clockOffse
   };
 }
 
-function writeAugmentedZip(sourcePath, destination, info, result, effective, requests = []) {
+// Every context of a test has its own recording. Only their event files share names.
+function mergeTraces(paths) {
+  const entries = new Map();
+  for (const [index, path] of paths.entries()) for (const {name, body} of readZipEntriesSync(readFileSync(path))) {
+    const unique = paths.length > 1 && /^trace\.[a-z]+$/.test(name) ? index + '-' + name : name;
+    if (!entries.has(unique)) entries.set(unique, {name:unique, body});
+  }
+  return [...entries.values()];
+}
+
+function writeAugmentedZip(sourcePaths, destination, info, result, effective, requests = []) {
   try {
-    const existing = sourcePath ? readZipEntriesSync(readFileSync(sourcePath)) : [];
+    const existing = mergeTraces(sourcePaths);
     // Resources are named after their content. A page may have loaded the same.
     const present = new Set(existing.map(entry => entry.name));
     existing.push(...requests.filter(entry => !present.has(entry.name)));
@@ -377,7 +387,14 @@ function writeAugmentedZip(sourcePath, destination, info, result, effective, req
     mkdirSync(dirname(destination), {recursive:true});
     writeFileSync(destination, buildZipSync(entries));
   } catch {
-    if (sourcePath) copyFileSync(sourcePath, destination);
+    if (!sourcePaths.length) return;
+    // Keep every context when the combined archive exceeds the ZIP limits.
+    mkdirSync(dirname(destination), {recursive:true});
+    for (const [index, path] of sourcePaths.entries()) {
+      const target = index ? info.outputPath('trace-' + (index + 1) + '.zip') : destination;
+      copyFileSync(path, target);
+      if (index) info.attachments.push({name:'trace', contentType:'application/zip', path:target});
+    }
   }
 }
 
@@ -385,6 +402,11 @@ export function validateCaptures(use) {
   normalize(use.trace, recordingModes, 'trace');
   videoOptions(use.video);
   normalize(use.screenshot, screenshotModes, 'screenshot');
+}
+
+function captureFolder(dir) {
+  mkdirSync(dir, {recursive:true});
+  return mkdtempSync(join(dir, 'capture-'));
 }
 
 // The caller can supply a folder which outlives the test, for its worker.
@@ -398,7 +420,7 @@ export function captures(info, dir, artifacts) {
   const prefix = artifacts ? randomUUID() + '-' : '';
   let traceConfig;
   const stage = (name, contentType, file, retain) => {
-    folder ??= mkdtempSync(join(dir, 'capture-'));
+    folder ??= captureFolder(dir);
     const path = join(folder, prefix + file);
     pending.push({name, contentType, file, path, retain});
     return path;
@@ -415,7 +437,7 @@ export function captures(info, dir, artifacts) {
     return recordsTrace = records(normalized.mode, info.retry);
   };
   return {
-    artifactsDir() { return folder ??= mkdtempSync(join(dir, 'capture-')); },
+    artifactsDir() { return folder ??= captureFolder(dir); },
     // Also decides for tests which never create a browser context.
     configure(trace) { settings(trace); },
     isTracing() { return recordsTrace; },
@@ -436,7 +458,7 @@ export function captures(info, dir, artifacts) {
           if (show.actions) context.on('page', page => { page.screencast.showActions(show.actions).catch(() => {}); });
           if (show.test) await showTestTitle(context, info, show.test);
         },
-        options:{...options, dir:folder ??= mkdtempSync(join(dir, 'capture-'))},
+        options:{...options, dir:folder ??= captureFolder(dir)},
         follow: context => context.on('page', page => pages.push(page)),
         async save() {
           for (const page of pages) {
@@ -518,18 +540,17 @@ export function captures(info, dir, artifacts) {
       const rawTrace = traceConfig ?? info.project?.use?.trace;
       const effective = rawTrace !== undefined ? normalize(rawTrace, recordingModes, 'trace') : undefined;
       let first;
-      for (const {file, name, contentType, path, retain} of pending) {
+      for (const {name, contentType, path, retain} of pending) {
         if (name !== 'trace' || (!retain && result.ok)) continue;
-        const destination = info.outputPath(file);
-        if (first) copyFileSync(path, destination);
-        else first = {path, destination, effective};
-        info.attachments.push({name, contentType, path:destination});
+        if (first) { first.paths.push(path); continue; }
+        first = {paths:[path], destination:info.outputPath('trace.zip'), effective};
+        info.attachments.push({name, contentType, path:first.destination});
       }
       if (!first && effective &&
         info.status !== 'skipped' &&
         records(effective.mode, info.retry) &&
         (retains(effective.mode, info.retry) || !result.ok)) {
-        first = {destination:info.outputPath('trace.zip'), effective};
+        first = {paths:[], destination:info.outputPath('trace.zip'), effective};
         info.attachments.push({name:'trace', contentType:'application/zip', path:first.destination});
       }
       firstTrace = first;
@@ -540,7 +561,7 @@ export function captures(info, dir, artifacts) {
       try {
         const first = firstTrace;
         firstTrace = undefined;
-        if (first) writeAugmentedZip(first.path, first.destination, info, result, first.effective,
+        if (first) writeAugmentedZip(first.paths, first.destination, info, result, first.effective,
           [...requestFiles].map(([name, body]) => ({name, body})));
       } finally {
         if (artifacts) for (const {path} of pending) rmSync(path, {force:true});

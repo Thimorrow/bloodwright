@@ -1,14 +1,16 @@
 // The Blood parent owns discovery, browser matrix, retries, deadlines and reporting.
 // This process only loads user JS/TS and invokes a selected callback with fixtures.
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { isUtf8 } from 'node:buffer';
+import { StringDecoder } from 'node:string_decoder';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
-import { resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
-import { attemptDirectory } from './test-artifacts.js';
+import { join, resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
+import { attemptDirectory, reserveAttemptDirectory } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -33,11 +35,16 @@ import {
   traceLiveRequests,
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
-import { testId, writeCatalog, writeAttempt } from './project-results.mjs';
+import { readRecord, recordPath, testId, writeAttempt } from './project-results.mjs';
+import { maxRetries, retryLimit } from './project-config.mjs';
+import { trackImports } from './project-select.mjs';
+import { allTags, entryRetries, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
 import { groupedErrors, withSoftAssertions } from './expect.js';
 import { FixtureRunner, isWorkerTeardown } from './fixtures.js';
-import { CallbackClock, CallbackTimeout, captureWorkerErrors, runCallback } from './test-clock.js';
+import { fixtureProblems } from './fixture-validation.js';
+import { captureChildOutput } from './child-output.mjs';
+import { CallbackClock, CallbackTimeout, INTERRUPTED, captureWorkerErrors, runCallback } from './test-clock.js';
 import { chromium, firefox, webkit, blood, request as lazyRequest, fixtureBrowsers } from './browser-types.js';
 import { errors as clientErrors } from './errors.js';
 import { devices as clientDevices } from './third_party/device-descriptors.js';
@@ -56,6 +63,7 @@ const EXIT_EXPECTED_FAILURE = 78;
 const EXIT_UNEXPECTED_PASS = 79;
 const EXIT_WORKER_ERROR = 80;
 const EXIT_NO_RETRY = 81;
+const EXIT_FINAL_UNEXPECTED_PASS = 82;
 
 const [path, action, title, engine, retry] = process.argv.slice(2);
 // A standby worker starts on one of the package's own modules, wherever the
@@ -166,7 +174,78 @@ delete process.env.BLOOD_TEST_TSCONFIG;
 // comparison keeps the complete inspected error for its triage.
 const sources = new Map();
 const hostFrames = [import.meta.dirname, pathToFileURL(import.meta.dirname).href];
-const { serialize } = diagnostics(sources, frame => !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const { serialize:serializeError, flatten, box } = diagnostics(sources, frame => /^\s*at /.test(frame) && !/\(?node:/.test(frame) && !hostFrames.some(path => frame.includes(path + '/')));
+const serialize = error => plainTimeout(serializeError(error));
+const user = userFrames(path => path.startsWith(sep) !== (process.platform === 'win32') && !path.startsWith(import.meta.dirname + sep) &&
+  !path.includes(sep + 'node_modules' + sep));
+
+// Captures of the current attempt, for the lifetime of this worker.
+const artifactsDir = project && join(project.outputDir, '.playwright-artifacts-' + Number(process.env.TEST_WORKER_INDEX || 0));
+if (project && action !== 'list') process.once('exit', () => {
+  try { rmdirSync(artifactsDir); } catch { /* Never used. */ }
+});
+
+// Reporters follow a configured project through this journal.
+let pendingStep;
+function journal(event) {
+  if (!project?.liveFile) return;
+  const step = pendingStep?.();
+  pendingStep = undefined;
+  appendFileSync(project.liveFile, (step ? JSON.stringify(step) + '\n' : '') + (event ? JSON.stringify(event) + '\n' : ''));
+}
+
+function reportAttempt(info, trace) {
+  const {testId, retry, workerIndex, parallelIndex} = info;
+  const records = new WeakMap();
+  let count = 0;
+  const attachment = ({body, ...item}) => ({...item, body:body?.toString('base64')});
+  Object.defineProperty(info, '_userLocation', {value:user.location});
+  Object.defineProperty(info, '_userFrames', {value:user.frames});
+  info._reportError = serialize;
+  info._boxError = box;
+  Object.defineProperty(info, '_stepBoundary', {value(step, phase, parent) {
+    if (!project.reportSteps) return;
+    if (phase === 'begin') {
+      records.set(step, ++count);
+      const id = count;
+      if (pendingStep) journal();
+      // The caller still completes the new step, for example with its target.
+      const flush = pendingStep = () => {
+        const {title, subtitle, params, category, location, startTime} = step;
+        return {type:'step', testId, retry, id, parent:records.get(parent), title, subtitle, params, category, location, startTime};
+      };
+      queueMicrotask(() => { if (pendingStep === flush) journal(); });
+    } else {
+      const {title, location, duration, error, annotations} = step;
+      journal({type:'stepEnd', testId, retry, id:records.get(step), title, location, duration, error, annotations});
+    }
+  }});
+  // A trace names its actions after the steps of the test.
+  if (project.reportSteps || (trace?.mode ?? trace ?? 'off') !== 'off') reportSteps(info, user, serialize);
+  Object.defineProperty(info, '_tracing', {value:{artifactsDir() {
+    mkdirSync(artifactsDir, {recursive:true});
+    return artifactsDir;
+  }}});
+  const reported = new Set();
+  Object.defineProperty(info, '_attachErrorContext', {value(errors) {
+    // Each later hook repeats the summary of the attempt with its own errors.
+    for (const error of errors) reported.add(error);
+    const details = flatten(failures([...reported])).map(plainTimeout);
+    if (!details.some(detail => detail.message)) return;
+    info._captures.collect({ok:false});
+    const path = info.outputPath('error-context.md');
+    writeFileSync(path, errorContext(info, info.location ?? details[0]?.location, details.map(error => diagnosticText(error)).join('\n')));
+    // The trace viewer needs a step. Reporters receive the attachment with the result.
+    const step = info._captures.isTracing() ? info._reportStep('test.attach', 'Attach "error-context"', null, null) : undefined;
+    const attach = () => info.attachments.push({name:'error-context', contentType:'text/markdown', path});
+    if (step) runWithTestContext({info, steps:[], activeStep:step.record}, attach);
+    else attach();
+    step?.end();
+  }});
+  trackAttachments(info, (items, step) =>
+    journal({type:'attach', testId, retry, step:records.get(step), attachments:items.map(attachment)}));
+  journal({type:'begin', testId, retry, workerIndex, parallelIndex, startTime:new Date(info._startedAt)});
+}
 
 // Soft assertions and several independent failures arrive in one
 // AggregateError. List the failures themselves.
@@ -461,7 +540,7 @@ function parallelUnits(entries) {
     if (suite) return 'suite ' + suite.id;
     return entry.scopes.some(scope => scope.beforeAll.length || scope.afterAll.length) ? 'hooks' : 'test';
   };
-  const size = Math.ceil(entries.filter(entry => kind(entry) === 'hooks').length / (project?.workers || project?.config?.workers || 1));
+  const size = Math.ceil(entries.filter(entry => kind(entry) === 'hooks').length / (project?.workerCount || project?.workers || project?.config?.workers || 1));
   let tests = 0, hooks = 0;
   const units = entries.map(entry => {
     const unit = kind(entry);
@@ -483,21 +562,55 @@ function parallelUnits(entries) {
   return units;
 }
 
-function projectTitles(titles) {
-  const matchers = Object.fromEntries(Object.entries(project.filters).map(([key, patterns]) =>
-    [key, patterns.map(([source, flags]) => new RegExp(source, flags))]));
-  return titles.filter(title => {
-    const entry = registry.get(title);
-    const positions = project.locations?.[specFile];
-    if (positions && !positions.some(({line, column}) => [...entry.scopes, entry].some(item =>
-      item.location?.line === line && (!column || item.location.column === column)))) return false;
-    const text = [project.name, relative(project.testDir, specFile), ...entry.scopes.map(s => s.title),
-      entry.title, ...entry.scopes.flatMap(s => s.tags), ...entry.tags].filter(Boolean).join(' ');
-    const matches = patterns => patterns.some(re => { re.lastIndex = 0; return re.test(text); });
-    return (!matchers.include.length || matches(matchers.include)) && !matches(matchers.exclude) &&
-      (!matchers.cli.length || matches(matchers.cli)) && !matches(matchers.invert);
-  });
+// A forbidden .only stops the whole run. The command line explains it.
+function selectProject(modules) {
+  const files = writeCatalogs(project, modules);
+  return project.forbidOnly && files.some(file => file.focused) ? files.map(({path}) => ({path, titles:[]})) : files;
 }
+function fillCatalog(results, modules) {
+  const byPath = new Map(results.map(result => [result.path, result]));
+  for (const [i, {path, titles}] of selectProject(modules).entries()) {
+    if (!modules[i].entries.size) byPath.get(path).error = 'No test titles returned';
+    const entries = titles.map(title => modules[i].entries.get(title));
+    const units = parallelUnits(entries);
+    byPath.get(path).titles = entries.map((entry, index) => ({
+      title:titles[index], locks:declaredLocks(entry),
+      retries:maxRetries(entryRetries(project, entry)),
+      repeats:Object.keys(project.planned?.[path]?.[titles[index]] ?? {}).map(Number),
+      worker:getEffectivePool(entry, projectUse).workerSignature(), unit:units[index],
+    }));
+  }
+}
+
+const projectTitles = () => selectProject([{path:specFile, entries:registry}])[0].titles;
+
+// Point at the second test and name the place of the first one.
+// One error per wrong declaration, each with its own place in the source.
+function explainLoadError(error) {
+  const name = relative(project.rootDir, specFile);
+  const problems = error?.problems ?? error?.duplicates?.map(({title, first, second}) =>
+    'Error: duplicate test title "' + title + '", first declared in ' + name + ':' + first?.line + '\n    at ' + specFile + ':' + second.line + ':' + second.column);
+  if (!problems) return error;
+  writeFileSync(recordPath(project.resultsDir, specFile, 'problems'), JSON.stringify(problems));
+  return Object.assign(Error(), {name:'', stack:problems.join('\n')});
+}
+
+function checkFixtures() {
+  const problems = new Set();
+  for (const entry of registry.values()) {
+    for (const problem of fixtureProblems(getEffectivePool(entry, projectUse), entry, specFile, projectUse)) problems.add(problem);
+    // A project cannot switch workers inside a suite. Built-in options start a new browser instead.
+    for (const scope of entry.scopes.slice(1)) for (const options of scope.useOverrides) for (const name of Object.keys(options)) {
+      const fixture = entry.pool.get(name);
+      if (fixture?.scope === 'worker' && fixture.location)
+        problems.add('Cannot use({ ' + name + ' }) in a describe group, because it forces a new worker.\n' +
+          'Make it top-level in the test file or put in the configuration file.\n' + inspect(options));
+    }
+  }
+  if (problems.size) throw Object.assign(Error([...problems].join('\n')), {problems:[...problems]});
+}
+
+if (project?.changed) trackImports();
 
 async function loadSpec() {
   resolveProject.validate(specFile);
@@ -513,6 +626,10 @@ async function loadSpec() {
       await import(pathToFileURL(specFile).href);
     }
   } else await import(pathToFileURL(specFile).href);
+  await finishDiscovery();
+  if (!project) return;
+  checkFixtures();
+  // Checking resolves the options of test.use(), which can reveal wrong declarations.
   await finishDiscovery();
 }
 
@@ -751,6 +868,13 @@ class WorkerSession {
     }
   }
 
+  interrupt() {
+    this.interrupted = true;
+    if (!this.attemptInfo) return;
+    this.attemptInfo._abortReason = 'Test ended.';
+    this.attemptInfo._clock?.interrupt();
+  }
+
   async shutdown(info = this.lastInfo) {
     const errors = [];
     await this.closeActiveScopes(0, info, errors);
@@ -796,18 +920,22 @@ class WorkerSession {
     return withSelectorScope(async () => {
       const result = await this.runCase(title, retry, options);
       if (project) {
+        flushChildren?.();
         const info = this.lastInfo;
         info._captures.finish(result);
-        const errors = (!project.noResults || project.liveFile) ? failures(result.errors).map(error => serialize(error)) : [];
-        if (!project.noResults) writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
-        if (project.liveFile) {
-          const label = (project.name ? '[' + project.name + '] › ' : '') +
-            relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
-          const key = JSON.stringify([project.id, info.file, label, info.retry]);
-          appendFileSync(project.liveFile, JSON.stringify({key, testId:info.testId, finished:true, tags:info.tags,
-            duration:info.duration, status:info.status, expectedStatus:info.expectedStatus,
-            details:errors}) + '\n');
-        }
+        recordStop(title, result, options.repeat);
+        const interrupted = info._clock?.interrupted && info.status === 'timedOut';
+        if (interrupted) info.status = 'interrupted';
+        const errors = flatten(failures(result.errors)).map(plainTimeout).filter(error => !interrupted || !error.message?.endsWith(INTERRUPTED));
+        writeAttempt(project.resultsDir, info, this.engineName, title, errors, initialEnv);
+        const {testId, retry, duration, status, expectedStatus, annotations, timeout, attachments} = info;
+        // The MCP host has no plan and learns the full title from the event.
+        const label = project.testMcp && (project.name ? '[' + project.name + '] › ' : '') +
+          relative(project.testDir, info.file) + ':' + info.line + ':' + info.column + ' › ' + title;
+        journal({testId, retry, ...(label && {key:JSON.stringify([project.id, info.file, label, retry])}), finished:true, duration, status, expectedStatus, unexpected:info._unexpected, annotations, timeout, details:errors,
+          attachments:attachments.map(({body, ...item}) => ({...item, body:body?.toString('base64')}))});
+        const kept = project.preserveOutput !== 'never' && (project.preserveOutput !== 'failures-only' || !result.ok);
+        if (!kept && info._ownOutput) rmSync(info._ownOutput, {recursive:true, force:true});
       }
       return result;
     });
@@ -815,7 +943,7 @@ class WorkerSession {
 
   async runCase(testTitle, testRetry, { singleRun = false, nextTitle, notifySlow, repeat = 0 } = {}) {
     const entry = registry.get(testTitle);
-    if (!entry) throw new Error('Test changed since discovery: ' + testTitle);
+    if (!entry) throw new Error(project ? 'Test not found in the worker process. Make sure test title does not change.' : 'Test changed since discovery: ' + testTitle);
 
     if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !eventSuite && !pageListeners && !inlineSuite && !unitSuite && !locatorSuite && !selectorRegistration) {
       if (!this.servers) {
@@ -832,6 +960,7 @@ class WorkerSession {
     }
     if (selectorRegistration)
       this.fixtureRunner.setExternal('playwright', upstreamPlaywright((await import('../tools/reference-playwright.mjs')).playwright, this.engineName));
+    if (project?.planned) entry.planned = project.planned[specFile]?.[testTitle]?.[repeat] ?? [];
     const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,
@@ -862,18 +991,23 @@ class WorkerSession {
       info.snapshotDir = resolvePath(project.snapshotDir, relative(project.testDir, specFile) + '-snapshots');
       info.testId = testId(project, specFile, info.titlePath, repeat);
       info.title = entry.title;
+      info.tags = allTags(entry, project.config?.tags);
       info.titlePath.unshift(relative(project.testDir, specFile));
       info.line = entry.location?.line;
       info.column = entry.location?.column;
       info.timeout = entry.scopes.findLast(s => s.timeout !== undefined)?.timeout ?? project.timeout;
-      info._captures = captures(info, project.resultsDir);
+      info._captures = captures(info, artifactsDir);
       info._steps = [];
+      Object.defineProperty(info, '_rebaselines', {value:project.rebaselines});
+      reportAttempt(info, pool.get('trace')?.value);
     }
     if (project || inline) engines.selectors.setTestIdAttribute(pool.get('testIdAttribute')?.value ?? 'data-testid');
     inline?.configure(info, entry);
     if (inline) {
       const rel = info.project?.testDir ? relative(info.project.testDir, specFile) : '';
       if (rel && info.titlePath[0] !== rel) info.titlePath.unshift(rel);
+    }
+    if (inline || project) {
       if (!info._reportStep) {
         // Lightweight non-emitted step tree so step.titlePath sees enclosing
         // expect() and test.step() titles even without a custom reporter.
@@ -896,6 +1030,7 @@ class WorkerSession {
     }
     if (inline || project) {
       Object.defineProperty(info, '_clock', {value:new CallbackClock(info, this.progress, inline?.debug)});
+      if (this.interrupted) this.interrupt();
       Object.defineProperty(info, '_pendingAssertions', {value:new Set()});
       this.lastInfo = info;
     }
@@ -921,19 +1056,13 @@ class WorkerSession {
             mkdirSync(output, {recursive:true});
           }
         } else {
-          const root = project?.outputDir ?? resolvePath('test-results');
-          mkdirSync(root, {recursive:true});
-          // Private installation packages use Playwright's public artifact layout.
-          // Reserve the directory atomically so concurrent attempts never share it.
-          if (project && process.env.BLOOD_INSTALL_WORKSPACE && root.startsWith(process.env.BLOOD_INSTALL_WORKSPACE + sep)) {
-            const target = attemptDirectory(info, project, specFile);
-            if (dirname(target) === root) {
-              try { mkdirSync(target); output = target; }
-              catch (error) { if (error.code !== 'EEXIST') throw error; }
-            }
+          if (project) {
+            output = reserveAttemptDirectory(info, project, specFile);
+          } else {
+            const root = resolvePath('test-results'), label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
+            mkdirSync(root, {recursive:true});
+            output = mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
           }
-          const label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
-          output ??= mkdtempSync(resolvePath(root, label + '-' + this.engineName + '-' + info.retry + '-'));
         }
       }
       const file = resolvePath(output, ...segments);
@@ -957,6 +1086,12 @@ class WorkerSession {
           return { ok: false, errors: shutdownErrors };
         }
       }
+      return { ok: true, status: 'skipped', errors: [] };
+    }
+
+    if (project && stopRecords(entry, repeat).some(({path}) => (readRecord(path)?.title ?? testTitle) !== testTitle)) {
+      info.status = 'skipped';
+      info.duration = Date.now() - info._startedAt;
       return { ok: true, status: 'skipped', errors: [] };
     }
 
@@ -1197,7 +1332,9 @@ class WorkerSession {
               before?.end();
               if (before) info._phase = undefined;
               try {
-                await runCallback(info, 'test', () => entry.callback(testArgs, info));
+                // A bare call keeps our objects out of the stack.
+                const {callback} = entry;
+                await runCallback(info, 'test', () => callback(testArgs, info));
               } catch (error) {
                 if (error instanceof SkipSignal) {
                   skipped = true;
@@ -1298,7 +1435,7 @@ class WorkerSession {
 
       // Capture the last live page of a failed inline fixture before teardown.
       // An unavailable or already closed page must not mask the original failure.
-      if (inline && bodyError && info.expectedStatus !== 'failed' && this.browser?.isConnected()) {
+      if ((inline || project) && bodyError && info.expectedStatus !== 'failed' && this.browser?.isConnected()) {
         const page = this.browser.contexts().flatMap(context => context.pages()).findLast(page => !page.isClosed());
         if (page) {
           try { info._failureSnapshot = await page._failureAriaSnapshot({timeout:1000, signal:AbortSignal.timeout(1000)}); }
@@ -1330,6 +1467,8 @@ class WorkerSession {
       }
       info._captures?.finishAllRequests?.();
 
+      const failing = () => setupErrors.length || teardownErrors.length || info.status === 'timedOut' ||
+        Boolean(bodyError) !== (info.expectedStatus === 'failed' && !skipped);
       // In single-run mode, tear down afterAll hooks, worker fixtures, and browser now
       // so teardown failures affect the single-run exit code.
       if (singleRun) {
@@ -1337,15 +1476,25 @@ class WorkerSession {
       } else if (nextTitle !== undefined) {
         // With a known group boundary, attach afterAll errors to the last
         // test of this suite rather than to the following unrelated test.
-        const retiring = setupErrors.length || teardownErrors.length || info._clock?.retire || info.status === 'timedOut' ||
-          Boolean(bodyError) !== (info.expectedStatus === 'failed');
+        const retiring = failing() || info._clock?.retire;
         const nextScopes = retiring ? [] : registry.get(nextTitle)?.scopes ?? [];
         let keep = 0;
         while (keep < this.activeScopes.length && this.activeScopes[keep] === nextScopes[keep]) ++keep;
         await this.closeActiveScopes(keep, info, teardownErrors);
       }
+      // The worker ends after a failure. Its cleanup is part of the attempt.
+      const retired = project && !singleRun && failing();
+      if (retired) await this.closeActiveScopes(0, info, teardownErrors);
       after?.end(teardownErrors[0]);
       if (after) info._phase = undefined;
+      if (retired) {
+        const cleanup = info._reportStep?.('hook', 'Worker Cleanup', undefined, null);
+        if (cleanup) info._phase = cleanup.record;
+        const errors = await this.shutdown(info);
+        teardownErrors.push(...errors);
+        cleanup?.end(errors[0]);
+        if (cleanup) info._phase = undefined;
+      }
     }
 
     info.duration = info._clock?.duration ?? Date.now() - info._startedAt;
@@ -1372,6 +1521,7 @@ class WorkerSession {
         ...teardownErrors,
       ];
       info.status = 'failed';
+      if (info.expectedStatus === 'failed') info._unexpected = true;
       info.errors = [...new Set([...allErrors, ...info.errors])];
       info.error = allErrors[0];
       for (const serialScope of getSerialScopes(entry)) {
@@ -1418,36 +1568,85 @@ class WorkerSession {
   }
 }
 
+// Text stays readable in reports, any other bytes arrive unchanged.
+function streamData(chunk, encoding) {
+  if (typeof chunk === 'string' && (typeof encoding !== 'string' || /^utf-?8$/i.test(encoding))) return {text:chunk};
+  const data = Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined);
+  return isUtf8(data) ? {text:data.toString()} : {buffer:data.toString('base64')};
+}
+
+// A failure ends its serial groups, a broken beforeAll the group it belongs to.
+// The next tests run in a new worker, so it learns from files what they lost.
+// shortcut: retries repeat only the failed test, Playwright repeats the whole serial group. Needs the scheduler.
+function stopRecords(entry, repeat = 0) {
+  return entry.scopes.map((scope, i) => ({scope, path:recordPath(project.resultsDir, 'stopped', specFile, engine, repeat, i,
+    entry.scopes.slice(0, i + 1).map(({title, location}) => [title, location?.line, location?.column]))}));
+}
+function recordStop(title, {ok, blocked}, repeat) {
+  for (const [i, {scope, path}] of stopRecords(registry.get(title), repeat).entries()) {
+    const setup = i === blocked - 1;
+    if (!ok && (setup || scope.mode === 'serial')) writeFileSync(path, JSON.stringify({title, setup}), {mode:0o600});
+    // A retry which passes frees the rest of the group.
+    else if (ok && readRecord(path)?.title === title) rmSync(path);
+  }
+}
+
+let flushChildren;
+
 // A reused worker keeps the JS module and browser, never a test context.
 // Keep user logs out of the parent protocol, even for callbacks that run late.
 async function serve() {
   const signalExit = process.stderr.write.bind(process.stderr);
   const write = process.stdout.write.bind(process.stdout);
   const logs = new AsyncLocalStorage();
-  let activeOutput;
+  let activeOutput, session;
+  // Late output still belongs to the attempt which caused it.
+  const owners = new WeakMap();
+  // Keep the journal byte-exact. Only the compact report decodes chunks to text.
+  const decoders = new WeakMap();
+  function flushText(output) {
+    for (const [stream, decoder] of Object.entries(decoders.get(output) ?? {}))
+      output[stream] += decoder.end().slice(0, Math.max(0, 262144 - output[stream].length));
+    decoders.delete(output);
+  }
   for (const stream of ['stdout', 'stderr']) {
     const original = process[stream].write.bind(process[stream]);
     process[stream].write = (chunk, encoding, callback) => {
       const current = isWorkerTeardown() ? activeOutput : logs.getStore();
       if (inline && (!current || current === activeOutput)) inline.log(stream, chunk, encoding, !!current);
+      if (!current && project?.liveFile) {
+        if (!project.liveQuiet) journal({stream, ...streamData(chunk, encoding)});
+        const done = typeof encoding === 'function' ? encoding : callback;
+        if (done) queueMicrotask(done);
+        return true;
+      }
       if (!current && !inline) {
         return stream === 'stderr'
           ? original(chunk, encoding, callback)
           : process.stderr.write(chunk, encoding, callback);
       }
       if (!inline && current && current[stream].length < 262144) {
-        const text = String(chunk).slice(0, 262144 - current[stream].length);
-        current[stream] += text;
-        if (project?.liveFile && !project.liveQuiet)
-          appendFileSync(project.liveFile, JSON.stringify({stream,text}) + '\n');
+        const remaining = 262144 - current[stream].length;
+        const bounded = typeof chunk === 'string' ? chunk.slice(0, remaining) : chunk.subarray(0, remaining);
+        if (!decoders.has(current)) decoders.set(current, {});
+        const decoder = decoders.get(current)[stream] ??= new StringDecoder('utf8');
+        const text = typeof bounded === 'string' ? decoder.end() + bounded : decoder.write(bounded);
+        current[stream] += text.slice(0, remaining);
+        const owner = owners.get(current) ?? session?.attemptInfo;
+        if (!project?.liveQuiet) journal({stream, testId:owner?.testId, retry:owner?.retry, ...streamData(bounded, encoding)});
       }
       const done = typeof encoding === 'function' ? encoding : callback;
       if (done) queueMicrotask(done);
       return true;
     };
   }
-  // A standby worker boots without a file. Its first request names one.
-  if (path) await loadSpec();
+  if (project) flushChildren = captureChildOutput(project.resultsDir);
+  let loadError;
+  try { if (path) await loadSpec(); }
+  catch (error) {
+    if (!project) throw error;
+    loadError = {error:explainLoadError(error)};
+  }
   // A grouped worker may visit multiple files with compatible fixtures.
   // Cache their registries separately, just like their Node module instances.
   const modules = new Map();
@@ -1471,7 +1670,7 @@ async function serve() {
       for (const [title, entry] of modules.get(file)) registry.set(title, entry);
     } else await loadSpec();
   }
-  const session = new WorkerSession(engine);
+  session = new WorkerSession(engine);
   delete process.env.BLOOD_PRELAUNCH;
   if (canStart) {
     session.prelaunched = launchEnvironment();
@@ -1479,27 +1678,31 @@ async function serve() {
   }
   let closing = false;
   const workerErrors = [];
-  const stopCapture = inline && captureWorkerErrors(workerErrors);
+  const stopCapture = (inline || project) && captureWorkerErrors(workerErrors);
   if (inline) session.progress = ms => { if (!closing) write('!' + Math.min(ms, 20000) + '\n'); };
   try {
     const inputs = createInterface({ input: process.stdin, crlfDelay: Infinity });
     // The runner gives up on a test by closing the pipe before its reply.
     if (inline) inputs.on('close', () => { if (activeOutput) inline.interrupt(); });
+    if (project) process.on('SIGINT', () => {
+      session.interrupt();
+      inputs.close();
+    });
     for await (const line of inputs) {
       const request = JSON.parse(line);
       if (request.discover) {
+        if (loadError) throw loadError.error;
         let titles = inline ? inline.titles(registry) : listTitles();
         const beforeFilter = titles.length;
         if (project) {
-          if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
-          titles = projectTitles(titles);
+          titles = projectTitles();
         }
         const items = titles.map(catalogItem);
-        write(JSON.stringify({ ok: true, filtered: Boolean(beforeFilter && !items.length), titles: items }) + '\n');
+        write(JSON.stringify({ ok: true, filtered: Boolean((project || beforeFilter) && !items.length), titles: items }) + '\n');
         continue;
       }
       if (request.discoverProject) {
-        const files = [];
+        const files = [], loaded = [];
         for (const path of request.discoverProject) {
           resetRegistry();
           inline?.selectFile(path);
@@ -1513,14 +1716,8 @@ async function serve() {
             if (inline) {
               files.push({ path, titles: inline.titles(registry), error: '' });
             } else {
-              if (!project.noResults) writeCatalog(project.resultsDir, path, registry);
-              const all = listTitles();
-              const selected = projectTitles(all), units = parallelUnits(selected.map(title => registry.get(title)));
-              const titles = selected.map((title, index) => {
-                const entry = registry.get(title);
-                return { title, locks: declaredLocks(entry), worker: getEffectivePool(entry, projectUse).workerSignature(), unit: units[index] };
-              });
-              files.push({ path, titles, error: all.length ? '' : 'No test titles returned' });
+              loaded.push({path, entries:modules.get(specFile)});
+              files.push({path, titles:[], error:''});
             }
           } catch (error) {
             if (inline?.recordLoadError(error, registry))
@@ -1528,6 +1725,7 @@ async function serve() {
             else files.push({ path, titles: [], error: inspect(error, { depth: 4 }).slice(0, 65536) });
           }
         }
+        if (project) fillCatalog(files, loaded);
         write(JSON.stringify({ ok: true, files }) + '\n');
         continue;
       }
@@ -1536,6 +1734,8 @@ async function serve() {
       const output = { title: testTitle, retry: testRetry, ok: true, stdout: '', stderr: '' };
       activeOutput = output;
       try {
+        // A file can load during discovery and still fail in a worker.
+        if (loadError) throw loadError.error;
         await switchModule(file);
         // A late callback from a previous test must not extend the next attempt.
         if (project) session.progress = ms => {
@@ -1545,6 +1745,7 @@ async function serve() {
           if (activeOutput === output) write('!');
         };
         const result = await logs.run(output, () => session.invoke(testTitle, testRetry, {nextTitle: next, notifySlow, repeat}));
+        if (session.attemptInfo) owners.set(output, session.attemptInfo);
         if (result.blocked) output.blocked = result.blocked;
         if (inline) {
           if (session.lastInfo?._clock?.retire) output.retire = true;
@@ -1552,17 +1753,22 @@ async function serve() {
           output.stderr += inline.record(undefined, result.ok, result.errors, !result.ok || output.retire);
           if (!result.ok) output.retry_limit = inline.retryLimit(result.errors);
         } else if (!result.ok && session.attemptInfo?._hasNonRetriableError) output.retry_limit = 0;
+        else if (!result.ok && project) output.retry_limit = retryLimit(entryRetries(project, registry.get(testTitle)), failures(result.errors));
         if (session.browser && !session.browser.isConnected()) {
           throw new Error('A reused test closed the shared browser');
         }
         output.ok = result.ok;
         if (result.status) output.status = result.status;
+        flushText(output);
         if (!inline && result.errors.length > 0) {
           output.stderr += formatErrors(result.errors);
         }
       } catch (err) {
+        flushText(output);
         output.ok = false;
         output.stderr += inspect(err, { depth: 4 }).slice(0, 65536);
+        if (project) writeFileSync(recordPath(project.resultsDir, resolvePath(file ?? specFile), engine, testTitle, repeat ?? 0, testRetry),
+          JSON.stringify({errors:[plainTimeout(serialize(err))]}), {mode:0o600});
       }
       if (!inline) activeOutput = undefined;
       activeOutput = undefined;
@@ -1591,13 +1797,25 @@ async function serve() {
       await new Promise(resolve => signalExit('!', resolve));
       process.exit(shutdownErrors.length ? EXIT_WORKER_ERROR : process.exitCode ?? 0);
     }
-    if (shutdownErrors.length > 0) {
+    if (project) {
+      await new Promise(resolve => setImmediate(resolve));
+      flushChildren(true);
+      stopCapture();
+      shutdownErrors.push(...workerErrors);
+    }
+    if (shutdownErrors.length > 0 && project?.liveFile) {
+      const {workerIndex, parallelIndex} = session.lastInfo ?? {};
+      for (const error of flatten(failures(shutdownErrors)).map(plainTimeout))
+        journal({type:'error', error, workerIndex, parallelIndex, project:project.id});
+      process.exitCode = 1;
+    } else if (shutdownErrors.length > 0) {
       process.stderr.write(formatErrors(shutdownErrors) + '\n');
       process.exitCode = 1;
     }
     // Upstream clock fixtures leave native ticking timers in the disposable host.
+    // Timers and handles of a test which gave up must not delay the next worker either.
     // End only after fixture teardown and flushing the final protocol result.
-    if (process.env.BLOOD_UPSTREAM_REFERENCE === '1' && !project &&
+    if (project || process.env.BLOOD_UPSTREAM_REFERENCE === '1' &&
         specURL.includes('/.reference/playwright/tests/library/unit/')) {
       await new Promise(resolve => write('', resolve));
       await new Promise(resolve => signalExit('', resolve));
@@ -1659,7 +1877,7 @@ async function listProject() {
   };
   process.once('uncaughtException', handleCrash);
   process.once('unhandledRejection', handleCrash);
-  const results = [];
+  const results = [], modules = [];
   for (const path of [specFile, ...process.argv.slice(7)]) {
     if (exitingOnCrash) return;
     resetRegistry();
@@ -1670,25 +1888,16 @@ async function listProject() {
       try { await loadSpec(); }
       finally { loadingTestFile = undefined; }
       if (exitingOnCrash) return;
-      if (inline) {
-        results.push({path, titles:inline.titles(registry), error:''});
-      } else {
-        if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
-        const all = listTitles();
-        const selected = projectTitles(all), units = parallelUnits(selected.map(title => registry.get(title)));
-        const titles = selected.map((title, index) => {
-          const entry = registry.get(title);
-          return {title, locks:declaredLocks(entry), worker:getEffectivePool(entry, projectUse).workerSignature(), unit:units[index]};
-        });
-        results.push({path, titles, error:all.length ? '' : 'No test titles returned'});
-      }
+      if (project) modules.push({path, entries:new Map(registry)});
+      results.push({path, titles:inline ? inline.titles(registry) : [], error:''});
     } catch (error) {
       if (exitingOnCrash) return;
       if (inline?.recordLoadError(error, registry))
         results.push({path, titles:inline.titles(registry), error:''});
-      else results.push({path, titles:[], error:inspect(error, {depth:4}).slice(0, 65536)});
+      else results.push({path, titles:[], error:inspect(project ? explainLoadError(error) : error, {depth:4}).slice(0, 65536)});
     }
   }
+  if (project) fillCatalog(results, modules);
   // Allow already-pending unhandledRejection notifications to fire before
   // committing the catalog, without letting beforeExit runners abort discovery.
   await new Promise(resolve => setImmediate(resolve));
@@ -1717,8 +1926,7 @@ async function listBatch() {
       let titles = listTitles();
       const beforeFilter = titles.length;
       if (project) {
-        if (!project.noResults) writeCatalog(project.resultsDir, specFile, registry);
-        titles = projectTitles(titles);
+        titles = projectTitles();
       }
       const items = titles.map(catalogItem);
       results.push({ path, titles: items, filtered: Boolean(beforeFilter && !items.length), error: '' });
@@ -1742,8 +1950,7 @@ if (action === 'project-list' && (inline || project)) {
     let titles = inline ? inline.titles(registry) : listTitles();
     const beforeFilter = titles.length;
     if (project) {
-      writeCatalog(project.resultsDir, specFile, registry);
-      titles = projectTitles(titles);
+      titles = projectTitles();
     }
     if (!inline && process.argv[7] === 'catalog') titles = titles.map(catalogItem);
     process.stdout.write(beforeFilter && !titles.length ? 'null' : JSON.stringify(titles));
@@ -1755,6 +1962,8 @@ if (action === 'project-list' && (inline || project)) {
     session.ensureBrowser({}).catch(() => {});
   }
     let result;
+    const workerErrors = [];
+    if (project) captureWorkerErrors(workerErrors);
     try {
       result = await session.invoke(title, retry, { singleRun: true, repeat:Number(process.argv[7] ?? 0) });
     } catch (error) {
@@ -1762,6 +1971,10 @@ if (action === 'project-list' && (inline || project)) {
       const allErrors = [error, ...shutdownErrors];
       process.stderr.write(formatErrors(allErrors) + '\n');
       process.exit(1);
+    }
+    if (workerErrors.length) {
+      result.ok = false;
+      result.errors.push(...workerErrors);
     }
     if (result.errors.length > 0) {
       process.stderr.write(formatErrors(result.errors) + '\n');
@@ -1771,9 +1984,11 @@ if (action === 'project-list' && (inline || project)) {
     } else if (result.status === 'expectedFailure') {
       process.exitCode = EXIT_EXPECTED_FAILURE;
     } else if (result.status === 'unexpectedPass') {
-      process.exitCode = EXIT_UNEXPECTED_PASS;
+      const exhausted = project && Number(retry) >= retryLimit(entryRetries(project, registry.get(title)), failures(result.errors));
+      process.exitCode = exhausted ? EXIT_FINAL_UNEXPECTED_PASS : EXIT_UNEXPECTED_PASS;
     } else if (!result.ok) {
-      process.exitCode = session.attemptInfo?._hasNonRetriableError ? EXIT_NO_RETRY : 1;
+      const exhausted = project && retry >= retryLimit(entryRetries(project, registry.get(title)), failures(result.errors));
+      process.exitCode = session.attemptInfo?._hasNonRetriableError || exhausted ? EXIT_NO_RETRY : 1;
     }
   }
 }

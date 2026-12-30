@@ -1,10 +1,11 @@
 import { uiCapture, installUIWorker } from './reference-ui-live.mjs';
-import { coverageReport, errorContext, forceTrace, ignoredFixtureVariable, mergeTraces, writeLastRun } from './reference-artifacts.mjs';
+import { coverageReport, forceTrace, ignoredFixtureVariable, mergeTraces, writeLastRun } from './reference-artifacts.mjs';
 import { beginWebServers } from './reference-web-server.mjs';
 import { affected, changedFiles, gitFixture } from './reference-only-changed.mjs';
 // Trusted, audited local tests/playwright-test fixtures only. Like a
 // normal spec, a config or helper is executable Node code. This is not a sandbox.
 import { followAttempts } from '../client/report-live.mjs';
+import { allTags as tagsOf, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames } from '../client/attempt-report.mjs';
 import { interactive, interactiveProcess } from './reference-live.mjs';
 import { initialWatchOptions, runWatchLoop } from './reference-watch.mjs';
 import { failureOutput, failureReport, flag, onlyFailures } from '../client/report-filter.mjs';
@@ -309,13 +310,6 @@ export function expectTestHelper({ report }) {
 
 const chromiumDiagnostic = /^\[(?:\d+:\d+:)?\d{4}\/\d{6}\.\d+:(?:ERROR|WARNING|INFO):[^\]\n]+\] [^\n]*\n?$/;
 
-// Playwright reports its own deadlines without an error class.
-function plainTimeout(data) {
-  const prefix = /^Error: (?=Test timeout of |"[\w.]+" (?:hook|modifier) timeout of |Fixture ".+" timeout of |Tearing down ")/;
-  return {...data, ...(data.message && {message:data.message.replace(prefix, '')}),
-    ...(data.stack && {stack:data.stack.replace(prefix, '').replace(/^(\s+at )async /gm, '$1')})};
-}
-
 function modulePath(path) {
   return [path, ...extensions.map(ext => path + ext)].find(file => lstatSync(file, { throwIfNoEntry: false })?.isFile());
 }
@@ -378,7 +372,7 @@ export function installInlineHost(file) {
   const permitted = new Set(project.files ?? Object.keys(selected ?? {}));
   const sources = new Map();
   const errors = diagnostics(sources, realpathSync(dir));
-  let current, activePool, checkedConfig = false, workerInterrupted = false, artifacts, steps = 0;
+  let current, activePool, checkedConfig = false, workerInterrupted = false, artifacts;
   function interrupt() {
     workerInterrupted = true;
     if (!current?.info) return;
@@ -449,8 +443,7 @@ export function installInlineHost(file) {
     globalThis.__dirname = dirname(globalThis.__filename);
   };
   enter(file);
-  const allTags = entry => [...tags, ...[...entry.scopes, entry].flatMap(item =>
-    [...(item.title.match(/@\S+/g) ?? []), ...item.tags])];
+  const allTags = entry => tagsOf(entry, tags);
   return {
     interrupt,
     recordLoadError(error, registry) {
@@ -626,33 +619,10 @@ export function installInlineHost(file) {
       Object.defineProperty(info, '_localFile', {value:path => local(dir, resolve(project.cwd ?? dir, path))});
       Object.defineProperty(info, '_rebaselines', {value:project.rebaselines});
       Object.defineProperty(info, '_steps', {value:[]});
-      // The nearest frames in the generated project. A boxed step reports the
-      // caller of the function that declared it.
-      const userLocation = (stack, depth = 0) => {
-        const roots = [dir, realpathSync(dir)].map(root => root + sep);
-        const own = site => roots.some(root => site.file.startsWith(root)) && !site.file.includes(sep + 'node_modules' + sep);
-        const path = name => name.startsWith('file:') ? fileURLToPath(name) : name;
-        if (!stack) return getCallSites(50, {sourceMap:true}).map(frame =>
-          ({file:path(frame.scriptName), line:frame.lineNumber, column:frame.columnNumber})).find(own);
-        const sites = stack.split('\n').flatMap(line => {
-          const match = /^\s+at (?:async )?(?:.*? \()?(.+?):(\d+):(\d+)\)?$/.exec(line);
-          return match ? [{file:path(match[1]), line:Number(match[2]), column:Number(match[3])}] : [];
-        }).filter(own);
-        return sites[Math.min(depth, sites.length - 1)];
-      };
-      Object.defineProperty(info, '_userLocation', {value:userLocation});
-      // Every project frame below a call, the innermost first.
-      const userFrames = stack => {
-        const roots = [dir, realpathSync(dir)].map(root => root + sep);
-        return stack.split('\n').flatMap(line => {
-          const match = /^\s+at (?:async )?(?:.*? \()?(.+?):(\d+):(\d+)\)?$/.exec(line);
-          if (!match) return [];
-          const file = match[1].startsWith('file:') ? fileURLToPath(match[1]) : match[1];
-          return roots.some(root => file.startsWith(root)) && !file.includes(sep + 'node_modules' + sep) ?
-            [{file, line:Number(match[2]), column:Number(match[3])}] : [];
-        });
-      };
-      Object.defineProperty(info, '_userFrames', {value:userFrames});
+      const roots = [dir, realpathSync(dir)].map(root => root + sep);
+      const user = userFrames(path => roots.some(root => path.startsWith(root)) && !path.includes(sep + 'node_modules' + sep));
+      Object.defineProperty(info, '_userLocation', {value:user.location});
+      Object.defineProperty(info, '_userFrames', {value:user.frames});
       info._reportError = error => plainTimeout(errors.serialize(error));
       info._boxError = errors.box;
       const key = JSON.stringify([project.index, file, entry.fullTitle, info.retry]);
@@ -691,47 +661,9 @@ export function installInlineHost(file) {
       // the trace on its own.
       const trace = getEffectivePool(entry, project.use).get('trace')?.value;
       if (project.reportSteps || ((trace?.mode ?? trace ?? 'off') !== 'off')) {
-        info._identifyStep = (record, category) =>
-          Object.defineProperty(record, 'stepId', {value:category + '@' + (++steps)});
-        // A null location marks a step of the runner itself.
-        info._reportStep = (category, title, parent = info._phase, location) => {
-          const record = {category, title, startTime:new Date()};
-          if (isBoxed && category === 'fixture' && location && isBoxed(entry.pool, title))
-            record.boxed = true;
-          const site = location === null || category === 'fixture' ? undefined : location ?? userLocation();
-          info._identifyStep(record, category);
-          if (site) {
-            record.location = site;
-            const frames = location === undefined ? userFrames(new Error().stack) : [];
-            Object.defineProperty(record, 'stack', {configurable:true, value:frames.length ? [site, ...frames.slice(1)] : [site]});
-          }
-          const children = parent ? parent.steps ??= [] : info._steps;
-          children.push(record);
-          info._stepBoundary(record, 'begin');
-          return {record, end(error) {
-            if (record.duration !== undefined) return;
-            record.duration = Math.max(0, Date.now() - record.startTime.getTime());
-            if (error) record.error = errors.serialize(error);
-            info._stepBoundary(record, 'end');
-          }};
-        };
-        const attach = info.attach.bind(info);
-        info._attachToStep = attach;
-        info.attach = async (name, options) => {
-          const ctx = getActiveTestContext();
-          const step = info._reportStep('test.attach', 'Attach', ctx?.activeStep);
-          step.record.title = 'Attach "' + name + '"';
-          try {
-            await runWithTestContext({...ctx, activeStep:step.record}, () => attach(name, options));
-          } catch (error) { step.end(error); throw error; }
-          finally { step.end(); }
-        };
+        reportSteps(info, user, errors.serialize, isBoxed && (title => isBoxed(entry.pool, title)));
       }
-      Object.defineProperty(info.attachments, 'push', {configurable:true, writable:true, value(...items) {
-        const step = getActiveTestContext()?.activeStep;
-        if (step) (step.attachmentIndices ??= []).push(...items.map((_, n) => this.length + n));
-        return Array.prototype.push.apply(this, items);
-      }});
+      trackAttachments(info);
       artifacts ??= mkdtempSync(join(tmpdir(), 'blood-artifacts-'));
       Object.defineProperty(info, '_captures', {value:captures(info, dir, artifacts)});
       Object.defineProperty(info, '_tracing', {value:{artifactsDir:() => info._captures.artifactsDir()}});

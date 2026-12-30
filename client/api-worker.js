@@ -21,7 +21,7 @@ class ApiWorker {
   #nextId = 1;
 
   constructor(driverPath) {
-    const child = this.#child = spawn(driverPath, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const child = this.#child = spawn(driverPath, [], { stdio: ['pipe', 'pipe', 'inherit'], keepStdio: true });
     this.#exited = new Promise(resolve => {
       child.once('close', (code, signal) => {
         this.#fail(new Error(`Blood API driver exited (${signal || code})`));

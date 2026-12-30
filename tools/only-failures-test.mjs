@@ -54,8 +54,8 @@ test('public test and merge commands keep the complete archive and filter each o
     assert.equal(JSON.parse(read('part.json')).stats.expected,0);
   };
   const result = run(cli,1);
-  assert.match(result.stderr,/Passed on retry #1/);
-  assert.doesNotMatch(result.stderr,/› ok/);
+  assert.match(result.stdout,/Passed on retry #1/);
+  assert.doesNotMatch(result.stdout,/› ok/);
   assert.equal(JSON.parse(read('trace.json')).traceEvents.filter(e=>e.cat==='test').length,6);
   check();
   put('all.json',''); put('part.json','');
@@ -107,7 +107,7 @@ test('public failures output arrives while the next callback is blocked', async 
   const child = spawn(process.execPath,[resolve('client/project-cli.mjs'),cwd],{cwd,timeout:15000,
     env:{PATH:process.env.PATH,HOME:cwd}});
   let log = '', beforeRetry, beforeLast;
-  child.stderr.setEncoding('utf8').on('data', chunk => {
+  child.stdout.setEncoding('utf8').on('data', chunk => {
     log += chunk;
     if (!beforeRetry && log.includes('retry waiting')) {
       beforeRetry = log;

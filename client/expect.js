@@ -21,6 +21,25 @@ let matchSnapshotFn, ariaBaselineFn;
 const softErrors = new AsyncLocalStorage();
 const RETRY_PREFIX = '__blood_expect_retry__:';
 
+// Reporting must not run a getter or toJSON before the matcher sees the value.
+function plainParams(value, seen) {
+  if (typeof value === 'function') return false;
+  if (!value || typeof value !== 'object') return true;
+  if (util.types.isProxy(value) || 'toJSON' in value) return false;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) return false;
+  return Object.values(Object.getOwnPropertyDescriptors(value)).every(property =>
+    'value' in property && plainParams(property.value, seen));
+}
+
+export function reportedParams(params) {
+  try {
+    if (plainParams(params, new Set())) return JSON.parse(JSON.stringify(params));
+  } catch { /* Leave out circular values and BigInts. */ }
+}
+
 // Mark groups created here, so that reports can list the failures themselves.
 export function groupedErrors(errors, message) {
   return Object.defineProperty(new AggregateError(errors, message), '_grouped', {value:true});
@@ -676,6 +695,16 @@ function display(value, parents = new Set(), budget = {remaining:300}) {
   return array ? '[' + parts.join(', ') + ']' : '{' + parts.join(', ') + '}';
 }
 
+// The step context adds frames of its own between a matcher and its caller.
+const innerFrames = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
+function callerFrame() {
+  const limit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = 30;
+    return new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
+  } finally { Error.stackTraceLimit = limit; }
+}
+
 // A promise which settled the wrong way fails before the matcher runs.
 function promiseFailure(promise, isNot, key, problem, value) {
   const header = 'expect(received).' + promise + (isNot ? '.not' : '') + '.' + key + '()';
@@ -827,8 +856,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
           if (Array.isArray(args[0]) && args[0].some(v => v instanceof RegExp))
             throw TypeError('"expected" argument in toContainClass cannot contain RegExp values');
         }
-        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !line.includes(import.meta.url));
-        return browserMatcher(value, key, args, isNot, opts, frame);
+        return browserMatcher(value, key, args, isNot, opts, callerFrame());
       }
       if (key === 'toHaveScreenshot') {
         if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
@@ -838,9 +866,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
         if (args.length > 2) throw TypeError('Expected a screenshot filename and optional options');
         const project = getActiveTestContext()?.info?.project;
         const defaults = screenshotDefaults(project?.expect?.toHaveScreenshot);
-        // The step context adds frames of its own between here and the caller.
-        const inner = [import.meta.url, new URL('./test.js', import.meta.url).href, 'node:'];
-        const frame = new Error().stack.split('\n').find(line => line.trim().startsWith('at ') && !inner.some(part => line.includes(part)));
+        const frame = callerFrame();
         const timeout = args[1]?.timeout ?? opts.timeout ?? defaults?.timeout ?? project?.expect?.timeout ?? (process.env.BLOOD_UPSTREAM_REFERENCE ? 10000 : 5000);
         return import('./expect-screenshot.js').then(({matchScreenshot}) => matchScreenshot(value, args[0], isNot, defaults ? {...defaults, ...args[1]} : args[1], timeout))
           .catch(error => {
@@ -886,7 +912,7 @@ function createExpect(defaults = {}, custom = {}, root = false) {
         const locator = ctx?.info?._reportStep && actual?._page?._apiStep && typeof actual._selector === 'string' ? String(actual) : '';
         const step = ctx?.info?._reportStep?.('expect', stepTitle(key, args, opts, isNot, message), ctx.activeStep);
         if (locator && step?.record) Object.assign(step.record, {subtitle:locator, params:{locator}});
-        else if (step?.record?.stepId && args[0]) step.record.params = {expected:args[0]};
+        else if (step?.record?.stepId && args[0]) step.record.params = reportedParams({expected:args[0]});
         // Attachments, API calls and assertions made while this one runs
         // belong to its step.
         const within = callback => step?.record ?

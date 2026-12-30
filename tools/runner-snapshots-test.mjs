@@ -34,8 +34,8 @@ try {
       console.log('reached the end')
     })`
   await writeFile(spec, body('one', 'red'))
-  const image = join(plain, `a.spec.ts-snapshots/shows-status-1-chromium-${process.platform}.png`)
-  const text = join(plain, `a.spec.ts-snapshots/status-chromium-${process.platform}.txt`)
+  const image = join(plain, `a.spec.ts-snapshots/shows-status-1-${process.platform}.png`)
+  const text = join(plain, `a.spec.ts-snapshots/status-${process.platform}.txt`)
 
   const refused = run(1, plain, '--update-snapshots=none', spec)
   assert.match(refused.specs[0].attempts[0].stderr, /snapshot doesn't exist/)
@@ -97,15 +97,15 @@ try {
       {env, encoding:'utf8'})
     assert.equal(report.status, 1, report.stderr)
     if (reporter === 'list') {
-      assert.match(report.stderr, /1\) \[one\] › deep\/b\.spec\.ts:3:5 › two failures\n[\s\S]*Expected: 2[\s\S]*> 5 \| +expect\.soft[\s\S]*fresh\.txt[\s\S]*> 6 \|[\s\S]*1 failed/)
-      assert.doesNotMatch(report.stderr, /AggregateError|spec-host/)
+      assert.match(report.stdout, /1\) \[one\] › tests\/deep\/b\.spec\.ts:3:5 › two failures[^\n]*\n[\s\S]*Expected: 2[\s\S]*> 5 \| +expect\.soft[\s\S]*fresh\.txt[\s\S]*> 6 \|[\s\S]*1 failed/)
+      assert.doesNotMatch(report.stdout, /AggregateError|spec-host/)
     } else {
       const {errors} = JSON.parse(report.stdout).suites[0].specs[0].tests[0].results[0]
       assert.deepEqual(errors.map(e => e.location.line), [5, 6])
     }
   }
   const invalid = spawnSync(process.execPath, ['client/project-cli.mjs', configured, '--update-snapshots=some'], {env, encoding:'utf8'})
-  assert.equal(invalid.status, 2)
+  assert.equal(invalid.status, 1)
   assert.match(invalid.stderr, /Invalid snapshot update mode: some/)
   console.log('Runner snapshot checks passed')
 } finally {

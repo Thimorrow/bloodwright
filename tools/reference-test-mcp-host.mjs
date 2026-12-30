@@ -301,7 +301,8 @@ function reporter(loaded) {
       const event = JSON.parse(line);
       if (event.stream) {
         // The driver forwards Chromium's own log lines. They are not test output.
-        const text = event.stream === 'stderr' ? event.text.replace(BROWSER_LOG, '') : event.text;
+        const raw = event.text ?? Buffer.from(event.buffer, 'base64').toString();
+        const text = event.stream === 'stderr' ? raw.replace(BROWSER_LOG, '') : raw;
         if (text) emit(text, event.stream);
         continue;
       }

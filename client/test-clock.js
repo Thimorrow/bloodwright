@@ -1,6 +1,7 @@
 // Timeout accounting for async test callbacks. Blood enforces the process
 // deadline independently, including synchronous loops that block Node.
 export class CallbackTimeout extends Error {}
+export const INTERRUPTED = 'Test was interrupted.';
 
 // Tests can replace the global timer.
 const nativeTimeout = globalThis.setTimeout;
@@ -87,9 +88,19 @@ export class CallbackClock {
     this.running?.arm();
   }
 
+  // The run was cancelled. Give up on the callback, but let the cleanup finish.
+  interrupt() {
+    this.interrupted = true;
+    this.running?.expire(true);
+  }
+
   startCleanup() {
+    if (this.cleanup) return;
     const project = this.info.project.timeout ?? this.main.timeout;
-    this.cleanup ??= budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
+    this.cleanup = budget(project && this.main.timeout ? Math.max(project, this.main.timeout) : 0);
+    // Failure snapshots run before the first teardown callback. The native
+    // watchdog must stop counting against the expired test deadline now.
+    this.notify(this.debug || this.pausedAt !== undefined ? 0 : Math.min(4294967295, this.cleanup.timeout));
   }
 
   async isolated(kind, location, callback) {
@@ -117,9 +128,9 @@ export class CallbackClock {
     const info = this.info;
     let timer, reject, timedOut = false;
     const expiry = new Promise((_, fail) => { reject = fail; });
-    const expire = () => {
+    const expire = (interrupted = false) => {
       timedOut = true;
-      reject(timeoutError(kind, slot.timeout, fixture, location));
+      reject(interrupted ? new CallbackTimeout(INTERRUPTED) : timeoutError(kind, slot.timeout, fixture, location));
     };
     const arm = () => {
       clearTimeout(timer);
@@ -128,9 +139,9 @@ export class CallbackClock {
       const left = slot.timeout - slot.elapsed - (performance.now() - running.start);
       this.notify(Math.min(4294967295, Math.max(1, Math.ceil(left))));
       if (left <= 0) expire();
-      else timer = setTimeout(expire, Math.min(2147483647, Math.ceil(left)));
+      else timer = setTimeout(() => expire(), Math.min(2147483647, Math.ceil(left)));
     };
-    this.running = Object.assign(running, {arm});
+    this.running = Object.assign(running, {arm, expire});
     info._startedMono = running.start - slot.elapsed;
     onActiveError = error => {
       this.unhandledError ??= error;
@@ -140,6 +151,7 @@ export class CallbackClock {
     };
     try {
       arm();
+      if (this.interrupted && !this.cleanup) expire(true);
       if (timedOut) return await expiry;
       const task = Promise.resolve().then(callback);
       task.catch(error => { if (timedOut) this.lateErrors.push(error); });

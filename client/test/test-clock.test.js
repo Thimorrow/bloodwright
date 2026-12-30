@@ -23,3 +23,13 @@ test('a teardown that replaces the global timer still reports its timeout', {tim
     return new Promise(() => {});
   }), /Tearing down "fake" exceeded the test timeout of 20ms/);
 });
+
+test('cleanup announces its own deadline once, even without teardown hooks', () => {
+  for (const [timeout, project, expected] of [[100, 500, 500], [500, 100, 500], [0, 500, 0], [100, 0, 0]]) {
+    const updates = [];
+    const clock = new CallbackClock({timeout, project:{timeout:project}}, ms => updates.push(ms));
+    clock.startCleanup();
+    clock.startCleanup();
+    assert.deepEqual(updates, [expected]);
+  }
+});
