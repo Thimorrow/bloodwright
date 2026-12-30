@@ -803,6 +803,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
     if !p.tracing.wants_snapshots(shot.context) || p.session != shot.page_id { return }
     let frame_id = if p.tabs.get_view(shot.page_id) is .Some(tab) { tab.target.clone() } else { shot.page_id.clone() }
     let extra: Vec<str> = []
+    let used_cached_helper = false
     let payload: Option<str> = try {
         let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
         let use_cache = p.world.is_empty() && p.scope.is_empty()
@@ -841,6 +842,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
         }
         let deadline: u64 = 0
         let reply: Option<str> = if snap_id is .Some(id) {
+            used_cached_helper = true
             let request = if shot.selector.is_empty() {
                 let function = "function(){return this.capture($args,undefined,$css_rev)}"
                 "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
@@ -913,6 +915,10 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
             frame_id,
             payload_json: json, extra,
         })
+    } else if used_cached_helper {
+        // A timed-out or failed capture may have marked new style definitions
+        // as sent on the browser side before the driver received them.
+        p.clear_snapshot_cache(shot.page_id)
     }
 }
 
