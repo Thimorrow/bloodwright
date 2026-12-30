@@ -199,7 +199,7 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       page._driver.send = send;
     }
 
-    await page.setContent('<iframe name="outer" srcdoc="<iframe name=inner srcdoc=<p>x</p>></iframe>"></iframe>');
+    await page.setContent('<iframe name="outer" srcdoc="<iframe name=inner srcdoc=&quot;<p>x</p>&quot;></iframe>"></iframe>');
     while (!page.frame({name:'inner'})) await page._refreshDocument();
     await page.frame({name:'inner'}).waitForSelector('p');
     await page._refreshDocument();
