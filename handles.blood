@@ -1139,12 +1139,12 @@ priv fn with_handle_ids(value: str, ids: Vec<str>) -> str {
 
 fn Page.drop_handle_quiet(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio } {
     try { let _ = p.run_handle("handle.dispose", "", "{\"id\":${std.json.encode(id)}}")? }
-    catch { _ => {} }
+    catch { _ => std.sys.Stdio.eprintln("adopted handle disposal failed") }
 }
 
 priv fn Page.clear_utility_matches(mut p: Page, helper: str) needs { std.sys.Clock, std.sys.Stdio } {
     try { let _ = p.invoke(helper, "function(){delete this.__bwMatches;return ''}")? }
-    catch { _ => {} }
+    catch { _ => std.sys.Stdio.eprintln("utility match cleanup failed") }
 }
 
 priv fn Page.adopt_indexed_match(mut p: Page, helper: str, index: u64, frame: str, context: str) -> str
