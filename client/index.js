@@ -1030,7 +1030,7 @@ class Page extends Queries {
       }
     }
     const result = await channel.send(method, selector, value);
-    if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
+    if (this._framesDirty && ((method === 'handle.evaluate' && !result.startsWith('pending:')) || method === 'handle.poll')) {
       this._framesDirty = false;
       await this._driver.send('frameTree', {context:this._context._id, page:this._id,
         value:this._framePaths.size ? 'inspectOwners' : ''});
@@ -1053,7 +1053,11 @@ class Page extends Queries {
     if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
     try {
       const response = await this._driver.run(() => this.#send(method, selector, value));
-      return method === 'handle.evaluate' ? await this.#finishTask(response, () => {}) : response;
+      if (method !== 'handle.evaluate') return response;
+      const result = await this.#finishTask(response, () => {});
+      if (response.startsWith('pending:') && this._framesDirty && !this.isClosed() && !this._crashed)
+        await this._refreshDocument();
+      return result;
     } catch (error) {
       // A closed driver rejects from its own event. Add the waiting callers.
       if (error instanceof Error) {
@@ -2019,6 +2023,7 @@ class Page extends Queries {
       known.set(id,frame);
       return frame;
     };
+    let skipped = false;
     for (const {main,url:own,ids,frames} of groups) {
       const local = [known.get(main)];
       // The parent cannot read the address of a frame of another origin. A
@@ -2028,14 +2033,24 @@ class Page extends Queries {
         frame._url = own;
         if (!navigated.includes(frame)) navigated.push(frame);
       }
+      const counts = new Map();
       for (const [i,entry] of frames.entries()) {
-        const {parent,index,slot,name,url,opaque,initial} = entry;
+        const {parent,slot,name,url,opaque,initial} = entry;
+        const owner = local[parent];
+        if (!ids[i] || !owner) {
+          skipped = true;
+          local.push(undefined);
+          continue;
+        }
+        const index = counts.get(owner) ?? 0;
+        counts.set(owner, index + 1);
         // An interrupted javascript: load can leave the initial empty document
         // accessible without committing a navigation.
         const address = initial && this._driver.engine !== 'webkit' ? '' : url;
-        local.push(add(ids[i],local[parent],index,slot,name,address,opaque));
+        local.push(add(ids[i],owner,index,slot,name,address,opaque));
       }
     }
+    if (skipped) this._framesDirty = true;
     // Closed shadow roots are invisible to document queries. The inspector
     // still reports the child and can resolve its owner and execution world.
     for (const [id,path] of this._framePaths) {
