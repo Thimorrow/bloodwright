@@ -157,8 +157,11 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
 // What a user types belongs in a trace, except into a password field. A control
 // which cannot be inspected yet counts as one.
 fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let saved = p.place()
+    defer p.go_to(saved)
     try {
-        let id = p.probe()?
+        let utility = focused || !p.selector_uses_main_world(selector)?
+        let id = p.active_probe(utility)?
         if focused {
             // Keyboard insertion has no selector. Inspect the active control in
             // the isolated world and keep inaccessible targets redacted.
@@ -188,7 +191,7 @@ priv fn trace_targets_element(method: str) -> bool {
     method == "isVisible" || method == "isChecked" || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
 }
 
-priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, targets = new Set(), collectOwners = true) => {
+priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, targets = new Set(), collectOwners = true, originals = new WeakMap()) => {
   const MAX_NODES = 4000;
   const MAX_DEPTH = 64;
   // Application protocols can load stylesheets which CSSOM cannot read
@@ -203,6 +206,23 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
   let imageBudget = 2 * 1024 * 1024;
   let seen = 0;
   const children = [], owners = [];
+  const sheetText = new Map();
+  const readCss = sheet => {
+    const rules = sheet.cssRules;
+    const len = rules.length;
+    if (!len) return '';
+    let out = rules[0].cssText;
+    for (let i = 1; i < len; i++) out += '\n' + rules[i].cssText;
+    return out;
+  };
+  const readSheet = sheet => {
+    let text = sheetText.get(sheet);
+    if (text === undefined) {
+      text = readCss(sheet);
+      sheetText.set(sheet, text);
+    }
+    return text;
+  };
   let frameCount = 0;
   function capture(document, frameId, level) {
     const window = document.defaultView;
@@ -210,7 +230,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
     const sheets = (out, root) => {
       for (const sheet of root.adoptedStyleSheets || []) {
         try {
-          const text = Array.from(sheet.cssRules, r => r.cssText).join('\n');
+          const text = readSheet(sheet);
           if (text) out.push(['template', {__playwright_style_sheet_:text}]);
         } catch { /* An inaccessible stylesheet cannot be serialized. */ }
       }
@@ -228,7 +248,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
       // A replay iframe cannot fetch stylesheets from the original page.
       if ((tag === 'LINK' || tag === 'STYLE') && node.sheet?.disabled) return null;
       if (tag === 'LINK' && node.sheet) {
-        try { return ['STYLE', {}, Array.from(node.sheet.cssRules, r => r.cssText).join('\n')]; }
+        try { return ['STYLE', {}, readSheet(node.sheet)]; }
         catch { /* Cross-origin stylesheets are not readable. */ }
       }
       const nextInHead = inHead || tag === 'HEAD';
@@ -303,11 +323,20 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
       if (tag === 'STYLE' && node.sheet) {
         // Text nodes do not reflect edits through the stylesheet API.
         try {
-          const css = sheet => Array.from(sheet.cssRules, r => r.cssText).join('\n');
-          const current = css(node.sheet);
-          const original = new window.CSSStyleSheet();
-          original.replaceSync(node.textContent);
-          return [tag, attrs, css(original) === current ? node.textContent : current];
+          const text = node.textContent;
+          const current = readSheet(node.sheet);
+          let entry = originals.get(node);
+          if (!entry || entry.text !== text) {
+            let baseline = '';
+            if (text) {
+              const original = new window.CSSStyleSheet();
+              original.replaceSync(text);
+              baseline = readCss(original);
+            }
+            entry = { text, css: baseline };
+            originals.set(node, entry);
+          }
+          return [tag, attrs, entry.css === current ? text : current];
         } catch { /* Keep inaccessible inline sheet text. */ }
       }
       if (node.shadowRoot && (!node.shadowRoot.firstChild || node.shadowRoot.firstChild.getRootNode() === node.shadowRoot)) {
@@ -334,7 +363,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
     for (const sheet of document.styleSheets) {
       if (!sheet.href) continue;
       try {
-        styles.push({url:sheet.href, css:Array.from(sheet.cssRules, rule => rule.cssText).join('\n')});
+        styles.push({url:sheet.href, css:readSheet(sheet)});
       } catch { /* Cross-origin stylesheets need their network resource. */ }
     }
     return {
@@ -402,6 +431,50 @@ priv fn trace_frame_bundle(mut p: Page, bundle: str, shot: TraceScreenshot, dead
     json
 }
 
+priv fn snapshotter_expr() -> str {
+    "(() => { const run = $DOM_SNAPSHOT_JS; const originals = new WeakMap(); return { capture: (scriptsDisabled, pageId, traceInputs, targets) => run(scriptsDisabled, pageId, traceInputs, targets, true, originals) }; })()"
+}
+
+priv fn direct_snapshot_request(mut p: Page, shot: TraceScreenshot, args: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if shot.selector.is_empty() {
+        let expression = "$DOM_SNAPSHOT_JS($args)"
+        return "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(expression)},\"returnByValue\":false}"
+    }
+    let probe = p.probe()?
+    let function = "function(){let targets;try{targets=new Set(this.select(${std.json.encode(shot.selector)}))}catch{}return $DOM_SNAPSHOT_JS($args,targets)}"
+    "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(probe)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+}
+
+priv fn snapshot_cdp_result(mut p: Page, request: str, deadline: u64) -> Option<str>
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let active = p.session.clone()
+    p.process.write_all("{\"id\":$expected,$request,\"sessionId\":${std.json.encode(active)}}\0")?
+    loop {
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { .. } => { let _ = p.quiet.insert(expected); return .None },
+            std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return .None },
+            e => { fail e }
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            if msg.opt_field("error")?.is_some() { fail BrowserError { message: "Snapshot RPC error" } }
+            let result = msg.field("result")?
+            if result.opt_field("exceptionDetails")?.is_some() { return .None }
+            return .Some(std.text.from_utf8_slice(result.raw()?)?)
+        }
+        p.observe(msg)?
+        if active != p.session {
+            let _ = p.quiet.insert(expected)
+            return .None
+        }
+    }
+}
+
 priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
     needs { std.sys.Clock, std.sys.Stdio } {
     if p.engine != "chromium" || shot.call_id.is_empty() || shot.page_id.is_empty() { return }
@@ -411,41 +484,72 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
     let extra: Vec<str> = []
     let payload: Option<str> = try {
         let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
-        let request = if shot.selector.is_empty() {
-            let expression = "$DOM_SNAPSHOT_JS($args)"
-            "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(expression)},\"returnByValue\":false}"
+        let use_cache = p.world.is_empty() && p.scope.is_empty()
+        let cached: Option<str> = if use_cache { p.snapshot_helpers.get_cloned(shot.page_id) } else { .None }
+        let had_cached = cached.is_some()
+        let snap_id: Option<str> = if cached is .Some(id) {
+            .Some(id)
+        } else if use_cache {
+            let init_deadline = std.sys.Clock.now() + 300000000
+            let init_expr = snapshotter_expr()
+            let init_req = "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(init_expr)},\"returnByValue\":false}"
+            if snapshot_cdp_result(mut p, init_req, init_deadline)? is .Some(raw_init) {
+                let init_cur = std.json.Cursor.new(raw_init)
+                if init_cur.field("result")?.opt_str("objectId")? is .Some(id) {
+                    p.snapshot_helpers.insert(shot.page_id.clone(), id.clone())
+                    .Some(id)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
         } else {
-            let probe = p.probe()?
-            let function = "function(){let targets;try{targets=new Set(this.select(${std.json.encode(shot.selector)}))}catch{}return $DOM_SNAPSHOT_JS($args,targets)}"
-            "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(probe)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+            .None
         }
-        p.id += 1
-        let expected = p.id
-        let active = p.session.clone()
-        p.process.write_all("{\"id\":$expected,$request,\"sessionId\":${std.json.encode(active)}}\0")?
-        let deadline = std.sys.Clock.now() + 300000000
-        loop {
-            let frame = try { p.receive(deadline)? } catch {
-                BrowserError { .. } => { let _ = p.quiet.insert(expected); return },
-                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return },
+        let deadline: u64 = 0
+        let reply: Option<str> = if snap_id is .Some(id) {
+            let request = if shot.selector.is_empty() {
+                let function = "function(){return this.capture($args)}"
+                "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+            } else {
+                let probe = p.probe()?
+                let function = "function(probe){let targets;try{targets=new Set(probe.select(${std.json.encode(shot.selector)}))}catch{}return this.capture($args,targets)}"
+                "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"arguments\":[{\"objectId\":${std.json.encode(probe)}}],\"returnByValue\":false}"
+            }
+            deadline = std.sys.Clock.now() + 300000000
+            try {
+                snapshot_cdp_result(mut p, request, deadline)?
+            } catch {
+                BrowserError { .. } => {
+                    let _ = p.snapshot_helpers.remove(shot.page_id)
+                    if had_cached {
+                        let fallback = direct_snapshot_request(mut p, shot, args)?
+                        deadline = std.sys.Clock.now() + 300000000
+                        snapshot_cdp_result(mut p, fallback, deadline)?
+                    } else {
+                        .None
+                    }
+                },
                 e => { fail e }
             }
-            let msg = std.json.Cursor.new(frame)
-            if msg.u64_or("id", 0)? == expected {
-                if msg.opt_field("error")?.is_some() { return }
-                let result = msg.field("result")?
-                if result.opt_field("exceptionDetails")?.is_some() { return }
-                let remote = result.field("result")?
-                if remote.opt_str("objectId")? is .Some(bundle) {
-                    break .Some(trace_frame_bundle(mut p, bundle, shot, deadline, mut extra)?)
-                }
-                break remote.opt_str("value")?
+        } else if !use_cache {
+            let request = direct_snapshot_request(mut p, shot, args)?
+            deadline = std.sys.Clock.now() + 300000000
+            snapshot_cdp_result(mut p, request, deadline)?
+        } else {
+            .None
+        }
+        if reply is .Some(raw_reply) {
+            let reply_cur = std.json.Cursor.new(raw_reply)
+            let remote = reply_cur.field("result")?
+            if remote.opt_str("objectId")? is .Some(bundle) {
+                .Some(trace_frame_bundle(mut p, bundle, shot, deadline, mut extra)?)
+            } else {
+                remote.opt_str("value")?
             }
-            p.observe(msg)?
-            if active != p.session {
-                let _ = p.quiet.insert(expected)
-                return
-            }
+        } else {
+            .None
         }
     } catch {
         BrowserError { .. } => .None,
@@ -472,8 +576,10 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
 
 priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
     if shot.call_id.is_empty() || !p.tracing.wants_aria(shot.context) || p.session != shot.page_id { return }
+    let saved = p.place()
+    defer p.go_to(saved)
     let payload: Option<str> = try {
-        let id = p.probe()?
+        let id = p.utility_probe()?
         .Some(p.invoke(id, "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',{boxes:true},'body')}")?)
     } catch {
         BrowserError { .. } => .None,

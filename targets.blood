@@ -367,6 +367,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
         let _ = p.utility_worlds.remove(key)
         let _ = p.worlds.remove(key)
         p.retire_helper(key)
+        p.retire_helper("$key utility")
         return
     }
     if method != "Runtime.executionContextCreated" { return }
@@ -396,6 +397,7 @@ fn Page.record_world(mut p: Page, source: str, msg: std.json.Cursor) fails { std
     }
     let key = "$source $frame"
     if utility {
+        p.retire_helper("$key utility")
         p.utility_worlds.insert(key, world)
         return
     }
@@ -414,9 +416,9 @@ priv const OWNER: str = r#"function(path) {
 }"#
 
 // Run the following script commands in one cross-origin frame.
-fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.enter_frame(mut p: Page, path: str, utility: bool = false) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let probe = p.probe()?
+    let probe = p.active_probe(utility)?
     let raw = p.invoke_reference(probe, "function(){return ($OWNER)(${std.json.encode(path)})}")?
     let owner = remote_result(raw)?.field("objectId")?.as_str()?
     let object = "\"objectId\":${std.json.encode(owner)}"
@@ -436,8 +438,8 @@ fn Page.enter_frame(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Stdio
 // that world but send trusted mouse events through the top-level page.
 fn Page.frame_step(mut p: Page, path: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let home = p.session.clone()
-    defer { p.session = home; p.world = ""; p.scope = "" }
+    let saved = p.place()
+    defer p.go_to(saved)
     p.enter_frame(path)?
     let probe = p.probe()?
     p.invoke(probe, function)?

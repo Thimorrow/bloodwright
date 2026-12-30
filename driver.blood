@@ -44,17 +44,20 @@ pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.S
 
 fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if method == "boundingBox" && p.opaque_query(selector)? is .Some(query) {
+    let utility = !p.selector_uses_main_world(selector)?
+    let saved = p.place()
+    defer p.go_to(saved)
+    if method == "boundingBox" && p.opaque_query(selector, utility)? is .Some(query) {
         let home = p.session.clone()
         defer { p.session = home; p.world = ""; p.scope = "" }
         p.enter_handle_frame(query.frame)?
-        let id = p.probe()?
+        let id = p.active_probe(utility)?
         return p.invoke(id, "function(){return this.read(${std.json.encode(query.selector)},${std.json.encode(method)},${std.json.encode(arg)},${query.visible},JSON.parse(${std.json.encode(query.origin)}))}")?
     }
     let depth = p.hops.len()
     defer p.leave_frames(depth)
-    let inner = p.descend(selector, "")?
-    let id = p.probe()?
+    let inner = p.descend(selector, "", utility)?
+    let id = p.active_probe(utility)?
     p.invoke(id, "function(){return this.read(${std.json.encode(inner)},${std.json.encode(method)},${std.json.encode(arg)})}")?
 }
 
@@ -530,6 +533,7 @@ priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str need
             BrowserError { message } => {
                 if context_gone(message) || message.contains("Inspected target navigated or closed") {
                     p.retire_helper(p.session)
+                    p.retire_utility_helpers(p.session)
                     if c.method == "count" { return "0" }
                     if c.method == "isVisible" { return "false" }
                 }
