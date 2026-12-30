@@ -483,7 +483,7 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
         let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
         let deadline = std.sys.Clock.now() + 300000000
         let use_cache = p.world.is_empty() && p.scope.is_empty()
-        let cached = if use_cache { p.snapshot_helpers.get_cloned(shot.page_id) } else { .None }
+        let cached: Option<str> = if use_cache { p.snapshot_helpers.get_cloned(shot.page_id) } else { .None }
         let had_cached = cached.is_some()
         let snap_id: Option<str> = if cached is .Some(id) {
             .Some(id)
