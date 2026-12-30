@@ -178,7 +178,7 @@ test "Chromium uses a child world announced while its owner is being resolved" {
 fn finish_eval_reply(mut p: Page, tab: str, reply: str) -> str
     needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let result = reply
+    let result = reply.clone()
     let deadline = std.sys.Clock.now() + 5000000000
     while result.starts_with("pending:") {
         if std.sys.Clock.now() >= deadline { fail BrowserError { message: "Timed out waiting for evaluation" } }
