@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '../..');
 const windows = process.platform === 'win32';
 if (!windows && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw Error('Build on Apple Silicon with Docker');
-const version = '0.1.4';
+const version = '0.2.0';
 const stage = mkdtempSync(join(tmpdir(), 'bloodwright-'));
 const output = join(root, 'artifacts');
 const run = (cmd, args, cwd = stage) => execFileSync(cmd, args, {cwd, stdio:'inherit'});
