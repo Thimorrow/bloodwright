@@ -160,7 +160,7 @@ test('a confirmed click has finished its default action', options, async () => {
   assert.equal(await page.isChecked('input'), false);
   await page.click('label');
   assert.equal(await page.isChecked('input'), true);
-  await load(`<input type=checkbox oninput="addEventListener('change', event => { event.target.checked = false; }, {once:true})">`);
+  await load(`<input type=checkbox oninput="window.addEventListener('change', event => { event.target.checked = false; }, {once:true})">`);
   await assert.rejects(page.check('input'), /did not change its state/);
   await load(`<input onchange="document.title = this.value"><button>go</button>`);
   await page.fill('input', 'filled');
@@ -201,13 +201,15 @@ test('a browser protocol session does not pass its settings on', options, async 
   const own = browser;
   browser = await chromium.launch();
   t.after(async () => { await browser.close(); browser = own; });
-  await rounds(6, async (page, context) => {
-    await cases['a download'](page);
+  await rounds(6, async (page, context, i) => {
+    // A download would renew the settings of its context.
+    if (i > 3) await cases['a download'](page);
     // It stays attached after the test.
     const root = await browser.newBrowserCDPSession();
     await root.send('Browser.setDownloadBehavior', {behavior:'deny', browserContextId:context._id});
     const {targetId} = (await root.send('Target.getTargets')).targetInfos.find(info => info.type === 'page' && info.browserContextId === context._id && info.url.startsWith(origin));
     const {sessionId} = await root.send('Target.attachToTarget', {targetId, flatten:false});
-    await root.send('Target.sendMessageToTarget', {sessionId, message:JSON.stringify({id:1, method:'Page.addScriptToEvaluateOnNewDocument', params:{source:'window.stale = true'}})});
+    for (const [id, method, params] of [[1, 'Page.enable', {}], [2, 'Page.addScriptToEvaluateOnNewDocument', {source:'window.stale = true'}]])
+      await root.send('Target.sendMessageToTarget', {sessionId, message:JSON.stringify({id, method, params})});
   });
 });
