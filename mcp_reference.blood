@@ -766,6 +766,53 @@ fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cu
     (info, display)
 }
 
+priv fn Page.reference_settle_click(mut p: Page, navigable: bool, before_loaded: u64, before_helper: Option<str>)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 500000000
+    if p.engine != "chromium" {
+        while std.sys.Clock.now() < deadline && p.mcp_modal_kind.is_empty() && p.mcp_chooser.is_empty() {
+            let _ = p.pump()?
+        }
+        return
+    }
+    // Drain CDP events emitted synchronously by mouse_up (dialogs, file choosers,
+    // same-tick navigations). A 5 ms initial window also catches setTimeout(fn, 0)
+    // navigations without imposing a blind 500 ms stall on non-navigating clicks.
+    let first = true
+    loop {
+        if !p.mcp_modal_kind.is_empty() || !p.mcp_chooser.is_empty() { return }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        let wait_ns: u64 = if first { 5000000 } else { 1000000 }
+        first = false
+        let left = deadline - now
+        if !p.pump_within(if left < wait_ns { left } else { wait_ns })? { break }
+    }
+    if !p.mcp_modal_kind.is_empty() || !p.mcp_chooser.is_empty() { return }
+    let navigated = p.loaded.len() > before_loaded || p.helpers.get_cloned(p.session) != before_helper
+    // Links, form submits, and modified clicks may queue navigation on the next turn.
+    if navigable && !navigated {
+        let probe_until = std.sys.Clock.now() + 50000000
+        while p.loaded.len() == before_loaded && p.helpers.get_cloned(p.session) == before_helper
+            && p.mcp_modal_kind.is_empty() && p.mcp_chooser.is_empty() && std.sys.Clock.now() < probe_until {
+            let now = std.sys.Clock.now()
+            let left = if probe_until > now { probe_until - now } else { 0 }
+            let _ = p.pump_within(if left < 12000000 { left } else { 12000000 })?
+        }
+    }
+    if !p.mcp_modal_kind.is_empty() || !p.mcp_chooser.is_empty() { return }
+    // If a main-frame navigation committed, wait for its load event up to the
+    // original 500 ms budget so the following snapshot observes the new document.
+    if p.helpers.get_cloned(p.session) != before_helper && p.loaded.len() == before_loaded {
+        while p.loaded.len() == before_loaded && p.mcp_modal_kind.is_empty() && p.mcp_chooser.is_empty()
+            && std.sys.Clock.now() < deadline {
+            let now = std.sys.Clock.now()
+            let left = if deadline > now { deadline - now } else { 0 }
+            let _ = p.pump_within(if left < 12000000 { left } else { 12000000 })?
+        }
+    }
+}
+
 priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (info, display) = p.reference_target(config, args)?
@@ -778,6 +825,9 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
     }
     let lang = reference_language(config)?
     let subject = p.reference_subject(lang, info, display)?
+    let before_loaded = p.loaded.len()
+    let before_helper = p.helpers.get_cloned(p.session)
+    let navigable = true
     let modifiers: Vec<str> = []
     if args.opt_field("modifiers")? is .Some(mods) {
         if double || button != "left" { fail BrowserError { message: "Unsupported click combination" } }
@@ -793,7 +843,10 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
         }
     } else {
         if button != "left" && button != "right" && button != "middle" { fail BrowserError { message: "Invalid button" } }
-        let _ = p.wait_for(info, "click", "", timeout)?
+        let point = p.wait_for(info, "click", "", timeout)?
+        if point.starts_with("{") {
+            navigable = std.json.Cursor.new(point).bool_or("navigable", true)?
+        }
         let count: u64 = if double { 2 } else { 1 }
         for i in 1..=count {
             p.mouse_down(button, i)?
@@ -802,8 +855,7 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
     }
     // A click can schedule navigation in a later task. Process the engine's
     // context changes before looking up the new document, especially on Firefox.
-    let until = std.sys.Clock.now() + 500000000
-    while std.sys.Clock.now() < until { let _ = p.pump()? }
+    p.reference_settle_click(navigable, before_loaded, before_helper)?
     let operation = if double { "dblclick" } else { "click" }
     reference_line(lang, subject, operation, [reference_click_options(lang, double, button, modifiers)])
 }
