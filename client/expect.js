@@ -255,7 +255,7 @@ async function browserMatcher(actual, key, args, isNot, defaults, callsite) {
     if (name === 'aria') {
       if (typeof expected !== 'string') options = {...options, ...expected};
       ariaBaselineFn ??= lazyRequire('./snapshot-aria.js').ariaBaseline;
-      baseline = ariaBaselineFn(getActiveTestContext()?.info, expected, isNot, callsite?.());
+      baseline = ariaBaselineFn(getActiveTestContext()?.info, expected, isNot, callsite);
       if (!baseline) return;
       spec.expression = 'to.match.aria';
       spec.template = expected = baseline.withChildren(unindent(baseline.template));
@@ -704,7 +704,7 @@ function callerFrame() {
   try {
     Error.stackTraceLimit = 30;
     const caller = new Error();
-    return () => caller.stack.split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
+    return () => String(caller.stack).split('\n').find(line => line.trim().startsWith('at ') && !innerFrames.some(part => line.includes(part)));
   } finally { Error.stackTraceLimit = limit; }
 }
 

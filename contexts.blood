@@ -55,6 +55,12 @@ fn Page.create_driver_context(mut p: Page, value: str) -> str needs { std.sys.Fs
         }
     }
     if fixture {
+        if p.context_proxies.contains(context) {
+            // The context from startup does not use this test's proxy.
+            if p.other_call != 0 { let _ = p.quiet.insert(p.other_call); p.other_call = 0 }
+            let early = std.mem.take(mut p.other_context)
+            if !early.is_empty() { p.send_quietly("", "Target.disposeBrowserContext", "{\"browserContextId\":${std.json.encode(early)}}")? }
+        }
         p.fixture_context = context.clone()
         p.tabs_ahead = options.u64_or("prefetchTabs", 0)?
     }
@@ -266,7 +272,7 @@ fn Page.retire_page(mut p: Page, context: str, session: str) -> bool needs { std
 // Session storage belongs to a tab and only a document of the same origin can
 // clear it, so a tab which has seen several origins has to go.
 priv fn Page.keeps_tab(p: Page, context: str, session: str) -> bool {
-    if p.open_dialogs.contains(session) { return false }
+    if p.inspector.reaches_tabs || p.open_dialogs.contains(session) { return false }
     if p.tabs.get_view(session) is .Some(tab) && tab.shared { return false }
     if p.inputs.get_view(session) is .Some(input) && input.buttons != 0 { return false }
     let pages: u64 = 0
@@ -362,9 +368,11 @@ priv fn Page.start_next(mut p: Page) fails { std.sys.IoError } {
 
 priv fn Page.start_other_context(mut p: Page) fails { std.sys.IoError } {
     if p.other_call != 0 || !p.other_context.is_empty() { return }
+    // Both contexts run tests with the same settings, and a proxy cannot change later.
+    let proxy = if p.context_proxies.get_view(p.fixture_context) is .Some(own) { ",${p.context_proxy_fields(own)}" } else { "" }
     p.id += 1
     p.other_call = p.id
-    p.process.write_all("{\"id\":${p.id},\"method\":\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":true}}\0")?
+    p.process.write_all("{\"id\":${p.id},\"method\":\"Target.createBrowserContext\",\"params\":{\"disposeOnDetach\":true$proxy}}\0")?
 }
 
 const POINTER_AWAY: str = "Input.dispatchMouseEvent"
@@ -573,7 +581,10 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     let result = msg.field("result")?
     if p.spare.context.is_empty() {
         p.spare.context = result.field("browserContextId")?.as_str()?
-        if p.spare.reused { p.other_context = p.spare.context.clone() }
+        if p.spare.reused {
+            p.other_context = p.spare.context.clone()
+            if p.context_proxies.get_cloned(p.fixture_context) is .Some(proxy) { p.context_proxies.insert(p.other_context.clone(), proxy) }
+        }
         p.start_blank()?
     } else if p.spare.target.is_empty() {
         p.spare.target = result.field("targetId")?.as_str()?
@@ -674,8 +685,8 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     let same = !ready.setup.is_empty()
     if same {
         p.tabs.insert(ready.session.clone(), Tab { context: context.clone(), target: ready.target.clone(), silenced: true })
-        if p.page_setup(ready.session) != ready.setup {
-            // This test needs other settings than the last one in this tab.
+        if p.inspector.reaches_tabs || p.page_setup(ready.session) != ready.setup {
+            // This test needs other settings than the last one in this tab, or a client may have changed it.
             p.send_quietly("", "Target.closeTarget", "{\"targetId\":${std.json.encode(ready.target)}}")?
             p.forget_tab(ready.session)
             ready = Spare {}

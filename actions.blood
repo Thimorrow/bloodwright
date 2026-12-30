@@ -373,12 +373,7 @@ const PROBE: str = r#"({
             const submits = navigable && control.tagName !== 'A'
             const report = outcome => { try { acknowledge(options.receipt + outcome) } catch {} }
             const settle = () => {
-                const outcome = probe.release()
-                if (checking) {
-                    try { probe.verifyChecked() } catch { return report('?') }
-                    probe.verifyChecked = null
-                }
-                report(outcome)
+                report(probe.release())
             }
             // The page can cancel a navigation or change a checkbox while it handles
             // the click. This listener is the last one, because the page added its
@@ -859,8 +854,8 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
     }
     let missed = p.commit_click(point, parsed_point.u64_or("clickCount", 1)?, deadline)?
     if !missed.is_empty() { return missed }
-    // An acknowledged press has already checked this.
-    if p.ack.is_none() && (action == "check" || action == "uncheck") {
+    // A listener of the page may have run after the one which acknowledged this.
+    if action == "check" || action == "uncheck" {
         p.verify_checked(selector, utility)?
     }
     ""

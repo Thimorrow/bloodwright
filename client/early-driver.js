@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { findExecutable } from './browser-types.js';
 
 let early, stopping;
 // The driver only opens the browser for a command. It keeps the version for later.
@@ -23,6 +24,8 @@ export function startEarly() {
   if (process.platform === 'win32' || !process.env.CHROMIUM || process.env.BLOOD_INLINE_PROJECT ||
       process.env.BLOOD_UPSTREAM_REFERENCE || process.env.PW_TEST_CONNECT_WS_ENDPOINT || process.env.SELENIUM_REMOTE_URL) return;
   const env = driverEnvironment('chromium');
+  // driver.js passes on the same path.
+  env.CHROMIUM = findExecutable(env.CHROMIUM) ?? env.CHROMIUM;
   let cwd = process.cwd();
   if (env.BLOOD_TEST_PROJECT) {
     let project;
@@ -61,6 +64,9 @@ export function takeEarly(driver, env) {
 
 function stop(child) {
   stopping = new Promise(resolve => { child.ref(); child.once('exit', resolve).once('error', resolve); });
+  // A full pipe would keep it from ending.
+  child.stdout.resume();
+  child.stderr?.resume();
   child.stdin.end();
 }
 

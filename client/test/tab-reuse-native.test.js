@@ -160,6 +160,8 @@ test('a confirmed click has finished its default action', options, async () => {
   assert.equal(await page.isChecked('input'), false);
   await page.click('label');
   assert.equal(await page.isChecked('input'), true);
+  await load(`<input type=checkbox oninput="addEventListener('change', event => { event.target.checked = false; }, {once:true})">`);
+  await assert.rejects(page.check('input'), /did not change its state/);
   await load(`<input onchange="document.title = this.value"><button>go</button>`);
   await page.fill('input', 'filled');
   await page.click('button');
@@ -169,4 +171,43 @@ test('a confirmed click has finished its default action', options, async () => {
   await page.click('button');
   assert.equal(await page.title(), 'true');
   await context.close();
+});
+
+test('every reused context keeps the proxy of its test', options, async t => {
+  const login = 'Basic ' + Buffer.from('user:secret').toString('base64');
+  const proxy = createServer((request, response) => {
+    if (request.headers['proxy-authorization'] !== login) return response.writeHead(407, {'proxy-authenticate':'Basic realm="proxy"'}).end();
+    response.writeHead(200, {'content-type':'text/html'}).end('<title>proxied</title>');
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  const through = {proxy:{server:'127.0.0.1:' + proxy.address().port, username:'user', password:'secret'}};
+  for (const order of [[through, through, through, through], [{}, {}, through, through, through, {}, {}]]) {
+    const worker = await chromium.launch();
+    t.after(() => worker.close());
+    for (const [i, settings] of order.entries()) {
+      hooks.testsAhead = order.length - 1 - i;
+      const context = await worker._newWorkerContextForReuse(settings);
+      const page = context.pages()[0] ?? await context.newPage();
+      // Nothing answers at this address without the proxy.
+      await page.goto(settings.proxy ? 'http://proxied.test/' : origin);
+      assert.equal(await page.title(), settings.proxy ? 'proxied' : 'local', `test ${i}`);
+      await worker._releaseReusedContext('Test ended.');
+    }
+  }
+});
+
+test('a browser protocol session does not pass its settings on', options, async t => {
+  const own = browser;
+  browser = await chromium.launch();
+  t.after(async () => { await browser.close(); browser = own; });
+  await rounds(6, async (page, context) => {
+    await cases['a download'](page);
+    // It stays attached after the test.
+    const root = await browser.newBrowserCDPSession();
+    await root.send('Browser.setDownloadBehavior', {behavior:'deny', browserContextId:context._id});
+    const {targetId} = (await root.send('Target.getTargets')).targetInfos.find(info => info.type === 'page' && info.browserContextId === context._id && info.url.startsWith(origin));
+    const {sessionId} = await root.send('Target.attachToTarget', {targetId, flatten:false});
+    await root.send('Target.sendMessageToTarget', {sessionId, message:JSON.stringify({id:1, method:'Page.addScriptToEvaluateOnNewDocument', params:{source:'window.stale = true'}})});
+  });
 });
