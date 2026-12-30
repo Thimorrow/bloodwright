@@ -90,4 +90,71 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
     const snap = await page.snapshot();
     assert.ok(snap.elements.some(el => el.role === 'button' && el.name === 'Go'));
   });
+
+  test(name + ' strict handle queries reject multiple matches in utility world', {
+    skip: !process.env[name.toUpperCase()], timeout:30000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<button>One</button><button>Two</button><iframe srcdoc="<button>A</button><button>B</button>"></iframe>');
+    await assert.rejects(page.$('button', { strict: true }), /strict mode violation/);
+    await assert.rejects(page.mainFrame().$('button', { strict: true }), /strict mode violation/);
+    const child = page.frames()[1];
+    await assert.rejects(child.$('button', { strict: true }), /strict mode violation/);
+    const first = await child.$('button', { strict: false });
+    assert.equal(await first.textContent(), 'A');
+    await first.dispose();
+  });
+
+  test(name + ' aria-ref works across main-world operations, composed selectors and iframe realms', {
+    skip: !process.env[name.toUpperCase()], timeout:30000,
+  }, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent(
+      '<button id="main" onclick="window.mainHits=(window.mainHits||0)+1"><span>Main</span></button>' +
+      '<iframe srcdoc="<script>window.frameTag=\'inner-realm\'</script><button id=\'inner\'>Inner</button>"></iframe>'
+    );
+    await page.evaluate(() => {
+      document.querySelector('#main').customProp = { answer: 42 };
+      window.frameTag = 'outer-realm';
+    });
+    const ai = await page.ariaSnapshot({ mode: 'ai' });
+    const mainRef = ai.match(/button "Main"[^\n]*\[ref=(e\d+)\]/)?.[1];
+    const innerRef = ai.match(/button "Inner"[^\n]*\[ref=(f\d+e\d+)\]/)?.[1];
+    assert.ok(mainRef, ai);
+    assert.ok(innerRef, ai);
+
+    const refLocator = page.getByRef(mainRef);
+    assert.equal(await refLocator.evaluateAll(nodes => nodes.length), 1);
+    const handles = await refLocator.elementHandles();
+    assert.equal(handles.length, 1);
+    assert.equal(await handles[0].evaluate(el => el.id), 'main');
+    await handles[0].dispose();
+    await refLocator.dispatchEvent('click');
+    assert.equal(await page.evaluate(() => window.mainHits), 1);
+    await expect(refLocator).toHaveJSProperty('customProp', { answer: 42 });
+
+    // Composed selectors containing aria-ref=
+    assert.equal(await refLocator.describe('main button').evaluate(el => el.id), 'main');
+    assert.equal(await refLocator.locator('span').evaluate(el => el.textContent), 'Main');
+    assert.equal(await refLocator.describe('main button').evaluateAll(nodes => nodes.length), 1);
+    const spanHandles = await refLocator.locator('span').elementHandles();
+    assert.equal(spanHandles.length, 1);
+    assert.equal(await spanHandles[0].textContent(), 'Main');
+    await spanHandles[0].dispose();
+    await expect(refLocator.describe('main button')).toHaveJSProperty('customProp', { answer: 42 });
+
+    // Frame realm is preserved for iframe aria-ref evaluations
+    const frameButton = page.getByRef(innerRef);
+    assert.deepEqual(
+      await frameButton.evaluate(el => [window === el.ownerDocument.defaultView, window.frameTag, el.id]),
+      [true, 'inner-realm', 'inner']
+    );
+    const frameWin = await frameButton.evaluateHandle(el => window);
+    assert.equal(await frameWin.evaluate(w => w.frameTag), 'inner-realm');
+    await frameWin.dispose();
+  });
 }

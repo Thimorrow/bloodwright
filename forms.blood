@@ -112,6 +112,24 @@ fn Page.control_attempt(mut p: Page, selector: str, action: str, value: str, for
     let utility = action != "dispatchEvent" &&
         !(action == "selectOption" && value.contains("\"handle\":")) &&
         !p.selector_uses_main_world(selector)?
+    if !utility && !has_frame_control(selector) && (p.engine != "chromium" || p.interactive) &&
+        selector_has_snapshot_ref(selector) && !p.selector_uses_main_world(selector)? {
+        let target = p.utility_world_frame("")?
+        if p.worlds.get_cloned("${p.session} $target") is .Some(context) {
+            let adopted = p.adopt_utility_handles(selector, target, context, UtilityQuery { strict: true, nullable: true, single: true })?
+            if !adopted.error.is_empty() {
+                let err_msg = std.json.Cursor.new(adopted.error).field("error")?.field("e")?.str_or("m", "Selector failed")?
+                fail BrowserError { message: err_msg }
+            }
+            if adopted.ids.is_empty() { return "~waiting for $selector" }
+            let id = adopted.ids[0].clone()
+            let status = try { p.control_attempt("handle:$id", action, value, force, timeout)? } catch {
+                e => { p.drop_handle_quiet(id); fail e }
+            }
+            p.drop_handle_quiet(id)
+            return status
+        }
+    }
     let saved = p.place()
     defer p.go_to(saved)
     let depth = p.hops.len()

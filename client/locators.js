@@ -251,15 +251,6 @@ export class Locator extends Queries {
   async _evaluate(method, fn, arg, options) {
     const timeout = options?.timeout ?? this._page._timeout ?? this._page.context()._timeout ?? 30000;
     if (!Number.isFinite(timeout) || timeout < 0) throw TypeError('Expected a non-negative timeout');
-    // Snapshot references live in the utility world. Adopt the matched node
-    // before running the user's callback in the page world.
-    if (/^aria-ref=(?:f\d+)?e\d+$/.test(this._target)) {
-      const handle = await this.elementHandle(options);
-      try {
-        const evaluate = method === '_locatorEvaluateHandle' ? 'evaluateHandle' : 'evaluate';
-        return await handle[evaluate](fn, arg, {exposeFunctions:options?.exposeFunctions});
-      } finally { await handle.dispose(); }
-    }
     // A native wait would hold the driver, and still run the callback after a cancellation.
     const end = timeout ? performance.now() + timeout : Infinity;
     for (;;) {
