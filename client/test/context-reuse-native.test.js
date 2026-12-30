@@ -281,11 +281,12 @@ test('prepared tabs share a renderer but nothing that a page stored', options, a
   assert.ok(renderers.size < count / 2, `${renderers.size} renderers`);
 });
 
-test('scripts of a finished test cannot write into the next one', options, async t => {
-  const worker = await freshTabs(t);
+for (const closed of [false, true]) test(`scripts of a finished test cannot write into the next one${closed ? ' after it closed its page' : ''}`, options, async t => {
+  const worker = await freshTabs(t), contexts = new Set();
   for (let i = 0; i < 12; ++i) {
     hooks.testsAhead = 11 - i;
     const context = await worker._newWorkerContextForReuse();
+    contexts.add(context._guid);
     const page = context.pages()[0] ?? await context.newPage();
     await page.goto(other);
     assert.deepEqual(await stored(page), {cookie:'', local:0, session:0, databases:0, caches:0}, `test ${i}`);
@@ -302,13 +303,22 @@ test('scripts of a finished test cannot write into the next one', options, async
       write();
       setInterval(write, 0);
     });
+    if (closed) await page.close();
     await worker._releaseReusedContext('Test ended.');
   }
+  // The driver cannot tell when a page that closed by itself has stopped.
+  assert.equal(contexts.size, closed ? 12 : 1);
 });
 
 for (const [name, spoil] of [
   ['crashed', page => page.goto('chrome://crash').catch(() => {})],
   ['blocked', page => page.evaluate(() => { setTimeout(() => { for (;;); }, 0); })],
+  ...process.platform === 'win32' ? [] : [['stopped', async (page, worker) => {
+    // A crash that is still being written to disk looks the same.
+    const root = await worker.newBrowserCDPSession();
+    const {processInfo} = await root.send('SystemInfo.getProcessInfo');
+    for (const {type, id} of processInfo) if (type === 'renderer') process.kill(id, 'SIGSTOP');
+  }]],
 ]) {
   test(`a ${name} page does not reach the tabs prepared for later tests`, options, async t => {
     const worker = await freshTabs(t);
@@ -320,7 +330,7 @@ for (const [name, spoil] of [
       await page.goto(origin);
       assert.equal(await page.title(), 'local');
       assert.ok(performance.now() - start < 8000, `test ${i} took ${performance.now() - start} ms`);
-      if (i === 1) await spoil(page);
+      if (i === 1) await spoil(page, worker);
       await worker._releaseReusedContext('Test ended.');
     }
   });
@@ -334,7 +344,7 @@ test('a page can open independent tabs while others are prepared', options, asyn
     const page = context.pages()[0] ?? await context.newPage();
     await page.goto(origin);
     await page.setContent(`<a href="${origin}/linked">link</a>`);
-    const [opened] = await Promise.all([context.waitForEvent('page', {timeout:5000}), page.click('a', {modifiers:['Control']})]);
+    const [opened] = await Promise.all([context.waitForEvent('page', {timeout:5000}), page.click('a', {modifiers:['ControlOrMeta']})]);
     await opened.waitForLoadState();
     assert.equal(opened.url(), origin + '/linked');
     assert.equal(context.pages().length, 2);

@@ -124,6 +124,7 @@ jobs:
             tools/reference-inline-locks-test.mjs \
             tools/spec-gaps-test.mjs \
             client/test/*.test.js
+          BLOOD_ADAPTIVE_CLICKS=1 BLOOD_FAST_FRAMES=0 node --test client/test/pointer-actions.test.js
           python3 tools/mcp-test.py
           ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
           ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts

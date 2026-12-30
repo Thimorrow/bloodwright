@@ -279,6 +279,8 @@ pub struct Page {
     priv blanks: Vec<str> = []
     priv tabs_ahead: u64 = 0
     priv blank_calls: Map<u64, bool> = Map.new<u64, bool>()
+    // Contexts in which a closed page may still run scripts.
+    priv unsettled: Set<str> = Set.new<str>()
     priv warm_from_first: bool = false
     priv is_blood: bool = false
     priv probe_ahead: bool = false

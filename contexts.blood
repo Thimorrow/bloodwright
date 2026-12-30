@@ -5,6 +5,8 @@ struct Tab {
     target: str
     context_routes: bool = false
     crashed: bool = false
+    // Its scripts have stopped for good, see silence_page().
+    silenced: bool = false
     initial_tree: u64 = 0
     trace_navigation: str = ""
     trace_content: str = ""
@@ -72,7 +74,8 @@ fn Page.take_visited(mut p: Page, context: str) -> Map<str, bool> {
 // Reuse a browser context for the next test. Its pages close first, so that none
 // of their scripts can write again after the storage has been cleared. Settings
 // which cannot change on a live context need a new one, see the client.
-fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+// Returns false if the context cannot be reused safely.
+fn Page.reset_driver_context(mut p: Page, context: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" { fail BrowserError { message: "Reusing a context requires Chromium" } }
     if !p.contexts.contains(context) || p.attachment.context == context { fail BrowserError { message: "Unknown or closed browser context" } }
@@ -96,18 +99,16 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.
         p.silence_page(context, key)?
         if p.tabs.contains(key) { p.close_page(context, key)? }
     }
+    if p.unsettled.contains(context) { return false }
     // Only an attached page can clear origins. Claim a fresh blank target
     // here, after the previous test's pages closed, or create one on demand.
     // No earlier page creation in this context can claim it.
-    for last in [false, true] {
-        if p.spare.reused && p.spare.context == context {
-            p.spare.claimed = true
-        } else if p.spare.context.is_empty() && p.spare.waiting == 0 {
-            p.start_blank(context, true)?
-        }
-        if last || context != p.fixture_context || !p.spare.reused || p.blank_answers()? { break }
-        p.drop_blanks()?
+    if p.spare.reused && p.spare.context == context {
+        p.spare.claimed = true
+    } else if p.spare.context.is_empty() && p.spare.waiting == 0 {
+        p.start_blank(context, true)?
     }
+    if context == p.fixture_context && p.spare.reused && !p.blank_answers()? { return false }
     let next = p.spare.reused && p.spare.context == context
     if next { p.settle_spare()? }
     let cleaner = if next { p.spare.session.clone() } else { "" }
@@ -125,17 +126,22 @@ fn Page.reset_driver_context(mut p: Page, context: str, value: str) needs { std.
     for i in 0..replies.len() {
         if !replies[i].error.is_empty() { fail BrowserError { message: "${steps[i].method}: ${replies[i].error}" } }
     }
-    if temporary { p.close_page(context, cleaner)? }
+    if temporary {
+        p.close_page(context, cleaner)?
+        // It was blank and never ran a script.
+        let _ = p.unsettled.remove(context)
+    }
     let settings = options.field("settings")?
     if context == p.fixture_context { p.tabs_ahead = settings.u64_or("prefetchTabs", 0)? }
     p.configure_driver_context(context, settings)?
+    true
 }
 
 // Chromium reports a closed page before its scripts have stopped, and they could
 // still write to the storage of the next test. Stop them first. Closing the page
 // detaches from it, which allows scripts again, so it also has to stay frozen.
 // Chromium only freezes a page that is hidden, and focus emulation keeps it visible.
-// A page which does not answer may block a renderer that the prepared tabs share.
+// Otherwise forget_tab() gives up the context once the page has closed.
 fn Page.silence_page(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine != "chromium" || p.is_blood { return }
@@ -153,7 +159,11 @@ fn Page.silence_page(mut p: Page, context: str, session: str) needs { std.sys.Cl
         for owner in frames { steps.push(CdpStep { session: owner.clone(), method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":true}"# }) }
         steps.push(CdpStep { session: session.clone(), method: "Emulation.setScriptExecutionDisabled", params: r#"{"value":true}"# })
         try {
-            let _ = p.call_together(steps)?
+            let replies = p.call_together(steps)?
+            if p.tabs.get_cloned(session) is .Some(tab) && !replies.any(|r| !r.error.is_empty()) {
+                tab.silenced = true
+                p.tabs.insert(session.clone(), tab)
+            }
             return
         } catch {
             // It crashed, went away by itself or does not answer.
@@ -197,8 +207,8 @@ priv fn Page.start_blank(mut p: Page, context: str, claimed: bool) fails { std.s
     }
 }
 
-// The next page can share its process with the previous one, which may still
-// block it or be crashing. A busy machine only costs the prepared tabs.
+// The next page can share its process with the previous one, which may have
+// crashed. A busy machine only costs the context.
 priv fn Page.blank_answers(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let previous = p.call_timeout_ms
@@ -215,17 +225,6 @@ priv fn Page.blank_answers(mut p: Page) -> bool needs { std.sys.Clock, std.sys.S
         BrowserError { .. } => false,
         e => fail e,
     }
-}
-
-priv fn Page.drop_blanks(mut p: Page) fails { std.sys.IoError } {
-    if p.spare.reused {
-        if p.spare.waiting != 0 { let _ = p.quiet.insert(p.spare.waiting) }
-        if !p.spare.target.is_empty() { p.blanks.push(p.spare.target.clone()) }
-        p.spare = Spare {}
-    }
-    for target in std.mem.take(mut p.blanks) { p.send_quietly("", "Target.closeTarget", "{\"targetId\":${std.json.encode(target)}}")? }
-    let pending = std.mem.replace(mut p.blank_calls, Map.new<u64, bool>())
-    for id in pending.keys_view() { let _ = p.quiet.insert(id) }
 }
 
 const PAGE_AUTO_ATTACH: str = r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"page"},{"type":"service_worker"},{"exclude":true}]}"#
@@ -251,6 +250,7 @@ fn Page.advance_spare(mut p: Page, msg: std.json.Cursor) fails { std.json.Bad, s
     p.spare.waiting = 0
     if p.spare.checking {
         p.spare.checking = false
+        p.spare.crashed = msg.opt_field("error")?.is_some()
         return
     }
     if p.spare.measuring {
@@ -506,6 +506,9 @@ fn Page.detached(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.
 }
 
 priv fn Page.forget_tab(mut p: Page, session: str) {
+    if p.engine == "chromium" && !p.is_blood && p.tabs.get_view(session) is .Some(tab) && !tab.silenced && !tab.crashed && p.contexts.contains(tab.context) {
+        let _ = p.unsettled.insert(tab.context.clone())
+    }
     if p.web_sessions.remove(session) {
         let kept: Vec<(str, str)> = []
         for (owner, raw) in p.web_tools {
@@ -575,7 +578,11 @@ pub fn Page.close_context(mut p: Page, context: str) needs { std.sys.Clock, std.
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     if p.attachment.context == context { fail BrowserError { message: "The default context closes with its browser" } }
-    if (p.spare.claimed || p.spare.reused) && p.spare.context == context {
+    if p.spare.reused && p.spare.context == context {
+        // Its tab goes away with the context and may never answer.
+        if p.spare.waiting != 0 { let _ = p.quiet.insert(p.spare.waiting) }
+        p.spare = Spare {}
+    } else if p.spare.claimed && p.spare.context == context {
         p.settle_spare()?
         p.spare = Spare {}
     }
@@ -617,6 +624,7 @@ fn Page.forget_context(mut p: Page, context: str) needs { std.sys.Stdio } fails 
     let _ = p.storage_overrides.remove(context)
     let _ = p.clock_sources.remove(context)
     let _ = p.contexts.remove(context)
+    let _ = p.unsettled.remove(context)
     let _ = p.context_scripts.remove(context)
     let _ = p.bound.remove("context $context")
     let _ = p.http_credentials.remove(context)

@@ -407,7 +407,11 @@ class Browser {
       id = created.context;
       initialPageId = created.page;
     } else {
-      if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
+      if (reused && await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})}) === 'stale') {
+        // A page of the previous test may still run, so its context cannot be reused.
+        await this._driver.send('closeContext', {context:reused.id});
+        reused = undefined;
+      }
       id = reused?.id ?? await this._driver.send('newContext', {value});
     }
     const context = apply(new BrowserContext(this, id, owned));
