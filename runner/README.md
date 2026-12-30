@@ -119,6 +119,8 @@ Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Test
 
 Vor dem Lauf leert der Runner die Ausgabeordner der ausgewählten Projekte. Die Ordner selbst bleiben erhalten. Bewahre dort nur Dateien auf, die der Runner löschen darf. Bei `--list` entfällt das Leeren. Der Runner überspringt außerdem Ausgabeordner, die das Arbeitsverzeichnis, den Konfigurationsordner oder das Testverzeichnis eines Projekts enthalten oder selbst eines dieser Verzeichnisse sind.
 
+Wenn der Runner den Ausgabeordner zum Schutz der Quellen behält, kennzeichnet er neue Testordner mit `.bloodwright-owner`. Beim nächsten Lauf kann derselbe Test diesen Ordner wiederverwenden. Vorhandene Ordner ohne Kennzeichnung bleiben unangetastet.
+
 Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
 
 ### Fehlgeschlagene und instabile Tests anzeigen

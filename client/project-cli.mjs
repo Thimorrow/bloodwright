@@ -95,7 +95,7 @@ function withDefaults(argv) {
 function clearOutput({outputDir}, sources, capturesOnly = false) {
   if (!exists(outputDir)?.isDirectory()) return;
   const target = realpathSync.native(outputDir) + sep;
-  if (sources.some(path => (path + sep).startsWith(outputDir + sep) || exists(path) && (realpathSync.native(path) + sep).startsWith(target))) return;
+  if (sources.some(path => (path + sep).startsWith(outputDir + sep) || exists(path) && (realpathSync.native(path) + sep).startsWith(target))) return 'protected';
   for (const name of readdirSync(outputDir))
     if (!capturesOnly || name.startsWith('.playwright-artifacts-')) rmSync(join(outputDir, name), {recursive:true, force:true});
 }
@@ -282,7 +282,10 @@ Playwright projects
     }, globalTimeout) : undefined;
     try {
       await using resources = new AsyncDisposableStack();
-      if (!values.list) for (const {project} of plan) clearOutput(project, [cwd, dir, ...projects.map(({testDir}) => testDir)]);
+      const sources = [cwd, dir, ...projects.map(({testDir}) => testDir)];
+      if (!values.list) for (const entry of plan) {
+        if (clearOutput(entry.project, sources) === 'protected') entry.claimDir = runtime;
+      }
       if (!values.list) await setup(full, config.webServer, plan, resources, controller.signal,
         values.json ? (_, text) => process.stderr.write(text) : output.onOutput);
       phase = 'test suite';
@@ -555,7 +558,7 @@ function invocation(entry, {list, refresh, lists, changed, steps, liveFile, conf
   const {webServer, ...details} = project;
   const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
+    ...details, cwd, workerCount, claimDir:entry.claimDir, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,

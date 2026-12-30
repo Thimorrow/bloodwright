@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -10,7 +10,7 @@ function project(t, config) {
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const write = (name, body) => writeFileSync(join(dir, name), body);
   write('playwright.config.mjs', 'export default {workers:1, ' + config + '};');
-  return {write, run(...args) {
+  return {dir,write, run(...args) {
     const result = spawnSync(process.execPath, ['client/project-cli.mjs', dir, ...args], {
       encoding:'utf8', timeout:20000, env:{...process.env,BLOOD_LAST_FAILED_FILE:join(dir,'last.json')},
     });
@@ -131,4 +131,49 @@ test('artifact reservation respects aliases of an existing destination', t => {
   const {status,report} = run();
   assert.equal(status,0,JSON.stringify(report.errors));
   assert.equal(report.stats.expected,2);
+});
+
+test("protected output roots reuse only the same test's artifact directory", t => {
+  const {dir,write,run} = project(t, "testDir:'sources', outputDir:'.', reporter:[['json',{outputFile:'results.json'}]]");
+  mkdirSync(join(dir,'sources'));
+  mkdirSync(join(dir,'a-foreign'));
+  write('a-foreign/marker','unrelated');
+  write('sources/a.spec.mjs', `import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    for (const name of ['same','foreign','a b','a-b']) test(name,({},info)=>{
+      writeFileSync(info.outputPath('marker'),name);
+    });`);
+  const folders = () => readdirSync(dir).filter(name => name.startsWith('a-')).sort();
+  assert.equal(run('--fully-parallel','--workers=4').status,0);
+  const initial = folders();
+  assert.equal(initial.length,5);
+  assert.equal(readFileSync(join(dir,'a-same/marker'),'utf8'),'same');
+  assert.equal(readFileSync(join(dir,'a-foreign/marker'),'utf8'),'unrelated');
+  write('a-same/keep','previous run');
+  for (const flags of [[],['--fully-parallel','--workers=4']]) {
+    assert.equal(run(...flags).status,0);
+    assert.deepEqual(folders(),initial);
+    assert.equal(readFileSync(join(dir,'a-same/keep'),'utf8'),'previous run');
+  }
+});
+
+test('one run claims a retained folder once across output root aliases', async t => {
+  const {reserveAttemptDirectory} = await import('../test-artifacts.js');
+  const {symlinkSync} = await import('node:fs');
+  const {dir} = project(t,'');
+  const file = join(dir,'a.spec.mjs');
+  const info = () => ({testId:'same', retry:0, titlePath:['same']});
+  const settings = {testDir:dir,outputDir:join(dir,'out'),claimDir:join(dir,'first')};
+  mkdirSync(settings.claimDir);
+  const original = reserveAttemptDirectory(info(), settings, file);
+  symlinkSync(settings.outputDir,join(dir,'alias'),'junction');
+  settings.claimDir = join(dir,'second');
+  mkdirSync(settings.claimDir);
+  const reused = info();
+  assert.equal(reserveAttemptDirectory(reused,settings,file),original);
+  assert.equal(reused._ownOutput,undefined);
+  const other = info();
+  const next = reserveAttemptDirectory(other,{...settings,outputDir:join(dir,'alias')},file);
+  assert.equal(other._ownOutput,next);
+  assert.equal(readdirSync(settings.outputDir).length,2);
 });

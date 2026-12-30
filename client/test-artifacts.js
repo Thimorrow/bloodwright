@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync } from 'node:fs';
-import { extname, join, parse, relative, resolve, sep } from 'node:path';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, extname, join, parse, relative, resolve, sep } from 'node:path';
 import { nextSnapshotName, sanitize, sanitizeName, snapshotExtension, testName } from './snapshot-name.js';
 
 const mime = {
@@ -34,6 +34,43 @@ export function attemptDirectory(info, project, file) {
   if (info.retry) name += '-retry' + info.retry;
   if (info.repeatEachIndex) name += '-repeat' + info.repeatEachIndex;
   return join(project.outputDir, name);
+}
+
+// Protected output roots survive cleanup. Only reuse directories marked by
+// this test and retry. A directory without a marker may contain user files.
+export function reserveAttemptDirectory(info, project, file) {
+  const base = attemptDirectory(info, project, file);
+  const owner = info.testId + ':' + info.retry;
+  mkdirSync(dirname(base), {recursive:true});
+  for (let n = 0; ; ++n) {
+    const suffix = n ? '-' + fileHash(info.testId).slice(0, 5) + (n > 1 ? '-' + (n - 1) : '') : '';
+    const candidate = base + suffix;
+    const marker = join(candidate, '.bloodwright-owner');
+    let created = false;
+    try {
+      mkdirSync(candidate);
+      created = true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!project.claimDir || project.preserveOutput === 'never' || !lstatSync(candidate, {throwIfNoEntry:false})?.isDirectory()) continue;
+      if (!lstatSync(marker, {throwIfNoEntry:false})?.isFile() || readFileSync(marker, 'utf8') !== owner) continue;
+    }
+    if (project.claimDir) {
+      // Claim the filesystem identity before publishing the marker. Other
+      // workers cannot reuse an unmarked directory or take the same claim.
+      const {dev, ino} = lstatSync(candidate, {bigint:true});
+      const claim = join(project.claimDir, 'output-' + dev + '-' + ino);
+      try { writeFileSync(claim, owner, {flag:'wx'}); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (!created) continue;
+        // A newly created directory can recycle an inode removed by this run.
+      }
+      if (created) writeFileSync(marker, owner, {flag:'wx'});
+    }
+    if (created) info._ownOutput = candidate;
+    return candidate;
+  }
 }
 
 // Only unnamed screenshots use the configured type.

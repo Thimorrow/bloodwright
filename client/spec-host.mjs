@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { format, inspect } from 'node:util';
 import { createRequire, registerHooks } from 'node:module';
 import { join, resolve as resolvePath, basename, dirname, sep, relative } from 'node:path';
-import { attemptDirectory, fileHash } from './test-artifacts.js';
+import { attemptDirectory, reserveAttemptDirectory } from './test-artifacts.js';
 import { diagnostics, diagnosticText } from './diagnostics.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -1057,21 +1057,7 @@ class WorkerSession {
           }
         } else {
           if (project) {
-            // Reserve the destination itself. The filesystem decides which
-            // spellings alias one another, even across projects and workers.
-            const base = attemptDirectory(info, project, specFile);
-            mkdirSync(dirname(base), {recursive:true});
-            for (let n = 0; ; ++n) {
-              const suffix = n ? '-' + fileHash(info.testId).slice(0, 5) + (n > 1 ? '-' + (n - 1) : '') : '';
-              const candidate = base + suffix;
-              try { mkdirSync(candidate); }
-              catch (error) {
-                if (error.code === 'EEXIST') continue;
-                throw error;
-              }
-              info._ownOutput = output = candidate;
-              break;
-            }
+            output = reserveAttemptDirectory(info, project, specFile);
           } else {
             const root = resolvePath('test-results'), label = testTitle.replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 80);
             mkdirSync(root, {recursive:true});
