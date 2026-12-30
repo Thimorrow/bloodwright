@@ -225,4 +225,19 @@ for (const name of ['chromium', 'firefox', 'webkit']) {
       document.body.append(f); setTimeout(() => f.remove(), 7) }, 5)</script>`);
     for (let i = 0; i < 300; i++) assert.equal(await page.evaluate(() => 1), 1);
   });
+
+  test(name + ' surviving frame waitForFunction refreshes after earlier sibling vanishes', {...options, timeout: 30000}, async t => {
+    const browser = await engines[name].launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.setContent('<iframe name="first" srcdoc="<p>1</p>"></iframe><iframe name="second" srcdoc="<p>2</p>"></iframe>');
+    while (!page.frame({name:'second'})) await page._refreshDocument();
+    const second = page.frame({name:'second'});
+    assert.deepEqual(second._path, [1]);
+    await page.evaluate(() => document.querySelector('iframe[name="first"]').remove());
+    page._framesDirty = true;
+    const handle = await second.waitForFunction(() => window.name);
+    assert.equal(await handle.jsonValue(), 'second');
+    await handle.dispose();
+  });
 }

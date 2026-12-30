@@ -83,11 +83,14 @@ priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std
     let url = ""
     // The commit of a child is published immediately. Do not follow it with a
     // tree that was captured earlier and still has the previous address.
+    // Also retry when a child iframe disappeared mid-walk so surviving sibling
+    // slots stay accurate.
     for _ in 0..5 {
         let commits = p.frame_commits
+        let skipped = false
         groups = []
-        url = p.snapshot_frames(main, p.session.clone(), mut groups, inspect_owners)?
-        if commits == p.frame_commits { break }
+        url = p.snapshot_frames(main, p.session.clone(), mut groups, inspect_owners, mut skipped)?
+        if commits == p.frame_commits && !skipped { break }
     }
     let data = "{\"url\":${std.json.encode(url)},\"main\":${std.json.encode(main)},\"groups\":[${std.text.join(groups, ",")}]${p.execution_contexts(p.session)}}"
     std.sys.Stdio.write_out("{\"event\":\"document\",\"page\":${std.json.encode(p.session)},\"data\":${std.json.encode(data)}}\n")?
@@ -111,7 +114,7 @@ priv fn child_gone(message: str) -> bool {
 
 // Reach descendants beyond a same-origin boundary through the parent's
 // own execution context. Each group uses local indices for its parent links.
-priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>, inspect_owners: bool) -> str
+priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>, inspect_owners: bool, mut skipped: bool) -> str
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The usual no-frame case needs neither a remote object nor a second
     // evaluation and release. Keep the original owner-resolution path for
@@ -137,6 +140,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
     for i in 0..count {
         let reply = p.invoke_reference(snapshot, "function(){return this.owners[$i]}", false)?
         let .Some(owner) = remote_result(reply)?.opt_str("objectId")? else {
+            skipped = true
             ids.push("")
             continue
         }
@@ -151,6 +155,7 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
             _ => ?
         }
         if id.is_empty() {
+            skipped = true
             ids.push("")
         } else {
             if info.field("frames")?.index(i)?.bool_or("nested", false)? { nested.push(id.clone()) }
@@ -172,10 +177,11 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
         let _ = try {
             p.enter_handle_frame(child)?
             if p.session != home { p.isolated.insert("$home $child", p.session.clone()) }
-            p.snapshot_frames(child, home, mut groups, true)?
+            p.snapshot_frames(child, home, mut groups, true, mut skipped)?
         } catch {
             BrowserError { message } => {
                 if !child_gone(message) { fail BrowserError { message } }
+                skipped = true
                 ""
             },
             _ => ?

@@ -2470,7 +2470,11 @@ class Frame extends Queries {
     if (this.isDetached()) throw Error('Frame was detached');
     return this._page._evaluateInFrame(this, fn, arg, true, options);
   }
-  waitForFunction(fn,arg,options) { return this._page._waitForFunction('',fn,arg,options,this._path); }
+  async waitForFunction(fn,arg,options) {
+    if (this._page._framesDirty) await this._page._refreshDocument();
+    if (this._parent && this.isDetached()) throw Error('Frame was detached');
+    return this._page._waitForFunction('',fn,arg,options,this._path);
+  }
   waitForSelector(selector, options) {
     return abortable(options?.signal, () =>
       waitForSelector(this._parent ? this : this._page, this._page, selector, options, undefined, 'frame.waitForSelector'),
