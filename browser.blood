@@ -188,6 +188,9 @@ pub struct Page {
     priv trace_stream: str = ""
     priv inspector: InspectorStore
     priv trace_requests: Map<str, TraceRequest>
+    priv trace_screencast: Set<str>
+    priv trace_css_enabled: Set<str>
+    priv css_rev: Map<str, u64>
     priv engine: str
     priv reference_proxy: str = ""
     priv enabled: bool = false
@@ -229,6 +232,9 @@ pub struct Page {
     priv helpers: Map<str, str>
     priv bh_probes: Map<str, str>
     priv snapshot_helpers: Map<str, str>
+    priv snapshot_nonces: Map<str, str>
+    priv snapshot_styles: Map<str, str>
+    priv snapshot_nonce_seq: u64 = 0
     priv tabs: Map<str, Tab>
     priv spare: Spare = Spare {}
     priv attachment: Attachment
@@ -428,7 +434,9 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         sw: ServiceWorkerStore.new(),
         worker_runs: Map.new<u64, WorkerRun>(), worker_replies: Map.new<u64, WorkerReply>(),
         tracing: TraceStore.in_directory(setup.traces_dir), video: VideoStore.new(), inspector: InspectorStore.new(), trace_requests: Map.new<str, TraceRequest>(),
+        trace_screencast: Set.new<str>(), trace_css_enabled: Set.new<str>(), css_rev: Map.new<str, u64>(),
         docs: Map.new<str, Document>(), helpers: Map.new<str, str>(), bh_probes: Map.new<str, str>(), snapshot_helpers: Map.new<str, str>(),
+        snapshot_nonces: Map.new<str, str>(), snapshot_styles: Map.new<str, str>(),
         context_scripts: Map.new<str, Vec<ContextScript>>(),
         scripts: Map.new<str, Vec<str>>(), chromium_scripts: Map.new<str, Vec<ChromiumScript>>(),
         clock_sources: Map.new<str, str>(), clock_ids: Map.new<str, str>(), clock_pending: Map.new<u64, str>(),
@@ -752,7 +760,15 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
         }
     }
     if p.observe_inspector(source, method, msg)? { return }
+    if !p.trace_css_enabled.is_empty()
+        && (method == "CSS.styleSheetChanged" || method == "CSS.styleSheetAdded" || method == "CSS.styleSheetRemoved") {
+        if p.trace_css_enabled.contains(source) {
+            let next = (p.css_rev.get_cloned(source) ?? 0) + 1
+            p.css_rev.insert(source.clone(), next)
+        }
+    }
     if p.video_message(source, msg)? { return }
+    if p.trace_screencast_message(source, method, msg)? { return }
     if method == "Tracing.tracingComplete" && p.trace_session == .Some(source.clone()) {
         p.trace_stream = msg.field("params")?.field("stream")?.as_str()?
         return
@@ -814,6 +830,10 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
         if frame.opt_str("parentId")?.is_none() {
             p.retire_helper(source)
             p.retire_utility_helpers(source)
+            if p.trace_css_enabled.contains(source) {
+                let next = (p.css_rev.get_cloned(source) ?? 0) + 1
+                p.css_rev.insert(source.clone(), next)
+            }
             // Native sessions without Runtime.enable receive no context destruction events.
             if !p.interactive { p.forget_execution_worlds(source, "") }
             p.warm_document_probe(source)?

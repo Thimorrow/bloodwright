@@ -495,8 +495,12 @@ exit 0"#)?
 
         // Parallel mode with workers=1 still exercises the atomic path.
         let p_log = dir.join("pcalls")?
-        let p1 = script(dir, "p1", "echo p1 >> \"$p_log\"\nexit 1")?
-        let p2 = script(dir, "p2", r#"while [ ! -f "${0%/*}/pcalls" ]; do sleep 0.01; done
+        // p1 fails only once p2 runs. Otherwise the runner may rightly never start p2.
+        let p1 = script(dir, "p1", r#"while [ ! -f "${0%/*}/p2-started" ]; do sleep 0.01; done
+echo p1 >> "${0%/*}/pcalls"
+exit 1"#)?
+        let p2 = script(dir, "p2", r#": > "${0%/*}/p2-started"
+while [ ! -f "${0%/*}/pcalls" ]; do sleep 0.01; done
 sleep 0.1
 echo p2 >> "${0%/*}/pcalls"
 exit 0"#)?

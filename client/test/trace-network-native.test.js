@@ -241,3 +241,168 @@ test('Chromium caches style baselines across snapshots while reflecting DOM and 
   const adoptedMarkup = afterHtml(evals[8].callId);
   assert.equal((adoptedMarkup.match(/color: navy/g) || []).length, 2);
 });
+
+test('Chromium traces screenshots via async screencast and interns large stylesheets without leaking placeholders', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'blood-trace-intern-'));
+  const path = join(dir, 'trace.zip');
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const server = createServer((req, res) => {
+    res.writeHead(200, {'content-type':'text/html'}).end('<!doctype html><html><head></head><body>ok</body></html>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({viewport:{width:960, height:640}});
+  const page = await context.newPage();
+  await context.tracing.start({screenshots:true, snapshots:true});
+  await page.goto(origin + '/');
+
+  const pad = Array.from({length: 12}, (_, i) => `.pad-${i} { margin: ${i}px; padding: ${i}px; }`).join('\n');
+  const style0 = `/* block 0 */\n.target { color: red }\n${pad}`;
+  const style1 = `/* block 1 */\n.other { color: purple }\n${pad}`;
+  assert.ok(style0.length >= 256 && style1.length >= 256);
+
+  await page.setContent(`<!doctype html><html><head>
+    <style id="s0">${style0}</style>
+    <style id="s1">${style1}</style>
+  </head><body>
+    <div id="host"></div>
+    <button class="target" onclick="this.dataset.n = String((Number(this.dataset.n) || 0) + 1)">Click</button>
+  </body></html>`);
+  await page.locator('button').click();
+  await page.locator('button').click();
+  await page.evaluate(() => { document.getElementById('s0').sheet.insertRule('.added { display: block }', 1); });
+  await page.evaluate(() => { document.getElementById('s0').sheet.cssRules[0].style.color = 'blue'; });
+  await page.evaluate(() => { document.getElementById('s0').sheet.cssRules[0].selectorText = '.renamed'; });
+  await page.evaluate(() => { document.getElementById('s0').sheet.deleteRule(1); });
+  await page.evaluate(css => { document.getElementById('s0').textContent = css; }, `/* edited 0 */\n.target { color: green }\n${pad}`);
+  await page.evaluate(css => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(css);
+    const root = document.getElementById('host').attachShadow({mode:'open'});
+    root.adoptedStyleSheets = [sheet];
+    window.__largeAdopted = sheet;
+  }, `/* adopted */\n:host { color: orange }\n${pad}`);
+  await page.evaluate(css => { window.__largeAdopted.replaceSync(css); }, `/* adopted-2 */\n:host { color: teal }\n${pad}`);
+  await page.locator('button').click();
+
+  await context.tracing.stop({path});
+  const zip = await ZipArchive.open(path);
+  const rawTrace = (await zip.read('trace.trace', 8 * 1024 * 1024)).toString();
+  assert.doesNotMatch(rawTrace, /__BW_SREF_/);
+  assert.doesNotMatch(rawTrace, /"styleDefs"/);
+
+  const trace = rawTrace.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(trace.filter(e => e.type === 'screenshot').length, 0);
+  const frames = trace.filter(e => e.type === 'screencast-frame');
+  assert.ok(frames.length >= 1, 'expected at least one screencast frame');
+  for (const frame of frames) {
+    assert.equal(frame.width, 960);
+    assert.equal(frame.height, 640);
+    const data = await zip.read(frame.file, 2 * 1024 * 1024);
+    assert.ok(data.length > 0);
+  }
+
+  const history = trace.filter(e => e.type === 'frame-snapshot').map(e => e.snapshot);
+  const afterHtml = callId => {
+    const snap = history.find(s => s.callId === callId && s.phase === 'after' && s.isMainFrame);
+    assert.ok(snap, 'missing after snapshot for ' + callId);
+    return renderSnapshotHtml(history, history.indexOf(snap), {callId, phase:'after'});
+  };
+  const clicks = trace.filter(e => e.type === 'before' && e.method === 'click');
+  const evals = trace.filter(e => e.type === 'before' && e.method === 'evaluateExpression');
+
+  // Unmodified clicks preserve original comments in both large style blocks.
+  const firstClickHtml = afterHtml(clicks[0].callId);
+  assert.match(firstClickHtml, /\/\* block 0 \*\//);
+  assert.match(firstClickHtml, /\/\* block 1 \*\//);
+  assert.match(firstClickHtml, /\.target \{ color: red \}/);
+  // Every CSSOM mutation and textContent edit is reflected in order.
+  assert.match(afterHtml(evals[0].callId), /\.added \{ display: block; \}/);
+  assert.match(afterHtml(evals[1].callId), /color: blue/);
+  assert.match(afterHtml(evals[2].callId), /\.renamed \{ color: blue; \}/);
+  assert.doesNotMatch(afterHtml(evals[3].callId), /\.added \{ display: block; \}/);
+  assert.match(afterHtml(evals[4].callId), /\/\* edited 0 \*\//);
+  assert.match(afterHtml(evals[4].callId), /\.target \{ color: green \}/);
+  assert.match(afterHtml(evals[5].callId), /color: orange/);
+  assert.match(afterHtml(evals[6].callId), /color: teal/);
+  const lastClickHtml = afterHtml(clicks[2].callId);
+  assert.match(lastClickHtml, /\/\* edited 0 \*\//);
+  assert.match(lastClickHtml, /\/\* block 1 \*\//);
+  assert.match(lastClickHtml, /color: teal/);
+});
+
+test('Chromium tracing with screenshots captures a fallback frame on a static page', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'blood-trace-static-'));
+  const path = join(dir, 'trace.zip');
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await context.tracing.start({screenshots:true, snapshots:false});
+  await page.setContent('<h1>Static</h1>');
+  await context.tracing.stop({path});
+  const zip = await ZipArchive.open(path);
+  const trace = (await zip.read('trace.trace', 2 * 1024 * 1024)).toString().trim().split('\n').map(line => JSON.parse(line));
+  const frames = trace.filter(e => e.type === 'screencast-frame');
+  assert.ok(frames.length >= 1, 'expected fallback screencast frame on static page');
+  const bytes = await zip.read(frames[0].file, 2 * 1024 * 1024);
+  assert.ok(bytes.length > 0);
+});
+
+test('Chromium tracing coexists with CSS coverage in both start and stop orders', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'blood-trace-css-cov-'));
+  const pathA = join(dir, 'trace-a.zip');
+  const pathB = join(dir, 'trace-b.zip');
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const server = createServer(({url}, res) => {
+    if (url === '/cov.css') {
+      return res.writeHead(200, {'content-type':'text/css'}).end('p { color: red }\n.unused { color: blue }');
+    }
+    return res.writeHead(200, {'content-type':'text/html'}).end(
+      '<link rel="stylesheet" href="/cov.css"><style id="inline">.item { color: red }</style><p class="item">hi</p>'
+    );
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const page = await context.newPage();
+
+  // Order A: tracing starts first, coverage starts and stops while tracing stays active.
+  await context.tracing.start({snapshots:true});
+  await page.coverage.startCSSCoverage();
+  await page.goto(origin + '/a');
+  const covA = await page.coverage.stopCSSCoverage();
+  assert.deepEqual(
+    covA.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]).sort(([a], [b]) => a.localeCompare(b)),
+    [['/a', ['.item { color: red }']], ['/cov.css', ['p { color: red }']]],
+  );
+  // CSS invalidation must remain active for tracing after coverage stops.
+  await page.evaluate(() => { document.getElementById('inline').sheet.cssRules[0].style.color = 'navy'; });
+  await context.tracing.stop({path:pathA});
+  const zipA = await ZipArchive.open(pathA);
+  const traceA = (await zipA.read('trace.trace', 2 * 1024 * 1024)).toString().trim().split('\n').map(line => JSON.parse(line));
+  const evalA = traceA.find(e => e.type === 'before' && e.method === 'evaluateExpression');
+  const historyA = traceA.filter(e => e.type === 'frame-snapshot').map(e => e.snapshot);
+  const snapA = historyA.find(s => s.callId === evalA.callId && s.phase === 'after' && s.isMainFrame);
+  assert.match(renderSnapshotHtml(historyA, historyA.indexOf(snapA), {callId:evalA.callId, phase:'after'}), /color: navy/);
+
+  // Order B: coverage starts first, tracing starts and stops while coverage stays active.
+  await page.coverage.startCSSCoverage();
+  await context.tracing.start({snapshots:true});
+  await page.goto(origin + '/b');
+  await context.tracing.stop({path:pathB});
+  const covB = await page.coverage.stopCSSCoverage();
+  assert.deepEqual(
+    covB.map(entry => [new URL(entry.url).pathname, entry.ranges.map(r => entry.text.slice(r.start, r.end))]).sort(([a], [b]) => a.localeCompare(b)),
+    [['/b', ['.item { color: red }']], ['/cov.css', ['p { color: red }']]],
+  );
+});

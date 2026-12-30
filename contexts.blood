@@ -458,6 +458,12 @@ fn Page.initialize_page(mut p: Page, context: str, session: str, init: PageInit 
     let clock = p.clock_source(session)
     if !clock.is_empty() { p.install_chromium_clock(clock, true)? }
     p.tracing.on_page_open(context, session)
+    if p.engine == "chromium" {
+        p.start_trace_screencast(context, session)?
+        if p.tracing.wants_snapshots(context) {
+            p.enable_trace_css(context, session)
+        }
+    }
 }
 
 fn Page.validate_tab(p: Page, context: str, session: str) -> Tab fails { BrowserError } {
@@ -519,6 +525,9 @@ priv fn Page.forget_tab(mut p: Page, session: str) {
     }
     p.forget_inspector(session)
     p.video.close_page(session)
+    let _ = p.trace_screencast.remove(session)
+    let _ = p.trace_css_enabled.remove(session)
+    let _ = p.css_rev.remove(session)
     p.forget_tasks(session, true)
     let _ = p.docs.remove(session)
     let _ = p.page_sizes.remove(session)
