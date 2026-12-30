@@ -466,10 +466,18 @@ class Browser {
     const usable = held && held.key === key && !held.context._discarded && this._driver.engine === 'chromium';
     const context = await this._driver.run(async () => {
       if (held && !usable && !held.context._discarded) await this._driver.send('closeContext', {context:held.id});
-      if (!usable) return this.#createContext(false, options, undefined, false, true);
-      const context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
-      await context._createPage();
-      return context;
+      let context;
+      if (usable) try {
+        context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
+        await context._createPage();
+        return context;
+      } catch {
+        // The renderer of the previous test can crash until the new page is ready.
+        await this._driver.send('closeContext', {context:context?._id ?? held.id}).catch(() => {});
+        if (context) context._discarded = true;
+        context?._didClose();
+      }
+      return this.#createContext(false, options, undefined, false, true);
     });
     await Promise.all(context.pages().map(page => page._bindingSetup));
     context._reused = true;

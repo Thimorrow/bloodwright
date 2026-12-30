@@ -368,6 +368,7 @@ pub fn Page.new_page(mut p: Page, context: str, background: bool = false) -> str
     if prepared { p.settle_spare()? }
     let ready = if prepared { p.spare.clone() } else { Spare {} }
     if prepared { p.spare = Spare {} }
+    if ready.crashed { fail BrowserError { message: "Page crashed" } }
     let ctx = if context.is_empty() { "" } else { ",\"browserContextId\":${std.json.encode(context)}" }
     let target = ready.target.clone()
     let session = ready.session.clone()

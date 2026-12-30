@@ -336,6 +336,34 @@ for (const [name, spoil] of [
   });
 }
 
+test('a renderer that crashes while the next page opens only costs the context', options, async t => {
+  const worker = await freshTabs(t);
+  hooks.testsAhead = 2;
+  const first = await worker._newWorkerContextForReuse();
+  await (first.pages()[0] ?? await first.newPage()).goto(origin);
+  const root = await worker.newBrowserCDPSession();
+  const {processInfo} = await root.send('SystemInfo.getProcessInfo');
+  await root.detach();
+  await worker._releaseReusedContext('Test ended.');
+  const send = worker._driver.send;
+  let crashes = 0;
+  worker._driver.send = async function(method, ...args) {
+    if (method === 'newPage' && !crashes++) {
+      for (const {type, id} of processInfo) if (type === 'renderer') process.kill(id, 'SIGKILL');
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return send.call(this, method, ...args);
+  };
+  hooks.testsAhead = 1;
+  const next = await worker._newWorkerContextForReuse();
+  assert.ok(crashes);
+  assert.notEqual(next._id, first._id);
+  assert.equal(worker.contexts().length, 1);
+  const page = next.pages()[0] ?? await next.newPage();
+  await page.goto(origin);
+  assert.equal(await page.title(), 'local');
+});
+
 test('a page can open independent tabs while others are prepared', options, async t => {
   const worker = await freshTabs(t);
   for (let i = 0; i < 2; ++i) {
