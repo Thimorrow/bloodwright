@@ -35,7 +35,7 @@ import {
 } from './test.js';
 import { captures } from './project-artifacts.mjs';
 import { readRecord, recordPath, testId, writeAttempt } from './project-results.mjs';
-import { retryLimit } from './project-config.mjs';
+import { maxRetries, retryLimit } from './project-config.mjs';
 import { trackImports } from './project-select.mjs';
 import { allTags, entryRetries, errorContext, plainTimeout, reportSteps, trackAttachments, userFrames, writeCatalogs } from './attempt-report.mjs';
 import { withSelectorScope, selectors } from './locators.js';
@@ -572,6 +572,8 @@ function fillCatalog(results, modules) {
     const units = parallelUnits(entries);
     byPath.get(path).titles = entries.map((entry, index) => ({
       title:titles[index], locks:declaredLocks(entry),
+      retries:maxRetries(entryRetries(project, entry)),
+      repeats:Object.keys(project.planned?.[path]?.[titles[index]] ?? {}).map(Number),
       worker:getEffectivePool(entry, projectUse).workerSignature(), unit:units[index],
     }));
   }
@@ -955,7 +957,7 @@ class WorkerSession {
     }
     if (selectorRegistration)
       this.fixtureRunner.setExternal('playwright', upstreamPlaywright((await import('../tools/reference-playwright.mjs')).playwright, this.engineName));
-    if (project?.planned) entry.planned = project.planned[specFile]?.[testTitle] ?? [];
+    if (project?.planned) entry.planned = project.planned[specFile]?.[testTitle]?.[repeat] ?? [];
     const pool = getEffectivePool(entry, projectUse);
     const info = buildTestInfo(entry, {
       title: testTitle,
@@ -1976,7 +1978,8 @@ if (action === 'project-list' && (inline || project)) {
     } else if (result.status === 'unexpectedPass') {
       process.exitCode = EXIT_UNEXPECTED_PASS;
     } else if (!result.ok) {
-      process.exitCode = session.attemptInfo?._hasNonRetriableError ? EXIT_NO_RETRY : 1;
+      const exhausted = project && retry >= retryLimit(entryRetries(project, registry.get(title)), failures(result.errors));
+      process.exitCode = session.attemptInfo?._hasNonRetriableError || exhausted ? EXIT_NO_RETRY : 1;
     }
   }
 }

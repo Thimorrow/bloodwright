@@ -162,5 +162,23 @@ try {
     assert.deepEqual(report.specs.map(spec => spec.attempts.length), [2, 1, 3]);
     if (strategy === 'deferred') run(['--list'], 0, stderr => assert.doesNotMatch(stderr, /retryStrategy/));
   }
+  write('playwright.config.ts', 'export default {workers:1,repeatEach:4};');
+  write('orders.spec.ts', `import {test, expect} from '@playwright/test';
+    test('copies', ({}, info) => expect(info.repeatEachIndex).toBe(0));`);
+  write('copies.mjs', `export default class {
+    preprocess({suite,testRun}) {
+      for (const test of suite.allTests()) {
+        if (test.repeatEachIndex === 1) testRun.exclude(test);
+        if (test.repeatEachIndex === 2) testRun.skip(test);
+        if (test.repeatEachIndex === 3) testRun.fail(test);
+      }
+    }
+  }`);
+  for (const flags of [[], ['--isolate-tests']]) {
+    const copies = run(['--reporter=./copies.mjs', ...flags]);
+    assert.deepEqual(copies.specs.map(s => s.repeat ?? 0), [0,2,3]);
+    assert.equal(copies.stats.skipped, 1);
+    assert.equal(copies.stats.expected, 2);
+  }
   console.log('Reporters, attempts, nested steps, project identities, repeat indices and global timeout passed');
 } finally { rmSync(dir,{recursive:true,force:true}); }

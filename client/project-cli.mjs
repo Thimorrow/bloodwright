@@ -1,5 +1,5 @@
 // Adapt trusted Playwright configs to the native scheduler, one invocation per project.
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks, createRequire } from 'node:module';
 import { spawnSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -8,8 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { fastResolve, hookRequire, loadProjectModule, projectResolver } from './project-resolver.mjs';
 import { closure, projectPlan, selectProjects, updateModes, workers } from './project-plan.mjs';
-import { maxRetries, retryRules, validateConfig, validateOptions } from './project-config.mjs';
-import { excluded } from './attempt-report.mjs';
+import { validateConfig, validateOptions } from './project-config.mjs';
+import { planTest } from './report-plan.mjs';
 import { interruptRunner, startServer } from './project-server.mjs';
 import { shardSpecs, shardWeights } from './project-shard.mjs';
 import { plainError, readFailures, reporterEntries, reporters } from './project-report.mjs';
@@ -295,7 +295,7 @@ Playwright projects
         exclude:values['test-list-invert'] && testList(resolve(cwd, values['test-list-invert']))};
       const changed = values['only-changed'] && changedFiles(values['only-changed'], dir);
       const paths = positionals.map(fileFilter);
-      const prepare = (entry, list) => invocation(entry, {list, lists, changed, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
+      const prepare = (entry, list, refresh = false) => invocation(entry, {list, refresh, lists, changed, steps:output.steps, liveFile, configFile, full, paths, tsconfig, runtime, values,
         remaining:maxFailures && !values.list && !entry.owners.length ? Math.max(0, maxFailures - report.stats.unexpected) : 0});
       // The first listing applies all filters. A dependency runs in full and needs another one.
       const listProject = async entry => {
@@ -305,7 +305,9 @@ Playwright projects
         return job && entry.listed;
       };
       let selected = await selectProjects(plan, async entry => {
-        if (!prepare(entry, true)) return false;
+        if (!prepare(entry, true)) return !values.list && entry.deps.length && !paths.length &&
+          !values.grep && !values['grep-invert'] && !values.filter && !lists.include && !lists.exclude && !changed &&
+          !entry.options.grep && !entry.options.grepInvert && !full.shard && !failedBefore;
         // File selection alone needs no additional spec import.
         if (!paths.some(p => p.line) && !values.grep && !values['grep-invert'] && !values.filter && !values.shard && !full.shard &&
             !lists.include && !lists.exclude && !changed &&
@@ -316,6 +318,7 @@ Playwright projects
       // Reporters see every test before the first one runs. A single project
       // announces its tests on its own, which saves loading each file twice.
       const alone = output.live && !output.preprocesses && selected.length === 1 && !full.shard && !failedBefore && !values.filter;
+      let refresh;
       if (!alone) {
         for (const entry of selected) await listProject(entry);
         // A focused test leaves out every other file and project.
@@ -331,12 +334,14 @@ Playwright projects
         const divide = full.shard && (specs => shardSpecs(projects.map(project => ({fullyParallel:project.fullyParallel,
           specs:specs.filter(spec => spec.projectId === project.id && !selected.find(entry => entry.project === project)?.dependency)
             .sort(values.shuffle ? order : () => 0)})), full.shard, weights));
+        const beforeSelection = selected;
         if (divide && !output.preprocesses) {
           const own = selected.filter(entry => !entry.dependency), all = [];
           for (const entry of own) {
             const {specs} = entry.listed ?? {specs:[]};
             for (const spec of specs) spec.projectId = entry.project.id;
             collectResults(entry.resultsDir, specs, entry);
+            entry.catalog = specs;
             all.push(...specs.filter(spec => spec.definition));
           }
           unmatched = !all.length;
@@ -344,7 +349,7 @@ Playwright projects
           for (const entry of own) if (entry.listed) {
             entry.planned = {};
             entry.listed.specs = entry.listed.specs.filter(spec => !spec.definition || kept.has(spec));
-            for (const spec of entry.listed.specs) (entry.planned[spec.path] ??= {})[spec.title] = [];
+            for (const spec of entry.listed.specs) if (spec.definition) planTest(entry.planned, spec);
           }
           selected = closure(selected, own.filter(entry => entry.listed?.specs.length || entry.listed?.status));
         }
@@ -352,9 +357,10 @@ Playwright projects
         if (failedBefore && !output.preprocesses) for (const entry of selected.filter(entry => !entry.dependency)) {
           const specs = (await listProject(entry))?.specs ?? [];
           collectResults(entry.resultsDir, specs, entry);
+          entry.catalog ??= specs;
           entry.planned = {};
-          for (const spec of specs) if (failedBefore.has(spec.id)) (entry.planned[spec.path] ??= {})[spec.title] = [];
-          if (entry.listed) entry.listed.specs = specs.filter(spec => !excluded(entry, spec.path, spec.title));
+          for (const spec of specs) if (failedBefore.has(spec.id)) planTest(entry.planned, spec);
+          if (entry.listed) entry.listed.specs = specs.filter(spec => entry.planned[spec.path]?.[spec.title]?.[spec.repeat ?? 0]);
         }
         if (failedBefore && !output.preprocesses) selected = closure(selected, selected.filter(entry => !entry.dependency && Object.keys(entry.planned).length));
         const catalog = [];
@@ -363,14 +369,32 @@ Playwright projects
           if (!listed) continue;
           const specs = listed.specs.map(spec => ({...spec, project:entry.project.name, projectId:entry.project.id}));
           collectResults(entry.resultsDir, specs, entry);
+          entry.catalog ??= specs;
           catalog.push(...specs);
         }
         const dependencies = new Set(selected.filter(entry => entry.dependency).map(entry => entry.project.id));
+        // Setup can add, replace or remove files. Compare the full catalog before
+        // applying the previous shard or reporter selection to the new tests.
+        refresh = async entry => {
+          const id = entry.project.id;
+          const previous = entry.catalog ?? [];
+          const listing = prepare(entry, true, true);
+          const specs = listing ? (await execute(listing.argv, listing.manifest, controller.signal, true, entry.env)).specs : [];
+          for (const spec of specs) Object.assign(spec, {project:entry.project.name, projectId:id});
+          collectResults(entry.resultsDir, specs, entry);
+          const signature = items => JSON.stringify(items.map(spec => [spec.id, spec.definition]));
+          if (signature(previous) === signature(specs)) return;
+          entry.catalog = specs;
+          const partition = divide && !custom && (items => divide(beforeSelection.flatMap(other =>
+            other === entry ? items : (other.catalog ?? []).filter(spec => spec.definition))));
+          entry.planned = await output.refresh(id, specs, dependencies, partition, failedBefore);
+        };
         if (!output.preprocesses) output.begin(catalog, dependencies);
         else {
           unmatched = !catalog.some(spec => !dependencies.has(spec.projectId));
           const {changes, customShards} = await output.preprocess(catalog, dependencies, left => {
-            selected = closure(selected, selected.filter(entry => !entry.dependency && left.has(entry.project.id)));
+            selected = closure(selected, selected.filter(entry => !entry.dependency &&
+              (left.has(entry.project.id) || !entry.listed && entry.deps.length)));
             return new Set(selected.map(entry => entry.project.id));
           }, divide, failedBefore);
           custom = customShards;
@@ -383,15 +407,9 @@ Playwright projects
         const limited = !values.list && maxFailures > 0 && report.stats.unexpected >= maxFailures && !entry.owners.length;
         const blocked = limited || deps.some(dep => dep.failed);
         entry.failed = blocked;
-        let job = prepare(entry, values.list || blocked);
+        if (!values.list && !blocked && deps.length) await refresh?.(entry);
+        const job = prepare(entry, values.list || blocked);
         if (!job) continue;
-        // A describe block can ask for more retries than its project.
-        // shortcut: without a listing only the files themselves are searched, list every file first if imported helpers matter
-        if (!values.list && !blocked && (entry.listed || job.files.some(file => /\bretries\b/.test(readFileSync(file, 'utf8'))))) {
-          if (!entry.listed) await execute(job.listing, job.manifest, controller.signal, true);
-          entry.retries = Math.max(0, ...discoveredSpecs(entry.resultsDir, job.files, entry, 1).map(spec => maxRetries(spec.definition.retryRules)));
-          job = prepare(entry, false);
-        }
         const listed = (values.list || blocked) && entry.listed;
         const drain = liveFile && !listed ? output.follow(liveFile,
           () => discoveredSpecs(entry.resultsDir, job.files, entry, job.repeats)) : undefined;
@@ -497,7 +515,7 @@ function fileFilter(arg) {
   };
 }
 
-function invocation(entry, {list, lists, changed, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
+function invocation(entry, {list, refresh, lists, changed, steps, liveFile, configFile, full, paths, tsconfig, runtime, values, remaining}) {
   const dir = full.configDir;
   const {project, options, dependency} = entry;
   const locations = Object.create(null);
@@ -520,7 +538,7 @@ function invocation(entry, {list, lists, changed, steps, liveFile, configFile, f
   const {webServer, ...details} = project;
   const workerCount = Math.min(16, values.workers === undefined ? project.workers ?? full.workers : full.workers);
   writeFileSync(manifest, JSON.stringify({
-    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveQuiet:values.quiet || full.quiet, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:entry.planned,
+    ...details, cwd, workerCount, rebaselines:join(runtime, 'rebaselines.jsonl'), locations, liveQuiet:values.quiet || full.quiet, liveFile:list ? undefined : liveFile, reportSteps:steps, planned:refresh ? undefined : entry.planned,
     preserveOutput:full.preserveOutput, forbidOnly:full.forbidOnly, resultsDir:entry.resultsDir, exportEnv:entry.exportEnv,
     retryRules:entry.retryRules, dependency, focused:!dependency && entry.focused, listAll:values.list, shuffle:values.shuffle, ...!dependency && {lists, changed},
     config:{configFile, argv:full.argv, rootDir:full.rootDir, tags:full.tags, workers:full.workers, globalTimeout:full.globalTimeout,
@@ -538,7 +556,7 @@ function invocation(entry, {list, lists, changed, steps, liveFile, configFile, f
     'last-failed-file':join(entry.resultsDir, 'native-last-run.json'),
     browser:project.use.browserName ?? project.use.defaultBrowserType ?? 'chromium',
     // shortcut: 16 workers at most, raise it together with the native runner.
-    workers:workerCount, retries:entry.retries ?? project.retries,
+    workers:workerCount, retries:project.retries,
     // A shared host sends its own deadline with each test. Until then it may still be loading.
     timeout:project.timeout && !values['isolate-tests'] ? Math.max(project.timeout, 20000) : project.timeout,
     'repeat-each':repeats,
@@ -553,7 +571,7 @@ function invocation(entry, {list, lists, changed, steps, liveFile, configFile, f
   for (const [key, value] of Object.entries(flags)) {
     if (value !== undefined && value !== null && value !== false) argv.push('--' + key + (value === true ? '' : '=' + value));
   }
-  return {argv:[...argv, ...files], listing:[...argv, '--list', ...files], manifest, files, repeats};
+  return {argv:[...argv, ...files], manifest, files, repeats};
 }
 
 function filters(options, values) {

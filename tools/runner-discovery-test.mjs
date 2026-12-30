@@ -302,6 +302,32 @@ try {
     });`);
   assert.deepEqual(run(['-c', 'generated']).specs.map(s => s.title), ['setup', 'a', 'b']);
 
+  for (const preprocess of ['', 'preprocess() {}']) {
+    write('generated/old.spec.mjs', sample('old'));
+    write('generated/reporter.mjs', `export default class {
+      ${preprocess}
+      onBegin(config, suite) { this.suite = suite; this.seen = []; }
+      onTestEnd(test) { this.seen.push(test.title); }
+      onEnd() {
+        if (this.seen.sort().join() !== 'a,b,setup' ||
+            this.suite.allTests().map(t => t.title).sort().join() !== 'a,b,setup') throw Error('stale suite');
+      }
+    }`);
+    rmSync(join(dir,'generated/b.spec.mjs'), {force:true});
+    assert.deepEqual(run(['-c', 'generated', '--reporter=./reporter.mjs']).specs.map(s => s.title), ['setup', 'a', 'b']);
+  }
+
+  // The dependent project can also start without any files.
+  write('empty-generated/playwright.config.mjs', `export default {projects:[
+    {name:'setup', testMatch:'setup.mjs'},
+    {name:'main', testMatch:'*.spec.mjs', dependencies:['setup']},
+  ]};`);
+  write('empty-generated/setup.mjs', `import {test} from '@playwright/test';
+    import {writeFileSync} from 'node:fs';
+    test('setup', () => writeFileSync(new URL('./b.spec.mjs', import.meta.url), ${JSON.stringify(sample('b'))}));`);
+  write('empty-generated/reporter.mjs', 'export default class { preprocess() {} }');
+  assert.deepEqual(run(['-c','empty-generated','--project=main','--reporter=./reporter.mjs']).specs.map(s => s.title), ['setup', 'b']);
+
   // A standby worker boots outside the checkout, where no client/errors.js exists.
   const host = spawnSync(process.execPath, [resolve('client/spec-host.mjs'), '', 'serve', '', 'chromium', '0'], {
     cwd:join(dir, 'state'), encoding:'utf8', timeout:20000,

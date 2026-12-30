@@ -13,7 +13,7 @@ import { failureReport, htmlArchive, onlyFailures } from './report-filter.mjs';
 import { perfettoPath, writePerfetto } from './report-perfetto.mjs';
 import { junit } from './report-junit.mjs';
 import { htmlReport } from './project-output.mjs';
-import { keepProjects, keepTests, testRun } from './report-plan.mjs';
+import { keepProjects, keepTests, planTest, testRun } from './report-plan.mjs';
 import { declaredStatus, describeError, jsonView, makeSuite, makeTest, reportData } from './report-model.mjs';
 import { DotReporter, FailuresReporter, GitHubReporter, LineReporter, ListReporter, ListingReporter } from './report-terminal.mjs';
 
@@ -206,6 +206,20 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
     for (const test of root.allTests()) tests.set(test.id, test);
     call('onBegin', root);
   }
+  // A setup project can change the files of a project that has not run yet.
+  // Keep the root passed to onBegin and the results of all completed projects.
+  function replaceProject(id, suite) {
+    const previous = root.suites.find(item => item.project().id === id);
+    for (const test of previous?.allTests() ?? []) tests.delete(test.id);
+    for (const list of [root._entries, root.suites]) {
+      const index = previous ? list.indexOf(previous) : list.length;
+      list.splice(index, previous ? 1 : 0, ...suite ? [suite] : []);
+    }
+    if (suite) {
+      suite.parent = root;
+      for (const test of suite.allTests()) tests.set(test.id, test);
+    }
+  }
   async function preprocess(suite, run) {
     for (const reporter of reporters) await reporter.preprocess?.({config, suite, testRun:run});
   }
@@ -296,7 +310,7 @@ export async function createReport(setting, mode, {configDir:dir, silent, lastRu
     endAttempt(attempt, data);
   }
   return {
-    steps, prints, configure, preprocess, preprocesses:reporters.some(reporter => reporter.preprocess), begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
+    steps, prints, configure, replaceProject, preprocess, preprocesses:reporters.some(reporter => reporter.preprocess), begin, onError, output, replay, beginAttempt, beginStep, endStep, addAttachments, endAttempt, chunk,
     test:id => tests.get(id), get begun() { return Boolean(root); }, get root() { return root; }, get broken() { return broken; },
     async end(status, timing = {startTime, duration:performance.now() - start}) {
       if (!root) begin(makeSuite('root', ''));
@@ -417,28 +431,34 @@ export async function reporters(setting, config, values) {
       report.endAttempt(attempt, {...event, errors:event.details});
     }
   }
+  async function prepareTests(specs, dependencies, divide, failedBefore) {
+    const root = modelFromSpecs(config, specs, dependencies), run = testRun(root, dependencies);
+    try { await report.preprocess(root, run.api); } finally { run.close(); }
+    if (divide && !run.customShards) keepTests(root, divide(root.allTests().map(test =>
+      Object.assign(test._spec, {annotated:test._planned}))), dependencies);
+    // Shards stay the same, whatever failed in them.
+    if (failedBefore) keepTests(root, new Set(specs.filter(spec => failedBefore.has(spec.id))), dependencies);
+    return {root, customShards:run.customShards};
+  }
   return {
     live:!values['isolate-tests'] && !values.list,
     steps:report.steps, begin,
     preprocesses:report.preprocesses && !values.list,
+    async refresh(projectId, specs, dependencies, divide, failedBefore) {
+      const {root} = await prepareTests(specs, dependencies, divide, failedBefore);
+      report.replaceProject(projectId, root.suites[0]);
+      const files = {};
+      for (const test of root.allTests()) planTest(files, test._spec, test._planned);
+      return files;
+    },
     // Reporters may still change the plan. The answer tells which tests of a file are left and what was declared on them.
     async preprocess(specs, dependencies, keep, divide, failedBefore) {
-      const root = modelFromSpecs(config, specs, dependencies), run = testRun(root, dependencies);
-      try { await report.preprocess(root, run.api); } finally { run.close(); }
-      if (divide && !run.customShards) keepTests(root, divide(root.allTests().map(test => Object.assign(test._spec, {annotated:test._planned}))), dependencies);
-      // Shards stay the same, whatever failed in them.
-      if (failedBefore) keepTests(root, new Set(root.allTests().map(test => test._spec).filter(spec => failedBefore.has(spec.id))), dependencies);
+      const {root, customShards} = await prepareTests(specs, dependencies, divide, failedBefore);
       keepProjects(root, keep(new Set(root.allTests().map(test => test.parent.project().id))));
-      const changes = new Map();
-      const left = new Set(root.allTests().map(test => test._spec));
-      for (const spec of specs) {
-        const files = changes.get(spec.projectId) ?? changes.set(spec.projectId, {}).get(spec.projectId);
-        const titles = files[spec.path] ??= Object.create(null);
-        if (left.has(spec)) titles[spec.title] ??= [];
-      }
-      for (const test of root.allTests()) changes.get(test._spec.projectId)[test._spec.path][test._spec.title] = test._planned;
+      const changes = new Map(specs.map(spec => [spec.projectId, {}]));
+      for (const test of root.allTests()) planTest(changes.get(test._spec.projectId), test._spec, test._planned);
       announce(root);
-      return {changes, customShards:run.customShards};
+      return {changes, customShards};
     }, onError:report.onError, onOutput:report.output,
     get begun() { return report.begun; },
     get found() { return Boolean(report.root?.allTests().length); },

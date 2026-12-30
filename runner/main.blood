@@ -50,7 +50,7 @@ priv struct Options {
 }
 
 priv enum Job {
-    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", unit: str = "", repeat: u64 = 0 },
+    Run { path: str, title: str, browser: str, locks: Vec<str>, worker: str = "", unit: str = "", repeat: u64 = 0, retries: Option<u32> = .None },
     DiscoveryError { path: str, error: str },
 }
 
@@ -393,7 +393,8 @@ priv fn run_spec(job: Job, options: Options) -> Spec needs { std.sys.Process, st
             return Spec { path: path.clone(), title: "discovery", outcome: .Unexpected, attempts }
         }
     }
-    for retry in 0..(options.retries.to_u64() + 1) {
+    let limit = if job is .Run { retries, .. } { retries ?? options.retries } else { options.retries }
+    for retry in 0..(limit.to_u64() + 1) {
         let result = attempt(spec, retry, options.timeout)
         let status = result.status
         // A JS host reports 81 if a retry would hide the failure, such as a new snapshot.
@@ -799,8 +800,8 @@ priv fn failure_limit(options: Options) -> u64 {
 priv fn lane_cases(jobs: Vec<Job>, indices: Vec<u64>) -> Vec<WarmCase> {
     let cases: Vec<WarmCase> = []
     for i in indices {
-        if jobs[i] is .Run { title, path, unit, .. } {
-            cases.push(WarmCase { keep_scopes: unit.starts_with("hooks ") || unit.starts_with("suite "), path: path.clone(), title: title.clone(), attempts: [] })
+        if jobs[i] is .Run { title, path, unit, retries, .. } {
+            cases.push(WarmCase { retries, keep_scopes: unit.starts_with("hooks ") || unit.starts_with("suite "), path: path.clone(), title: title.clone(), attempts: [] })
         }
     }
     cases
@@ -1139,7 +1140,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
     let last_run_path = options.last_failed_file ?? (default_last_run ?? DEFAULT_LAST_RUN)
     let previous_failures: Option<Set<TestIdentity>> =
         if options.last_failed { load_last_failed(last_run_path) } else { .None }
-    let (report, total_before_shard) = if !options.list && previous_failures.is_none()
+    let (report, total_before_shard) = if !configured && !options.list && previous_failures.is_none()
         && options.workers == 1 && !options.reuse_browser && shard.is_none() {
         let r = run(options)
         let n = r.specs.len()
@@ -1148,7 +1149,7 @@ priv fn execute(options: Options, default_last_run: Option<str> = .None, configu
         // Workers boot during discovery or discover their own files.
         let (jobs, total, standby) = if configured && options.reuse_browser && !options.list {
             project_jobs_with_hosts(options, shard)
-        } else if configured && options.reuse_browser {
+        } else if configured {
             let (j, t) = apply_shard(project_jobs(options), shard)
             (move j, t, Vec.new<StandbyHost>())
         } else if options.reuse_browser && !options.list {

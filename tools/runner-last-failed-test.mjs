@@ -193,6 +193,12 @@ try {
     broken(['--shard=2/2'], 1);
     assert.deepEqual(broken(['--shard=2/2', '--last-failed'], 1).ran, ['bad']);
 
+    const helper = project('helper', {'a.spec.ts':"import './helper';", 'helper.ts':load + `
+      test.describe.configure({retries:1});
+      test('from helper', ({}, info) => { console.log('%%try'+info.retry); expect(info.retry).toBe(1); });`});
+    for (const flags of [[], ['--isolate-tests']])
+      assert.deepEqual(helper(flags).ran, ['try0','try1']);
+
     // A flaky test which fails the run is repeated as well.
     const flaky = project('flaky', {'a.spec.ts':load + say('stable') + "test('shaky', ({}, info) => { console.log('%%shaky' + info.retry); expect(info.retry).toBe(1); });\n"});
     flaky(['--retries=1', '--fail-on-flaky-tests'], 1);

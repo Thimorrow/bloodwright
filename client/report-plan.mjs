@@ -64,3 +64,10 @@ export function keepProjects(root, kept) {
 export function keepTests(root, kept, dependencies) {
   for (const test of root.allTests()) if (!kept.has(test._spec) && !dependencies.has(test.parent.project().id)) detach(test);
 }
+
+// A reporter may change just one repeat of a test.
+export function planTest(files, spec, annotations = []) {
+  const titles = files[spec.path] ??= Object.create(null);
+  const copies = titles[spec.title] ??= Object.create(null);
+  copies[spec.repeat ?? 0] = annotations;
+}
