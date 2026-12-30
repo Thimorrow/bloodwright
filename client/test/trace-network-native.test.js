@@ -146,3 +146,98 @@ test('Chromium records isolated child documents without loading them again', asy
   assert.ok(docs.some(d => JSON.stringify(d.html).includes('Isolated')));
   assert.ok(docs.some(d => JSON.stringify(d.html).includes('M0 0L4 4')));
 });
+
+test('Chromium caches style baselines across snapshots while reflecting DOM and CSSOM edits', async t => {
+  const {page, origin, finish} = await fixture(t);
+  await page.goto(origin + '/');
+  await page.setContent(`<script>
+      const NativeCSSStyleSheet = window.CSSStyleSheet;
+      window.__nativeSheet = new NativeCSSStyleSheet();
+      window.__nativeSheet.replaceSync(':host { color: teal }');
+      window.__replaceSyncCount = 0;
+      window.CSSStyleSheet = class extends NativeCSSStyleSheet {
+        replaceSync(text) {
+          window.__replaceSyncCount += 1;
+          return super.replaceSync(text);
+        }
+      };
+    </script>
+    <style id="s">/* keep */ .box { color: red }</style>
+    <div id="h1"></div><div id="h2"></div>
+    <button class="box">Click</button>`);
+  await page.locator('button').click();
+  await page.locator('button').click();
+  await page.locator('button').click();
+  const countAfterClicks = await page.evaluate(() => window.__replaceSyncCount);
+  assert.equal(countAfterClicks, 1);
+
+  await page.evaluate(() => {
+    const style = document.getElementById('s');
+    style.sheet.insertRule('.added { display: block }', 1);
+  });
+  await page.evaluate(() => {
+    const style = document.getElementById('s');
+    style.sheet.cssRules[0].style.color = 'blue';
+  });
+  await page.evaluate(() => {
+    const style = document.getElementById('s');
+    style.sheet.cssRules[0].selectorText = '.renamed';
+  });
+  await page.evaluate(() => {
+    const style = document.getElementById('s');
+    style.sheet.deleteRule(1);
+  });
+  await page.evaluate(() => {
+    const style = document.getElementById('s');
+    style.sheet.cssRules[0].selectorText = '.box';
+    style.sheet.cssRules[0].style.color = 'red';
+  });
+  const countAfterCssom = await page.evaluate(() => window.__replaceSyncCount);
+  assert.equal(countAfterCssom, 1);
+
+  await page.evaluate(() => {
+    document.getElementById('s').textContent = '/* updated */ .box { color: green }';
+  });
+  await page.locator('button').click();
+  await page.evaluate(() => {
+    for (const id of ['h1', 'h2']) {
+      const root = document.getElementById(id).attachShadow({mode:'open'});
+      root.adoptedStyleSheets = [window.__nativeSheet];
+    }
+    window.__nativeSheet.replaceSync(':host { color: navy }');
+  });
+  const countAfterTextEdit = await page.evaluate(() => window.__replaceSyncCount);
+  assert.equal(countAfterTextEdit, 2);
+
+  const leaked = await page.evaluate(() => [
+    ...Object.getOwnPropertyNames(window),
+    ...Object.getOwnPropertySymbols(window).map(String),
+  ].filter(name => /snapshot|style_cache|blood_dom/i.test(name)));
+  assert.deepEqual(leaked, []);
+
+  const {trace} = await finish();
+  const history = trace.filter(e => e.type === 'frame-snapshot').map(e => e.snapshot);
+  const afterHtml = callId => {
+    const snap = history.find(s => s.callId === callId && s.phase === 'after' && s.isMainFrame);
+    assert.ok(snap, 'missing after snapshot for ' + callId);
+    return renderSnapshotHtml(history, history.indexOf(snap), {callId, phase:'after'});
+  };
+  const evals = trace.filter(e => e.type === 'before' && e.method === 'evaluateExpression');
+  const clicks = trace.filter(e => e.type === 'before' && e.method === 'click');
+
+  // Unmodified clicks preserve original style text including comment.
+  assert.match(afterHtml(clicks[0].callId), /\/\* keep \*\/ \.box \{ color: red \}/);
+  // evals[0] read countAfterClicks.
+  assert.match(afterHtml(evals[1].callId), /\.added \{ display: block; \}/);
+  assert.match(afterHtml(evals[2].callId), /color: blue/);
+  assert.match(afterHtml(evals[3].callId), /\.renamed \{ color: blue; \}/);
+  assert.doesNotMatch(afterHtml(evals[4].callId), /\.added \{ display: block; \}/);
+  // Reverting CSSOM back to original matches baseline and restores comment.
+  assert.match(afterHtml(evals[5].callId), /\/\* keep \*\/ \.box \{ color: red \}/);
+  // evals[6] read countAfterCssom; evals[7] updated textContent.
+  assert.match(afterHtml(evals[7].callId), /\/\* updated \*\/ \.box \{ color: green \}/);
+  assert.match(afterHtml(clicks[3].callId), /\/\* updated \*\/ \.box \{ color: green \}/);
+  // evals[8] attached shared adoptedStyleSheet and replaced its rule.
+  const adoptedMarkup = afterHtml(evals[8].callId);
+  assert.equal((adoptedMarkup.match(/color: navy/g) || []).length, 2);
+});

@@ -360,6 +360,7 @@ priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.
 // Drop a helper whose document is gone. One which is still marked as sent ahead
 // has a task nobody else knows, so its reply would stay until the browser exits.
 fn Page.retire_helper(mut p: Page, key: str) {
+    let _ = p.snapshot_helpers.remove(key)
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
     p.probe_ahead = false

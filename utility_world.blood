@@ -13,6 +13,9 @@ fn Page.utility_world_name(p: Page) -> str {
 // Removing only the matching id avoids dropping a new document when a
 // renderer reports the old context's destruction after the next commit.
 fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
+    if removed.is_empty() {
+        let _ = p.snapshot_helpers.remove(source)
+    }
     let stale: Vec<str> = []
     for key in p.worlds.keys_view() {
         if key.starts_with("$source ") && (removed.is_empty() || p.worlds.get_cloned(key) == .Some(removed.clone())) {
