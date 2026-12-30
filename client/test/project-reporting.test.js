@@ -177,3 +177,23 @@ test('one run claims a retained folder once across output root aliases', async t
   assert.equal(other._ownOutput,next);
   assert.equal(readdirSync(settings.outputDir).length,2);
 });
+
+test('failures-only keeps the earlier failure but removes a passing rerun in a protected root', t => {
+  const {dir,write,run} = project(t, "testDir:'sources', outputDir:'.', preserveOutput:'failures-only', reporter:[['json',{outputFile:'results.json'}]]");
+  mkdirSync(join(dir,'sources'));
+  write('sources/a.spec.mjs', `import {test} from '@playwright/test';
+    import {existsSync,writeFileSync} from 'node:fs';
+    for (const name of ['a b','a-b']) test(name,({},info)=>{
+      const pass = existsSync(new URL('../pass',import.meta.url));
+      writeFileSync(info.outputPath('marker'),pass ? 'passed' : name);
+      if (!pass) throw Error('first run');
+    });`);
+  const markers = () => readdirSync(dir).filter(name => name.startsWith('a-'))
+    .map(name => readFileSync(join(dir,name,'marker'),'utf8')).sort();
+  const flags = ['--fully-parallel','--workers=2'];
+  assert.equal(run(...flags).status,1);
+  assert.deepEqual(markers(),['a b','a-b']);
+  write('pass','');
+  assert.equal(run(...flags).status,0);
+  assert.deepEqual(markers(),['a b','a-b']);
+});

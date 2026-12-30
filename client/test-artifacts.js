@@ -40,6 +40,9 @@ export function attemptDirectory(info, project, file) {
 // this test and retry. A directory without a marker may contain user files.
 export function reserveAttemptDirectory(info, project, file) {
   const base = attemptDirectory(info, project, file);
+  // Attempts subject to cleanup need fresh directories. Never inspect a
+  // directory that another worker may remove after a passing attempt.
+  const reuse = project.claimDir && (project.preserveOutput ?? 'always') === 'always';
   const owner = info.testId + ':' + info.retry;
   mkdirSync(dirname(base), {recursive:true});
   for (let n = 0; ; ++n) {
@@ -52,13 +55,21 @@ export function reserveAttemptDirectory(info, project, file) {
       created = true;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (!project.claimDir || project.preserveOutput === 'never' || !lstatSync(candidate, {throwIfNoEntry:false})?.isDirectory()) continue;
-      if (!lstatSync(marker, {throwIfNoEntry:false})?.isFile() || readFileSync(marker, 'utf8') !== owner) continue;
+      if (!reuse || !lstatSync(candidate, {throwIfNoEntry:false})?.isDirectory()) continue;
+      if (!lstatSync(marker, {throwIfNoEntry:false})?.isFile()) continue;
+      try {
+        if (readFileSync(marker, 'utf8') !== owner) continue;
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
     }
-    if (project.claimDir) {
+    if (reuse) {
       // Claim the filesystem identity before publishing the marker. Other
       // workers cannot reuse an unmarked directory or take the same claim.
-      const {dev, ino} = lstatSync(candidate, {bigint:true});
+      const identity = lstatSync(candidate, {bigint:true, throwIfNoEntry:false});
+      if (!identity?.isDirectory()) continue;
+      const {dev, ino} = identity;
       const claim = join(project.claimDir, 'output-' + dev + '-' + ino);
       try { writeFileSync(claim, owner, {flag:'wx'}); }
       catch (error) {
