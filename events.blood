@@ -103,6 +103,7 @@ fn Page.has_crashed(p: Page, session: str) -> bool {
 }
 
 fn Page.renderer_crashed(mut p: Page, session: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if session == p.spare.session { p.spare.crashed = true }
     let .Some(tab) = p.tabs.get_cloned(session) else { return }
     if tab.crashed { return }
     tab.crashed = true

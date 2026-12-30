@@ -172,6 +172,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method == "newPage" || c.method == "closePage" {
         let id = p.tracing.begin_action(TraceAction { context: c.context.clone(), page_id: c.page.clone(), method: c.method.clone(), selector: "", value: "", location: c.location.clone(), call: c.call.clone() })
         if c.method == "closePage" { p.flush_trace_network(c.context, true) }
+        if c.method == "closePage" && c.value == "silent" { p.silence_page(c.context, c.page)? }
         let result = try {
             if c.method == "newPage" { p.new_page(c.context, c.value == "background")? } else { p.close_page(c.context, c.page)?; "" }
         } catch {

@@ -836,8 +836,10 @@ priv fn run_files(jobs: Vec<Job>, indices: Vec<u64>, options: Options, failures:
         return [spec]
     }
     let cases = lane_cases(jobs, indices)
+    let workers = std.num.max(options.workers.to_u64(), 1)
+    let share = (jobs.len() + workers - 1) / workers
     let specs: Vec<Spec> = []
-    for item in move warm_cases(move cases, browser, repeat, options.timeout, options.retries, max_failures, failures, next_worker, slot, move warm, more) {
+    for item in move warm_cases(move cases, browser, repeat, options.timeout, options.retries, max_failures, failures, next_worker, slot, share, move warm, more) {
         let attempts: Vec<Attempt> = []
         let outcome = Outcome.Unexpected
         for a in move item.attempts {

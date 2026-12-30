@@ -190,11 +190,12 @@ test('evaluation arguments and result values in traces require a separate opt-in
   }
 });
 
-test('a worker can prepare a new tab without ever returning a used target', options, async t => {
+const freshTabs = async t => {
   const settings = {BLOOD_FRESH_TAB:'1', PW_TEST_REUSE_CONTEXT:'1', TEST_WORKER_INDEX:'0'};
   const previous = Object.keys(settings).map(key => [key, process.env[key]]);
   Object.assign(process.env, settings);
   t.after(() => {
+    hooks.testsAhead = undefined;
     for (const [key, value] of previous) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -202,6 +203,11 @@ test('a worker can prepare a new tab without ever returning a used target', opti
   });
   const worker = await chromium.launch();
   t.after(() => worker.close());
+  return worker;
+};
+
+test('a worker can prepare a new tab without ever returning a used target', options, async t => {
+  const worker = await freshTabs(t);
   const ids = new Set();
   let contextId, lastPage;
   for (let i = 0; i < 5; ++i) {
@@ -240,6 +246,98 @@ test('a worker can prepare a new tab without ever returning a used target', opti
       await otherContext.close();
     }
     lastPage = page;
+    await worker._releaseReusedContext('Test ended.');
+  }
+});
+
+test('prepared tabs share a renderer but nothing that a page stored', options, async t => {
+  const worker = await freshTabs(t);
+  const ids = new Set(), renderers = new Set(), count = 20;
+  for (let i = 0; i < count; ++i) {
+    // The estimate may also be too low.
+    hooks.testsAhead = i < 18 ? 17 - i : 0;
+    const context = await worker._newWorkerContextForReuse();
+    const page = context.pages()[0] ?? await context.newPage();
+    assert.deepEqual(context.pages(), [page]);
+    const session = await context.newCDPSession(page);
+    ids.add((await session.send('Target.getTargetInfo')).targetInfo.targetId);
+    await page.goto(origin);
+    assert.deepEqual(await stored(page), {cookie:'', local:0, session:0, databases:0, caches:0});
+    assert.deepEqual(await page.evaluate(() => [window.name, history.length, typeof window.stale]), ['', 2, 'undefined']);
+    await page.evaluate(() => {
+      window.name = 'old'; window.stale = true;
+      const write = () => { localStorage.old = sessionStorage.old = 'old'; document.cookie = 'old=1'; };
+      write();
+      for (const name of ['pagehide', 'visibilitychange', 'unload']) addEventListener(name, write);
+      setInterval(write, 0);
+    });
+    const root = await worker.newBrowserCDPSession();
+    const {processInfo} = await root.send('SystemInfo.getProcessInfo');
+    for (const {type, id, cpuTime} of processInfo) if (type === 'renderer' && cpuTime > 0.02) renderers.add(id);
+    await root.detach();
+    await worker._releaseReusedContext('Test ended.');
+  }
+  assert.equal(ids.size, count);
+  assert.ok(renderers.size < count / 2, `${renderers.size} renderers`);
+});
+
+test('scripts of a finished test cannot write into the next one', options, async t => {
+  const worker = await freshTabs(t);
+  for (let i = 0; i < 12; ++i) {
+    hooks.testsAhead = 11 - i;
+    const context = await worker._newWorkerContextForReuse();
+    const page = context.pages()[0] ?? await context.newPage();
+    await page.goto(other);
+    assert.deepEqual(await stored(page), {cookie:'', local:0, session:0, databases:0, caches:0}, `test ${i}`);
+    await page.goto(origin);
+    await page.evaluate(url => new Promise(resolve => {
+      const frame = document.createElement('iframe');
+      Object.assign(frame, {src:url, onload:resolve});
+      document.body.append(frame);
+    }), other);
+    await page.frames()[1].evaluate(() => {
+      // A large document takes longer to go away.
+      document.body.insertAdjacentHTML('beforeend', '<p>text</p>'.repeat(20000));
+      const write = () => { localStorage.old = 'old'; document.cookie = 'old=1'; };
+      write();
+      setInterval(write, 0);
+    });
+    await worker._releaseReusedContext('Test ended.');
+  }
+});
+
+for (const [name, spoil] of [
+  ['crashed', page => page.goto('chrome://crash').catch(() => {})],
+  ['blocked', page => page.evaluate(() => { setTimeout(() => { for (;;); }, 0); })],
+]) {
+  test(`a ${name} page does not reach the tabs prepared for later tests`, options, async t => {
+    const worker = await freshTabs(t);
+    for (let i = 0; i < 4; ++i) {
+      hooks.testsAhead = 3 - i;
+      const start = performance.now();
+      const context = await worker._newWorkerContextForReuse();
+      const page = context.pages()[0] ?? await context.newPage();
+      await page.goto(origin);
+      assert.equal(await page.title(), 'local');
+      assert.ok(performance.now() - start < 8000, `test ${i} took ${performance.now() - start} ms`);
+      if (i === 1) await spoil(page);
+      await worker._releaseReusedContext('Test ended.');
+    }
+  });
+}
+
+test('a page can open independent tabs while others are prepared', options, async t => {
+  const worker = await freshTabs(t);
+  for (let i = 0; i < 2; ++i) {
+    hooks.testsAhead = 3 - i;
+    const context = await worker._newWorkerContextForReuse();
+    const page = context.pages()[0] ?? await context.newPage();
+    await page.goto(origin);
+    await page.setContent(`<a href="${origin}/linked">link</a>`);
+    const [opened] = await Promise.all([context.waitForEvent('page', {timeout:5000}), page.click('a', {modifiers:['Control']})]);
+    await opened.waitForLoadState();
+    assert.equal(opened.url(), origin + '/linked');
+    assert.equal(context.pages().length, 2);
     await worker._releaseReusedContext('Test ended.');
   }
 });

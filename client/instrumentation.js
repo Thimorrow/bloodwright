@@ -14,6 +14,8 @@ export const hooks = {
   step: undefined,
   // Identifies the test step to which the driver commands of a call belong.
   currentCall: undefined,
+  // How many more tests this worker can expect after the current one.
+  testsAhead: undefined,
   // The user takes over. A test timeout must not end the session.
   willPause: undefined,
 };

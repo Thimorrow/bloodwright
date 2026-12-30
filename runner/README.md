@@ -261,7 +261,7 @@ Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfra
 
 ### Frischer Tab im wiederverwendeten Kontext
 
-Standardmäßig bekommt jeder Test einen neuen Browserkontext und eine neue Seite. Wer den Kontext eines Workers zwischen Tests zurücksetzen möchte, kann für lokales Chromium ohne sichtbares Fenster den nächsten leeren Tab bereits während des laufenden Tests vorbereiten.
+Standardmäßig bekommt jeder Test einen neuen Browserkontext und eine neue Seite. Wer den Kontext eines Workers zwischen Tests zurücksetzen möchte, kann für lokales Chromium ohne sichtbares Fenster leere Tabs für die nächsten Tests vorbereiten.
 
 ```sh
 PW_TEST_REUSE_CONTEXT=1 BLOOD_FRESH_TAB=1 ./pw test --browser chromium --workers 4 examples
@@ -269,7 +269,11 @@ PW_TEST_REUSE_CONTEXT=1 BLOOD_FRESH_TAB=1 ./pw test --browser chromium --workers
 
 Der experimentelle Modus braucht beide Umgebungsvariablen und einen regulären Testworker. Er lässt die Startoptionen des Browsers unverändert, wenn eigene Argumente, ausgelassene Standardargumente, ein dauerhaftes Profil oder ein externer Browser verwendet werden. Bei einem normalen lokalen Start setzt der Treiber `--renderer-process-limit=1`. Chromium kann für die Isolation weitere Prozesse starten. Verschiedene Tabs können sich einen Renderer teilen.
 
-Eine vorbereitete Seite gehört ausschließlich dem Kontext der Test-Fixture. Der Treiber schließt die bisherigen Seiten und löscht Cookies, Berechtigungen und die gespeicherten Daten besuchter Ursprünge vor der Übergabe. Der nächste Test erhält einen eigenen Tab mit einem neuen Dokument. Ein zusätzlicher leerer Tab kann in CDP sichtbar sein. Tests, die einen frischen Browserkontext, einen eigenen Cache oder bestimmte Prozessgrenzen voraussetzen, sollten beide Variablen weglassen.
+Eine vorbereitete Seite gehört ausschließlich dem Kontext der Test-Fixture. Der Treiber hält die Skripte der bisherigen Seiten an, schließt die Seiten und löscht Cookies, Berechtigungen und die gespeicherten Daten besuchter Ursprünge vor der Übergabe. Der nächste Test erhält einen eigenen Tab mit einem neuen Dokument. In CDP können bis zu 16 zusätzliche leere Tabs sichtbar sein. Tests, die einen frischen Browserkontext, einen eigenen Cache oder bestimmte Prozessgrenzen voraussetzen, sollten beide Variablen weglassen.
+
+Der Treiber öffnet mehrere leere Tabs auf einmal, höchstens so viele, wie der Worker voraussichtlich noch Tests bekommt. Diese Tabs teilen sich meist einen bereits warmen Renderer. Jeder Tab wird nur für einen Test verwendet. Vor der Übergabe prüft der Treiber, ob der Tab antwortet. Ist der gemeinsame Renderer abgestürzt oder blockiert, verwirft er alle vorbereiteten Tabs und öffnet neue. Bei einer blockierten Seite kann das einige Sekunden dauern.
+
+Unter Linux läuft der Netzwerkdienst in diesem Modus im Browserprozess (`NetworkServiceInProcess2`). Die Sandbox der Renderer bleibt eingeschaltet.
 
 Die Klickoptionen funktionieren unabhängig davon. Bei Vergleichen sollten beide Seiten dieselbe Browserdatei verwenden. Pro Test einen neuen Tab zu öffnen und pro Test einen neuen Browserkontext anzulegen sind verschiedene Messbedingungen.
 

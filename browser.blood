@@ -275,6 +275,10 @@ pub struct Page {
     priv tick_done: bool = false
     priv prefetch_tab: bool = false
     priv fixture_context: str = ""
+    // Blank tabs of the fixture context, see start_blank().
+    priv blanks: Vec<str> = []
+    priv tabs_ahead: u64 = 0
+    priv blank_calls: Map<u64, bool> = Map.new<u64, bool>()
     priv warm_from_first: bool = false
     priv is_blood: bool = false
     priv probe_ahead: bool = false
@@ -373,7 +377,16 @@ pub fn launch(executable: str, shared: bool = false) -> Page needs { std.sys.Pro
         setup.args.is_empty() && setup.ignore_default_args.is_empty()
     // A soft renderer limit lets same-site tabs share a process. Chromium
     // still decides when isolation requires additional renderer processes.
-    if prefetch_tab { cmd.args.push("--renderer-process-limit=1") }
+    if prefetch_tab {
+        cmd.args.push("--renderer-process-limit=1")
+        // Saves one process per worker. Chromium does not sandbox the network
+        // service on Linux, so this only applies there.
+        if std.os.linux() {
+            for i in 0..cmd.args.len() {
+                if cmd.args[i].starts_with("--enable-features=") { cmd.args[i].push(",NetworkServiceInProcess2") }
+            }
+        }
+    }
     let attachment = try { setup.apply(engine, dir.path(), mut cmd, backend)? } catch {
         e => {
             dir.close_quiet()
@@ -698,6 +711,10 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     }
     let id = header.id
     if p.spare.waiting != 0 && id == p.spare.waiting { return p.advance_spare(msg)? }
+    if p.blank_calls.remove(id).is_some() {
+        if msg.opt_field("result")? is .Some(result) { p.blanks.push(result.field("targetId")?.as_str()?) }
+        return
+    }
     if p.quiet.remove(id) {
         if p.task_reply(msg)? { return }
         p.record_clock_script(id, msg)?

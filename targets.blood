@@ -146,6 +146,12 @@ fn Page.enable_bindings(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
     let _ = p.bound.insert(p.session.clone())
 }
 
+// Chromium announces a new target before it answers the command that created it.
+priv fn Page.is_blank(p: Page, context: str, target: str) -> bool {
+    if p.spare.context == context && (p.spare.target.is_empty() || p.spare.target == target) { return true }
+    context == p.fixture_context && (!p.blank_calls.is_empty() || p.blanks.contains(target))
+}
+
 // The opener is a target ID in Chromium and Firefox, and a page ID in WebKit.
 fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str) -> bool
     needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
@@ -155,7 +161,7 @@ fn Page.add_popup(mut p: Page, session: str, info: std.json.Cursor, target: str)
     if !p.contexts.contains(context) { return false }
     // Modifier-clicks can create independent tabs. Never adopt a newPage()
     // target, a storage helper or a prewarmed tab as an unsolicited page.
-    if opener.is_empty() && (p.creating == context || p.spare.context == context || p.attachment.multi) { return false }
+    if opener.is_empty() && (p.creating == context || p.is_blank(context, target) || p.attachment.multi) { return false }
     let source = ""
     let sibling = ""
     for key in p.tabs.keys_view() {

@@ -392,8 +392,8 @@ class Browser {
   async #openContext(owned, options, defaults, certificates, reused, withPage, workerFixture) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
-    if (workerFixture && process.env.BLOOD_FRESH_TAB === '1' && !certificates && !this._remote && !this._shared)
-      settings.prefetchTab = true;
+    if ((workerFixture || reused) && process.env.BLOOD_FRESH_TAB === '1' && !certificates && !this._remote && !this._shared)
+      settings.prefetchTabs = hooks.testsAhead ?? 1;
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
     const canCombine = withPage && !reused && !credentials && !headers?.length &&
       options.storageState === undefined && options.permissions === undefined &&
@@ -484,7 +484,7 @@ class Browser {
     for (const page of context._pages) page._beginClose();
     await this._driver.run(async () => {
       if (context.isClosed()) return;
-      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id}).catch(() => {});
+      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id, value:'silent'}).catch(() => {});
       context._didClose();
     });
     if (failure) throw failure;
