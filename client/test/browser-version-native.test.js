@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { accessSync, constants, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import * as engines from '../index.js';
 
@@ -54,4 +56,19 @@ test('closing the driver before the first browser command does not start a missi
   assert.equal(browser.version(), '');
   await browser.close();
   assert.equal(browser.isConnected(), false);
+});
+
+// Later commands can arrive before the driver has started its browser.
+test('the driver answers commands which arrive in one block', {skip:!process.env.CHROMIUM, timeout:20000}, async t => {
+  const child = spawn('./form-test', [], {env:{...process.env, BLOOD_DRIVER_MODE:'1', BLOOD_ENGINE:'chromium'}, stdio:['pipe', 'pipe', 'ignore']});
+  const closed = once(child, 'close');
+  t.after(() => { child.stdin.end(); return closed; });
+  child.stdin.write(['1', '2', '3'].map(id => JSON.stringify({id, method:'browser.version'}) + '\n').join(''));
+  const answered = [];
+  for await (const line of createInterface({input:child.stdout})) {
+    const {id, ok} = JSON.parse(line);
+    if (id && ok) answered.push(id);
+    if (answered.length === 3) break;
+  }
+  assert.deepEqual(answered, ['1', '2', '3']);
 });

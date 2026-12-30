@@ -151,6 +151,10 @@ fn BrowserPipe.connect(mut b: BrowserPipe, move ch: std.sync.Channel<ClientEvent
 
 // Read the browser and the client from now on.
 fn BrowserPipe.listen(mut b: BrowserPipe, move client: ClientLines) needs { std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    // One read can take several commands, and only new input ends a wait.
+    try { while client.next()? is .Some(line) { b.lines.push(line.clone()) } } catch {
+        BrowserError { message } => { b.client_error = message; b.client_ended = true }
+    }
     let input = DriverInput.open(b.fifo, move client)?
     match move std.mem.replace(mut b.input, .Some(move input)) { .Some(old) => old.close(), .None => {} }
 }
