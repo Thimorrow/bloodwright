@@ -1,9 +1,8 @@
 // Inline wiring for the upstream trace and artifact retention specs. Traces come
 // from Blood; the upstream trace parser reads them with the pinned playwright-core.
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
 import { ZipArchive, ZipWriter } from '../client/har-zip.js';
 import { testId } from '../client/project-results.mjs';
 import { cases } from './reference-blob.mjs';
@@ -53,15 +52,6 @@ export async function mergeTraces(attempt, safe) {
   };
   remap(attempt.steps);
   attempt.attachments = kept;
-}
-
-// The failure summary Playwright leaves in the attempt's output directory.
-export function errorContext(info, location, diagnostic) {
-  const real = p => { try { return realpathSync(p); } catch { return p; } };
-  return ['# Instructions', '', 'A Playwright test failed.', 'Explain the cause briefly and suggest a fix with a code example if possible.', '', '# Test info', '', '- Name: ' + info.titlePath.join(' >> '),
-    '- Location: ' + relative(real(process.cwd()), real(info.file)) + (location ? ':' + location.line + ':' + location.column : ''),
-    '', '# Error details', '', '```', stripVTControlCharacters(diagnostic), '```', '',
-    ...(info._failureSnapshot ? ['# Page snapshot', '', '```yaml', info._failureSnapshot, '```', ''] : [])].join('\n');
 }
 
 // The run summary upstream leaves in each output directory, from real outcomes.

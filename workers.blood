@@ -77,7 +77,7 @@ fn Page.attach_workers(mut p: Page, session: str) fails { std.sys.IoError } {
     p.send_quietly(session, "Target.setAutoAttach", r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"worker"},{"exclude":true}]}"#)?
 }
 
-fn Page.detect_worker_readiness(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.detect_worker_readiness(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
     if p.worker_readiness_checked { return }
     p.worker_readiness_checked = true
@@ -242,7 +242,7 @@ fn Page.worker_reply(mut p: Page, msg: std.json.Cursor) -> bool fails { std.json
 }
 
 fn Page.worker_command(mut p: Page, page: str, command: WorkerCommand) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.json.Bad, std.Malformed, std.sys.IoError } {
     let WorkerCommand { key, method, value } = command
     let .Some(worker) = p.workers.get_cloned(key) else { fail BrowserError { message: WORKER_CLOSED } }
     if worker.page != page { fail BrowserError { message: "Worker belongs to another page" } }

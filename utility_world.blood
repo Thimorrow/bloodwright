@@ -13,6 +13,9 @@ fn Page.utility_world_name(p: Page) -> str {
 // Removing only the matching id avoids dropping a new document when a
 // renderer reports the old context's destruction after the next commit.
 fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
+    if removed.is_empty() {
+        p.clear_snapshot_cache(source)
+    }
     let stale: Vec<str> = []
     for key in p.worlds.keys_view() {
         if key.starts_with("$source ") && (removed.is_empty() || p.worlds.get_cloned(key) == .Some(removed.clone())) {
@@ -31,8 +34,22 @@ fn Page.forget_execution_worlds(mut p: Page, source: str, removed: str) {
     }
     for key in stale {
         let _ = p.utility_worlds.remove(key)
-        p.retire_helper("$source utility")
+        p.retire_helper("$key utility")
     }
+    if removed.is_empty() { p.retire_utility_helpers(source) }
+}
+
+// Drop cached isolated-world DOM probes for a session or a single frame scope.
+fn Page.retire_utility_helpers(mut p: Page, owner: str) {
+    let stale: Vec<str> = []
+    let exact = "$owner utility"
+    let prefix = "$owner "
+    for key in p.helpers.keys_view() {
+        if key == exact || (key.starts_with(prefix) && key.ends_with(" utility")) {
+            stale.push(key.clone())
+        }
+    }
+    for key in stale { p.retire_helper(key) }
 }
 
 // Include the actual inspector id and frame of each live execution context.
@@ -59,16 +76,23 @@ fn Page.utility_world_params(p: Page) -> str {
     "{\"source\":\"$source\",\"worldName\":${std.json.encode(p.utility_world_name())},\"runImmediately\":true}"
 }
 
-fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.utility_world_frame(p: Page, frame: str) -> str fails { BrowserError } {
+    if !frame.is_empty() { return frame.clone() }
+    if !p.scope.is_empty() { return p.current_frame()? }
+    p.main_frame_id()?
+}
+
+fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
+    let target = p.utility_world_frame(frame)?
     let key = "${p.session} $target"
     if p.utility_worlds.get_cloned(key) is .Some(world) { return world }
-    if !frame.is_empty() && !p.worlds.contains(key) { fail BrowserError { message: "Frame was detached" } }
+    if !frame.is_empty() && p.engine != "chromium" && !p.worlds.contains(key) { fail BrowserError { message: "Frame was detached" } }
     let name = std.json.encode(p.utility_world_name())
     if p.engine == "chromium" {
         let data = p.call("Page.createIsolatedWorld", "{\"frameId\":${std.json.encode(target)},\"worldName\":$name}")?
         let world = "${std.json.Cursor.new(data).field("executionContextId")?.as_u64()?}"
+        p.retire_helper("$key utility")
         p.utility_worlds.insert(key, world.clone())
         return world
     }
@@ -87,8 +111,89 @@ fn Page.utility_world(mut p: Page, frame: str) -> str needs { std.sys.Clock, std
     }
 }
 
+// Return the isolated-world DOM helper for the active frame and select its
+// execution context in `p.world`. Callers must restore `p.place()` afterwards
+// because Firefox requires executionContextId on callFunction/disposeObject.
+fn Page.utility_probe(mut p: Page, frame: str = "") -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let target = p.utility_world_frame(frame)?
+    let world = p.utility_world(target)?
+    p.world = world.clone()
+    let key = "${p.session} $target utility"
+    if p.helpers.get_cloned(key) is .Some(cached) {
+        if !cached.starts_with(WARMING) { return cached }
+        if p.collect_warm_probe(key, cached)? is .Some(warm) { return warm }
+    }
+    let expr = p.dom_expression_json(true)
+    // A navigation can invalidate the id before the new context is announced.
+    // Let the caller retry without discarding a replacement received in flight.
+    let handle = try { p.remote_object_json(expr)? } catch {
+        BrowserError { message } => {
+            if !context_gone(message) { fail BrowserError { message } }
+            p.forget_execution_worlds(p.session, world)
+            fail BrowserError { message: "Execution context was destroyed" }
+        },
+        e => fail e,
+    }
+    p.helpers.insert(key, handle.clone())
+    handle
+}
+
+fn Page.active_probe(mut p: Page, utility: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if utility { p.utility_probe()? } else { p.probe()? }
+}
+
+priv fn engines_has_main_world(engines: str) -> bool {
+    if engines.is_empty() || engines == "[]" { return false }
+    try {
+        let cursor = std.json.Cursor.new(engines)
+        while cursor.next_elem()? is .Some(item) {
+            if !item.bool_or("contentScript", false)? { return true }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+}
+
+priv fn unwrap_wait_selector(selector: str) -> str {
+    if !selector.starts_with("internal:wait=") { return selector.clone() }
+    let rest = selector["internal:wait=".len()..selector.len()].clone()
+    try {
+        std.json.Cursor.new(rest).str_or("selector", "")?
+    } catch {
+        std.json.Bad { .. } => selector.clone(),
+    }
+}
+
+// Keep `handle:` references, `internal:frames=` chains and custom selector
+// engines registered without `contentScript: true` in the main world.
+// Everything else runs in the isolated utility world so page overrides cannot
+// break role/visibility queries.
+fn Page.selector_uses_main_world(mut p: Page, selector: str) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    if selector.starts_with(FRAME_CHAIN) || selector.starts_with("handle:") { return true }
+    if selector.starts_with("ref:") { return false }
+    let inner = unwrap_wait_selector(selector)
+    if inner.starts_with(FRAME_CHAIN) || inner.starts_with("handle:") { return true }
+    if inner.starts_with("ref:") { return false }
+    let settings = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
+    if !engines_has_main_world(settings.engines) { return false }
+    let saved = p.place()
+    defer p.go_to(saved)
+    let probe = p.probe()?
+    try {
+        p.invoke(probe, "function(){return String(this.usesMainEngine(${std.json.encode(selector)}))}")? == "true"
+    } catch {
+        BrowserError { .. } => false,
+        e => fail e,
+    }
+}
+
 fn Page.utility_evaluate(mut p: Page, frame: str, expression: str, kind: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let world = p.utility_world(frame)?
     let field = if p.engine == "firefox" { "executionContextId" } else { "contextId" }
     p.start_task(kind, "Runtime.evaluate", "{\"$field\":$world,\"expression\":${std.json.encode(expression)},\"returnByValue\":true}")?

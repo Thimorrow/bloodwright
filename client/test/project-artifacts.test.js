@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -389,4 +389,17 @@ test('finish respects test.use trace:off overriding project use.trace:on', async
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a failed trace merge retains every original archive', async t => {
+  const dir = makeTempDir();
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const info = makeInfo(dir);
+  const capture = captures(info, dir);
+  for (const content of ['first', 'second']) {
+    const stop = await capture.start(makeMockContext(null, ({path}) => writeFileSync(path, content)), 'on', 'off');
+    await stop();
+  }
+  capture.finish({ok:true});
+  assert.deepEqual(info.attachments.map(item => readFileSync(item.path, 'utf8')), ['first', 'second']);
 });

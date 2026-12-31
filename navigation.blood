@@ -2,7 +2,7 @@ namespace playwright
 
 // Return the browser's document id to the client. A same-document commit
 // has no loader. The caller can pump events while other pages keep working.
-fn Page.start_goto(mut p: Page, url: str, referer: str = "") -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.start_goto(mut p: Page, url: str, referer: str = "") -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen { fail BrowserError { message: "Virtual time is active. Launch a new page for navigation." } }
     let fields = p.navigation_fields(p.main_frame_id()?, url, referer)
@@ -55,7 +55,7 @@ priv fn history_entry(result: str, back: bool) -> Option<u64> fails { std.json.B
 
 // CDP can report the new main frame just before its page becomes active.
 // Retry only the read, never the command that actually moves through history.
-priv fn Page.chromium_history(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.chromium_history(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + 1000000000
     loop {
@@ -73,7 +73,7 @@ priv fn Page.chromium_history(mut p: Page) -> str needs { std.sys.Clock, std.sys
     }
 }
 
-fn Page.start_history(mut p: Page, method: str) -> bool needs { std.sys.Clock, std.sys.Stdio }
+fn Page.start_history(mut p: Page, method: str) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         p.loaded.clear()
@@ -99,7 +99,7 @@ fn Page.start_history(mut p: Page, method: str) -> bool needs { std.sys.Clock, s
     }
 }
 
-fn Page.start_reload(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.start_reload(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.engine == "chromium" {
         p.loaded.clear()

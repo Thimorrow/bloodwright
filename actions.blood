@@ -28,7 +28,7 @@ const WATCH_RAF: str = r#"(() => {
     })
 })()"#
 
-pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.goto(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if p.frozen {
         fail BrowserError { message: "Virtual time is active. Launch a new page for navigation." }
@@ -303,7 +303,14 @@ const PROBE: str = r#"({
         const control = el.closest('button,input,a[href]')
         const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
         const guarded = !force && !trial && !probe.scriptsDisabled && action !== 'hover'
-        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded,box:probe.boundingBox(el)})
+        // Only a single primary click in the top document retires its guard itself.
+        const acknowledge = options.receipt && guarded && (button ?? 'left') === 'left' && (clickCount ?? 1) === 1 &&
+            win === window && window === top && binding && typeof win[binding] === 'function' &&
+            // Other controls and shadow roots do not show the page's last change here.
+            // After a click on these the browser dispatches further events to the page.
+            (checking ? checkbox.localName === 'input' && checkbox.getRootNode() === document :
+                !el.closest('label,input,select,option,summary,[type=reset],[popovertarget],[commandfor]')) && win[binding]
+        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded,acknowledged:!!acknowledge,box:probe.boundingBox(el)})
         let size = box
         let entered = false
         function check() {
@@ -328,11 +335,6 @@ const PROBE: str = r#"({
         // The page can still cover or replace the target after the last check.
         // Look again when the press arrives and hide a stray one from the page.
         function guard(verify) {
-            // Only a successful single primary click with no navigation decision
-            // can retire its guard locally. The driver falls back on a lost event.
-            const acknowledge = options.receipt && !navigable && action === 'click' &&
-                (button ?? 'left') === 'left' && (clickCount ?? 1) === 1 && win === window &&
-                window === top && binding && typeof win[binding] === 'function' && win[binding]
             const types = ['pointerdown','mousedown','pointerup','mouseup','click','auxclick','dblclick','contextmenu']
             let miss
             // The last click or submit event of each click. An event keeps
@@ -349,13 +351,7 @@ const PROBE: str = r#"({
                     }
                 }
                 if (!miss) {
-                    if (e.type === 'click') {
-                        activations.push(e)
-                        if (acknowledge && e.button === 0 && e.detail === 1) {
-                            probe.release()
-                            try { acknowledge(options.receipt) } catch {}
-                        }
-                    }
+                    if (e.type === 'click') activations.push(e)
                     return
                 }
                 e.preventDefault()
@@ -369,14 +365,34 @@ const PROBE: str = r#"({
             const rejected = e => {
                 if (!e.isTrusted || !control.form || activations.at(-1)?.type === 'submit') return
                 const own = Reflect.get(win.HTMLFormElement.prototype, 'elements', control.form)
-                if (Array.prototype.includes.call(own, e.target)) submitted({defaultPrevented:true})
+                if (Array.prototype.includes.call(own, e.target)) {
+                    submitted({defaultPrevented:true})
+                    if (acknowledge) report('?')
+                }
             }
             const submits = navigable && control.tagName !== 'A'
+            const report = outcome => { try { acknowledge(options.receipt + outcome) } catch {} }
+            const settle = () => {
+                report(probe.release())
+            }
+            // The page can cancel a navigation or change a checkbox while it handles
+            // the click. This listener is the last one, because the page added its
+            // own before. Chromium defers tasks after a click until the next frame,
+            // so a later look would take longer than asking from outside.
+            const decided = !acknowledge ? [] : checking ? ['change'] : navigable ? ['click', 'submit'] : ['click']
+            const decide = e => {
+                // Leaving a text field also changes it.
+                if (!e.isTrusted || miss !== '' || checking && e.target !== checkbox) return
+                if (checking || !navigable || e.defaultPrevented) settle()
+                else if (e.type === 'submit' || !submits) report('?')
+            }
             probe.release()
             win.addEventListener('submit', submitted, true)
             if (submits) win.addEventListener('invalid', rejected, true)
             for (const type of types) win.addEventListener(type, observe, {capture:true, passive:false})
+            for (const type of decided) win.addEventListener(type, decide)
             probe.guard = () => {
+                for (const type of decided) win.removeEventListener(type, decide)
                 if (verify) clearMove()
                 for (const type of types) win.removeEventListener(type, observe, {capture:true})
                 win.removeEventListener('submit', submitted, true)
@@ -387,13 +403,20 @@ const PROBE: str = r#"({
         }
         function confirmed() {
             if (guarded) guard()
+            armCheckbox()
+            return point
+        }
+        function armCheckbox() {
             if (checking && !trial) probe.verifyChecked = () => {
-                if (!checkbox.isConnected) throw Error('Element is not attached to the DOM')
-                if (dom.elementState(checkbox,'checked').matches !== goal)
+                // A change listener may render a new input. Re-read the same
+                // locator without dispatching a second click.
+                const live = checkbox.isConnected ? checkbox : lookup()
+                if (!live?.isConnected) throw Error('Element is not attached to the DOM')
+                const current = live === checkbox ? live : dom.retarget(live, 'follow-label')
+                if (dom.elementState(current,'checked').matches !== goal)
                     throw Error('Clicking the checkbox did not change its state')
                 return ''
             }
-            return point
         }
         // With author scripting disabled the page cannot service timers or
         // animation callbacks. The driver spaces the two layout samples.
@@ -422,7 +445,9 @@ const PROBE: str = r#"({
         // has no callback of its own waiting, except in a document which is still
         // about to get its first frame. Without a running animation either,
         // nothing moves between frames.
-        const single = probe.browserName === 'chromium' && action === 'click' && !trial && !prepare && !span && !frozen
+        const simple = probe.browserName === 'chromium' && (action === 'click' || checking) &&
+            !trial && !prepare && !span && !frozen
+        const single = simple && action === 'click'
         const started = clock.performance.now()
         // A transition which has just started has not moved yet, and none moves
         // without a frame. Transitions of colors, e.g. on hover, move nothing,
@@ -450,7 +475,7 @@ const PROBE: str = r#"({
                     document.getAnimations().length === 0
             } catch { return false }
         }
-        const shortcut = quick && single && !resume && !force && !position && !clientAttempt &&
+        const shortcut = quick && simple && !resume && !force && !position && !clientAttempt &&
             win === window && top === window && root === document && previousRect &&
             previousRect.x === box.x && previousRect.y === box.y && (button ?? 'left') === 'left' &&
             (steps ?? 1) === 1 && (clickCount ?? 1) === 1 && idle()
@@ -466,6 +491,7 @@ const PROBE: str = r#"({
         }
         const verifyAfterMove = shortcut && window.frames.length && framesClear()
         if (shortcut && !window.frames.length) {
+            armCheckbox()
             guard(e => {
                 if (!e.composedPath().includes(target)) return 'replaced'
                 if (!entered && !target.matches(':hover')) return 'hover not delivered'
@@ -585,12 +611,12 @@ fn remote_result(reply: str) -> std.json.Cursor fails { BrowserError, std.json.B
     result.field("result")?
 }
 
-fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.invoke(mut p: Page, id: str, function: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.invoke_with_gesture(id, function, true)?
 }
 
-fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: bool, unless_after: Option<u64> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: bool, unless_after: Option<u64> = .None) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let gesture = if p.engine == "webkit" { ",\"emulateUserGesture\":$user_gesture" } else { ",\"userGesture\":$user_gesture" }
     let params = "{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":true,\"awaitPromise\":true$gesture}"
@@ -598,12 +624,12 @@ fn Page.invoke_with_gesture(mut p: Page, id: str, function: str, user_gesture: b
     remote_result(reply)?.field("value")?.as_str()?
 }
 
-fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.release_remote(mut p: Page, id: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Runtime.releaseObject", "{\"objectId\":${std.json.encode(id)}}")?
 }
 
-fn Page.remote_object_json(mut p: Page, encoded_expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.remote_object_json(mut p: Page, encoded_expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
     let params = "{\"expression\":$encoded_expression$world}"
@@ -611,12 +637,12 @@ fn Page.remote_object_json(mut p: Page, encoded_expression: str) -> str needs { 
     remote_result(reply)?.field("objectId")?.as_str()?
 }
 
-fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.remote_object(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.remote_object_json(std.json.encode(expression))?
 }
 
-fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.probe(mut p: Page, pointer: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
     p.probe_ahead = p.interactive && p.engine == "chromium"
@@ -640,7 +666,7 @@ fn Page.scripts_disabled(p: Page) -> bool {
 }
 
 // Move to an action point within the time which is left for the action.
-fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let c = std.json.Cursor.new(if options.starts_with("{") { options } else { "{}" })
     let remaining = c.u64_or("remaining", 0)?
@@ -648,12 +674,12 @@ fn Page.move_pointer(mut p: Page, point: std.json.Cursor, options: str) needs { 
     p.mouse_move_until(point.field("x")?.as_f64()?, point.field("y")?.as_f64()?, c.u64_or("steps", 1)?, deadline)?
 }
 
-priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.probe_action(mut p: Page, function: str, options: str, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let id = p.probe(true)?
+    let id = if utility { p.utility_probe()? } else { p.probe(true)? }
     let state = p.invoke(id, function)?
     if !state.starts_with("{") { return state }
-    if !p.hops.is_empty() { return p.frame_action(id, state, options)? }
+    if !p.hops.is_empty() { return p.frame_action(id, state, options, utility)? }
     let point = std.json.Cursor.new(state)
     if p.quick && point.bool_or("pipeline", false)? {
         p.guard = PressGuard { place: p.place(), probe: id.clone() }
@@ -669,22 +695,23 @@ priv fn Page.probe_action(mut p: Page, function: str, options: str) -> str needs
     p.invoke(id, "function(){return this.confirm()}")?
 }
 
-priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let quick = p.quick && action == "click" && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
+    let press = action == "click" || action == "check" || action == "uncheck"
+    let quick = !utility && p.quick && press && p.hops.is_empty() && p.scope.is_empty() && !p.mcp_dialogs && p.pointer_free()
     let function = "function(){return this.run(${std.json.encode(selector)},${std.json.encode(action)},${std.json.encode(expected)},$timeout_ms,${p.frozen},$quick,${std.json.encode(p.ack_name)})}"
-    p.probe_action(function, expected)?
+    p.probe_action(function, expected, utility)?
 }
 
 // Resolve the frames again on each attempt. They can be attached, replaced or
 // navigated while waiting, and no button has been pressed yet.
-priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, utility: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     try {
-        let inner = p.descend(selector, "")?
-        p.attempt(inner, action, expected, if timeout_ms < 100 { timeout_ms } else { 100 })?
+        let inner = p.descend(selector, "", utility)?
+        p.attempt(inner, action, expected, if timeout_ms < 100 { timeout_ms } else { 100 }, utility)?
     } catch {
         BrowserError { message } => {
             if !context_gone(message) { fail BrowserError { message } }
@@ -696,20 +723,30 @@ priv fn Page.framed_attempt(mut p: Page, selector: str, action: str, expected: s
     }
 }
 
-fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, retry_in_client: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+@derive(Copy)
+struct ActionWait {
+    retry_in_client: bool = false
+    utility: bool = false
+}
+
+fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout_ms: u64, wait: ActionWait = ActionWait {}) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    let utility = wait.utility || selector_has_snapshot_ref(selector)
     let framed = has_frame_control(selector)
     let started = std.sys.Clock.now()
     let remaining = timeout_ms
     let last = ""
     loop {
-        let state = if framed { p.framed_attempt(selector, action, expected, remaining)? } else { p.attempt(selector, action, expected, remaining)? }
+        let state = if framed { p.framed_attempt(selector, action, expected, remaining, utility)? } else { p.attempt(selector, action, expected, remaining, utility)? }
+        p.go_to(saved)
         if state == "ok" || state.starts_with("{") { return state }
         let elapsed = (std.sys.Clock.now() - started) / 1000000
         if p.frozen {
             fail BrowserError { message: "$action $selector: $state at paused clock" }
         }
-        if retry_in_client { return state }
+        if wait.retry_in_client { return state }
         if state != "frame timeout" || last.is_empty() { last = state.clone() }
         if elapsed >= timeout_ms {
             fail BrowserError { message: "$action $selector: $last after $timeout_ms ms" }
@@ -719,7 +756,7 @@ fn Page.wait_for(mut p: Page, selector: str, action: str, expected: str, timeout
     }
 }
 
-pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let start = std.sys.Clock.now()
     loop {
@@ -731,17 +768,17 @@ pub fn Page.fill(mut p: Page, selector: str, value: str) needs { std.sys.Clock, 
     }
 }
 
-pub fn Page.click(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.click(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.click_until(selector, "left", 1, 3000)?
 }
 
-pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.dblclick(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.click_until(selector, "left", 2, 3000)?
 }
 
-fn Page.click_until(mut p: Page, selector: str, button: str, times: u64, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.click_until(mut p: Page, selector: str, button: str, times: u64, timeout_ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     let remaining = timeout_ms
@@ -757,7 +794,7 @@ fn Page.click_until(mut p: Page, selector: str, button: str, times: u64, timeout
 
 // A short wait lets the driver accept navigation and DOM updates between
 // attempts. Only retry before mouse-down, never after dispatching a click.
-fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture: Option<TraceScreenshot> = .None) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture: Option<TraceScreenshot> = .None) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     let options = if value.starts_with("{") { value.clone() } else { "" }
@@ -777,23 +814,26 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
         timeout = std.json.Cursor.new(value).as_u64()?
     }
     let deadline = if remaining > 0 { started / 1000000 + remaining } else { 0 }
-    if !p.ack_name.is_empty() && action == "click" && framed.is_empty() && !has_frame_control(selector) && options.starts_with("{") {
+    if !p.ack_name.is_empty() && (action == "click" || action == "check" || action == "uncheck") && framed.is_empty() && !has_frame_control(selector) && options.starts_with("{") {
         p.ack_expected = std.json.Cursor.new(options).str_or("receipt", "")?
-        p.ack_seen = false
+        p.ack = .None
         if !p.ack_expected.is_empty() && !p.bound.contains("ack ${p.session}") {
             p.send_quietly(p.session, "Runtime.addBinding", "{\"name\":${std.json.encode(p.ack_name)}}")?
             let _ = p.bound.insert("ack ${p.session}")
         }
     }
-    defer { p.ack_expected = ""; p.ack_seen = false }
+    defer { p.ack_expected = ""; p.ack = .None }
+    let utility = !p.quick && p.ack_name.is_empty() && !p.selector_uses_main_world(selector)?
+    let wait = ActionWait { retry_in_client: retry_in_client, utility: utility }
     let point = try {
-        if framed.is_empty() { p.wait_for(selector, action, options, timeout, retry_in_client)? }
-        else { p.frame_click(selector, framed, options, timeout, retry_in_client)? }
+        if framed.is_empty() { p.wait_for(selector, action, options, timeout, wait)? }
+        else { p.frame_click(selector, framed, options, timeout, wait)? }
     } catch {
         BrowserError { message } => {
             if message.starts_with("$action $selector: ") && message.ends_with(" after $timeout ms") { return message }
             if context_gone(message) {
                 p.retire_helper(p.session)
+                p.retire_utility_helpers(p.session)
                 return "Document changed before $action"
             }
             fail BrowserError { message }
@@ -814,19 +854,22 @@ fn Page.action_step(mut p: Page, selector: str, action: str, value: str, capture
     }
     let missed = p.commit_click(point, parsed_point.u64_or("clickCount", 1)?, deadline)?
     if !missed.is_empty() { return missed }
+    // A listener of the page may have run after the one which acknowledged this.
     if action == "check" || action == "uncheck" {
-        p.verify_checked(selector)?
+        p.verify_checked(selector, utility)?
     }
     ""
 }
 
-priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.verify_checked(mut p: Page, selector: str, utility: bool = false) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let saved = p.place()
+    defer p.go_to(saved)
     let depth = p.hops.len()
     defer p.leave_frames(depth)
     if has_frame_control(selector) {
         // A listener of the control may have removed or navigated the frame.
-        let kept = try { let _ = p.descend(selector, "")?; true } catch {
+        let kept = try { let _ = p.descend(selector, "", utility)?; true } catch {
             BrowserError { message } => {
                 if message != FRAME_REPLACED { fail BrowserError { message } }
                 false
@@ -835,11 +878,11 @@ priv fn Page.verify_checked(mut p: Page, selector: str) needs { std.sys.Clock, s
         }
         if !kept { return }
     }
-    let id = p.probe()?
+    let id = p.active_probe(utility)?
     let _ = p.invoke(id, "function(){const verify=this.verifyChecked; delete this.verifyChecked; return verify?.() ?? ''}")?
 }
 
-fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let before = p.navigations
     let same_document = p.same_document_commits
@@ -854,7 +897,17 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
             fail e
         }
     }
-    let missed = if guarded && !p.ack_seen { p.release_press(before)? } else { "" }
+    // The page reports the outcome while it handles the click. Ask for it if the
+    // page does not know it yet, or if the event got lost.
+    if std.json.Cursor.new(point).bool_or("acknowledged", false)? {
+        let until = std.sys.Clock.now() + 1000000
+        while p.ack.is_none() && before == p.navigations && p.tabs.contains(p.session) {
+            let now = std.sys.Clock.now()
+            if now >= until || !p.pump_within(until - now)? { break }
+        }
+    }
+    if p.ack == .Some("?") { p.ack = .None }
+    let missed = if !guarded { "" } else if p.ack.clone() is .Some(outcome) { outcome } else { p.release_press(before)? }
     // The page cancelled every link or submission, so do not wait for it to navigate.
     if missed == "default prevented" { return "" }
     if !missed.is_empty() { return missed }
@@ -873,7 +926,7 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
     ""
 }
 
-fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let button = std.json.Cursor.new(point).str_or("button", "left")?
     for count in 1..=times {
@@ -909,12 +962,12 @@ fn Page.press_button(mut p: Page, point: str, times: u64, deadline: u64) needs {
     }
 }
 
-pub fn Page.expect_text(mut p: Page, selector: str, expected: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.expect_text(mut p: Page, selector: str, expected: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.wait_for(selector, "text", expected, 3000)?
 }
 
-pub fn Page.screenshot(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+pub fn Page.screenshot(mut p: Page, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let reply = p.call("Page.captureScreenshot", r#"{"format":"png"}"#)?
     let data = std.json.Cursor.new(reply).field("data")?.as_str()?

@@ -48,8 +48,12 @@ Der öffentliche Einstieg ist `./pw test`. Das native Programm `runner/runner` b
 - Vorhandene Datei- und Ordnerpfade haben Vorrang. Andernfalls gilt der Filter als regulärer Ausdruck. Mit `Datei:Zeile` oder `Datei:Zeile:Spalte` lässt sich ein Test oder eine ganze `describe`-Gruppe auswählen. Die Optionen eines inneren `test.use` gelten auch für die Fixtures äußerer `beforeEach`- und `afterEach`-Hooks.
 - Die Testsuche lädt die Dateien eines konfigurierten Projekts gemeinsam, damit sie gemeinsam importierte Worker-Fixtures erkennt. Bei mehreren Workern verteilt der Runner kompatible Dateien nach Anzahl der Tests auf die verfügbaren Worker; freie Worker übernehmen noch ungestartete Dateien von ausgelasteten kompatiblen Workern. Projekte mit parallelen Ressourcensperren behalten getrennte Dateigruppen. Jeder Test erhält einen frischen Browserkontext. Die Module und der Browserprozess können im Worker weiterleben. `fullyParallel` oder `--fully-parallel` erlaubt dem Scheduler, Dateien über freie Worker aufzuteilen. `--isolate-tests` startet pro Versuch einen neuen Prozess. Prozentuale Workerzahlen werden auf 1 bis 16 begrenzt.
 - Projekte laufen nacheinander. Änderungen der Prozessumgebung aus Setup-Tests erreichen ihre abhängigen Projekte und das zugehörige Teardown-Projekt. Die Übergabe erfolgt über das temporäre Laufverzeichnis. Der Reporter erhält diese Daten nicht. Bei mehreren Schreibern zählt die Reihenfolge im Ergebnis.
-- `maxFailures` begrenzt unerwartete Fehler über die Projekte hinweg. Teardown-Projekte bleiben ausführbar. `globalTimeout` oder `--global-timeout` begrenzt den Lauf einschließlich Serverstart und asynchronem Setup. Synchron blockierender Konfigurationscode kann die Ausführung des Timers verhindern. Der native Runner überwacht den Testprozess zusätzlich. Shards werden je Projekt berechnet.
-- `--last-failed` nutzt den letzten Blood-Lauf. Ohne expliziten Pfad liegt die Datei unter `outputDir/.blood-last-run.json`. Bei mehreren Projekten ergänzt der Runner einen stabilen Suffix je Konfiguration und Projekt, auch bei `--last-failed-file`. Das verhindert, dass gleichnamige Tests im selben Browser Ergebnisse anderer Projekte überschreiben. Die Statusdatei von Microsoft Playwright bleibt erhalten.
+- `maxFailures` begrenzt unerwartete Fehler über die Projekte hinweg. Teardown-Projekte bleiben ausführbar. `globalTimeout` oder `--global-timeout` begrenzt den Lauf einschließlich Serverstart und asynchronem Setup. Synchron blockierender Konfigurationscode kann die Ausführung des Timers verhindern. Der native Runner überwacht den Testprozess zusätzlich. `--shard` teilt wie Playwright alle Tests aller Projekte gemeinsam auf. Dateien und `serial`-Gruppen bleiben zusammen, abhängige Setup-Projekte laufen in jedem Shard. Erzeugt ein Setup weitere Tests, behalten die bisherigen Tests ihren Shard. Neue Tests folgen ihrer Gruppe. Für neue Gruppen ist der Shard des ersten ursprünglich eingeplanten Tests im Projekt zuständig. `PWTEST_SHARD_WEIGHTS=60:40` gewichtet die Teile.
+- `--last-failed` nutzt den letzten Lauf. Die Datei `.last-run.json` liegt im `outputDir` des ersten gewählten Projekts und verwendet das Format von Playwright. Eine Datei gilt für alle Projekte. `--last-failed-file`, `PLAYWRIGHT_LAST_RUN_OUTPUT_FILE` oder `BLOOD_LAST_FAILED_FILE` nennen einen anderen Pfad. Tests, die wegen eines früheren Fehlers nicht liefen, werden ebenfalls wiederholt.
+- `--test-list DATEI` und `--test-list-invert DATEI` wählen einzelne Tests aus oder schließen sie aus. `--only-changed [REF]` nimmt nur Dateien, die von Änderungen in Git betroffen sind. `--shuffle [SEED]` ändert die Reihenfolge der Dateien und parallelen Tests. Ein `.only` gilt für alle Dateien und Projekte.
+- Nach einem Fehler in einer `serial`-Gruppe laufen ihre übrigen Tests nicht mehr. Nach einem Fehler in `beforeAll` gilt das für die zugehörige Gruppe. Der Bericht zählt diese Tests als „did not run“. Bei `retries` wiederholt der Runner nur den fehlgeschlagenen Test. Playwright wiederholt die ganze `serial`-Gruppe. Wiederholungen folgen immer direkt (`immediate`). Bei `retryStrategy: 'deferred'` oder `'isolated'` warnt die CLI einmal pro Lauf auf stderr.
+
+Strg+C bricht den laufenden Test ab. `afterEach`, `afterAll`, Fixtures und globale Teardowns räumen danach noch auf, höchstens 30 Sekunden lang. Ein zweites Strg+C wartet nicht länger auf die Tests, ein weiteres beendet auch einen hängenden globalen Teardown. Der Exitcode ist dann 130. Fehler in der Konfiguration, beim Laden oder in Tests enden mit 1. Ausgaben von Kindprozessen mit `stdio: 'inherit'` erscheinen beim Test, sobald der Prozess oder der Test endet.
 
 ### Diagnose und Berichte mit Konfiguration
 
@@ -70,7 +74,7 @@ export default defineConfig({
 });
 ```
 
-`use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
+`use.trace` unterstützt `off`, `on`, `on-first-retry`, `on-all-retries`, `retain-on-failure`, `retain-on-first-failure` und `retain-on-failure-and-retries`. Bei der Objektform kann beispielsweise `{ mode: 'retain-on-failure', screenshots: false }` die Einzelbilder ausschalten. `--trace` überschreibt den Modus. `use.screenshot` unterstützt `off`, `on`, `only-on-failure` und `on-first-failure`. Alle Kontexte eines Tests liegen zusammen mit den Schritten, Hooks und Fixtures des Runners in einer `trace.zip`. Die [Prüfung mit Chromium](../tools/runner-artifacts-test.mjs) liest das ZIP und kontrolliert die Zuordnung zum richtigen Versuch.
 
 Ein Trace genügt zur Diagnose. Projekt, Server und Testprozess werden dafür nicht mehr gebraucht. Im npm-Paket heißt der Befehl `npx bloodwright cli trace`:
 
@@ -82,7 +86,7 @@ Ein Trace genügt zur Diagnose. Projekt, Server und Testprozess werden dafür ni
 
 `trace action`, `trace snapshot`, `trace requests`, `trace request`, `trace console` und `trace attachments` zeigen die Einzelheiten. Ist ein Trace abgeschnitten, liest die CLI den vorhandenen Teil und weist darauf hin. DOM-Snapshots zeichnet bisher nur Chromium auf. Firefox und WebKit liefern Bildschirmfotos, Netzwerkdaten, Konsole und Quellzeilen. Die [Offline-Prüfung](../tools/runner-trace-test.mjs) läuft in allen drei Browsern.
 
-`use.headless: false` zeigt die Browserfenster, siehe [Client-Dokumentation](../client/README.md). `use.reuseContext: true` verwendet in Chromium denselben Kontext für aufeinanderfolgende Tests. Vor jedem Test schließt der Treiber alle Seiten und löscht Cookies, Berechtigungen und den Speicher aller besuchten Ursprünge. Ändert ein Test eine Option wie `timezoneId`, die sich nachträglich nicht setzen lässt, entsteht ein neuer Kontext. Mit `video` ist die Wiederverwendung ausgeschaltet.
+`use.headless: false` zeigt die Browserfenster, siehe [Client-Dokumentation](../client/README.md). `use.reuseContext: true` verwendet Kontexte in Chromium für mehrere Tests. In einem Testworker wechseln sich zwei Kontexte ab, damit der eine aufgeräumt wird, während im anderen ein Test läuft. Vor jedem Test löscht der Treiber Cookies, Berechtigungen und den Speicher aller besuchten Ursprünge. Einen Tab lädt er leer und gibt ihn weiter, wenn der Test nur navigiert, geklickt, getippt und geprüft hat. Nach anderen Eingriffen wie Routen, Emulation oder einer eigenen CDP-Sitzung bekommt der nächste Test eine neue Sitzung oder einen neuen Tab. Ändert ein Test eine Option wie `timezoneId`, die sich nachträglich nicht setzen lässt, entsteht ein neuer Kontext. Mit `video` ist die Wiederverwendung ausgeschaltet.
 
 Browser und Kontexte, die ein Test selbst öffnet, übernehmen die Optionen des Tests. Das gilt auch für `request.newContext()`. Nach einem Timeout nennt der Bericht jeden Aufruf, auf den der Test noch gewartet hat. Zeit in `page.pause()` zählt nicht zum Limit.
 
@@ -103,13 +107,19 @@ Browser und Kontexte, die ein Test selbst öffnet, übernehmen die Optionen des 
 
 Weitere Modi sind `all`, `changed` und `missing`. `changed` ist der Wert von `-u` ohne Angabe. `missing` schreibt nur fehlende Vorlagen und lässt den Test bestehen. In der Konfiguration stehen dafür `updateSnapshots` und `ignoreSnapshots`. Die Kommandozeile hat Vorrang. `.not` schreibt nie eine Vorlage.
 
+Vorlagen von `toMatchAriaSnapshot` stehen im Test. Nach dem Lauf schreibt der Runner `rebaselines.patch` in den Ausgabeordner des ersten ausgewählten Projekts. Ohne `outputDir` oder `--output` ist das `test-results`. Mit `--update-source-method=overwrite` ändert er die Testdatei direkt, mit `3way` fügt er Konfliktmarkierungen ein. In der Konfiguration heißt die Option `updateSourceMethod`.
+
 `snapshotDir` ändert den Ordner und `snapshotPathTemplate` den ganzen Pfad, zum Beispiel `{testDir}/bilder/{testFilePath}/{arg}{-projectName}{ext}`. Relative Pfade beginnen im Konfigurationsordner. Verfügbar sind `testDir`, `snapshotDir`, `snapshotSuffix`, `testFileDir`, `testFileName`, `testFileBaseName`, `testFilePath`, `testName`, `projectName`, `platform`, `arg` und `ext`. `expect.toHaveScreenshot` kann mit `pathTemplate` und `stylePath` davon abweichen. Eine [Prüfung mit Chromium](../tools/runner-snapshots-test.mjs) deckt Anlegen, Aktualisieren, Wiederholungen und Pfadvorlagen ab.
 
 Automatische Aufzeichnung gilt für die Standard-Fixture `context` und ihre Seiten. Sie endet vor dem Schließen des Kontexts. Manuell erzeugte oder vorzeitig geschlossene Kontexte und hart beendete Worker können Aufzeichnungen verlieren. Die ZIP-Datei enthält Treiberaktionen, Netzwerkereignisse und je nach Optionen Bildschirmbilder. Vollständige DOM-Zeitreisen und eingebettete Quellen fehlen. Bilder, URLs, Logs und Anhänge können vertrauliche Daten enthalten. Bewahre die Berichte lokal auf.
 
 `--json` schreibt den kompakten Blood-Bericht. Der separate JSON-Reporter gruppiert Tests nach Dateien und `describe`-Blöcken. Er erfasst Test-IDs, Positionen, Tags, Versuche, Fehler, Schritte und Anhänge. Der HTML-Bericht ist eine eigenständige lokale `index.html` mit Suche, Statusfiltern und herunterladbaren Anhängen. Er öffnet keinen Server oder Browser. Weitere Ausgaben sind JUnit-XML, GitHub-Fehlermeldungen sowie Terminalberichte über `list`, `line`, `dot`, `failures` und `null`. Am Ende stehen alle Fehler einzeln mit Erwartung und Codeausschnitt sowie eine Zusammenfassung. `null` lässt beides weg. `list`, `line` und `dot` zeigen jeden Versuch, sobald er endet. Mit `--isolate-tests` erscheinen die Ergebnisse erst nach dem Ende eines Projekts.
 
-Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Test-, Ausgabe- und Schrittereignisse werden nach jedem Projekt aus den Ergebnissen zugestellt. Exakte Live-Reihenfolge, alle Reporter-Felder und der Coverage-Reporter fehlen. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`. Der Runner löscht keine vorhandenen Projektverzeichnisse.
+Lokale Reporter können per Modulpfad geladen werden. `onBegin` erhält die Tests vor der Ausführung. Ändert ein Setup-Projekt die Tests eines abhängigen Projekts, aktualisiert der Runner dessen Einträge in der Suite und ruft für dieses Projekt erneut `preprocess` auf. Test-, Ausgabe- und Schrittereignisse kommen während der Ausführung an. Mit `--isolate-tests` werden sie nach jedem Projekt zugestellt. `preprocess` kann vor dem Start Tests ausschließen oder anmerken. Bei `repeatEach` gelten Änderungen jeweils für die ausgewählte Wiederholung. Der Coverage-Reporter fehlt. Die [Reporter-Prüfung](../tools/runner-report-test.mjs) testet unter anderem asynchrone Statusänderungen durch `onEnd`. `outputDir` und `--output` bestimmen den Stamm für `testInfo.outputPath()`.
+
+Vor dem Lauf leert der Runner die Ausgabeordner der ausgewählten Projekte. Die Ordner selbst bleiben erhalten. Bewahre dort nur Dateien auf, die der Runner löschen darf. Bei `--list` entfällt das Leeren. Der Runner überspringt außerdem Ausgabeordner, die das Arbeitsverzeichnis, den Konfigurationsordner oder das Testverzeichnis eines Projekts enthalten oder selbst eines dieser Verzeichnisse sind.
+
+Wenn der Runner den Ausgabeordner zum Schutz der Quellen behält, kennzeichnet er bei `preserveOutput: 'always'` neue Testordner mit `.bloodwright-owner`. Beim nächsten Lauf kann derselbe Test diesen Ordner wiederverwenden. Vorhandene Ordner ohne Kennzeichnung bleiben unangetastet. Bei `'failures-only'` und `'never'` erhält jeder Versuch einen eigenen neuen Ordner, damit der Runner beim Aufräumen keine früheren Ergebnisse löscht.
 
 Die [Prüfung des Projektablaufs](../tools/runner-lifecycle-test.mjs) verwendet getrennte temporäre Projekte und echte Loopback-Server. Die öffentlichen Projektoptionen decken einen Teil von Playwright ab. Die vollständige Auflösung aller Konfigurationsschlüssel, Browserkanäle, Remote-Verbindungen und Tests mit sichtbarem Browser bleiben offen.
 
@@ -159,9 +169,13 @@ PLAYWRIGHT_BLOB_OUTPUT_DIR="$reports" ./pw test --reporter=blob --shard=2/2
 ./pw merge-reports --reporter=json "$reports" > combined.json
 ```
 
+Läufe mit `--project`, `--grep`, Pfaden, Tags oder Testlisten bekommen eigene
+Dateinamen, etwa `report-desktop-1b98925.zip`. Anders als Playwright löscht der
+Runner alte Dateien im Zielordner nicht.
+
 Der Paketbefehl lautet `bloodwright merge-reports`. Ohne Reporter wird eine
 Liste ausgegeben. Unterstützt sind auch `line`, `dot`, `failures`, `json`,
-`junit`, `html` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
+`junit`, `html`, `blob` und `null`. `-c` lädt ausdrücklich eine lokale Konfiguration
 mit `reporter`. Die HTML-Ausgabe bleibt offline. Bei mehreren Ausgabeformaten
 sollten JSON und JUnit jeweils eine eigene `outputFile` erhalten.
 Das Zusammenführen startet keine Testfälle. Der Exitcode beschreibt den
@@ -257,7 +271,25 @@ Für reproduzierbare Messungen zuerst `./pw build` ausführen. `BLOOD_PREBUILT=1
 
 Der Runner kann den ersten privaten Chromium-Kontext schon bei der Versionsabfrage vorbereiten. Positive Textprüfungen mit einem einzelnen Erwartungswert und einem Timeout von mindestens 2500 ms oder ohne Zeitlimit (0) beobachten während der ersten beiden Warteintervalle (20 und 50 ms) Änderungen am DOM, wenn kein Abbruchsignal und keine Locator-Handler aktiv sind.
 
-`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck zusammen ausgeführt werden. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+`BLOOD_ADAPTIVE_CLICKS=1` aktiviert experimentelle Chromium-Klicks nur bei deaktiviertem Fast-Frames-Modus. Die Seite erhält Wrapper um die Frame-Callbacks. Bei ruhenden Zielen ohne Frames können Bewegung und Druck für `click`, `check` und `uncheck` zusammen gesendet werden. Wenn ein Änderungsereignis die Checkbox ersetzt, prüft der Treiber den Zustand am erneut aufgelösten Locator, ohne noch einmal zu klicken. Mit Frames bleibt die Trefferprüfung nach der Bewegung erhalten. Bei zeitkritischen Hover-Effekten, nachträglich eingefügten Frames und frühen Capture-Listenern die Option ausgeschaltet lassen.
+
+### Frischer Tab im wiederverwendeten Kontext
+
+Standardmäßig bekommt jeder Test einen neuen Browserkontext und eine neue Seite. Wer den Kontext eines Workers zwischen Tests zurücksetzen möchte, kann für lokales Chromium ohne sichtbares Fenster leere Tabs für die nächsten Tests vorbereiten.
+
+```sh
+PW_TEST_REUSE_CONTEXT=1 BLOOD_FRESH_TAB=1 ./pw test --browser chromium --workers 4 examples
+```
+
+Der experimentelle Modus braucht beide Umgebungsvariablen und einen regulären Testworker. Er lässt die Startoptionen des Browsers unverändert, wenn eigene Argumente, ausgelassene Standardargumente, ein dauerhaftes Profil oder ein externer Browser verwendet werden. Bei einem normalen lokalen Start setzt der Treiber `--renderer-process-limit=1`. Chromium kann für die Isolation weitere Prozesse starten. Verschiedene Tabs können sich einen Renderer teilen.
+
+Eine vorbereitete Seite gehört ausschließlich dem Kontext der Test-Fixture. Der Treiber hält die Skripte der bisherigen Seiten an, schließt die Seiten und löscht Cookies, Berechtigungen und die gespeicherten Daten besuchter Ursprünge vor der Übergabe. Der nächste Test erhält einen eigenen Tab mit einem neuen Dokument. In CDP können bis zu 16 zusätzliche leere Tabs sichtbar sein. Tests, die einen frischen Browserkontext, einen eigenen Cache oder bestimmte Prozessgrenzen voraussetzen, sollten beide Variablen weglassen.
+
+Der Treiber öffnet mehrere leere Tabs auf einmal, höchstens so viele, wie der Worker voraussichtlich noch Tests bekommt. Diese Tabs teilen sich meist einen bereits warmen Renderer. Jeder Tab wird nur für einen Test verwendet, alle bleiben in einem Kontext. Nach dem Aufräumen prüft der Treiber, ob der Tab antwortet. Ist der gemeinsame Renderer abgestürzt oder antwortet er nicht, bekommt der nächste Test einen neuen Kontext. Bei einer blockierten Seite kann das einige Sekunden dauern. Einen neuen Kontext gibt es auch, wenn ein Test eine Seite selbst schließt, weil deren Skripte dann noch kurz weiterlaufen können.
+
+Unter Linux läuft der Netzwerkdienst in diesem Modus im Browserprozess (`NetworkServiceInProcess2`). Die Sandbox der Renderer bleibt eingeschaltet.
+
+Die Klickoptionen funktionieren unabhängig davon. Bei Vergleichen sollten beide Seiten dieselbe Browserdatei verwenden. Pro Test einen neuen Tab zu öffnen und pro Test einen neuen Browserkontext anzulegen sind verschiedene Messbedingungen.
 
 Für einen Vergleich im Projektverzeichnis übernimmt der Agent-Benchmark `BLOOD_ADAPTIVE_CLICKS` und setzt `BLOOD_FAST_FRAMES=0`. Beide Läufe messen den gesamten Ablauf aus Ausfüllen, Klicken und Textprüfung.
 
@@ -268,7 +300,7 @@ BLOOD_ADAPTIVE_CLICKS=1 ./pw bench agent --browser chromium --rounds 3
 
 Zwei andere Benchmarks eignen sich dafür nicht. `./pw bench suite` entfernt alle geerbten `BLOOD_`-Variablen. `./run.sh series` erzwingt `BLOOD_FAST_FRAMES=1` und deaktiviert damit adaptive Klicks.
 
-`BLOOD_CLICK_ACK=1` aktiviert für den Node-Client eine experimentelle Klickbestätigung. Der Treiber registriert beim ersten geeigneten Klick einer Seite eine CDP-Bindung mit zufälligem Namen. Der Browser räumt bei einem erfolgreichen einfachen Klick ohne Navigationsentscheidung den Ereignislistener auf und bestätigt den aktuellen Versuch. Fehlt die passende Bestätigung, fragt der Treiber wie bisher nach. Dadurch entfallen einzelne Protokollaufrufe, es entstehen aber auch neue Befehle und Ereignisse. Die Option ist standardmäßig ausgeschaltet.
+`BLOOD_CLICK_ACK=1` aktiviert für den Node-Client eine experimentelle Bestätigung von `click`, `check` und `uncheck`. Der Treiber registriert beim ersten geeigneten Klick einer Seite eine CDP-Bindung mit zufälligem Namen. Der Browser räumt bei einem erfolgreichen einfachen Klick ohne Navigationsentscheidung den Ereignislistener auf und bestätigt den aktuellen Versuch. Fehlt die passende Bestätigung, fragt der Treiber wie bisher nach. Dadurch entfallen einzelne Protokollaufrufe, es entstehen aber auch neue Befehle und Ereignisse. Die Option ist standardmäßig ausgeschaltet.
 
 Die Erkennung läuft seriell. Jeder ausgewählte Test belegt pro Browser einen Platz, auch wenn mehrere Tests in derselben Datei stehen. Ein ausführbares Programm belegt unabhängig von `--browser` genau einen Platz. Wiederholungen laufen nacheinander auf demselben Platz. Sobald ein Platz frei wird, kann der nächste Test starten. Die Wartezeit zählt nicht zum Timeout.
 

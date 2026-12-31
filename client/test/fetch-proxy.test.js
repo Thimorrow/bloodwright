@@ -64,6 +64,11 @@ function createTunnelProxy({ alpnCallback, expectedAuth, targetPort, onConnect }
     const auth = req.headers['proxy-authorization'];
     onConnect?.({ url: req.url, auth });
     if (expectedAuth && auth !== expectedAuth) {
+      // A CONNECT socket is no longer managed by the HTTP server. The client
+      // can reset it after receiving the complete rejection instead of sending FIN.
+      clientSocket.once('error', error => {
+        if (error.code !== 'ECONNRESET' || !clientSocket.writableFinished) throw error;
+      });
       clientSocket.end('HTTP/1.1 407 Proxy Auth Required\r\nProxy-Authenticate: Basic realm="proxy"\r\nContent-Length: 0\r\n\r\n');
       return;
     }

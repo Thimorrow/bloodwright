@@ -22,14 +22,14 @@ priv fn parse_command(line: str) -> Command fails { std.json.Bad } {
     }
 }
 
-pub fn Page.eval_string(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.eval_string(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let params = "{\"returnByValue\":true,\"awaitPromise\":true,\"expression\":${std.json.encode(expression)}}"
     let reply = p.call("Runtime.evaluate", params)?
     remote_result(reply)?.field("value")?.as_str()?
 }
 
-pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let expression = "new Promise(resolve=>{document.open();window.addEventListener('load',()=>resolve('ok'),{once:true});document.write(${std.json.encode(html)});document.close()})"
     if p.engine == "webkit" {
@@ -42,28 +42,31 @@ pub fn Page.set_content(mut p: Page, html: str) needs { std.sys.Clock, std.sys.S
     }
 }
 
-fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.dom_read(mut p: Page, selector: str, method: str, arg: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    if method == "boundingBox" && p.opaque_query(selector)? is .Some(query) {
+    let utility = !p.selector_uses_main_world(selector)?
+    let saved = p.place()
+    defer p.go_to(saved)
+    if method == "boundingBox" && p.opaque_query(selector, utility)? is .Some(query) {
         let home = p.session.clone()
         defer { p.session = home; p.world = ""; p.scope = "" }
         p.enter_handle_frame(query.frame)?
-        let id = p.probe()?
+        let id = p.active_probe(utility)?
         return p.invoke(id, "function(){return this.read(${std.json.encode(query.selector)},${std.json.encode(method)},${std.json.encode(arg)},${query.visible},JSON.parse(${std.json.encode(query.origin)}))}")?
     }
     let depth = p.hops.len()
     defer p.leave_frames(depth)
-    let inner = p.descend(selector, "")?
-    let id = p.probe()?
+    let inner = p.descend(selector, "", utility)?
+    let id = p.active_probe(utility)?
     p.invoke(id, "function(){return this.read(${std.json.encode(inner)},${std.json.encode(method)},${std.json.encode(arg)})}")?
 }
 
-pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.read_element(mut p: Page, selector: str, method: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.dom_read(selector, method, "")?
 }
 
-priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.browser_version(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.version_cache.is_empty() { return p.version_cache.clone() }
     if p.engine == "webkit" {
@@ -103,7 +106,7 @@ priv fn trace_number(result: str) -> str {
     std.text.from_utf8_lossy(raw)
 }
 
-priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreenshot>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreenshot>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if c.method == "closeBrowser" {
         p.abort_on_close = p.under_test && c.value == "abort"
@@ -145,7 +148,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     if c.method.starts_with("sw.") {
         return p.sw_command(c.context, ServiceWorkerCommand { key: c.selector.clone(), method: c.method.clone(), value: c.value.clone() })?
     }
-    if c.method == "context.reset" { p.reset_driver_context(c.context, c.value)?; return "" }
+    if c.method == "context.reset" { return p.reset_driver_context(c.context, c.value)? }
     if c.method == "removeContextScript" { p.remove_context_script(c.context, c.value)?; return "" }
     if c.method == "setHTTPCredentials" { p.set_http_credentials(c.context, c.value)?; return "" }
     if c.method == "setContextHeaders" { p.set_context_headers(c.context, c.value)?; return "" }
@@ -173,7 +176,13 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
         let id = p.tracing.begin_action(TraceAction { context: c.context.clone(), page_id: c.page.clone(), method: c.method.clone(), selector: "", value: "", location: c.location.clone(), call: c.call.clone() })
         if c.method == "closePage" { p.flush_trace_network(c.context, true) }
         let result = try {
-            if c.method == "newPage" { p.new_page(c.context, c.value == "background")? } else { p.close_page(c.context, c.page)?; "" }
+            if c.method == "newPage" { p.new_page(c.context, c.value == "background")? }
+            else if c.value == "silent" && p.retire_page(c.context, c.page)? { "" }
+            else {
+                if c.value == "silent" { p.silence_page(c.context, c.page)? }
+                p.close_page(c.context, c.page)?
+                ""
+            }
         } catch {
             e => {
                 p.tracing.end_action(TraceOutcome { context: c.context.clone(), call_id: id.clone(), result_value: "", error_message: "Page lifecycle operation failed" })
@@ -385,7 +394,7 @@ priv fn dispatch(mut p: Page, c: Command, mut after_reply: Option<TraceScreensho
     result
 }
 
-priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if c.method == "bringToFront" { let _ = p.call("Page.bringToFront", "{}")?; return "" }
     if c.method == "tap" { return p.tap_step(c.selector, c.value)? }
@@ -529,6 +538,7 @@ priv fn dispatch_page(mut p: Page, c: Command, trace_call: str = "") -> str need
             BrowserError { message } => {
                 if context_gone(message) || message.contains("Inspected target navigated or closed") {
                     p.retire_helper(p.session)
+                    p.retire_utility_helpers(p.session)
                     if c.method == "count" { return "0" }
                     if c.method == "isVisible" { return "false" }
                 }
@@ -545,7 +555,7 @@ priv fn respond(id: str, ok: bool, value: str) needs { std.sys.Stdio } fails { s
     std.sys.Stdio.write_out("{\"id\":${std.json.encode(id)},\"ok\":$ok,\"$key\":${std.json.encode(value)}}\n")?
 }
 
-priv fn handle_command(mut p: Page, request: Command, mut after_reply: Option<TraceScreenshot>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+priv fn handle_command(mut p: Page, request: Command, mut after_reply: Option<TraceScreenshot>) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll }
     fails { std.sys.IoError } {
     let value = try {
         let reply = dispatch(mut p, request, mut after_reply)?
@@ -561,30 +571,13 @@ priv fn handle_command(mut p: Page, request: Command, mut after_reply: Option<Tr
     request.method == "closeBrowser"
 }
 
-priv fn read_command(mut pending: std.bytes.Bytes, mut pos: u64) -> Option<Command> needs { std.sys.Stdio }
-    fails { std.sys.IoError, BrowserError, std.Malformed } {
-    let offset = pos
+priv fn read_command(mut client: ClientLines) -> Option<Command> needs { std.sys.Stdio }
+    fails { std.sys.IoError, BrowserError } {
     loop {
-        let len = pending.len()
-        let end = std.bytes.find_byte(pending, offset, len, 10)
-        if end - pos > 16777216 { fail BrowserError { message: "Driver request exceeds 16 MiB" } }
-        if end == len {
-            offset = end
-            if std.sys.Stdio.read_in(mut pending)? == 0 { return .None }
+        let .Some(line) = client.next()? else {
+            if std.sys.Stdio.read_in(mut client.bytes)? == 0 { return .None }
             continue
         }
-        let line = std.text.from_utf8_slice(pending.view_of()[pos..end])?
-        pos = end + 1
-        if pos == len {
-            pending = std.bytes.Bytes.new()
-            pos = 0
-        } else if pos >= 65536 && pos * 2 >= len {
-            let next = std.bytes.Bytes.new()
-            next.push_bytes(pending.view_of()[pos..len])
-            pending = move next
-            pos = 0
-        }
-        offset = pos
         let request = try { parse_command(line)? } catch {
             std.json.Bad { .. } => {
                 respond("", false, "Invalid driver request")?
@@ -595,53 +588,23 @@ priv fn read_command(mut pending: std.bytes.Bytes, mut pos: u64) -> Option<Comma
     }
 }
 
-priv fn pump_stdin_feed(move sink: std.sync.Sink<DriverEvent>, move initial: std.bytes.Bytes, initial_pos: u64) needs { std.sys.Stdio } {
+// Read the client where the driver cannot wait for it and the browser at once.
+priv fn pump_client(move sink: std.sync.Sink<ClientEvent>, move client: ClientLines) needs { std.sys.Stdio } {
     defer sink.release()
-    defer { let _ = sink.send(.ClientEnded) }
-    let pending = move initial
-    let pos = initial_pos
-    let offset = pos
-    loop {
-        let len = pending.len()
-        let end = std.bytes.find_byte(pending, offset, len, 10)
-        if end - pos > 16777216 {
-            let _ = sink.send(.ClientFailed("Driver request exceeds 16 MiB"))
-            return
+    defer { let _ = sink.send(.Ended) }
+    try {
+        loop {
+            while client.next()? is .Some(line) { if sink.send(.Line(line.clone())) is .Err(_) { return } }
+            if std.sys.Stdio.read_in(mut client.bytes)? == 0 { return }
         }
-        if end == len {
-            offset = end
-            let n = try { std.sys.Stdio.read_in(mut pending)? } catch {
-                std.sys.IoError { kind, path } => {
-                    let _ = sink.send(.ClientFailed("I/O error: ${kind.message()}: $path"))
-                    return
-                }
-            }
-            if n == 0 { return }
-            continue
-        }
-        let line = try { std.text.from_utf8_slice(pending.view_of()[pos..end])? } catch {
-            std.Malformed { .. } => {
-                let _ = sink.send(.ClientFailed("Invalid UTF-8 on driver stdin"))
-                return
-            }
-        }
-        pos = end + 1
-        if pos == len {
-            pending = std.bytes.Bytes.new()
-            pos = 0
-        } else if pos >= 65536 && pos * 2 >= len {
-            let next = std.bytes.Bytes.new()
-            next.push_bytes(pending.view_of()[pos..len])
-            pending = move next
-            pos = 0
-        }
-        offset = pos
-        if sink.send(.Client(move line)) is .Err(_) { return }
+    } catch {
+        BrowserError { message } => { let _ = sink.send(.Failed(message)) },
+        std.sys.IoError { kind, path } => { let _ = sink.send(.Failed("I/O error: ${kind.message()}: $path")) },
     }
 }
 
 // Handle one browser message. A lost connection is remembered for the caller.
-priv fn push_event(mut browser: Page, timeout_ns: u64) -> bool needs { std.sys.Stdio, std.sys.Clock }
+priv fn push_event(mut browser: Page, timeout_ns: u64) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError } {
     try { browser.pump_within(timeout_ns)? } catch {
         BrowserError { message } => {
@@ -656,7 +619,7 @@ priv fn push_event(mut browser: Page, timeout_ns: u64) -> bool needs { std.sys.S
 }
 
 // Wait for the next client command while proactively pushing browser events.
-priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sys.Stdio, std.sys.Clock }
+priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError } {
     let shared = browser.process.is_shared()
     // Only used without a shared channel. Most sequential commands arrive within
@@ -711,11 +674,39 @@ priv fn next_pushed_command(mut browser: Page) -> Option<Command> needs { std.sy
     }
 }
 
-fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
-    fails { std.sys.IoError, BrowserError, std.Malformed } {
-    let pending = std.bytes.Bytes.new()
-    let pending_pos: u64 = 0
-    let .Some(first) = read_command(mut pending, mut pending_pos)? else { return }
+// Answer the client until it or the browser goes away.
+priv fn serve_browser(move active: Page, first: Command, failure: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Poll } {
+    let close_err = try {
+        defer active.close()?
+        if !failure.is_empty() { fail BrowserError { message: failure.clone() } }
+        let browser_pid = active.browser_pid()
+        if browser_pid > 0 { std.sys.Stdio.write_out("{\"event\":\"browserPid\",\"pid\":$browser_pid}\n")? }
+        let request = first.clone()
+        loop {
+            let after_reply: Option<TraceScreenshot> = .None
+            if handle_command(mut active, request, mut after_reply)? { break }
+            let .Some(next) = next_pushed_command(mut active)? else { break }
+            // Signals from the capture need a live client request to receive them.
+            if after_reply is .Some(shot) { capture_action_shot(mut active, shot) }
+            request = move next
+        }
+        ""
+    } catch {
+        BrowserError { message } => message,
+        std.sys.IoError { kind, path } => "I/O error: ${kind.message()}: $path",
+    }
+    if !close_err.is_empty() {
+        // pump_client() can still be blocked on stdin. Exit as soon as
+        // active.close() has reaped the browser, so the driver never deadlocks.
+        std.sys.Stdio.eprintln("Browser error: $close_err")
+        std.sys.Process.exit(1)
+    }
+}
+
+fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Poll }
+    fails { std.sys.IoError, BrowserError } {
+    let client = ClientLines { bytes: std.bytes.Bytes.new() }
+    let .Some(first) = read_command(mut client)? else { return }
     // A client can start and close the driver without resolving a browser.
     if first.method == "closeBrowser" { return respond(first.id, true, "")? }
     std.sys.Stdio.write_out("{\"event\":\"capabilities\",\"pushEvents\":true}\n")?
@@ -724,92 +715,28 @@ fn serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sy
     browser.under_test = std.sys.Env.var("BLOOD_UPSTREAM_URL").is_some()
     browser.trace_evaluations = std.sys.Env.var("BLOOD_TRACE_EVALUATIONS") == .Some("1")
     browser.trace_inputs = std.sys.Env.var("BLOOD_TRACE_INPUTS") == .Some("1")
-    let ch = std.sync.Channel.unbounded<DriverEvent>()
+    if !browser.process.fifo.is_empty() {
+        let listening = try { browser.process.listen(move client)?; "" } catch { std.sys.IoError { kind, path } => "I/O error: ${kind.message()}: $path" }
+        return serve_browser(move browser, first, listening)
+    }
+    let ch = std.sync.Channel.unbounded<ClientEvent>()
     let sink = ch.sink()
-    let output_sink = ch.sink()
-    let fifo = browser.process.fifo.clone()
     browser.process.connect(move ch)
-    let initial_sink = std.sync.Mutex.new<Option<std.sync.Sink<DriverEvent>>>(.Some(move sink))
-    let initial_output = std.sync.Mutex.new<Option<std.sync.Sink<DriverEvent>>>(.Some(move output_sink))
-    let initial_buf = std.sync.Mutex.new(move pending)
+    let initial_sink = std.sync.Mutex.new<Option<std.sync.Sink<ClientEvent>>>(.Some(move sink))
+    let initial_client = std.sync.Mutex.new(move client)
     let initial_browser = std.sync.Mutex.new<Option<Page>>(.Some(move browser))
-    let first_req = std.sync.Mutex.new<Option<Command>>(.Some(move first))
-    let loop_error = std.sync.Mutex.new<str>("")
-    let _ = std.tasks.for_n_bounded<u8>(3, 3) { slot =>
+    let _ = std.tasks.for_n_bounded<u8>(2, 2) { slot =>
         if slot == 0 {
             let opt_sink = initial_sink.with { mut s => std.mem.take(mut s) }
-            let buf = initial_buf.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
-            match move opt_sink {
-                .Some(s) => pump_stdin_feed(move s, move buf, pending_pos),
-                .None => {}
-            }
-            0
-        } else if slot == 1 {
-            let opt_sink = initial_output.with { mut s => std.mem.take(mut s) }
-            match move opt_sink {
-                .Some(s) => if fifo.is_empty() { s.release() } else { pump_browser_output(move s, fifo) },
-                .None => {}
-            }
-            0
+            let lines = initial_client.with { mut c => std.mem.replace(mut c, ClientLines { bytes: std.bytes.Bytes.new() }) }
+            match move opt_sink { .Some(s) => pump_client(move s, move lines), .None => {} }
         } else {
             let opt_browser = initial_browser.with { mut b => std.mem.take(mut b) }
-            let opt_first = first_req.with { mut f => std.mem.take(mut f) }
-            match move opt_browser {
-                .Some(active) => {
-                    let close_err = try {
-                        defer active.close()?
-                        let browser_pid = active.browser_pid()
-                        if browser_pid > 0 {
-                            std.sys.Stdio.write_out("{\"event\":\"browserPid\",\"pid\":$browser_pid}\n")?
-                        }
-                        if opt_first is .Some(initial) {
-                            let request = initial.clone()
-                            loop {
-                                let after_reply: Option<TraceScreenshot> = .None
-                                if handle_command(mut active, request, mut after_reply)? { break }
-                                let .Some(next) = next_pushed_command(mut active)? else { break }
-                                // Signals from the capture need a live client request to receive them.
-                                if after_reply is .Some(shot) { capture_action_shot(mut active, shot) }
-                                request = move next
-                            }
-                        }
-                        ""
-                    } catch {
-                        BrowserError { message } => message,
-                        std.sys.IoError { kind, path } => "I/O error: ${kind.message()}: $path",
-                    }
-                    if !close_err.is_empty() {
-                        // Slot 0 (pump_stdin_feed) can still be blocked on read(0)
-                        // waiting for the client. Exit immediately after active.close()
-                        // has reaped the browser so the driver never deadlocks on shutdown.
-                        std.sys.Stdio.eprintln("Browser error: $close_err")
-                        std.sys.Process.exit(1)
-                    }
-                }
-                .None => {}
-            }
-            0
+            match move opt_browser { .Some(active) => serve_browser(move active, first, ""), .None => {} }
         }
+        0
     }
-    match move std.sync.Mutex.into_inner(move initial_sink) {
-        .Some(s) => s.release(),
-        .None => {}
-    }
-    match move std.sync.Mutex.into_inner(move initial_output) {
-        .Some(s) => s.release(),
-        .None => {}
-    }
-    let _ = std.sync.Mutex.into_inner(move initial_buf)
-    match move std.sync.Mutex.into_inner(move initial_browser) {
-        .Some(b) => {
-            let _ = try { b.close()? } catch {
-                BrowserError { message } => std.sys.Stdio.eprintln("Browser error: $message"),
-                std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("I/O error: ${kind.message()}: $path"),
-            }
-        }
-        .None => {}
-    }
-    let _ = std.sync.Mutex.into_inner(move first_req)
-    let final_err = std.sync.Mutex.into_inner(move loop_error)
-    if !final_err.is_empty() { fail BrowserError { message: final_err } }
+    match move std.sync.Mutex.into_inner(move initial_sink) { .Some(s) => s.release(), .None => {} }
+    let _ = std.sync.Mutex.into_inner(move initial_client)
+    match move std.sync.Mutex.into_inner(move initial_browser) { .Some(b) => serve_browser(move b, first, "Driver tasks did not start"), .None => {} }
 }

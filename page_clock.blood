@@ -27,7 +27,7 @@ fn Page.webkit_bootstrap(p: Page, session: str, scripts: Vec<str>) -> str {
     "$clock\n;\n$other"
 }
 
-fn Page.install_chromium_clock(mut p: Page, source: str, immediate: bool) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.install_chromium_clock(mut p: Page, source: str, immediate: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.register_script(source, immediate)?
     let old = p.clock_ids.get_cloned(p.session)
@@ -59,7 +59,7 @@ fn Page.record_clock_script(mut p: Page, id: u64, reply: std.json.Cursor) fails 
     }
 }
 
-fn Page.update_context_clock(mut p: Page, context: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.update_context_clock(mut p: Page, context: str, payload: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.contexts.contains(context) { fail BrowserError { message: "Unknown or closed browser context" } }
     if p.frozen { fail BrowserError { message: "Cannot install a page clock with native virtual time active" } }
@@ -101,7 +101,7 @@ fn Page.update_context_clock(mut p: Page, context: str, payload: str) -> str nee
     first
 }
 
-priv fn Page.apply_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.apply_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let main = p.main_frame_id()?
     let prefix = "${p.session} "
@@ -122,7 +122,7 @@ priv fn Page.apply_clock(mut p: Page, expression: str) -> str needs { std.sys.Cl
     first
 }
 
-priv fn Page.eval_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.eval_clock(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     try {
         if p.engine == "webkit" {

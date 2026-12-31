@@ -28,7 +28,7 @@ export function codeFrame(source, location) {
   const frame = [];
   for (let n = Math.max(1, line - 2); n <= end; ++n) {
     const text = lines[n - 1];
-    frame.push((n === line ? '> ' : '  ') + String(n).padStart(width) + ' | ' + text);
+    frame.push((n === line ? '> ' : '  ') + String(n).padStart(width) + ' |' + (text && ' ' + text));
     if (n === line)
       frame.push(' '.repeat(width + 3) + '| ' + text.slice(0, column - 1).replace(/[^\t]/g, ' ') + '^');
   }

@@ -44,7 +44,7 @@ fn Page.main_frame_id(p: Page) -> str fails { BrowserError } {
 // The inspector knows the actual document, even after adoption into a popup.
 // In CDP frameId on an iframe refers to its content, on <html> to its owner.
 fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let arg = "\"objectId\":${std.json.encode(object)}"
     if p.engine == "chromium" {
         return std.json.Cursor.new(p.call("DOM.describeNode", "{$arg}")?).field("node")?.str_or("frameId", "")?
@@ -56,7 +56,7 @@ fn Page.node_frame(mut p: Page, object: str, context_frame: str, content: bool) 
 
 // A replacement document can commit between capturing the list and resolving
 // an owner. Discard the incomplete snapshot and read the new document.
-fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + 3000000000
     let world = p.world.clone()
@@ -76,7 +76,7 @@ fn Page.publish_document(mut p: Page, inspect_owners: bool) -> str needs { std.s
     }
 }
 
-priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let main = p.main_frame_id()?
     let groups: Vec<str> = []
@@ -94,10 +94,25 @@ priv fn Page.read_document(mut p: Page, inspect_owners: bool) -> str needs { std
     url
 }
 
+priv fn owner_gone(message: str) -> bool {
+    message.contains("Frame owner lost") || message.contains("Node not found") ||
+    message.contains("No node with given id") || message.contains("Node with given id does not belong") ||
+    message.contains("Missing node for given") || message.contains("Frame was detached") ||
+    message.contains("Frame with the given id") || message.contains("Failed to find frame")
+}
+
+priv fn child_gone(message: str) -> bool {
+    owner_gone(message) || context_gone(message) ||
+    message.contains("No target with given id") ||
+    message.contains("Session with given id not found") ||
+    message.contains("Inspected target navigated or closed") ||
+    message.contains("Frame has no execution context")
+}
+
 // Reach descendants beyond a same-origin boundary through the parent's
 // own execution context. Each group uses local indices for its parent links.
 priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<str>, inspect_owners: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     // The usual no-frame case needs neither a remote object nor a second
     // evaluation and release. Keep the original owner-resolution path for
     // nested, cross-origin and closed-shadow frames.
@@ -121,15 +136,29 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
     let nested: Vec<str> = []
     for i in 0..count {
         let reply = p.invoke_reference(snapshot, "function(){return this.owners[$i]}", false)?
-        let owner = remote_result(reply)?.field("objectId")?.as_str()?
-        defer p.release_remote(owner)?
-        let id = p.node_frame(owner, main, true)?
-        if id.is_empty() { fail BrowserError { message: "Frame owner lost its browsing context" } }
-        if info.field("frames")?.index(i)?.bool_or("nested", false)? { nested.push(id.clone()) }
-        if p.session != home && p.worlds.contains("${p.session} $id") {
-            p.isolated.insert("$home $id", p.session.clone())
+        let .Some(owner) = remote_result(reply)?.opt_str("objectId")? else {
+            ids.push("")
+            continue
         }
-        ids.push(id)
+        defer p.release_remote(owner)?
+        let id = try {
+            p.node_frame(owner, main, true)?
+        } catch {
+            BrowserError { message } => {
+                if !owner_gone(message) { fail BrowserError { message } }
+                ""
+            },
+            _ => ?
+        }
+        if id.is_empty() {
+            ids.push("")
+        } else {
+            if info.field("frames")?.index(i)?.bool_or("nested", false)? { nested.push(id.clone()) }
+            if p.session != home && p.worlds.contains("${p.session} $id") {
+                p.isolated.insert("$home $id", p.session.clone())
+            }
+            ids.push(id)
+        }
     }
     let frames = std.text.from_utf8_slice(info.field("frames")?.raw()?)?
     groups.push("{\"main\":${std.json.encode(main)},\"url\":${std.json.encode(url)},\"ids\":${std.json.encode(ids)},\"frames\":$frames}")
@@ -140,9 +169,17 @@ priv fn Page.snapshot_frames(mut p: Page, main: str, home: str, mut groups: Vec<
         let world = p.world.clone()
         let scope = p.scope.clone()
         defer { p.session = current; p.world = world; p.scope = scope }
-        p.enter_handle_frame(child)?
-        if p.session != home { p.isolated.insert("$home $child", p.session.clone()) }
-        let _ = p.snapshot_frames(child, home, mut groups, true)?
+        let _ = try {
+            p.enter_handle_frame(child)?
+            if p.session != home { p.isolated.insert("$home $child", p.session.clone()) }
+            p.snapshot_frames(child, home, mut groups, true)?
+        } catch {
+            BrowserError { message } => {
+                if !child_gone(message) { fail BrowserError { message } }
+                ""
+            },
+            _ => ?
+        }
     }
     url
 }

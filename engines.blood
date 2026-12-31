@@ -73,6 +73,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         p.forget_execution_worlds(key, "")
         doc.target = args.field("newTargetId")?.as_str()?
         p.retire_helper(key)
+        p.retire_utility_helpers(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.frameAttached" && doc.frame.is_empty() {
         doc.frame = args.field("frameId")?.as_str()?
@@ -91,6 +92,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
         if frame.opt_str("parentId")?.is_some() { return }
         doc.frame = frame.field("id")?.as_str()?
         p.retire_helper(key)
+        p.retire_utility_helpers(key)
         if key == p.session { p.epoch += 1 }
     } else if method == "Page.navigationAborted" && args.str_or("frameId", "")? == doc.frame {
         doc.failure = args.str_or("errorText", "Navigation failed")?
@@ -100,7 +102,7 @@ priv fn Page.record(mut p: Page, msg: std.json.Cursor, key: str) needs { std.sys
     p.docs.insert(key.clone(), doc)
 }
 
-priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let raw = p.receive(deadline)?
     let msg = std.json.Cursor.new(raw)
@@ -144,7 +146,7 @@ priv fn Page.next_message(mut p: Page, deadline: u64) -> str needs { std.sys.Clo
 }
 
 // A caller with its own limit does not wait for the answer to a dialog either.
-fn Page.send_engine(mut p: Page, method: str, params: str, limit: u64 = ENGINE_TIMEOUT) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.send_engine(mut p: Page, method: str, params: str, limit: u64 = ENGINE_TIMEOUT) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.id += 1
     let expected = p.id
@@ -198,7 +200,7 @@ fn Page.send_engine(mut p: Page, method: str, params: str, limit: u64 = ENGINE_T
     }
 }
 
-fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.enabled {
         if p.engine == "firefox" {
@@ -226,7 +228,7 @@ fn Page.other_context(mut p: Page, own_proxy: ProxySettings) -> str needs { std.
     p.send_engine("Playwright.createContext", settings)?
 }
 
-priv fn Page.await_load(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.await_load(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     loop {
@@ -238,7 +240,7 @@ priv fn Page.await_load(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
 }
 
 // A popup is usable once its first document exists.
-fn Page.await_document(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.await_document(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + ENGINE_TIMEOUT
     while p.engine == "firefox" && p.document()?.world.is_empty() { let _ = p.next_message(deadline)? }
@@ -264,7 +266,7 @@ priv fn Page.prepare_popup(mut p: Page, session: str, target: str) fails { std.s
     p.prepare_target(session, target)?
 }
 
-fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let method = if p.engine == "firefox" { "Browser.newPage" } else { "Playwright.createPage" }
     p.creating = context.clone()
@@ -317,12 +319,12 @@ fn Page.other_page(mut p: Page, context: str) -> str needs { std.sys.Clock, std.
     p.session.clone()
 }
 
-fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.other_navigate(mut p: Page, url: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.start_goto(url)?.is_empty() { p.await_load()? }
 }
 
-fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let ff = p.engine == "firefox"
     if method == "Target.disposeBrowserContext" {
@@ -424,7 +426,7 @@ fn Page.other_call(mut p: Page, method: str, params: str) -> str needs { std.sys
     p.send_engine("Runtime.callFunction", "{$world,\"functionDeclaration\":$wrapped,\"args\":[{\"objectId\":$object}],\"returnByValue\":true,\"userGesture\":$gesture}")?
 }
 
-fn Page.pump_within(mut p: Page, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Stdio }
+fn Page.pump_within(mut p: Page, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let deadline = std.sys.Clock.now() + timeout_ns
     try {
@@ -445,7 +447,7 @@ fn Page.pump_within(mut p: Page, timeout_ns: u64) -> bool needs { std.sys.Clock,
     }
 }
 
-fn Page.pump(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio }
+fn Page.pump(mut p: Page) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.pump_within(12000000)?
 }

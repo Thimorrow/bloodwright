@@ -3,12 +3,12 @@ namespace playwright
 // Chromium normally sends dragover immediately with dragenter. Intercept its
 // native drag data so the first move only enters, later moves go over the
 // target, and the button release (or Escape) owns the terminal event.
-priv fn Page.stop_drag_interception(mut p: Page) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.stop_drag_interception(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Input.setInterceptDrags", r#"{"enabled":false}"#)?
 }
 
-fn Page.intercept_drag_move(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.intercept_drag_move(mut p: Page, params: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Input.setInterceptDrags", r#"{"enabled":true}"#)?
     defer p.stop_drag_interception()?
@@ -39,7 +39,7 @@ fn Page.intercept_drag_move(mut p: Page, params: str) -> str needs { std.sys.Clo
     data
 }
 
-fn Page.send_drag(mut p: Page, kind: str, state: InputState, mods: u8) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.send_drag(mut p: Page, kind: str, state: InputState, mods: u8) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let _ = p.call("Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":${state.mouse_x},\"y\":${state.mouse_y},\"data\":${state.drag_data},\"modifiers\":$mods}")?
 }

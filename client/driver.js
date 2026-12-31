@@ -2,12 +2,12 @@ import { traceLocations } from './tracing.js';
 import { resolveRoute } from './routes.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { browserExecutablePath, findExecutable, fixtureBrowsers } from './browser-types.js';
 
 export { browserExecutablePath, fixtureBrowsers };
 import { hooks } from './instrumentation.js';
+import { EARLY_REQUEST, driverEnvironment, spawnDriver, takeEarly } from './early-driver.js';
 
 // Chromium may exit before its ProcessSingleton diagnostic reaches stderr.
 // Own each explicit temporary profile until the corresponding process closes.
@@ -100,6 +100,7 @@ export class Driver {
   #eventWaiters = new Set();
   #blockingRoutes = 0;
   #child;
+  #spawned;
   #browserPid;
   #hasTransport = false;
   #probeVersion;
@@ -132,17 +133,11 @@ export class Driver {
     // Route protocol operations through CDP while retaining the launch backend.
     this.engine = engine === 'blood' ? 'chromium' : engine;
     this.#onClose = onClose;
-    const env = { ...process.env, BLOOD_DRIVER_MODE: '1', BLOOD_ENGINE: engine };
-    delete env.BLOOD_CLICK_BINDING;
-    if (engine === 'chromium' && env.BLOOD_CLICK_ACK === '1')
-      env.BLOOD_CLICK_BINDING = '__bwClick_' + randomUUID().replaceAll('-', '');
-    delete env.BLOOD_REFERENCE_PROXY_PORT;
-    delete env.BLOOD_FIREFOX_PREFS;
+    const env = driverEnvironment(engine);
     if (env.BLOOD_UPSTREAM_REFERENCE === '1' && _referenceProxyPort !== undefined)
       env.BLOOD_REFERENCE_PROXY_PORT = String(_referenceProxyPort);
     // Never inherit a profile, port or endpoint from the surrounding process.
     if (setup) env.BLOOD_BROWSER_SETUP = JSON.stringify(setup.transport ? {...setup, world:randomUUID()} : setup);
-    else delete env.BLOOD_BROWSER_SETUP;
     if (engine === 'firefox') {
       if (firefoxUserPrefs !== undefined) {
         const encoded = encodeFirefoxUserPrefs(firefoxUserPrefs);
@@ -176,10 +171,10 @@ export class Driver {
     const script = process.platform === 'win32' && /\.[cm]?js$/i.test(driver);
     const profile = engine === 'chromium' && setup?.persistent && setup.profile;
     if (profile && persistentProfiles.has(profile)) throw Error(profileError);
-    const child = this.#child = spawn(script ? process.execPath : driver, script ? ['--', driver] : [], {
-      env,
-      stdio: ['pipe', 'pipe', this.engine === 'chromium' ? 'pipe' : 'inherit'],
-    });
+    const started = engine === 'chromium' && takeEarly(driver, env);
+    const child = this.#child = started ||
+      spawnDriver(script ? process.execPath : driver, script ? ['--', driver] : [], env, this.engine === 'chromium' ? 'pipe' : 'inherit');
+    this.#spawned = Boolean(started);
     if (process.platform !== 'win32') {
       const onExit = () => this.#killTree();
       this.#exitHook = onExit;
@@ -256,7 +251,7 @@ export class Driver {
   isContentMarker(value) { return typeof value === 'string' && value.startsWith(this.#contentPrefix); }
 
   async ready() {
-    await once(this.#child, 'spawn');
+    if (!this.#spawned) await once(this.#child, 'spawn');
     if (!this.#probeVersion) return;
     try {
       this.version = await this.send('browser.version');
@@ -432,6 +427,7 @@ export class Driver {
     } catch {
       return this.#fail(new Error('Invalid JSON from Blood driver'));
     }
+    if (response?.id === EARLY_REQUEST) return;
     if (response?.event === 'capabilities') {
       this.pushEvents = Boolean(response.pushEvents);
       return;

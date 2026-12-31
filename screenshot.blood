@@ -311,7 +311,9 @@ priv fn capture_interrupted(message: str) -> bool {
 }
 
 priv fn Page.forget_capture_world(mut p: Page) {
-    p.retire_helper(if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() })
+    let key = if p.scope.is_empty() { p.session.clone() } else { p.scope.clone() }
+    p.retire_helper(key)
+    p.retire_utility_helpers(key)
 }
 
 priv fn Page.request_capture(mut p: Page, params: str) -> u64 fails { std.sys.IoError } {
@@ -324,7 +326,7 @@ priv fn Page.request_capture(mut p: Page, params: str) -> u64 fails { std.sys.Io
 // a short time for an image that is already on its way, then give up on it.
 // Sometimes it reports a failed capture just before the navigation instead, or
 // right after it for the new document. Only the latter is worth one more try.
-fn Page.capture_call(mut p: Page, params: str, diagnostic: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.capture_call(mut p: Page, params: str, diagnostic: bool = false) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let active = p.session.clone()
     let expected = p.request_capture(params)?
@@ -374,7 +376,7 @@ fn Page.capture_call(mut p: Page, params: str, diagnostic: bool = false) -> str 
 }
 
 // Unlike eval_string this also works inside the world of an entered frame.
-priv fn Page.capture_eval(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.capture_eval(mut p: Page, expression: str) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let world = if p.world.is_empty() { "" } else { ",\"contextId\":${p.world}" }
     let reply = p.call("Runtime.evaluate", "{\"returnByValue\":true,\"expression\":${std.json.encode(expression)}$world}")?
@@ -383,7 +385,7 @@ priv fn Page.capture_eval(mut p: Page, expression: str) -> str needs { std.sys.C
 
 // Repeat an expression in every frame that its parent cannot reach by script.
 // A frame may navigate or disappear at any time, which must not fail the image.
-priv fn Page.capture_opaque_frames(mut p: Page, main: str, expression: str) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.capture_opaque_frames(mut p: Page, main: str, expression: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let found = p.remote_object(OPAQUE_OWNERS)?
     defer p.release_remote(found)?
@@ -420,7 +422,7 @@ priv fn Page.capture_opaque_frames(mut p: Page, main: str, expression: str) need
     }
 }
 
-priv fn Page.prepare_capture(mut p: Page, opts: ScreenshotOptions, resume: bool) -> CapturePage needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.prepare_capture(mut p: Page, opts: ScreenshotOptions, resume: bool) -> CapturePage needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let hide_caret = opts.caret != "initial"
     let disable_animations = opts.animations == "disabled"
@@ -449,26 +451,43 @@ priv fn Page.prepare_capture(mut p: Page, opts: ScreenshotOptions, resume: bool)
     p.prepare_capture(opts, true)?
 }
 
-priv fn Page.mask_frame(mut p: Page, selectors: Vec<str>, color: str, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.mask_frame(mut p: Page, mut masked: Vec<FramePlace>, selectors: Vec<str>, color: str, full: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
-    let probe = p.probe()?
-    let _ = p.invoke(probe, "function(){return ($MASK)(this.select,${std.json.encode(selectors)},${std.json.encode(color)},$full)}")?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let utility_selectors: Vec<str> = []
+    let main_selectors: Vec<str> = []
+    for selector in selectors {
+        if p.selector_uses_main_world(selector)? { main_selectors.push(selector.clone()) }
+        else { utility_selectors.push(selector.clone()) }
+    }
+    if !utility_selectors.is_empty() {
+        let probe = p.utility_probe()?
+        masked.push(p.place())
+        let _ = p.invoke(probe, "function(){return ($MASK)(this.select,${std.json.encode(utility_selectors)},${std.json.encode(color)},$full)}")?
+        p.go_to(saved)
+    }
+    if !main_selectors.is_empty() {
+        let probe = p.probe()?
+        let _ = p.invoke(probe, "function(){return ($MASK)(this.select,${std.json.encode(main_selectors)},${std.json.encode(color)},$full)}")?
+    }
 }
 
 // Each selector ends in one execution world. Enter it through its owner
 // element, since a cross-origin frame has no other identity in the selector.
-priv fn Page.apply_masks(mut p: Page, opts: ScreenshotOptions, full: bool) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.apply_masks(mut p: Page, mut masked: Vec<FramePlace>, opts: ScreenshotOptions, full: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let home = p.session.clone()
     let frames: Vec<FrameMask> = [FrameMask { path: [], selectors: [] }]
     for mask in opts.mask {
+        let utility = !p.selector_uses_main_world(mask)?
         let path: Vec<str> = []
         let selector = mask.clone()
         defer { p.session = home.clone(); p.world = ""; p.scope = "" }
         let parent = p.main_frame_id()?
         let attached = true
         loop {
-            let probe = p.probe()?
+            let probe = p.active_probe(utility)?
             let tail = p.invoke(probe, "function(){return ($MASK_OWNER).call(this,${std.json.encode(selector)})}")?
             if tail.is_empty() { break }
             let owner = remote_result(p.invoke_reference(probe, "function(){return this.maskOwner}")?)?.field("objectId")?.as_str()?
@@ -495,11 +514,29 @@ priv fn Page.apply_masks(mut p: Page, opts: ScreenshotOptions, full: bool) needs
         if frame.selectors.is_empty() { continue }
         defer { p.session = home.clone(); p.world = ""; p.scope = "" }
         for id in frame.path { p.enter_handle_frame(id)? }
-        p.mask_frame(frame.selectors, opts.mask_color, full && frame.path.is_empty())?
+        p.mask_frame(mut masked, frame.selectors, opts.mask_color, full && frame.path.is_empty())?
     }
 }
 
-priv fn Page.finish_capture(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } {
+// The main-world cleanup cannot see overlays registered in isolated worlds.
+// Keep their exact contexts so a navigation cannot clean the wrong document.
+priv fn Page.clear_utility_masks(mut p: Page, masked: Vec<FramePlace>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    let saved = p.place()
+    defer p.go_to(saved)
+    for place in masked {
+        p.go_to(place)
+        try {
+            let _ = p.capture_eval("window.__pwCleanupMask?.(); 'ok'")?
+        } catch {
+            BrowserError { message } => {
+                if !capture_interrupted(message) { std.sys.Stdio.eprintln("capture mask cleanup failed: $message") }
+            },
+            _ => std.sys.Stdio.eprintln("capture mask cleanup failed")
+        }
+    }
+}
+
+priv fn Page.finish_capture(mut p: Page) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     try {
         if p.capture_eval(CLEANUP)? != "0" { p.capture_opaque_frames(p.main_frame_id()?, CLEANUP)? }
     } catch {
@@ -511,14 +548,16 @@ priv fn Page.finish_capture(mut p: Page) needs { std.sys.Clock, std.sys.Stdio } 
 }
 
 priv fn Page.capture_image(mut p: Page, opts: ScreenshotOptions, page: CapturePage, area: CaptureArea) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let too_large = capture_side_error(p.engine, area.rect, if opts.scale == "css" { 1.0 } else { page.dpr })
     if !too_large.is_empty() { fail BrowserError { message: too_large } }
     let transparent = opts.omit_background && opts.format != "jpeg"
     if transparent { p.set_capture_background(true)? }
+    let masked: Vec<FramePlace> = []
+    defer { if !masked.is_empty() { p.clear_utility_masks(masked) } }
     let image = try {
-        if !opts.mask.is_empty() { p.apply_masks(opts, area.of_document)? }
+        if !opts.mask.is_empty() { p.apply_masks(mut masked, opts, area.of_document)? }
         p.protocol_capture(opts, area, page.scroll_x, page.scroll_y)?
     } catch {
         e => {
@@ -532,7 +571,7 @@ priv fn Page.capture_image(mut p: Page, opts: ScreenshotOptions, page: CapturePa
 
 // Returns the image, or "~reason" when the client should try again.
 priv fn Page.try_capture(mut p: Page, method: str, selector: str, opts: ScreenshotOptions) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let page = p.prepare_capture(opts, method != "capture.screenshot")?
     if page.empty { return "~waiting for the document" }
@@ -540,8 +579,15 @@ priv fn Page.try_capture(mut p: Page, method: str, selector: str, opts: Screensh
     let window = ClipRect { x: 0.0, y: 0.0, width: page.width, height: page.height }
     let area = CaptureArea { rect: window, of_document: false, fits: true }
     if !selector.is_empty() {
-        let probe = p.probe()?
-        let state = p.invoke(probe, "async function(){return ($ELEMENT_AREA)(this,${std.json.encode(selector)},$ELEMENT_STEP_MS)}")?
+        let utility = !p.selector_uses_main_world(selector)?
+        let saved = p.place()
+        let state = try {
+            let probe = p.active_probe(utility)?
+            p.invoke(probe, "async function(){return ($ELEMENT_AREA)(this,${std.json.encode(selector)},$ELEMENT_STEP_MS)}")?
+        } catch {
+            e => { p.go_to(saved); fail e }
+        }
+        p.go_to(saved)
         if !state.starts_with("{") { return "~waiting for $selector: $state" }
         let c = std.json.Cursor.new(state)
         let rect = ClipRect {
@@ -565,7 +611,7 @@ priv fn Page.try_capture(mut p: Page, method: str, selector: str, opts: Screensh
 // capture.screenshot starts over, .wait continues after a "~reason", .prepare
 // stops right before the image is taken and .cancel restores the page.
 fn Page.screenshot_step(mut p: Page, method: str, selector: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let steps: Vec<str> = ["capture.screenshot", "capture.screenshot.wait", "capture.screenshot.prepare", "capture.screenshot.cancel"]
     if !steps.contains(method) { fail BrowserError { message: "Unsupported capture method $method" } }

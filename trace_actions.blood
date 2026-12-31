@@ -22,7 +22,7 @@ priv fn Page.emulation_trace_options(p: Page, context: str) -> str {
 }
 
 priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -> Vec<u8>
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if session.is_empty() || request_id.is_empty() { return [] }
     try {
         if p.engine != "chromium" {
@@ -73,7 +73,7 @@ priv fn Page.try_get_response_body(mut p: Page, session: str, request_id: str) -
 }
 
 fn Page.flush_trace_network(mut p: Page, context: str, force: bool)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if !p.tracing.wants_snapshots(context) || p.trace_requests.is_empty() { return }
     let ready: Vec<str> = []
     for key in p.trace_requests.keys_view() {
@@ -97,8 +97,119 @@ fn Page.flush_trace_network(mut p: Page, context: str, force: bool)
     }
 }
 
+priv fn Page.seed_trace_frame_size(mut p: Page, context: str, session: str) {
+    let width: u64 = 0
+    let height: u64 = 0
+    if p.page_sizes.get_cloned(session) is .Some(size) {
+        width = size.viewport.width
+        height = size.viewport.height
+    } else if p.context_emulation.get_view(context) is .Some(options) {
+        if options.viewport is .Some(viewport) {
+            width = viewport.width
+            height = viewport.height
+        }
+    }
+    if width > 0 && height > 0 { p.tracing.set_frame_size(context, width, height) }
+}
+
+fn Page.start_trace_screencast(mut p: Page, context: str, session: str) fails { std.sys.IoError } {
+    if p.engine != "chromium" || session.is_empty() { return }
+    if !p.tracing.wants_screenshots(context) || p.tracing.wants_action_screenshots(context) { return }
+    if p.video.has_context(context) || p.trace_screencast.contains(session) { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    if tab.context != context || tab.crashed { return }
+    p.seed_trace_frame_size(context, session)
+    let _ = p.trace_screencast.insert(session.clone())
+    p.send_quietly(session, "Page.startScreencast", r#"{"format":"jpeg","quality":80,"maxWidth":800,"maxHeight":800,"everyNthFrame":1}"#)?
+}
+
+priv fn Page.stop_trace_screencast(mut p: Page, context: str, session: str) fails { std.sys.IoError } {
+    if !p.trace_screencast.remove(session) { return }
+    if p.video.has_context(context) { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    if tab.crashed { return }
+    p.send_quietly(session, "Page.stopScreencast", "{}")?
+}
+
+fn Page.trace_screencast_message(mut p: Page, source: str, method: str, msg: std.json.Cursor) -> bool
+    needs { std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad } {
+    if p.trace_screencast.is_empty() || method != "Page.screencastFrame" { return false }
+    if !p.trace_screencast.contains(source) { return false }
+    let params = msg.field("params")?
+    let ack = "{\"sessionId\":${params.field("sessionId")?.as_u64()?}}"
+    p.send_quietly(source, "Page.screencastFrameAck", ack)?
+    let .Some(tab) = p.tabs.get_view(source) else { return true }
+    let context = tab.context.clone()
+    if !p.tracing.wants_screenshots(context) { return true }
+    if params.opt_field("metadata")? is .Some(meta) {
+        let dw = meta.f64_or("deviceWidth", 0.0)?
+        let dh = meta.f64_or("deviceHeight", 0.0)?
+        if dw > 0.0 && dh > 0.0 { p.tracing.set_frame_size(context, dw.to_u64(), dh.to_u64()) }
+    }
+    let data = params.str_or("data", "")?
+    if data.is_empty() { return true }
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(data, .Standard)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("trace screencast frame decode failed")
+            []
+        }
+    }
+    if !bytes.is_empty() {
+        p.tracing.record_screenshot(
+            TraceScreenshot { context, call_id: "", phase: "screencast", page_id: source.clone() },
+            bytes.view_of(),
+        )
+    }
+    true
+}
+
+fn Page.enable_trace_css(mut p: Page, context: str, session: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    if p.engine != "chromium" || session.is_empty() || !p.tracing.wants_snapshots(context) { return }
+    if p.trace_css_enabled.contains(session) { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    if tab.context != context || tab.crashed { return }
+    if p.inspector.has_styles(session) {
+        let _ = p.trace_css_enabled.insert(session.clone())
+        p.css_rev.insert(session.clone(), 1)
+        p.clear_snapshot_cache(session)
+        return
+    }
+    let saved = p.place()
+    defer p.go_to(saved)
+    p.session = session.clone()
+    p.world = ""
+    p.scope = ""
+    let enabled = try {
+        let _ = p.call("DOM.enable", "{}")?
+        let _ = p.call("CSS.enable", "{}")?
+        true
+    } catch {
+        BrowserError { .. } => false,
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if enabled && p.tabs.contains(session) {
+        let _ = p.trace_css_enabled.insert(session.clone())
+        p.css_rev.insert(session.clone(), 1)
+        p.clear_snapshot_cache(session)
+    }
+}
+
+priv fn Page.disable_trace_css(mut p: Page, session: str) fails { std.sys.IoError } {
+    if !p.trace_css_enabled.remove(session) { return }
+    let _ = p.css_rev.remove(session)
+    p.clear_snapshot_cache(session)
+    if p.inspector.has_styles(session) { return }
+    let .Some(tab) = p.tabs.get_view(session) else { return }
+    if tab.crashed { return }
+    p.send_quietly(session, "CSS.disable", "{}")?
+    p.send_quietly(session, "DOM.disable", "{}")?
+}
+
 fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.json.Bad } {
     if method == "trace.load" {
         let page = std.json.Cursor.new(value).field("page")?.as_str()?
@@ -108,6 +219,76 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
         return ""
     }
     if method == "trace.stop" || method == "trace.stopChunk" {
+        if p.engine == "chromium"
+            && p.tracing.wants_screenshots(context)
+            && !p.tracing.wants_action_screenshots(context) {
+            let missing = false
+            for key in p.tabs.keys_view() {
+                if p.tabs.get_view(key) is .Some(tab) && tab.context == context && !tab.crashed {
+                    if !p.tracing.has_screencast_frame(context, key) { missing = true }
+                }
+            }
+            if missing {
+                let attempts: u64 = 0
+                while attempts < 8 {
+                    let still_missing = false
+                    for key in p.tabs.keys_view() {
+                        if p.tabs.get_view(key) is .Some(tab) && tab.context == context && !tab.crashed {
+                            if !p.tracing.has_screencast_frame(context, key) { still_missing = true }
+                        }
+                    }
+                    if !still_missing { break }
+                    attempts += 1
+                    let pumped = try { p.pump_within(2000000)? } catch {
+                        BrowserError { .. } => false,
+                        std.sys.IoError { .. } => false,
+                        std.Malformed { .. } => false,
+                        std.json.Bad { .. } => false,
+                    }
+                    if !pumped { break }
+                }
+                let fallback_pages: Vec<str> = []
+                for key in p.tabs.keys_view() {
+                    if p.tabs.get_view(key) is .Some(tab) && tab.context == context && !tab.crashed {
+                        if !p.tracing.has_screencast_frame(context, key) {
+                            fallback_pages.push(key.clone())
+                        }
+                    }
+                }
+                if !fallback_pages.is_empty() {
+                    let saved = p.place()
+                    defer p.go_to(saved)
+                    for page in fallback_pages {
+                        if !p.tabs.contains(page) { continue }
+                        p.session = page.clone()
+                        p.world = ""
+                        p.scope = ""
+                        let png = try { capture_trace_png(mut p)? } catch {
+                            BrowserError { .. } => [],
+                            std.sys.IoError { .. } => [],
+                            std.Malformed { .. } => [],
+                            std.json.Bad { .. } => []
+                        }
+                        if !png.is_empty() {
+                            p.tracing.record_screenshot(
+                                TraceScreenshot { context: context.clone(), call_id: "", phase: "screencast", page_id: page.clone() },
+                                png.view_of(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let ctx_pages: Vec<str> = []
+        for key in p.tabs.keys_view() {
+            if p.tabs.get_view(key) is .Some(tab) && tab.context == context {
+                ctx_pages.push(key.clone())
+            }
+        }
+        for page in ctx_pages {
+            p.stop_trace_screencast(context, page)?
+            p.disable_trace_css(page)?
+        }
         p.flush_trace_network(context, true)
     }
     if method == "trace.start" {
@@ -131,8 +312,19 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
             std.sys.Stdio.write_out("{\"event\":\"artifact\",\"context\":${std.json.encode(context)},\"params\":{\"type\":\"Artifact\",\"initializer\":{\"path\":${std.json.encode(path)}}}}\n")?
         }
     }
+    if (method == "trace.start" || method == "trace.startChunk") && p.engine == "chromium" {
+        let start_screen = p.tracing.wants_screenshots(context) && !p.tracing.wants_action_screenshots(context)
+        let start_css = p.tracing.wants_snapshots(context)
+        if start_screen || start_css {
+            for page in pages {
+                if start_screen { p.start_trace_screencast(context, page)? }
+                if start_css { p.enable_trace_css(context, page) }
+            }
+        }
+    }
     if (method == "trace.start" || method == "trace.startChunk")
         && p.tracing.wants_screenshots(context)
+        && (p.engine != "chromium" || p.tracing.wants_action_screenshots(context))
         && !p.session.is_empty() {
         let active_in_ctx = p.tabs.get_view(p.session) is .Some(tab) && tab.context == context
         if active_in_ctx {
@@ -156,9 +348,12 @@ fn Page.trace_command(mut p: Page, context: str, method: str, value: str) -> str
 
 // What a user types belongs in a trace, except into a password field. A control
 // which cannot be inspected yet counts as one.
-fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+fn Page.types_secret(mut p: Page, selector: str, focused: bool = false) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
+    let saved = p.place()
+    defer p.go_to(saved)
     try {
-        let id = p.probe()?
+        let utility = focused || !p.selector_uses_main_world(selector)?
+        let id = p.active_probe(utility)?
         if focused {
             // Keyboard insertion has no selector. Inspect the active control in
             // the isolated world and keep inaccessible targets redacted.
@@ -188,7 +383,7 @@ priv fn trace_targets_element(method: str) -> bool {
     method == "isVisible" || method == "isChecked" || method == "isEnabled" || method == "isDisabled" || method == "isEditable"
 }
 
-priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, targets = new Set(), collectOwners = true) => {
+priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, targets = new Set(), collectOwners = true, cache = null, cssRev = 0) => {
   const MAX_NODES = 4000;
   const MAX_DEPTH = 64;
   // Application protocols can load stylesheets which CSSOM cannot read
@@ -203,6 +398,77 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
   let imageBudget = 2 * 1024 * 1024;
   let seen = 0;
   const children = [], owners = [];
+  const originals = cache ? cache.originals : new WeakMap();
+  const styleCache = cache ? cache.styleCache : null;
+  const sheetCache = cache ? cache.sheetCache : null;
+  const sentStyles = cache ? cache.sentStyles : null;
+  const nonce = cache ? cache.nonce : '';
+  const styleDefs = [];
+  const internCss = (existing, css) => {
+    if (!nonce || !sentStyles || css.length < 256) return { refId: 0, token: '' };
+    if (existing && existing.refId && existing.css === css) {
+      if (!sentStyles.has(existing.refId)) {
+        sentStyles.add(existing.refId);
+        styleDefs.push([existing.refId, css]);
+      }
+      return { refId: existing.refId, token: existing.token };
+    }
+    const refId = cache.nextStyleId++;
+    const token = nonce + refId + '__';
+    sentStyles.add(refId);
+    styleDefs.push([refId, css]);
+    return { refId, token };
+  };
+  const sheetText = new Map();
+  const readCss = sheet => {
+    const rules = sheet.cssRules;
+    const len = rules.length;
+    if (!len) return '';
+    let out = rules[0].cssText;
+    for (let i = 1; i < len; i++) out += '\n' + rules[i].cssText;
+    return out;
+  };
+  const readSheet = sheet => {
+    let text = sheetText.get(sheet);
+    if (text !== undefined) return text;
+    if (cssRev > 0 && sheetCache) {
+      const len = sheet.cssRules.length;
+      const cached = sheetCache.get(sheet);
+      if (cached && cached.cssRev === cssRev && cached.len === len) {
+        sheetText.set(sheet, cached.css);
+        return cached.css;
+      }
+      text = readCss(sheet);
+      const refId = cached && cached.refId && cached.css === text ? cached.refId : 0;
+      const token = refId ? cached.token : '';
+      sheetCache.set(sheet, { cssRev, len, css: text, refId, token });
+      sheetText.set(sheet, text);
+      return text;
+    }
+    text = readCss(sheet);
+    sheetText.set(sheet, text);
+    return text;
+  };
+  const readSheetInterned = sheet => {
+    const css = readSheet(sheet);
+    if (!nonce || !sheetCache || css.length < 256) return css;
+    const cached = sheetCache.get(sheet);
+    if (cached && cached.token && cached.css === css) {
+      if (!sentStyles.has(cached.refId)) {
+        sentStyles.add(cached.refId);
+        styleDefs.push([cached.refId, css]);
+      }
+      return cached.token;
+    }
+    const interned = internCss(cached, css);
+    if (cached) {
+      cached.refId = interned.refId;
+      cached.token = interned.token;
+    } else if (interned.refId) {
+      sheetCache.set(sheet, { cssRev: 0, len: -1, css, refId: interned.refId, token: interned.token });
+    }
+    return interned.token || css;
+  };
   let frameCount = 0;
   function capture(document, frameId, level) {
     const window = document.defaultView;
@@ -210,7 +476,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
     const sheets = (out, root) => {
       for (const sheet of root.adoptedStyleSheets || []) {
         try {
-          const text = Array.from(sheet.cssRules, r => r.cssText).join('\n');
+          const text = readSheetInterned(sheet);
           if (text) out.push(['template', {__playwright_style_sheet_:text}]);
         } catch { /* An inaccessible stylesheet cannot be serialized. */ }
       }
@@ -228,7 +494,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
       // A replay iframe cannot fetch stylesheets from the original page.
       if ((tag === 'LINK' || tag === 'STYLE') && node.sheet?.disabled) return null;
       if (tag === 'LINK' && node.sheet) {
-        try { return ['STYLE', {}, Array.from(node.sheet.cssRules, r => r.cssText).join('\n')]; }
+        try { return ['STYLE', {}, readSheetInterned(node.sheet)]; }
         catch { /* Cross-origin stylesheets are not readable. */ }
       }
       const nextInHead = inHead || tag === 'HEAD';
@@ -303,11 +569,44 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
       if (tag === 'STYLE' && node.sheet) {
         // Text nodes do not reflect edits through the stylesheet API.
         try {
-          const css = sheet => Array.from(sheet.cssRules, r => r.cssText).join('\n');
-          const current = css(node.sheet);
-          const original = new window.CSSStyleSheet();
-          original.replaceSync(node.textContent);
-          return [tag, attrs, css(original) === current ? node.textContent : current];
+          const text = node.textContent;
+          const len = node.sheet.cssRules.length;
+          const prev = styleCache ? styleCache.get(node) : undefined;
+          if (cssRev > 0 && prev && prev.cssRev === cssRev && prev.text === text && prev.len === len) {
+            if (prev.token) {
+              if (!sentStyles.has(prev.refId)) {
+                sentStyles.add(prev.refId);
+                styleDefs.push([prev.refId, prev.css]);
+              }
+              return [tag, attrs, prev.token];
+            }
+            return [tag, attrs, prev.css];
+          }
+          const current = readCss(node.sheet);
+          let entry = originals.get(node);
+          if (!entry || entry.text !== text) {
+            let baseline = '';
+            if (text) {
+              const original = new window.CSSStyleSheet();
+              original.replaceSync(text);
+              baseline = readCss(original);
+            }
+            entry = { text, css: baseline };
+            originals.set(node, entry);
+          }
+          const finalCss = entry.css === current ? text : current;
+          const interned = internCss(prev, finalCss);
+          if (styleCache) {
+            styleCache.set(node, {
+              cssRev: cssRev > 0 ? cssRev : 0,
+              text,
+              len,
+              css: finalCss,
+              refId: interned.refId,
+              token: interned.token,
+            });
+          }
+          return [tag, attrs, interned.token || finalCss];
         } catch { /* Keep inaccessible inline sheet text. */ }
       }
       if (node.shadowRoot && (!node.shadowRoot.firstChild || node.shadowRoot.firstChild.getRootNode() === node.shadowRoot)) {
@@ -334,7 +633,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
     for (const sheet of document.styleSheets) {
       if (!sheet.href) continue;
       try {
-        styles.push({url:sheet.href, css:Array.from(sheet.cssRules, rule => rule.cssText).join('\n')});
+        styles.push({url:sheet.href, css:readSheetInterned(sheet)});
       } catch { /* Cross-origin stylesheets need their network resource. */ }
     }
     return {
@@ -347,7 +646,10 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
     };
   }
   const main = capture(document, pageId, 0);
-  const json = JSON.stringify({...main, children, ownerCount:owners.length});
+  const body = JSON.stringify({...main, children, ownerCount:owners.length});
+  const json = styleDefs.length
+    ? '{"styleDefs":' + JSON.stringify(styleDefs) + ',' + body.slice(1)
+    : body;
   return owners.length ? {json, owners} : json;
 })"#
 
@@ -355,7 +657,7 @@ priv const DOM_SNAPSHOT_JS: str = r#"((scriptsDisabled, pageId, traceInputs, tar
 // Only read an existing execution context of this page. Never navigate,
 // attach another target or run a user gesture to fill a missing snapshot.
 priv fn trace_child_document(mut p: Page, bundle: str, index: u64, shot: TraceScreenshot) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let reply = p.invoke_reference(bundle, "function(){const node=this.owners[$index];return node?.isConnected ? node : null}", false)?
     let .Some(owner) = remote_result(reply)?.opt_str("objectId")? else { return "" }
     defer { let _ = (try p.send_quietly(shot.page_id, "Runtime.releaseObject", "{\"objectId\":${std.json.encode(owner)}}")).ok() }
@@ -383,7 +685,7 @@ priv fn trace_child_document(mut p: Page, bundle: str, index: u64, shot: TraceSc
 }
 
 priv fn trace_frame_bundle(mut p: Page, bundle: str, shot: TraceScreenshot, deadline: u64, mut extra: Vec<str>) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let old_timeout = p.call_timeout_ms
     p.call_timeout_ms = if old_timeout > 0 && old_timeout < 50 { old_timeout } else { 50 }
     defer { p.call_timeout_ms = old_timeout }
@@ -402,50 +704,196 @@ priv fn trace_frame_bundle(mut p: Page, bundle: str, shot: TraceScreenshot, dead
     json
 }
 
+priv fn snapshotter_expr(nonce: str) -> str {
+    "(() => { const run = $DOM_SNAPSHOT_JS; const cache = { originals: new WeakMap(), styleCache: new WeakMap(), sheetCache: new WeakMap(), sentStyles: new Set(), nextStyleId: 1, nonce: ${std.json.encode(nonce)} }; return { capture: (scriptsDisabled, pageId, traceInputs, targets, cssRev) => run(scriptsDisabled, pageId, traceInputs, targets, true, cache, cssRev) }; })()"
+}
+
+priv fn Page.take_style_defs(mut p: Page, page_id: str, move json: str) -> str fails { std.json.Bad } {
+    if !json.starts_with("{\"styleDefs\":") { return json }
+    let cur = std.json.Cursor.new(json)
+    let .Some(field) = cur.next_field()? else { return json }
+    if !std.bytes.eq(field.key_raw, "styleDefs") { return json }
+    let raw_cur = field.value
+    let raw_len = raw_cur.raw()?.len()
+    let defs = field.value
+    while defs.next_elem()? is .Some(pair) {
+        let ref_id = pair.index(0)?.as_u64()?
+        let css = pair.index(1)?.as_str()?
+        p.snapshot_styles.insert("$page_id $ref_id", std.json.encode(css))
+    }
+    let after_defs = "{\"styleDefs\":".len() + raw_len
+    if after_defs < json.len() && json.byte(after_defs) == 44 {
+        return "{${json[after_defs + 1..json.len()]}"
+    }
+    json
+}
+
+priv fn Page.expand_style_refs(p: Page, move json: str, page_id: str, nonce: str) -> str {
+    if nonce.is_empty() || p.snapshot_styles.is_empty() || !json.contains(nonce) { return json }
+    let needle = "\"$nonce"
+    let out = std.text.Builder.with_capacity(json.len())
+    let rest = json.clone()
+    let replaced = false
+    loop {
+        let .Some(open) = (try std.text.split_once(rest, needle)).ok() else {
+            out.push_str(rest)
+            break
+        }
+        out.push_str(open.before)
+        if (try std.text.split_once(open.after, "__\"")).ok() is .Some(close) {
+            if (try std.num.parse_u64(close.before)).ok() is .Some(ref_id) {
+                if p.snapshot_styles.get_view("$page_id $ref_id") is .Some(encoded) {
+                    out.push_str(encoded)
+                    rest = close.after.clone()
+                    replaced = true
+                    continue
+                }
+            }
+        }
+        out.push_str(needle)
+        rest = open.after.clone()
+    }
+    if replaced { out.finish() } else { json }
+}
+
+priv fn direct_snapshot_request(mut p: Page, shot: TraceScreenshot, args: str) -> str
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if shot.selector.is_empty() {
+        let expression = "$DOM_SNAPSHOT_JS($args)"
+        return "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(expression)},\"returnByValue\":false}"
+    }
+    let probe = p.probe()?
+    let function = "function(){let targets;try{targets=new Set(this.select(${std.json.encode(shot.selector)}))}catch{}return $DOM_SNAPSHOT_JS($args,targets)}"
+    "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(probe)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+}
+
+priv fn snapshot_cdp_result(mut p: Page, request: str, deadline: u64) -> Option<str>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    p.id += 1
+    let expected = p.id
+    let active = p.session.clone()
+    p.process.write_all("{\"id\":$expected,$request,\"sessionId\":${std.json.encode(active)}}\0")?
+    loop {
+        let frame = try { p.receive(deadline)? } catch {
+            BrowserError { .. } => { let _ = p.quiet.insert(expected); return .None },
+            std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return .None },
+            e => { fail e }
+        }
+        let msg = std.json.Cursor.new(frame)
+        if msg.u64_or("id", 0)? == expected {
+            if msg.opt_field("error")?.is_some() { fail BrowserError { message: "Snapshot RPC error" } }
+            let result = msg.field("result")?
+            if result.opt_field("exceptionDetails")?.is_some() { return .None }
+            return .Some(std.text.from_utf8_slice(result.raw()?)?)
+        }
+        p.observe(msg)?
+        if active != p.session {
+            let _ = p.quiet.insert(expected)
+            return .None
+        }
+    }
+}
+
 priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
-    needs { std.sys.Clock, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if p.engine != "chromium" || shot.call_id.is_empty() || shot.page_id.is_empty() { return }
     if shot.phase != "before" && shot.phase != "after" && shot.phase != "action" { return }
     if !p.tracing.wants_snapshots(shot.context) || p.session != shot.page_id { return }
     let frame_id = if p.tabs.get_view(shot.page_id) is .Some(tab) { tab.target.clone() } else { shot.page_id.clone() }
     let extra: Vec<str> = []
+    let used_cached_helper = false
     let payload: Option<str> = try {
         let args = "${p.script_disabled.contains(shot.context)},${std.json.encode(shot.page_id)},${p.trace_inputs}"
-        let request = if shot.selector.is_empty() {
-            let expression = "$DOM_SNAPSHOT_JS($args)"
-            "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(expression)},\"returnByValue\":false}"
-        } else {
-            let probe = p.probe()?
-            let function = "function(){let targets;try{targets=new Set(this.select(${std.json.encode(shot.selector)}))}catch{}return $DOM_SNAPSHOT_JS($args,targets)}"
-            "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(probe)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+        let use_cache = p.world.is_empty() && p.scope.is_empty()
+        let cached: Option<str> = if use_cache { p.snapshot_helpers.get_cloned(shot.page_id) } else { .None }
+        if use_cache && cached.is_none() && !p.trace_css_enabled.contains(shot.page_id) {
+            p.enable_trace_css(shot.context, shot.page_id)
         }
-        p.id += 1
-        let expected = p.id
-        let active = p.session.clone()
-        p.process.write_all("{\"id\":$expected,$request,\"sessionId\":${std.json.encode(active)}}\0")?
-        let deadline = std.sys.Clock.now() + 300000000
-        loop {
-            let frame = try { p.receive(deadline)? } catch {
-                BrowserError { .. } => { let _ = p.quiet.insert(expected); return },
-                std.sys.IoError { kind: .TimedOut, .. } => { let _ = p.quiet.insert(expected); return },
+        let css_rev = if use_cache && p.trace_css_enabled.contains(shot.page_id) {
+            p.css_rev.get_cloned(shot.page_id) ?? 0
+        } else {
+            0
+        }
+        let had_cached = cached.is_some()
+        let snap_id: Option<str> = if cached is .Some(id) {
+            .Some(id)
+        } else if use_cache {
+            let init_deadline = std.sys.Clock.now() + 300000000
+            p.snapshot_nonce_seq += 1
+            let nonce = "__BW_SREF_${p.snapshot_nonce_seq}_${std.sys.Clock.now()}_"
+            let init_expr = snapshotter_expr(nonce)
+            let init_req = "\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":${std.json.encode(init_expr)},\"returnByValue\":false}"
+            if snapshot_cdp_result(mut p, init_req, init_deadline)? is .Some(raw_init) {
+                let init_cur = std.json.Cursor.new(raw_init)
+                if init_cur.field("result")?.opt_str("objectId")? is .Some(id) {
+                    p.snapshot_helpers.insert(shot.page_id.clone(), id.clone())
+                    p.snapshot_nonces.insert(shot.page_id.clone(), nonce)
+                    .Some(id)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let deadline: u64 = 0
+        let reply: Option<str> = if snap_id is .Some(id) {
+            used_cached_helper = true
+            let request = if shot.selector.is_empty() {
+                let function = "function(){return this.capture($args,undefined,$css_rev)}"
+                "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"returnByValue\":false}"
+            } else {
+                let probe = p.probe()?
+                let function = "function(probe){let targets;try{targets=new Set(probe.select(${std.json.encode(shot.selector)}))}catch{}return this.capture($args,targets,$css_rev)}"
+                "\"method\":\"Runtime.callFunctionOn\",\"params\":{\"objectId\":${std.json.encode(id)},\"functionDeclaration\":${std.json.encode(function)},\"arguments\":[{\"objectId\":${std.json.encode(probe)}}],\"returnByValue\":false}"
+            }
+            deadline = std.sys.Clock.now() + 300000000
+            try {
+                snapshot_cdp_result(mut p, request, deadline)?
+            } catch {
+                BrowserError { .. } => {
+                    p.clear_snapshot_cache(shot.page_id)
+                    if had_cached {
+                        let fallback = direct_snapshot_request(mut p, shot, args)?
+                        deadline = std.sys.Clock.now() + 300000000
+                        snapshot_cdp_result(mut p, fallback, deadline)?
+                    } else {
+                        .None
+                    }
+                },
                 e => { fail e }
             }
-            let msg = std.json.Cursor.new(frame)
-            if msg.u64_or("id", 0)? == expected {
-                if msg.opt_field("error")?.is_some() { return }
-                let result = msg.field("result")?
-                if result.opt_field("exceptionDetails")?.is_some() { return }
-                let remote = result.field("result")?
-                if remote.opt_str("objectId")? is .Some(bundle) {
-                    break .Some(trace_frame_bundle(mut p, bundle, shot, deadline, mut extra)?)
-                }
-                break remote.opt_str("value")?
+        } else if !use_cache {
+            let request = direct_snapshot_request(mut p, shot, args)?
+            deadline = std.sys.Clock.now() + 300000000
+            snapshot_cdp_result(mut p, request, deadline)?
+        } else {
+            .None
+        }
+        let raw_payload: Option<str> = if reply is .Some(raw_reply) {
+            let reply_cur = std.json.Cursor.new(raw_reply)
+            let remote = reply_cur.field("result")?
+            if remote.opt_str("objectId")? is .Some(bundle) {
+                .Some(trace_frame_bundle(mut p, bundle, shot, deadline, mut extra)?)
+            } else {
+                remote.opt_str("value")?
             }
-            p.observe(msg)?
-            if active != p.session {
-                let _ = p.quiet.insert(expected)
-                return
+        } else {
+            .None
+        }
+        if raw_payload is .Some(raw_json) && !raw_json.is_empty() {
+            if use_cache && p.snapshot_nonces.get_cloned(shot.page_id) is .Some(nonce) && !nonce.is_empty() {
+                let stripped = p.take_style_defs(shot.page_id, move raw_json)?
+                .Some(p.expand_style_refs(move stripped, shot.page_id, nonce))
+            } else {
+                .Some(raw_json)
             }
+        } else {
+            .None
         }
     } catch {
         BrowserError { .. } => .None,
@@ -467,13 +915,19 @@ priv fn capture_trace_dom_snapshot(mut p: Page, shot: TraceScreenshot)
             frame_id,
             payload_json: json, extra,
         })
+    } else if used_cached_helper {
+        // A timed-out or failed capture may have marked new style definitions
+        // as sent on the browser side before the driver received them.
+        p.clear_snapshot_cache(shot.page_id)
     }
 }
 
-priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if shot.call_id.is_empty() || !p.tracing.wants_aria(shot.context) || p.session != shot.page_id { return }
+    let saved = p.place()
+    defer p.go_to(saved)
     let payload: Option<str> = try {
-        let id = p.probe()?
+        let id = p.utility_probe()?
         .Some(p.invoke(id, "function(){return $ARIA_SNAPSHOT.call(this,document.body || document.documentElement,'ariaSnapshotJSON',{boxes:true},'body')}")?)
     } catch {
         BrowserError { .. } => .None,
@@ -486,7 +940,7 @@ priv fn capture_trace_aria(mut p: Page, shot: TraceScreenshot) needs { std.sys.C
     if snapshot.starts_with("[") || snapshot.starts_with("{") { p.tracing.record_aria_snapshot(shot, snapshot) }
 }
 
-priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio } {
+priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } {
     if shot.phase == "before" {
         p.flush_trace_network(shot.context, false)
     }
@@ -498,6 +952,10 @@ priv fn capture_action_shot(mut p: Page, shot: TraceScreenshot) needs { std.sys.
     let want_screen = p.tracing.wants_screenshots(shot.context)
     if !want_action && !want_screen { return }
     if !want_action && shot.phase != "after" { return }
+    if !want_action && p.engine == "chromium"
+        && (p.trace_screencast.contains(shot.page_id) || p.video.has_context(shot.context)) {
+        return
+    }
     let png = try { capture_trace_png(mut p)? } catch {
         BrowserError { .. } => [],
         std.sys.IoError { .. } => [],

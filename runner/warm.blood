@@ -36,6 +36,7 @@ struct WarmAttempt {
 }
 
 struct WarmCase {
+    retries: Option<u32> = .None
     keep_scopes: bool
     path: str
     title: str
@@ -324,7 +325,9 @@ fn close_warm_child(move child: Option<std.sys.IoChild>) -> Option<str> needs { 
                             let diag = std.bytes.Bytes.new()
                             let _ = unused.read_stderr_within(mut diag, 200000000) ?? 0
                             let err = diag.to_str() ?? ""
-                            if err.is_empty() { .Some("Discovery failed: exit $code") } else { .Some("Discovery failed: $err") }
+                            if err.is_empty() { .Some("Discovery failed: exit $code") }
+                            // Only an uncaught error explains itself. The worker's browser may have logged too.
+                            else if code == 1 { .Some("Discovery failed: $err") } else { .Some("Discovery failed: exit $code\n$err") }
                         }
                     }
                     .Signal(sig) => .Some("Discovery failed: signal $sig"),
@@ -607,9 +610,10 @@ priv fn claim_host(mut pool: HostPool, engine: str, path: str) -> (u64, Option<s
 }
 
 // `more` supplies further files once the current ones are finished. A
-// healthy host continues with them, otherwise a replacement does.
+// healthy host continues with them, otherwise a replacement does. `share` is the
+// number of tests this worker can expect in total.
 fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32, retries: u32,
-    max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64,
+    max_failures: u64, failures: std.sync.Atomic<u64>, next_worker: std.sync.Atomic<u64>, slot: u64, share: u64,
     move prewarmed: Option<std.sys.IoChild>, more: () -> Vec<WarmCase>)
     -> Vec<WarmCase> needs { std.sys.Process, std.sys.Clock } {
     let at: u64 = 0
@@ -632,7 +636,7 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
                     std.sys.IoError { kind, .. } => {
                         let retry = cases[at].attempts.len()
                         cases[at].attempts.push(WarmAttempt { retry, error: kind.message() })
-                        if retry >= retries.to_u64() {
+                        if retry >= (cases[at].retries ?? retries).to_u64() {
                             let _ = failures.fetch_add(1, .AcqRel)
                             at += 1
                         }
@@ -652,7 +656,8 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
             let next = if at + 1 < cases.len() && cases[at + 1].path == cases[at].path {
                 cases[at + 1].title.clone()
             } else { "" }
-            let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)}"
+            let ahead = std.num.max(cases.len(), share) - std.num.min(at + 1, std.num.max(cases.len(), share))
+            let extra = ",\"file\":${std.json.encode(cases[at].path)},\"repeat\":$repeat,\"next\":${std.json.encode(next)},\"ahead\":$ahead"
             let result = next_attempt(mut child, cases[at].title, retry, timeout, start, extra, failures, 0, false)
             // A shared scope already looked ahead. If it announced no next
             // test, let the outer loop collect late work on a fresh host.
@@ -670,7 +675,8 @@ fn warm_cases(move cases: Vec<WarmCase>, engine: str, repeat: u64, timeout: u32,
             }
             let passed = result.ok
             let skip_retry = result.status is .Skipped
-            let max_retries = std.num.min(result.retry_limit ?? retries.to_u64(), retries.to_u64())
+            let limit = (cases[at].retries ?? retries).to_u64()
+            let max_retries = std.num.min(result.retry_limit ?? limit, limit)
             cases[at].attempts.push(move result)
             if passed || skip_retry || retry >= max_retries {
                 if !passed && !skip_retry {

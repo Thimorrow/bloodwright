@@ -271,7 +271,7 @@ fn Page.require_capture(p: Page) fails { BrowserError } {
 }
 
 fn Page.console_messages(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_capture()?
     // Flush events the renderer already queued on this pipe.
@@ -280,7 +280,7 @@ fn Page.console_messages(mut p: Page, args: std.json.Cursor) -> str
     mcp_result("Console", text, args)?
 }
 
-fn Page.console_report(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+fn Page.console_report(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.console_messages(std.json.Cursor.new("{}"))?
 }

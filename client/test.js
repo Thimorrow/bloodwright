@@ -3,14 +3,15 @@ import { getCallSites } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors } from './fixtures.js';
+import { FixturePool, parseFixtureDependencies, setFixtureSite, setFixtureContextRunner, checkRegistrationErrors, registrationDependencies } from './fixtures.js';
 import { chromium, firefox, webkit, blood, driverScope, request as apiRequest, _android } from './browser-types.js';
 import { formatSelectOptions, selectors } from './locators.js';
 import { errors } from './errors.js';
 import { devices } from './third_party/device-descriptors.js';
 import { hooks } from './instrumentation.js';
 import { saveAttachment, snapshotFile } from './test-artifacts.js';
-import { expect } from './expect.js';
+import { expect, reportedParams } from './expect.js';
+import { projectMode } from './project-mode.js';
 
 export { chromium, firefox, webkit, blood, selectors, errors, devices, _android };
 export { apiRequest as request };
@@ -136,6 +137,7 @@ function normalizeTag(tag) {
   const list = Array.isArray(tag) ? tag : [tag];
   for (const item of list) {
     if (typeof item !== 'string') throw new TypeError('Test tag must be a string');
+    if (projectMode && !item.startsWith('@')) throw Error("Tag must start with '@'");
   }
   return [...list];
 }
@@ -234,7 +236,7 @@ function parseHookArgs(first, second, hookName) {
     throw new TypeError(`${hookName} hook callback must be a function`);
   }
   const deps = parseFixtureDependencies(fn, { allowPlaceholder: true });
-  return { title, fn, deps, location:process.env.BLOOD_INLINE_PROJECT ? modifierLocation() : undefined };
+  return { title, fn, deps, location:projectMode ? modifierLocation() : undefined };
 }
 
 function modifierDescription(args) {
@@ -253,7 +255,7 @@ function applyRuntimeModifier(kind, args, info) {
     throw Error('It looks like you are calling test.' + kind + '() inside the test and pass a callback. Pass a condition and optional description instead.');
   if (args.length && !args[0]) return;
   const description = modifierDescription(args);
-  const annotation = modifierAnnotation(kind, description, process.env.BLOOD_INLINE_PROJECT && modifierLocation());
+  const annotation = modifierAnnotation(kind, description, projectMode && modifierLocation());
   info.annotations.push(annotation);
   if (kind === 'skip' || kind === 'fixme') {
     info.expectedStatus = 'skipped';
@@ -414,7 +416,7 @@ function runApiStep(info, title, params, invoke, apiName, suiteContext) {
   const effectiveInfo = ctx?.info ?? info;
   if (!effectiveInfo._reportStep) return invoke();
   const step = effectiveInfo._reportStep('pw:api', title, activeStepParent(ctx));
-  const truncated = _truncateStepParams(params);
+  const truncated = params && _truncateStepParams(reportedParams(params));
   if (truncated !== undefined) step.record.params = truncated;
   const target = params?.locator ?? params?.url;
   if (target && title.endsWith(' ' + target)) {
@@ -444,6 +446,9 @@ function runApiStep(info, title, params, invoke, apiName, suiteContext) {
           (/Target page, context or browser has been closed/.test(error.message) || /^Timeout \d+ms exceeded\./.test(error.message))) {
         error.message = apiName + ': ' + error.message;
       }
+      // A retried action has lost its caller by now.
+      if (location?.file && error instanceof Error && !error.stack?.includes(location.file + ':'))
+        error.stack = (error.stack ?? String(error)) + '\n    at ' + location.file + ':' + location.line + ':' + location.column;
       step.end(error);
       throw error;
     });
@@ -696,12 +701,12 @@ async function fixtureOperation(name, action, invoke) {
 }
 
 export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL) {
-  const managedBrowser = captureContexts || reference;
+  const managedBrowser = projectMode || reference;
   const defs = {
     browser: managedBrowser ? {
       scope:'worker',
       fn:async ({launchOptions, headless, browserName, _launchBrowser}, use) => {
-        const browser = await _launchBrowser(captureContexts && headless !== undefined ? {...launchOptions, headless} : launchOptions, browserName);
+        const browser = await _launchBrowser(projectMode && headless !== undefined ? {...launchOptions, headless} : launchOptions, browserName);
         // The worker outlives individual test.use scopes. Resolve the
         // defaults of the current test at each manual context creation.
         browser._contextDefaults = () => getActiveTestContext()?.info?._contextDefaults;
@@ -711,33 +716,33 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
         finally { await browser.close(); }
       },
     } : { scope:'worker', external:true },
-    ...(managedBrowser || process.env.BLOOD_INLINE_PROJECT ? {
+    ...(managedBrowser || projectMode ? {
       launchOptions:{scope:'worker', isOption:true, value:{}},
       _launchBrowser:{scope:'worker', external:true},
     } : {}),
-    ...(process.env.BLOOD_INLINE_PROJECT ? {
+    ...(projectMode ? {
       defaultBrowserType:{scope:'worker', isOption:true, value:'chromium'},
       browserName:{scope:'worker', configurable:true, fn:({defaultBrowserType}, use) => use(defaultBrowserType)},
     } : {browserName: { scope: 'worker', external: true }}),
     reuseContext:{scope:'worker', isOption:true, value:false},
     contextOptions: { configurable: true, fn: ({}, use) => use({}) },
     // Browsers which a test starts itself follow the project as well.
-    ...(captureContexts ? {_launchDefaults:{scope:'worker', auto:true, box:true, fn:async ({headless}, use) => {
+    ...(projectMode ? {_launchDefaults:{scope:'worker', auto:true, box:true, fn:async ({headless}, use) => {
       headlessDefault = headless;
       try { await use(); }
       finally { headlessDefault = undefined; }
     }}} : {}),
-    actionTimeout: { isOption: true, value: captureContexts ? 0 : undefined },
-    navigationTimeout: { isOption: true, value: captureContexts ? 0 : undefined },
+    actionTimeout: { isOption: true, value: projectMode ? 0 : undefined },
+    navigationTimeout: { isOption: true, value: projectMode ? 0 : undefined },
     trace: { isOption:true, value:'off' },
     screenshot: { isOption:true, value:'off' },
     video: { isOption:true, value:'off' },
     testIdAttribute: { isOption:true, value:'data-testid' },
-    ...(captureContexts ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
-    ...(process.env.BLOOD_INLINE_PROJECT ? {
+    ...(projectMode ? {playwright:{scope:'worker',external:true}, browserType:{scope:'worker',external:true}} : {}),
+    ...(projectMode ? {
       headless:{scope:'worker', configurable:true, fn:({launchOptions}, use) => use(launchOptions.headless ?? true)},
       channel:{scope:'worker', configurable:true, fn:({launchOptions}, use) => use(launchOptions.channel)},
-    } : captureLocations ? {headless:{scope:'worker', isOption:true, value:true}} : {}),
+    } : {}),
     request: {
       scope: 'test',
       fn: async ({ baseURL, clientCertificates, extraHTTPHeaders, ignoreHTTPSErrors, proxy, storageState, userAgent, actionTimeout }, use, info) => {
@@ -859,10 +864,10 @@ export function createBaseFixturePool(reference = process.env.BLOOD_UPSTREAM_URL
   for (const option of ['acceptDownloads','locateOnlyVisible','baseURL','extraHTTPHeaders','ignoreHTTPSErrors',
     'javaScriptEnabled','permissions','geolocation','storageState','hasTouch','offline','serviceWorkers','httpCredentials','locale','timezoneId','userAgent',
     'viewport','screen','deviceScaleFactor','isMobile','colorScheme','reducedMotion','contrast','forcedColors','proxy','clientCertificates']) {
-    const fallback = captureContexts ? optionDefaults[option] : undefined;
+    const fallback = projectMode ? optionDefaults[option] : undefined;
     defs[option] = {configurable:true, fn: ({contextOptions}, use) => use(contextOptions[option] === undefined ? fallback : contextOptions[option])};
   }
-  defs.bypassCSP = {configurable:true, fn:({contextOptions}, use) => use(contextOptions.bypassCSP ?? (captureContexts ? false : undefined))};
+  defs.bypassCSP = {configurable:true, fn:({contextOptions}, use) => use(contextOptions.bypassCSP ?? (projectMode ? false : undefined))};
   if (reference) {
     for (const key of ['toImpl','toImplInWorkerScope','allowsThirdParty','macVersion','browserType','defaultSameSiteCookieValue','electronMajorVersion','channel','isBidi','isChromium','isWebKit','isFirefox','isMobile','isWebView','isAndroidWebView','isHeadlessShell','isBrowserTest','isMacArm64','isLinuxArm64','isLinuxX64','isChromiumHeadlessShell'])
       defs[key] = {scope:'worker',external:true};
@@ -991,13 +996,16 @@ function modifierLocation() {
   return {file, line:site.lineNumber, column:site.columnNumber};
 }
 
-function registrationSite() {
+function declarationSite() {
   const site = getCallSites({ sourceMap: true }).find(frame => frame.scriptName !== import.meta.url);
-  return site && { line: site.lineNumber, column: site.columnNumber };
+  return site && { file: site.scriptName.startsWith('file:') ? fileURLToPath(site.scriptName) : site.scriptName, line: site.lineNumber, column: site.columnNumber };
 }
 
-const captureLocations = Boolean(process.env.BLOOD_TEST_PROJECT);
-const captureContexts = captureLocations || Boolean(process.env.BLOOD_INLINE_PROJECT);
+function registrationSite() {
+  const {line, column} = declarationSite() ?? {};
+  return line && {line, column};
+}
+
 const extensions = new WeakMap();
 
 function createTestType(pool, groups = []) {
@@ -1010,7 +1018,7 @@ function createTestType(pool, groups = []) {
   }
 
   function registerTest(title, second, third, flags = {}) {
-    if (process.env.BLOOD_INLINE_PROJECT && scopes().some(scope => scope.definitionFinished))
+    if (projectMode && scopes().some(scope => scope.definitionFinished))
       throw Error('Playwright Test did not expect test() to be called here.\n' +
         'You are calling test() from an async test.describe() block. Only sync ones are supported.');
     const parsed = parseTestArgs(title, second, third, {
@@ -1019,19 +1027,13 @@ function createTestType(pool, groups = []) {
     const fullTitle = [...scopes().map(s => s.title), parsed.title].filter(Boolean).join(' › ');
     if (process.env.BLOOD_INLINE_CONFIG) throw Error('Playwright Test did not expect test() to be called here');
     if (registry.has(fullTitle)) {
-      if (!process.env.BLOOD_INLINE_PROJECT || process.env.BLOOD_INLINE_UI_LIST)
+      if (!projectMode || process.env.BLOOD_INLINE_UI_LIST)
         throw new Error('Empty, invalid or duplicate test: ' + fullTitle);
       // Keep loading, so that every duplicate is reported together.
       duplicates.push({title:fullTitle, first:registry.get(fullTitle).location, second:registrationSite()});
       return;
     }
-    let deps;
-    try { deps = parseFixtureDependencies(parsed.callback, { allowPlaceholder: true }); }
-    catch (error) {
-      try { checkRegistrationErrors(); }
-      catch (fixtures) { throw new Error(error.stack + '\n' + fixtures.message); }
-      throw error;
-    }
+    const deps = registrationDependencies(parsed.callback, projectMode && declarationSite(), { allowPlaceholder: true });
     const entry = {
       title: parsed.title,
       fullTitle,
@@ -1047,14 +1049,14 @@ function createTestType(pool, groups = []) {
       locks: parsed.locks,
       annotations: parsed.annotations,
     };
-    if (process.env.BLOOD_INLINE_PROJECT) {
+    if (projectMode) {
       // Keep the declaring module distinct from the spec that imported it.
       const site = modifierLocation();
       if (site) {
         entry.declarationFile = site.file;
         entry.location = {line:site.line, column:site.column};
       }
-    } else if (captureLocations) entry.location = registrationSite();
+    }
     registry.set(fullTitle, entry);
   }
 
@@ -1080,7 +1082,7 @@ function createTestType(pool, groups = []) {
       }
       // The standalone host also accepts pending skip/fixme titles without
       // a body. In a Playwright project a lone string describes a modifier.
-      const placeholder = !process.env.BLOOD_INLINE_PROJECT && (kind === 'skip' || kind === 'fixme');
+      const placeholder = !projectMode && (kind === 'skip' || kind === 'fixme');
       if (kind !== 'slow' && typeof args[0] === 'string' &&
           (placeholder || typeof args[1] === 'function' || typeof args[2] === 'function')) {
         registerTest(args[0], args[1], args[2], { [kind]: true, ...extraFlags });
@@ -1088,7 +1090,7 @@ function createTestType(pool, groups = []) {
       }
       const callback = typeof args[0] === 'function';
       if (args.length && !args[0]) return;
-      const location = process.env.BLOOD_INLINE_PROJECT ? modifierLocation() : undefined;
+      const location = projectMode ? modifierLocation() : undefined;
       scopes().at(-1).modifiers.push({
         ...modifierAnnotation(kind, modifierDescription(args), location),
         condition: callback ? args[0] : true,
@@ -1111,7 +1113,7 @@ function createTestType(pool, groups = []) {
   testFn.abort = message => {
     const active = getActiveTestContext();
     if (!active) throw Error('test.abort() can only be called inside a test or fixture');
-    active.info.annotations.push(modifierAnnotation('abort', message, process.env.BLOOD_INLINE_PROJECT && modifierLocation()));
+    active.info.annotations.push(modifierAnnotation('abort', message, projectMode && modifierLocation()));
     throw Error('Test aborted' + (message ? ': ' + message : ''));
   };
 
@@ -1122,7 +1124,7 @@ function createTestType(pool, groups = []) {
       if (flags.mode === 'parallel' && scopes().some(scope => scope.mode === 'serial'))
         throw Error('describe.parallel cannot be nested inside describe.serial');
       const scope = createScope(title, parent, { ...flags, tags, annotations, locks });
-      if (process.env.BLOOD_INLINE_PROJECT || captureLocations) scope.location = registrationSite();
+      if (projectMode) scope.location = registrationSite();
       const result = suiteScope.run([...scopes(), scope], define);
       scope.definitionFinished = true;
       if (result?.then)
@@ -1188,13 +1190,13 @@ function createTestType(pool, groups = []) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) {
       throw new TypeError('test.use() expects an options object');
     }
-    if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(options, modifierLocation());
+    if (projectMode) setFixtureSite(options, modifierLocation());
     scopes().at(-1).useOverrides.push(inheritLaunchScope(options));
   };
 
   testFn.extend = (fixtures = {}) => {
     if (extensions.has(fixtures)) throw Error('test.extend() accepts fixture definitions. Did you mean to call mergeTests()?');
-    if (process.env.BLOOD_INLINE_PROJECT) setFixtureSite(fixtures, modifierLocation());
+    if (projectMode) setFixtureSite(fixtures, modifierLocation());
     return createTestType(pool.extend(inheritLaunchScope(fixtures)), [...groups, fixtures]);
   };
 
@@ -1245,7 +1247,7 @@ function createTestType(pool, groups = []) {
     const callerFrame = callStack?.split('\n').find(line =>
       /^\s+at /.test(line) && !line.includes(import.meta.url) && !/\bnode:/.test(line));
     let boxedStack;
-    const record = ctx?.info?._steps ? {title, ...(options.params && {params:options.params}),
+    const record = ctx?.info?._steps ? {title, ...(options.params && {params:reportedParams(options.params)}),
       ...(options.subtitle !== undefined && {subtitle:options.subtitle})} : undefined;
     const trackedRecord = ctx?.info?._stepTracker ? { title, steps: [], _tracked: true } : undefined;
     const activeRecord = record ?? trackedRecord;
@@ -1257,7 +1259,7 @@ function createTestType(pool, groups = []) {
       if (ctx.info._captures) Object.assign(record, {startTime:new Date(),
         location:ctx.info._userLocation?.() ?? modifierLocation()});
       children.push(record);
-      ctx.info._stepBoundary?.(record, 'begin');
+      ctx.info._stepBoundary?.(record, 'begin', parent);
     }
     if (trackedRecord) {
       if (record) ctx.info._stepMap?.set(record, trackedRecord);
@@ -1400,6 +1402,8 @@ export function getScopePool(hookPool, scopesUpTo, options) {
 }
 
 export function getDeclaredSkip(entry) {
+  const planned = entry.planned?.find(({type}) => type === 'skip' || type === 'fixme');
+  if (planned) return {kind:planned.type, description:planned.description};
   for (const scope of entry.scopes) {
     if (scope.skip) return { kind: 'skip', description: undefined };
     if (scope.fixme) return { kind: 'fixme', description: undefined };
@@ -1417,7 +1421,7 @@ export function getDeclaredSkip(entry) {
 }
 
 export function getDeclaredFail(entry) {
-  return entry.fail || entry.scopes.some(scope => scope.fail ||
+  return entry.fail || entry.planned?.some(({type}) => type === 'fail') || entry.scopes.some(scope => scope.fail ||
     scope.modifiers.some(mod => mod.type === 'fail' && mod.condition === true));
 }
 
@@ -1426,7 +1430,7 @@ export function getDeclaredFail(entry) {
 export function declaredAnnotations(entry, file) {
   const annotations = [];
   for (const part of [...entry.scopes, entry]) {
-    const location = process.env.BLOOD_INLINE_PROJECT && {file, ...(part.location ?? {line:0, column:0})};
+    const location = projectMode && {file, ...(part.location ?? {line:0, column:0})};
     if (part.mode === 'serial') annotations.push(modifierAnnotation('serial', undefined, location));
     for (const annotation of part.annotations)
       annotations.push({...annotation, ...(location ? {location} : {})});
@@ -1436,7 +1440,8 @@ export function declaredAnnotations(entry, file) {
       if (mod.condition === true) annotations.push(modifierAnnotation(mod.type, mod.description, mod.location));
     }
   }
-  return annotations;
+  // Added by Reporter.preprocess().
+  return entry.planned ? [...annotations, ...entry.planned] : annotations;
 }
 
 export function getScopeTimeout(entry) {

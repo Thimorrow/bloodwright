@@ -94,7 +94,7 @@ fn user_agent_metadata(ua: str, mobile: bool) -> str {
 const WEBKIT_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
 
 // What navigator.userAgent reports in a context without a userAgent option.
-fn Page.default_user_agent(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.default_user_agent(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.ua_cache.is_empty() { return p.ua_cache.clone() }
     if p.engine == "webkit" { return WEBKIT_USER_AGENT.clone() }
@@ -105,7 +105,7 @@ fn Page.default_user_agent(mut p: Page) -> str needs { std.sys.Clock, std.sys.St
 }
 
 fn Page.configure_context_emulation(mut p: Page, context: str, options: ContextEmulation)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = std.json.encode(context)
     let locale = std.json.encode(options.locale)
@@ -197,7 +197,7 @@ priv fn webkit_screen(size: PageSize) -> WebKitCommand {
 
 // Chromium's window has to be at least as large as the page it displays.
 // Resize it before the viewport override, as Playwright does.
-priv fn Page.fit_window(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.fit_window(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.tabs.contains(p.session) { return }
     let step = window_bounds(p.page_window()?, viewport)
@@ -226,14 +226,14 @@ priv fn Page.has_default_viewport(p: Page, context: str, session: str) -> bool {
     true
 }
 
-priv fn Page.page_window(mut p: Page) -> u64 needs { std.sys.Clock, std.sys.Stdio }
+priv fn Page.page_window(mut p: Page) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(tab) = p.tabs.get_cloned(p.session) else { fail BrowserError { message: "Unknown or closed page" } }
     let query = window_query(tab.target)
     window_id(p.call(query.method, query.params)?)?
 }
 
-fn Page.resize_page(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio }
+fn Page.resize_page(mut p: Page, viewport: ViewportSize) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
     let size = PageSize { viewport, screen: viewport }
@@ -350,11 +350,11 @@ fn Page.page_emulation(p: Page, session: str) -> Vec<WebKitCommand> {
 
 // Apply the context's settings to a Chromium page along with the final step of
 // its setup. All of them take one round trip once the window is known.
-fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpStep, default_viewport: bool = false)
-    needs { std.sys.Clock, std.sys.Stdio }
+fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpStep, init: PageInit = PageInit {})
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
-    let reused_viewport = default_viewport && p.has_default_viewport(context, session)
+    let reused_viewport = init.default_viewport && p.has_default_viewport(context, session)
     let settings = p.page_emulation(session)
     if reused_viewport && settings.is_empty() && last.method == "Page.bringToFront" {
         p.send_quietly(session, "Page.bringToFront", "{}")?
@@ -369,13 +369,18 @@ fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpSt
                 // The window has to fit the page before the viewport override.
                 let known = if window == 0 { p.page_window()? } else { window }
                 steps.push(window_bounds(known, size.viewport))
-            } else if default_viewport && p.page_size(session).is_none() {
+            } else if init.default_viewport && p.page_size(session).is_none() {
                 steps.push(CdpStep { session: session.clone(), method: "Emulation.clearDeviceMetricsOverride" })
             }
         }
         for setting in metrics { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }
         for setting in settings { steps.push(CdpStep { session: session.clone(), method: setting.method.clone(), params: setting.params.clone() }) }
         steps.push(last.clone())
+        // An earlier page has already accepted the settings of a reused context.
+        if init.reused && window != 0 {
+            for step in steps { p.send_quietly(step.session, step.method, step.params)? }
+            return
+        }
         let replies = p.call_together(steps)?
         for i in 0..replies.len() {
             if !replies[i].error.is_empty() { p.reject_page_emulation(context, "${steps[i].method}: ${replies[i].error}")? }
@@ -395,7 +400,7 @@ fn Page.finish_chromium_page(mut p: Page, context: str, window: u64, last: CdpSt
 // Firefox applies these settings to the whole context, see
 // configure_context_emulation(). Chromium uses finish_chromium_page().
 fn Page.initialize_page_emulation(mut p: Page, context: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let session = p.session.clone()
     try {
@@ -414,7 +419,7 @@ fn Page.initialize_page_emulation(mut p: Page, context: str)
 }
 
 priv fn Page.apply_page_emulation(mut p: Page, context: str, setting: WebKitCommand)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     try {
         let _ = p.send_engine(setting.method, setting.params)?

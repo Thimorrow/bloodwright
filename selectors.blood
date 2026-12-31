@@ -30,6 +30,15 @@ const SELECT_TAIL: str = r#"
         catch (e) { throw new SyntaxError(e.message) }
     }
     // Inspect parsed engines, including nested selectors, without running a query.
+    const mainEngineNames = new Set(customEngines.filter(e => !e.contentScript).map(e => e.name))
+    probe.usesMainEngine = selector => {
+        if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
+        if (selector.startsWith('handle:') || selector.startsWith('internal:frames=')) return true
+        if (selector.startsWith('ref:')) return false
+        const hasMain = parsed => parsed.parts.some(part =>
+            mainEngineNames.has(part.name) || (part.body?.parsed && hasMain(part.body.parsed)))
+        return hasMain(parse(selector))
+    }
     probe.useUtility = selector => {
         if (selector.startsWith('internal:wait=')) selector = JSON.parse(selector.slice('internal:wait='.length)).selector
         let isolated = false
@@ -269,20 +278,48 @@ priv struct SelectorSettings {
 }
 
 fn Page.set_selector_settings(mut p: Page, engines: str, attribute: str)
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let previous = p.selector_settings.get_cloned(p.session) ?? SelectorSettings {}
     let test_id = if attribute.is_empty() { "data-testid" } else { attribute.clone() }
     // A snapshot stores live node references on the document helper.
     // Updating the test-id attribute must not retire that helper.
-    p.retire_helper("${p.session} utility")
     if engines != previous.engines {
-        p.retire_helper(p.session)
-    } else if p.helpers.contains(p.session) {
-        let handle = p.probe()?
-        let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+        p.retire_utility_helpers(p.session)
+        p.retire_helper(p.session, true)
+    } else {
+        if p.helpers.contains(p.session) {
+            let handle = p.probe()?
+            let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+        }
+        p.update_utility_test_id(test_id)?
     }
     p.selector_settings.insert(p.session.clone(), SelectorSettings { engines:engines.clone(), test_id:move test_id })
+}
+
+priv fn Page.update_utility_test_id(mut p: Page, test_id: str)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
+    fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let prefix = "${p.session} "
+    let suffix = " utility"
+    let handles: Vec<(str, str)> = []
+    for key in p.helpers.keys_view() {
+        if key.starts_with(prefix) && key.ends_with(suffix) && key.len() > prefix.len() + suffix.len() {
+            if p.helpers.get_cloned(key) is .Some(handle) && !handle.starts_with(WARMING) {
+                let frame = key[prefix.len()..key.len() - suffix.len()].clone()
+                handles.push((frame, handle))
+            }
+        }
+    }
+    if handles.is_empty() { return }
+    let saved = p.place()
+    defer p.go_to(saved)
+    for (frame, handle) in handles {
+        if p.utility_worlds.get_cloned("${p.session} $frame") is .Some(world) {
+            p.world = world
+            let _ = p.invoke_with_gesture(handle, "function(){this.dom._testIdAttributeNameForStrictErrorAndConsoleCodegen=${std.json.encode(test_id)};return ''}", false)?
+        }
+    }
 }
 
 // The rarely used part of the DOM library, as a function for probe.extend().
@@ -341,6 +378,11 @@ fn Page.warm_spare_probe(mut p: Page) fails { std.sys.IoError } {
     p.send_probe(p.spare.session.clone(), p.dom_expression_with(SelectorSettings {}, false, false, p.is_blood))?
 }
 
+// Compile the library on an empty page which navigates before anyone queries it.
+fn Page.warm_renderer(mut p: Page) fails { std.sys.IoError } {
+    p.send_quietly(p.spare.session.clone(), "Runtime.evaluate", "{\"expression\":${p.dom_expression_with(SelectorSettings {}, false, false)}}")?
+}
+
 // The browser can compile the library while a new document still loads. Stop
 // after a document that nobody queried, and continue with the next query.
 fn Page.warm_document_probe(mut p: Page, session: str) fails { std.sys.IoError } {
@@ -354,12 +396,27 @@ priv fn Page.send_probe(mut p: Page, session: str, expression: str) fails { std.
     let id = p.id + 1
     p.send_quietly(session, "Runtime.evaluate", "{\"expression\":$expression}")?
     p.page_tasks.insert(id, PageTask { context: "", page: session.clone(), kind: "probe" })
+    let _ = p.bh_probes.remove(session)
     p.helpers.insert(session.clone(), "$WARMING$id")
+}
+
+fn Page.clear_snapshot_cache(mut p: Page, key: str) {
+    let _ = p.snapshot_helpers.remove(key)
+    let _ = p.snapshot_nonces.remove(key)
+    if p.snapshot_styles.is_empty() { return }
+    let prefix = "$key "
+    let stale: Vec<str> = []
+    for entry in p.snapshot_styles.keys_view() {
+        if entry.starts_with(prefix) { stale.push(entry.clone()) }
+    }
+    for entry in stale { let _ = p.snapshot_styles.remove(entry) }
 }
 
 // Drop a helper whose document is gone. One which is still marked as sent ahead
 // has a task nobody else knows, so its reply would stay until the browser exits.
-fn Page.retire_helper(mut p: Page, key: str) {
+fn Page.retire_helper(mut p: Page, key: str, keep_snapshot: bool = false) {
+    if !keep_snapshot { p.clear_snapshot_cache(key) }
+    let _ = p.bh_probes.remove(key)
     let .Some(helper) = p.helpers.remove(key) else { return }
     if !helper.starts_with(WARMING) { return }
     p.probe_ahead = false
@@ -367,7 +424,7 @@ fn Page.retire_helper(mut p: Page, key: str) {
 }
 
 // Take the helper which was sent ahead. Without one the caller evaluates it.
-fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio }
+fn Page.collect_warm_probe(mut p: Page, key: str, marker: str) -> Option<str> needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let .Some(id) = (try std.num.parse_u64(marker[WARMING.len()..marker.len()])).ok() else { return .None }
     // It was created for a page whose scripts are enabled.
@@ -405,10 +462,12 @@ struct FrameQuery { frame: str, selector: str, visible: bool, origin: str }
 
 // Keep the owner alive until the inspector identifies its actual child.
 // DOM sibling indices can change independently of the browser frame tree.
-fn Page.opaque_query(mut p: Page, selector: str) -> Option<FrameQuery>
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+fn Page.opaque_query(mut p: Page, selector: str, utility: bool = false) -> Option<FrameQuery>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if !p.scope.is_empty() || !selector.contains("internal:control=enter-frame") { return .None }
-    let probe = p.probe()?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let probe = p.active_probe(utility)?
     let raw = p.invoke_reference(probe, "function(){return this.opaqueFrame(${std.json.encode(selector)})}")?
     let .Some(match_id) = remote_result(raw)?.opt_str("objectId")? else { return .None }
     defer p.release_remote(match_id)?

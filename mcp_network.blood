@@ -171,7 +171,7 @@ priv fn network_listing(entries: Vec<NetworkEntry>, include_static: bool, matche
 
 // The browser compiles the pattern. It and the URLs travel as JSON data.
 priv fn Page.network_matches(mut p: Page, pattern: str, entries: Vec<NetworkEntry>) -> Vec<bool>
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let urls: Vec<str> = []
     for entry in entries { urls.push(entry.url.clone()) }
     let bits = p.eval_string("((pattern,urls)=>{const re=new RegExp(pattern);return urls.map(url=>re.test(url)?'1':'0').join('')})(${std.json.encode(pattern)},${std.json.encode(urls)})")?
@@ -181,7 +181,7 @@ priv fn Page.network_matches(mut p: Page, pattern: str, entries: Vec<NetworkEntr
 }
 
 fn Page.network_requests(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_capture()?
     // Flush events the renderer already queued on this pipe.
@@ -268,7 +268,7 @@ priv fn network_details(entry: NetworkEntry) -> str fails { std.json.Bad } {
 
 // Bodies stay in the browser until asked for, on the session which saw them.
 priv fn Page.network_body(mut p: Page, entry: NetworkEntry, method: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let previous = p.session.clone()
     p.session = entry.owner.clone()
     defer { p.session = previous.clone() }
@@ -276,7 +276,7 @@ priv fn Page.network_body(mut p: Page, entry: NetworkEntry, method: str) -> str
 }
 
 priv fn Page.network_part(mut p: Page, entry: NetworkEntry, part: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if part == "request-headers" {
         return mcp_result("Request headers", std.text.join(header_lines(entry.headers, "")?, "\n"), args)?
@@ -306,7 +306,7 @@ priv fn Page.network_part(mut p: Page, entry: NetworkEntry, part: str, args: std
 }
 
 fn Page.network_request(mut p: Page, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.require_capture()?
     let index = args.field("index")?.as_u64()?
@@ -322,7 +322,7 @@ fn Page.network_request(mut p: Page, args: std.json.Cursor) -> str
 
 // The console and network tools, for one dispatch branch.
 fn Page.mcp_capture_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Poll }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if name == "browser_console_messages" { return p.console_messages(args)? }
     if name == "browser_network_requests" { return p.network_requests(args)? }

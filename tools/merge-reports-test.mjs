@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, copyFileSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { cases } from '../client/project-blob.mjs';
+import { cases, mergeBlobs, writeBlob } from '../client/project-blob.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 const pw = join(root, 'pw');
@@ -85,10 +85,70 @@ test('merge two real shards from either runner with both CLIs, preserving identi
 test('invalid inputs and unsupported reporters fail without replacing an earlier result', t => {
   const {dir,write,run} = project(t);
   mkdirSync(join(dir,'empty'));
-  assert.match(run([pw,'merge-reports','empty'],1).stderr,/No blob reports/);
+  assert.match(run([pw,'merge-reports','empty'],1).stderr,/No report files found in/);
   write('empty/broken.zip','unfinished');
   write('result.json','previous');
   run([pw,'merge-reports','empty','--reporter=json'],1,{PLAYWRIGHT_JSON_OUTPUT_FILE:'result.json'});
   assert.equal(readFileSync(join(dir,'result.json'),'utf8'),'previous');
-  assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Unsupported merge reporter/);
+  assert.match(run([pw,'merge-reports','--reporter=unknown'],1).stderr,/Cannot find module 'unknown'/);
+});
+
+test('a merge writes one blob again and never over its inputs', async t => {
+  const {dir,run} = project(t);
+  // Runs which select other tests get other file names.
+  run([pw,'test','--reporter=blob','--project=desktop','a.spec']);
+  run([pw,'test','--reporter=blob','--project=desktop','b.spec'],1);
+  const files = readdirSync(join(dir,'blob-report')).sort();
+  assert.equal(files.length,2);
+  const combined = await mergeBlobs(files.map(file => join(dir, 'blob-report', file)));
+  const projects = combined.config.projects;
+  assert.deepEqual(projects.map(p => p.name), ['desktop', 'desktop']);
+  combined.errors = projects.map((project, i) => ({message:'oops', worker:{project, workerIndex:i, parallelIndex:0}}));
+  const roundTrip = join(dir, 'round-trip.zip');
+  await writeBlob(roundTrip, combined, resolve);
+  const reread = await mergeBlobs([roundTrip]);
+  assert.deepEqual(reread.errors.map(error => error.worker.project.id), projects.map(p => p.id));
+  for (const file of files) assert.match(file,/^report-desktop-[0-9a-f]{7}\.zip$/);
+  const read = folder => JSON.parse(run([pw,'merge-reports','--reporter=json',folder]).stdout);
+  run([pw,'merge-reports','--reporter=blob','blob-report'],0,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'});
+  assert.deepEqual(readdirSync(join(dir,'merged')),['report.zip']);
+  assert.deepEqual(signature(read('merged')),signature(read('blob-report')));
+  assert.equal([...cases(read('merged'))].find(r=>r.spec.title==='works').test.results[0].attachments[0].body,'AQID');
+  const before = readFileSync(join(dir,'merged/report.zip'));
+  assert.match(run([pw,'merge-reports','--reporter=blob','merged'],1,{PLAYWRIGHT_BLOB_OUTPUT_DIR:'merged'}).stderr,/Conflicting report destination/);
+  assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
+  symlinkSync('merged',join(dir,'linked'));
+  assert.match(run([pw,'merge-reports','--reporter=json,perfetto','merged'],1,{
+    PLAYWRIGHT_JSON_OUTPUT_FILE:'linked/new/report.json', PLAYWRIGHT_PERFETTO_OUTPUT_FILE:'merged/new/report.json',
+  }).stderr,/Conflicting report destination/);
+  for (const status of ['interrupted','timedout']) {
+    const folder = join(dir, status);
+    await writeBlob(join(folder, 'report.zip'), {...combined, errors:[], suites:[]}, resolve, {status});
+    writeFileSync(join(dir,'status.cjs'), 'module.exports = class { onEnd(result) { console.log(result.status); } }');
+    assert.equal(run([pw,'merge-reports','--reporter=./status.cjs',folder]).stdout.trim(),status);
+  }
+  for (const target of ['merged/report.zip','linked/report.zip'])
+    assert.match(run([pw,'merge-reports','--reporter=perfetto','merged'],1,{PLAYWRIGHT_PERFETTO_OUTPUT_FILE:target}).stderr,/Conflicting report destination/);
+  assert.deepEqual(readFileSync(join(dir,'merged/report.zip')),before);
+});
+
+test('built-in reporters show the steps of a test', t => {
+  const {write,run} = project(t);
+  write('c.spec.js', `
+    const {test}=require('@playwright/test');
+    test('nested',()=>test.step('outer',()=>test.step('inner',()=>{throw Error('no')})));
+  `);
+  const args = [pw,'test','c.spec','--retries=0'];
+  for (const reporter of ['line','list','dot']) assert.match(run([...args,'--reporter='+reporter],1).stdout,/nested › outer › inner ─/);
+  const [{test:{results:[{steps}]}}] = cases(JSON.parse(run([...args,'--reporter=json'],1).stdout));
+  assert.deepEqual([steps[0].title,steps[0].steps[0].title],['outer','inner']);
+  // What JSON cannot hold is left out of a step and does not replace the failure.
+  write('c.spec.js', `
+    const {test,expect}=require('@playwright/test');
+    test('big',()=>expect(1n).toBe(2n));
+    test('circular',()=>{const a={}; a.b=a; expect(1).toEqual(a)});
+  `);
+  const {stdout} = run([...args,'--reporter=line'],1);
+  assert.match(stdout,/Expected: 2n/);
+  assert.match(stdout,/Expected: \{"b": \[Circular\]\}/);
 });

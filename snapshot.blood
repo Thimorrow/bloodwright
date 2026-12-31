@@ -139,16 +139,18 @@ priv const SNAPSHOT: str = r#"function(serial, textLimit) {
     return JSON.stringify({title, elements, truncated, ...textLimit && pageText(textLimit)})
 }"#
 
-pub fn Page.snapshot(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio }
+pub fn Page.snapshot(mut p: Page) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.snapshot_text(0)?
 }
 
 // Includes up to `limit` UTF-16 code units of visible page text. 0 leaves it out.
-fn Page.snapshot_text(mut p: Page, limit: u64) -> str needs { std.sys.Clock, std.sys.Stdio }
+fn Page.snapshot_text(mut p: Page, limit: u64) -> str needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     p.open()?
-    let id = p.probe()?
+    let saved = p.place()
+    defer p.go_to(saved)
+    let id = p.utility_probe()?
     // Command IDs increase across all tabs and navigations in this browser.
     p.invoke(id, "function(){return ($SNAPSHOT).call(this,'${p.id}',$limit)}")?
 }

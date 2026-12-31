@@ -345,7 +345,7 @@ class Browser {
 
   #defaults() { return (this._contextDefaults ?? hooks.contextDefaults)?.(); }
 
-  async #createContext(owned, options = {}, reused, withPage = false) {
+  async #createContext(owned, options = {}, reused, withPage = false, workerFixture = false) {
     const defaults = this.#defaults();
     if (defaults) options = {...defaults.options, ...options};
     // Windows WebKit shares curl proxy settings across contexts. Give each
@@ -382,31 +382,40 @@ class Browser {
     const certificates = options.clientCertificates !== undefined
       ? await (await import('./client-certificates.js')).openCertificateProxy(options, this._proxy)
       : undefined;
-    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage); }
+    try { return await this.#openContext(owned, options, defaults, certificates, reused, withPage, workerFixture); }
     catch (error) {
       certificates?.close();
       throw error;
     }
   }
 
-  async #openContext(owned, options, defaults, certificates, reused, withPage = false) {
+  async #openContext(owned, options, defaults, certificates, reused, withPage, workerFixture) {
     const {settings, credentials, headers, apply} = contextSettings(this, options, this._downloadsPath, this._recordVideo, this._downloadsFlat, certificates);
     if (certificates) settings.proxy = certificates.settings(this._driver.engine);
+    if ((workerFixture || reused) && !certificates && !this._remote && !this._shared)
+      settings.prefetchTabs = hooks.testsAhead ?? 1;
     const value = Object.values(settings).some(value => value !== undefined) ? JSON.stringify(settings) : '';
-    const canCombine = withPage && !reused && !credentials && !headers?.length &&
+    const plain = !credentials && !headers?.length &&
       options.storageState === undefined && options.permissions === undefined &&
       options.geolocation === undefined && options.javaScriptEnabled !== false &&
       options.bypassCSP === undefined && !options.offline && options.serviceWorkers !== 'block' &&
       process.env.PWDEBUG !== 'console' && process.env.BLOOD_UPSTREAM_REFERENCE !== '1' &&
       !options.recordVideo && !certificates && !options.proxy && !this._proxy && !this._shared && !this._remote;
+    const canCombine = withPage && !reused && plain;
     let id, initialPageId;
     if (canCombine) {
       const created = JSON.parse(await this._driver.send('newContextAndPage', {value}));
       id = created.context;
       initialPageId = created.page;
     } else {
-      if (reused) await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins})});
-      id = reused?.id ?? await this._driver.send('newContext', {value});
+      if (reused) {
+        const next = JSON.parse(await this._driver.send('context.reset', {context:reused.id, value:JSON.stringify({settings, origins:reused.origins, page:plain})}));
+        id = next.context;
+        initialPageId = next.page;
+        // A page of the previous test may still run, so its context cannot be reused.
+        if (!id) await this._driver.send('closeContext', {context:reused.id});
+      }
+      id ||= await this._driver.send('newContext', {value});
     }
     const context = apply(new BrowserContext(this, id, owned));
     try {
@@ -447,8 +456,8 @@ class Browser {
     }
   }
 
-  // One context for consecutive tests. It keeps its identity in the browser, but
-  // starts each time without pages, cookies, storage or permissions.
+  // The context of the last test. The driver returns this one or another for the
+  // next test, always without pages, cookies, storage or permissions.
   #reusable;
   async _newWorkerContextForReuse(options = {}) {
     const merged = {...this.#defaults()?.options, ...options};
@@ -460,10 +469,19 @@ class Browser {
     const usable = held && held.key === key && !held.context._discarded && this._driver.engine === 'chromium';
     const context = await this._driver.run(async () => {
       if (held && !usable && !held.context._discarded) await this._driver.send('closeContext', {context:held.id});
-      if (!usable) return this.#createContext(false, options);
-      const context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
-      await context._createPage();
-      return context;
+      let context;
+      if (usable) try {
+        context = await this.#createContext(false, options, {id:held.id, origins:storageOrigins(held.context)});
+        if (!context._pages.size) await context._createPage();
+        return context;
+      } catch (error) {
+        await this._driver.send('closeContext', {context:context?._id ?? held.id}).catch(() => {});
+        if (context) context._discarded = true;
+        context?._didClose();
+        // The renderer of the previous test can crash until the new page is ready.
+        if (!/Page crashed$/.test(error.message)) throw error;
+      }
+      return this.#createContext(false, options, undefined, false, true);
     });
     await Promise.all(context.pages().map(page => page._bindingSetup));
     context._reused = true;
@@ -482,7 +500,7 @@ class Browser {
     for (const page of context._pages) page._beginClose();
     await this._driver.run(async () => {
       if (context.isClosed()) return;
-      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id}).catch(() => {});
+      for (const page of context._pages) await this._driver.send('closePage', {context:context._id, page:page._id, value:'silent'}).catch(() => {});
       context._didClose();
     });
     if (failure) throw failure;
@@ -1030,7 +1048,7 @@ class Page extends Queries {
       }
     }
     const result = await channel.send(method, selector, value);
-    if (this._framesDirty && (method === 'handle.evaluate' || method === 'handle.poll')) {
+    if (this._framesDirty && ((method === 'handle.evaluate' && !result.startsWith('pending:')) || method === 'handle.poll')) {
       this._framesDirty = false;
       await this._driver.send('frameTree', {context:this._context._id, page:this._id,
         value:this._framePaths.size ? 'inspectOwners' : ''});
@@ -1053,7 +1071,11 @@ class Page extends Queries {
     if (method === 'events') return this._driver.readEvents(this, () => this.#send(method, selector, value));
     try {
       const response = await this._driver.run(() => this.#send(method, selector, value));
-      return method === 'handle.evaluate' ? await this.#finishTask(response, () => {}) : response;
+      if (method !== 'handle.evaluate') return response;
+      const result = await this.#finishTask(response, () => {});
+      if (response.startsWith('pending:') && this._framesDirty && !this.isClosed() && !this._crashed)
+        await this._refreshDocument();
+      return result;
     } catch (error) {
       // A closed driver rejects from its own event. Add the waiting callers.
       if (error instanceof Error) {
@@ -1514,7 +1536,7 @@ class Page extends Queries {
         progress.check();
         const remaining = timeout ? Math.max(1, Math.ceil(end - performance.now())) : 0;
         const slice = timeout ? Math.min(interval, remaining) : interval;
-        if (process.env.BLOOD_CLICK_ACK === '1' && method === 'click' && !frame &&
+        if (process.env.BLOOD_CLICK_ACK === '1' && ['click', 'check', 'uncheck'].includes(method) && !frame &&
             !params.force && !params.trial && !params.resume && !params.modifiers &&
             (params.button ?? 'left') === 'left' && (params.clickCount ?? 1) === 1)
           params = {...params, receipt:randomUUID()};
@@ -2019,6 +2041,7 @@ class Page extends Queries {
       known.set(id,frame);
       return frame;
     };
+    let skipped = false;
     for (const {main,url:own,ids,frames} of groups) {
       const local = [known.get(main)];
       // The parent cannot read the address of a frame of another origin. A
@@ -2028,14 +2051,24 @@ class Page extends Queries {
         frame._url = own;
         if (!navigated.includes(frame)) navigated.push(frame);
       }
+      const counts = new Map();
       for (const [i,entry] of frames.entries()) {
-        const {parent,index,slot,name,url,opaque,initial} = entry;
+        const {parent,slot,name,url,opaque,initial} = entry;
+        const owner = local[parent];
+        if (!ids[i] || !owner) {
+          skipped = true;
+          local.push(undefined);
+          continue;
+        }
+        const index = counts.get(owner) ?? 0;
+        counts.set(owner, index + 1);
         // An interrupted javascript: load can leave the initial empty document
         // accessible without committing a navigation.
         const address = initial && this._driver.engine !== 'webkit' ? '' : url;
-        local.push(add(ids[i],local[parent],index,slot,name,address,opaque));
+        local.push(add(ids[i],owner,index,slot,name,address,opaque));
       }
     }
+    if (skipped) this._framesDirty = true;
     // Closed shadow roots are invisible to document queries. The inspector
     // still reports the child and can resolve its owner and execution world.
     for (const [id,path] of this._framePaths) {
@@ -2455,7 +2488,11 @@ class Frame extends Queries {
     if (this.isDetached()) throw Error('Frame was detached');
     return this._page._evaluateInFrame(this, fn, arg, true, options);
   }
-  waitForFunction(fn,arg,options) { return this._page._waitForFunction('',fn,arg,options,this._path); }
+  async waitForFunction(fn,arg,options) {
+    if (this._page._framesDirty) await this._page._refreshDocument();
+    if (this._parent && this.isDetached()) throw Error('Frame was detached');
+    return this._page._waitForFunction('',fn,arg,options,this._path);
+  }
   waitForSelector(selector, options) {
     return abortable(options?.signal, () =>
       waitForSelector(this._parent ? this : this._page, this._page, selector, options, undefined, 'frame.waitForSelector'),

@@ -33,6 +33,7 @@ fn VideoStore.configure(mut store: VideoStore, context: str, options: std.json.C
 
 fn VideoStore.close_context(mut store: VideoStore, context: str) { let _ = store.contexts.remove(context) }
 fn VideoStore.close_page(mut store: VideoStore, session: str) { let _ = store.generations.remove(session) }
+fn VideoStore.has_context(store: VideoStore, context: str) -> bool { store.contexts.contains(context) }
 
 // Announce the recording first, so that the encoder runs before any frame.
 // Popups call this before their target resumes to catch the first paint.
@@ -41,6 +42,7 @@ fn Page.start_video(mut p: Page, session: str) needs { std.sys.Stdio } fails { s
     if !p.video.recording.is_empty() && p.video.recording != session { return }
     let .Some(tab) = p.tabs.get_view(session) else { return }
     let .Some(video) = p.video.contexts.get_view(tab.context) else { return }
+    let _ = p.trace_screencast.remove(session)
     let size = "\"width\":${video.width},\"height\":${video.height},\"quality\":90"
     let limits = "\"format\":\"jpeg\",\"quality\":90,\"maxWidth\":${video.width},\"maxHeight\":${video.height},\"maxFramesInFlight\":${video.in_flight}"
     std.sys.Stdio.write_out("{\"event\":\"video\",\"page\":${std.json.encode(session)},\"key\":${std.json.encode(video.key)}}\n")?
@@ -52,7 +54,7 @@ fn Page.start_video(mut p: Page, session: str) needs { std.sys.Stdio } fails { s
     }
 }
 
-fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool needs { std.sys.Stdio }
+fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool needs { std.sys.Clock, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad } {
     if p.video.contexts.is_empty() { return false }
     let method = msg.str_or("method", "")?
@@ -72,6 +74,29 @@ fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool n
     std.sys.Stdio.write_out("{\"event\":\"frame\",\"page\":${std.json.encode(session)},\"timestamp\":${clock.f64_or("timestamp", 0.0)?},\"data\":")?
     std.sys.Stdio.write_out(params.field("data")?.raw()?)?
     std.sys.Stdio.write_out("}\n")?
+    if p.engine == "chromium" && p.tabs.get_view(session) is .Some(tab) {
+        let context = tab.context.clone()
+        if p.tracing.wants_screenshots(context) {
+            let dw = clock.f64_or("deviceWidth", 0.0)?
+            let dh = clock.f64_or("deviceHeight", 0.0)?
+            if dw > 0.0 && dh > 0.0 { p.tracing.set_frame_size(context, dw.to_u64(), dh.to_u64()) }
+            let data = params.str_or("data", "")?
+            if !data.is_empty() {
+                let bytes: Vec<u8> = try { std.enc.base64_decode_vec(data, .Standard)? } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("video trace screencast frame decode failed")
+                        []
+                    }
+                }
+                if !bytes.is_empty() {
+                    p.tracing.record_screenshot(
+                        TraceScreenshot { context, call_id: "", phase: "screencast", page_id: session.clone() },
+                        bytes.view_of(),
+                    )
+                }
+            }
+        }
+    }
     if p.engine == "webkit" {
         p.send_quietly(session, "Screencast.screencastFrameAck", "{\"generation\":${p.video.generations.get_cloned(session) ?? 0}}")?
     } else {
@@ -84,7 +109,7 @@ fn Page.video_message(mut p: Page, session: str, msg: std.json.Cursor) -> bool n
 // An extension has no second debugger session for recording. Stream the
 // approved page through its existing session to the client's WebM encoder.
 fn Page.extension_video(mut p: Page, context: str, video: std.json.Cursor, start: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     if start {
         if !p.video.recording.is_empty() { fail BrowserError { message: "Already recording" } }

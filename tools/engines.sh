@@ -4,8 +4,9 @@
 _bw_os=
 _bw_arch=
 if command -v uname >/dev/null 2>&1; then
-    _bw_os=$(uname -s)
-    _bw_arch=$(uname -m)
+    _bw_arch=$(uname -sm)
+    _bw_os=${_bw_arch% *}
+    _bw_arch=${_bw_arch##* }
 fi
 _bw_pw_dir=${PW_BROWSER_DIR:-}
 _bw_pw_path=${PLAYWRIGHT_BROWSERS_PATH:-}

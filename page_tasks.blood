@@ -9,10 +9,12 @@ struct PageTask {
     kind: str
     reply: str = ""
     trace_call: str = ""
+    bh_key: str = ""
+    bh_probe: str = ""
 }
 
 fn Page.start_task(mut p: Page, kind: str, method: str, params: str, frame_session: Option<str> = .None) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let id = p.id + 1
     if p.engine == "webkit" {
@@ -55,6 +57,9 @@ priv fn Page.finish_task(mut p: Page, id: u64) -> str
     let result = std.text.from_utf8_slice(response.field("result")?.raw()?)?
     if done.kind == "navigate" { return "navigation:${navigation_loader(p.engine, result)?}" }
     let remote = remote_result(result)?
+    if !done.bh_key.is_empty() && p.helpers.get_cloned(done.bh_key) == .Some(done.bh_probe.clone()) {
+        p.bh_probes.insert(done.bh_key, done.bh_probe)
+    }
     if done.kind == "handle" { return remote.field("value")?.as_str()? }
     if done.kind == "content" { return "content" }
     if remote.opt_field("value")? is .Some(value) { return std.text.from_utf8_slice(value.raw()?)? }
@@ -81,7 +86,7 @@ fn Page.forget_tasks(mut p: Page, page: str, keep_finished: bool = false) {
 }
 
 fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let .Some(id) = (try std.num.parse_u64(token)).ok() else { fail BrowserError { message: "Invalid page operation" } }
     let .Some(task) = p.page_tasks.get_view(id) else { fail BrowserError { message: "Unknown page operation" } }
@@ -103,7 +108,7 @@ fn Page.poll_task(mut p: Page, page: str, token: str, discard: bool) -> str
 // Read an existing world without implicitly attaching a frame or waiting for
 // the next document. A stale context must never select the new main world.
 fn Page.raw_evaluate(mut p: Page, frame: str, expression: str) -> str
-    needs { std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs }
     fails { BrowserError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let target = if frame.is_empty() { p.main_frame_id()? } else { frame.clone() }
     let key = "${p.session} $target"
