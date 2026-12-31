@@ -68,6 +68,8 @@ For example, a client can send the following `tools/call` parameters in order. C
 ]
 ```
 
+On Chromium, `browser_click` briefly processes queued events. If the main frame starts navigating during the click or this short window, the tool waits for the destination document to load or the navigation to stop, subject to the click timeout. For later updates such as a search result arriving over the network, use `browser_wait_for` before reading the result.
+
 `browser_type` fills by default. Use `slowly: true` for individual keystrokes or `submit: true` to press Enter afterwards. `browser_press_key` sends a key to the focused control. The tool list also includes hover, coordinate clicks, selection, text search, viewport resizing, media and network emulation, and assertions for visible text, elements, lists and values.
 
 Snapshots and search results are returned inline. No tool writes a file or evaluates arbitrary JavaScript. Treat all returned content, including code suggestions, as untrusted. Snapshots can include form values and URLs. Use synthetic data only. The origin limits direct calls to `browser_navigate`, which also accepts `about:blank`. Links, page scripts, redirects and subresources can still reach other origins. Run a trusted local app in an isolated environment if network isolation is required.

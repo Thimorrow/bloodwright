@@ -772,6 +772,35 @@ fn Page.reference_target(mut p: Page, config: std.json.Cursor, args: std.json.Cu
     (info, display)
 }
 
+priv fn Page.reference_settle_click(mut p: Page, click_started: u64, timeout: u64)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
+    let started = std.sys.Clock.now()
+    if p.engine != "chromium" {
+        while std.sys.Clock.now() - started < 500000000 && p.mcp_modal_kind.is_empty() && p.mcp_chooser.is_empty() {
+            let _ = p.pump()?
+        }
+        return
+    }
+    // Include actionability and dispatch in the click timeout.
+    let spent = started - click_started
+    let limit = if timeout == 0 { 500000000 } else { timeout * 1000000 }
+    let remaining = if limit > spent { limit - spent } else { 0 }
+    // Give queued handlers a short turn even on buttons. Once navigation starts,
+    // only the main document's load (or a stopped navigation) can finish it.
+    while p.mcp_modal_kind.is_empty() && p.mcp_chooser.is_empty() {
+        let elapsed = std.sys.Clock.now() - started
+        let navigating = !p.click_loader.is_empty()
+        if navigating && p.loaded.contains(p.click_loader) { return }
+        let budget: u64 = if navigating || remaining < 40000000 { remaining } else { 40000000 }
+        if elapsed >= budget {
+            if navigating && timeout != 0 { fail BrowserError { message: "Timeout ${timeout}ms exceeded waiting for click navigation." } }
+            return
+        }
+        let left = budget - elapsed
+        let _ = p.pump_within(if left < 12000000 { left } else { 12000000 })?
+    }
+}
+
 priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.json.Cursor) -> str
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError, BrowserError, std.Malformed, std.json.Bad } {
     let (info, display) = p.reference_target(config, args)?
@@ -784,6 +813,9 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
     }
     let lang = reference_language(config)?
     let subject = p.reference_subject(lang, info, display)?
+    let click_started = std.sys.Clock.now()
+    if p.engine == "chromium" { p.click_session = p.session.clone() }
+    defer { p.click_session = ""; p.click_loader = "" }
     let modifiers: Vec<str> = []
     if args.opt_field("modifiers")? is .Some(mods) {
         if double || button != "left" { fail BrowserError { message: "Unsupported click combination" } }
@@ -806,10 +838,7 @@ priv fn Page.reference_click(mut p: Page, config: std.json.Cursor, args: std.jso
             p.mouse_up(button, i)?
         }
     }
-    // A click can schedule navigation in a later task. Process the engine's
-    // context changes before looking up the new document, especially on Firefox.
-    let until = std.sys.Clock.now() + 500000000
-    while std.sys.Clock.now() < until { let _ = p.pump()? }
+    p.reference_settle_click(click_started, timeout)?
     let operation = if double { "dblclick" } else { "click" }
     reference_line(lang, subject, operation, [reference_click_options(lang, double, button, modifiers)])
 }

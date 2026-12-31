@@ -278,6 +278,8 @@ pub struct Page {
     priv mcp_dialogs: bool = false
     priv mcp_modal_kind: str = ""
     priv mcp_chooser: str = ""
+    priv click_session: str = ""
+    priv click_loader: str = ""
     priv mcp_modal_message: str = ""
     priv mcp_modal_source: str = ""
     priv mcp_modal_dialog_id: str = ""
@@ -764,6 +766,14 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     fails { std.json.Bad, std.Malformed, BrowserError, std.sys.IoError } {
     let source = header.source.clone()
     let method = header.method.clone()
+    // Mouse dispatch itself can consume navigation events before the click returns.
+    if !p.click_session.is_empty() && source == p.click_session &&
+        (method == "Page.frameStartedNavigating" || method == "Page.frameStoppedLoading") {
+        let params = msg.field("params")?
+        if p.is_main_frame(source, params)? {
+            p.click_loader = params.str_or("loaderId", "")?
+        }
+    }
 
     if !p.web_tools.is_empty() && (method == "Page.frameNavigated" || method == "Page.frameDetached") {
         let params = msg.field("params")?
@@ -924,6 +934,9 @@ priv fn Page.observe_message(mut p: Page, msg: std.json.Cursor, header: MessageH
     if method == "Page.frameNavigated" {
         let frame = msg.field("params")?.field("frame")?
         if frame.opt_str("parentId")?.is_none() {
+            if !p.click_session.is_empty() && source == p.click_session {
+                p.click_loader = frame.str_or("loaderId", "")?
+            }
             p.retire_helper(source)
             p.retire_utility_helpers(source)
             if p.trace_css_enabled.contains(source) {
