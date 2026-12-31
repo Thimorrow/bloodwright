@@ -6,12 +6,52 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class Fixture(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/click':
+            body = b"""
+                <a href="/slow">link</a>
+                <button id="js" onclick="setTimeout(() => location.href='/slow', 0)">go</button>
+                <form action="/slow"><button id="submit">submit</button></form>
+                <a id="frame" href="/parent">frames</a>
+                <a id="redirect" href="/redirect">redirect</a>
+                <a id="stay" href="/empty">stay here</a>
+                <a id="hash" href="#section">hash</a>
+                <button id="later" onclick="setTimeout(() => this.textContent='Updated', 30)">edit</button>
+            """
+        elif self.path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', '/slow')
+            self.end_headers()
+            return
+        elif self.path == '/empty':
+            self.send_response(204)
+            self.end_headers()
+            return
+        elif self.path in ('/slow', '/slow?'):
+            time.sleep(0.15)
+            body = b'<h1>Destination</h1>'
+        elif self.path == '/parent':
+            body = b'<iframe src="/child"></iframe><h1>Pending</h1><script defer src="/late.js"></script>'
+        elif self.path == '/child':
+            body = b'<p>Child</p>'
+        elif self.path == '/late.js':
+            time.sleep(0.2)
+            body = b'document.querySelector("h1").textContent="Parent ready"'
+        else:
+            return super().do_GET()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/javascript' if self.path.endswith('.js') else 'text/html')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
     def log_message(self, fmt, *args):
         pass
 
@@ -25,6 +65,33 @@ def rpc(method, params=None, key=None):
 
 def step(key, actions):
     return rpc('tools/call', {'name':'browser_step','arguments':{'actions':actions}}, key)
+
+
+def click_snapshots(origin):
+    cases = {
+        'a[href="/slow"]': ('/slow', 'Destination'),
+        '#js': ('/slow', 'Destination'),
+        '#submit': ('/slow', 'Destination'),
+        '#frame': ('/parent', 'Parent ready'),
+        '#redirect': ('/slow', 'Destination'),
+        '#stay': ('/click', 'stay here'),
+        '#hash': ('/click#section', 'hash'),
+        '#later': ('/click', 'Updated'),
+    }
+    messages = [rpc('initialize', {'protocolVersion': '2025-11-25'}, 0), rpc('notifications/initialized')]
+    for target in cases:
+        messages.append(rpc('tools/call', {'name': 'browser_navigate', 'arguments': {'url': origin + '/click'}}, len(messages)))
+        messages.append(rpc('tools/call', {'name': 'browser_click', 'arguments': {'target': target}}, target))
+    output = subprocess.run(['./pw', 'mcp', 'chromium', '--origin', origin], cwd=ROOT, timeout=30, check=True,
+                            input='\n'.join(messages) + '\n', text=True, stdout=subprocess.PIPE)
+    replies = {r['id']: r['result'] for r in map(json.loads, output.stdout.splitlines())}
+    for target, (path, expected) in cases.items():
+        result = replies[target]
+        text = result['content'][0]['text']
+        assert not result.get('isError'), (target, text)
+        page, marker, snapshot = text.partition('### Snapshot')
+        assert marker and '- Page URL: ' + origin + path in page and expected in snapshot, (target, text)
+    print('Chromium MCP click snapshots passed')
 
 
 def reference_storage(origin):
@@ -142,6 +209,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Fixture, directory=
         output = subprocess.run(['./pw','mcp'], cwd=ROOT, input='\n'.join(messages)+'\n',
                                 env={**os.environ, 'BLOOD_MCP_REFERENCE':'{}', 'BLOOD_MCP_ORIGIN':'http://localhost:1'},
                                 text=True, stdout=subprocess.PIPE, timeout=60, check=True)
+        click_snapshots(f'http://127.0.0.1:{server.server_port}')
         reference_storage(f'http://127.0.0.1:{server.server_port}')
         for engine in ['chromium', 'firefox', 'webkit', 'blood']:
             if engine == 'chromium' or os.environ.get('BLOOD_BROWSER' if engine == 'blood' else engine.upper()):

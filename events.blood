@@ -86,7 +86,7 @@ priv fn Page.handle_dialog(mut p: Page, value: str)
     p.send_dialog_reply(source, kind, accept, prompt, dialog_id)?
 }
 
-priv fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> bool fails { std.json.Bad } {
+fn Page.is_main_frame(p: Page, source: str, params: std.json.Cursor) -> bool fails { std.json.Bad } {
     if params.opt_field("frame")? is .Some(frame) { return frame.opt_str("parentId")?.is_none() }
     let id = params.str_or("frameId", "")?
     if p.engine == "chromium" {
