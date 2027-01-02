@@ -39,6 +39,12 @@ build_blood() {
     blood build --release -o form-test >&2
     wait "$runner_build"
     wait "$api_build"
+    python3 tools/build_stamp.py save
+}
+reuse_build() {
+    if ! python3 tools/build_stamp.py check; then
+        build_blood
+    fi
 }
 case "${1:-help}" in
     install)
@@ -107,7 +113,12 @@ case "${1:-help}" in
             echo "Checking $package"
             (cd "$package" && blood check && blood lint) || exit 1
         done ;;
-    build) build_blood ;;
+    build)
+        case "${2:-}" in
+            "") build_blood ;;
+            --reuse) reuse_build ;;
+            *) echo "Usage: ./pw build [--reuse]" >&2; exit 2 ;;
+        esac ;;
     run-server)
         ensure_driver
         root=$PWD
@@ -125,7 +136,7 @@ case "${1:-help}" in
         shift
         case "${1:-}" in
             agent) shift; ensure_driver; exec python3 bench/agent.py "$@" ;;
-            suite) shift; build_blood; exec python3 bench/suite.py "$@" ;;
+            suite) shift; reuse_build; exec python3 bench/suite.py "$@" ;;
             workflow|mcp) mode=$1; shift; ensure_driver; exec node "bench/$mode.mjs" "$@" ;;
             *) echo "Use ./pw bench agent, suite, workflow or mcp" >&2; exit 2 ;;
         esac ;;
@@ -151,53 +162,88 @@ case "${1:-help}" in
         # Runner self-tests must not replace the user's last failure selection.
         export BLOOD_LAST_FAILED_FILE=.reference/verify-last-run.json
         unset BLOOD_AGENT BLOOD_ENGINE SERIES_MODE BLOOD_DRIVER_MODE BLOOD_FAST_FRAMES BENCH_WARM SCREENSHOT
-        build_blood
-        ./run.sh check
-        (cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
-        (cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
-        node tools/browser-dom.mjs --check
-        node tools/spec-gaps-test.mjs
-        node --test tools/xray/types.test.mjs
-        python3 tools/test_xray.py
-        python3 -m unittest discover -s tools -p "test_gap*.py"
-        python3 tools/test_upstream_inventory.py
-        python3 tools/test_suite_evidence.py
-        bench/node_modules/.bin/tsc -p examples
+        reuse_build
+        # Save identifiers only. Never execute commands from a previous report.
+        mkdir -p .reference
+        failures=.reference/verify-failed.txt
+        case "${2:-}" in
+            "") retry=0 ;;
+            --failed)
+                retry=1
+                if [ ! -s "$failures" ]; then
+                    echo "No previous failed groups. Run ./pw verify first." >&2
+                    exit 2
+                fi ;;
+            *) echo "Usage: ./pw verify [--failed]" >&2; exit 2 ;;
+        esac
+        matched=0
+        pending=$(mktemp .reference/verify.XXXXXX)
+        trap 'rm -f "$pending"' EXIT
+        verify_group() {
+            group=$1
+            shift
+            if [ "$retry" = 1 ] && ! grep -Fxq "$group" "$failures"; then return 0; fi
+            matched=$((matched+1))
+            echo "Checking $group"
+            "$@" || { echo "$group" >> "$pending"; echo "Failed: $group" >&2; }
+        }
+        verify_group driver ./run.sh check
+        verify_group runner sh -ec 'cd runner && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test'
+        verify_group api sh -ec 'cd api && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test'
+        verify_group browser-dom node tools/browser-dom.mjs --check
+        verify_group spec-gaps-test node tools/spec-gaps-test.mjs
+        verify_group xray-types node --test tools/xray/types.test.mjs
+        verify_group test_xray python3 tools/test_xray.py
+        verify_group gaps python3 -m unittest discover -s tools -p "test_gap*.py"
+        verify_group test_upstream_inventory python3 tools/test_upstream_inventory.py
+        verify_group test_suite_evidence python3 tools/test_suite_evidence.py
+        verify_group types bench/node_modules/.bin/tsc -p examples
         # Automatic proxy discovery on macOS can block the first local request.
         if [ "$(uname -s)" = Darwin ]; then export BLOOD_VERIFY_DIRECT=1; fi
-        node --test --test-concurrency="${BLOOD_TEST_CONCURRENCY:-2}" client/test/*.test.js
+        verify_group client node --test --test-concurrency="${BLOOD_TEST_CONCURRENCY:-2}" client/test/*.test.js
         unset BLOOD_VERIFY_DIRECT
-        node tools/runner-test.mjs
-        node tools/reuse-test.mjs
-        node tools/runner-options-test.mjs
-        node tools/runner-snapshots-test.mjs
-        node tools/runner-project-test.mjs
-        node tools/runner-discovery-test.mjs
-        node tools/runner-lifecycle-test.mjs
-        node tools/runner-report-test.mjs
-        node tools/runner-artifacts-test.mjs
-        node tools/runner-trace-test.mjs
-        node tools/runner-last-failed-test.mjs
-        node tools/reference-terminal-test.mjs
-        node tools/reference-github-test.mjs
-        node --test tools/reference-images-test.mjs tools/reference-unit-test.mjs tools/reference-setup-test.mjs tools/reference-blob-compat-test.mjs
-        node tools/reference-mcp-config-test.mjs
-        node tools/reference-inline-types-test.mjs
-        node tools/reference-inline-test.mjs
-        node tools/reference-inline-plan-test.mjs
-        node tools/reference-inline-preprocess-test.mjs
-        node tools/reference-inline-locks-test.mjs
-        node tools/api-har-test.mjs
-        node tools/tracing-test.mjs
-        python3 tools/agent-test.py
-        python3 tools/mcp-test.py
-        ./runner/runner --browser all --workers 2 --reuse-browser bench/workflows.spec.ts
-        ./runner/runner --browser all examples/guest.spec.ts examples/import.spec.ts
-        node tools/upstream-test.mjs ;;
+        verify_group runner-test node tools/runner-test.mjs
+        verify_group reuse-test node tools/reuse-test.mjs
+        verify_group runner-options-test node tools/runner-options-test.mjs
+        verify_group runner-snapshots-test node tools/runner-snapshots-test.mjs
+        verify_group runner-project-test node tools/runner-project-test.mjs
+        verify_group runner-discovery-test node tools/runner-discovery-test.mjs
+        verify_group runner-lifecycle-test node tools/runner-lifecycle-test.mjs
+        verify_group runner-report-test node tools/runner-report-test.mjs
+        verify_group runner-artifacts-test node tools/runner-artifacts-test.mjs
+        verify_group runner-trace-test node tools/runner-trace-test.mjs
+        verify_group runner-last-failed-test node tools/runner-last-failed-test.mjs
+        verify_group reference-terminal-test node tools/reference-terminal-test.mjs
+        verify_group reference-github-test node tools/reference-github-test.mjs
+        verify_group reference node --test tools/reference-images-test.mjs tools/reference-unit-test.mjs tools/reference-setup-test.mjs tools/reference-blob-compat-test.mjs
+        verify_group reference-mcp-config-test node tools/reference-mcp-config-test.mjs
+        verify_group reference-inline-types-test node tools/reference-inline-types-test.mjs
+        verify_group reference-inline-test node tools/reference-inline-test.mjs
+        verify_group reference-inline-plan-test node tools/reference-inline-plan-test.mjs
+        verify_group reference-inline-preprocess-test node tools/reference-inline-preprocess-test.mjs
+        verify_group reference-inline-locks-test node tools/reference-inline-locks-test.mjs
+        verify_group api-har-test node tools/api-har-test.mjs
+        verify_group tracing-test node tools/tracing-test.mjs
+        verify_group agent-test python3 tools/agent-test.py
+        verify_group mcp-test python3 tools/mcp-test.py
+        verify_group workflows ./runner/runner --browser all --workers 2 --reuse-browser bench/workflows.spec.ts
+        verify_group examples ./runner/runner --browser all examples/guest.spec.ts examples/import.spec.ts
+        verify_group upstream-test node tools/upstream-test.mjs
+        if [ "$retry" = 1 ] && [ "$matched" -ne "$(wc -l < "$failures")" ]; then
+            echo "Verification groups changed. Run ./pw verify." >&2
+            exit 2
+        fi
+        mv "$pending" "$failures"
+        trap - EXIT
+        if [ -s "$failures" ]; then
+            echo "Failed groups (rerun with ./pw verify --failed):" >&2
+            cat "$failures" >&2
+            exit 1
+        fi ;;
     conformance)
         mkdir -p .reference
         ./pw inventory > .reference/inventory.json
-        build_blood
+        reuse_build
         shift
         python3 tools/conformance.py "$@" ;;
     discovery)
