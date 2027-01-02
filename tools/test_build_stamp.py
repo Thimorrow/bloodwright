@@ -48,6 +48,39 @@ class BuildStampTest(unittest.TestCase):
             (binary.parent / "main.blood").write_bytes(b"source")
         Path(".blood").mkdir()
 
+    def test_source_edit_during_compile_prevents_reuse(self):
+        Path("tools").mkdir()
+        shutil.copy(ROOT / "tools/build_stamp.py", "tools")
+        Path("tools/engines.sh").touch()
+        shutil.copy(ROOT / "pw", "pw")
+        build_stamp.STAMP.write_text("old stamp")
+        compiler = Path("blood")
+        compiler.write_text("""#!/bin/sh
+if [ "$1" = --version ]; then echo test; exit 0; fi
+if [ -f form-test ]; then echo edited >> main.blood; fi
+""")
+        compiler.chmod(0o755)
+        result = subprocess.run(["sh", "pw", "build"], capture_output=True, text=True,
+                                env=dict(os.environ, PATH=str(Path.cwd()) + os.pathsep + os.environ["PATH"]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Build inputs changed", result.stderr)
+        self.assertFalse(build_stamp.STAMP.exists())
+
+    @patch("build_stamp.subprocess.check_output", return_value=b"compiler")
+    def test_restore_refreshes_only_verified_outputs(self, _compiler):
+        with patch.dict(os.environ, BLOOD_CPU="generic"):
+            build_stamp.STAMP.write_text(build_stamp.fingerprint())
+            for binary in build_stamp.BINARIES:
+                os.utime(binary, (1, 1))
+            with patch.dict(os.environ, BLOOD_CPU="x86-64-v3"):
+                self.assertFalse(build_stamp.reuse())
+                for binary in build_stamp.BINARIES:
+                    self.assertEqual(binary.stat().st_mtime, 1)
+            self.assertTrue(build_stamp.reuse())
+            for binary in build_stamp.BINARIES:
+                source = binary.parent / "main.blood"
+                self.assertGreaterEqual(binary.stat().st_mtime_ns, source.stat().st_mtime_ns)
+
     def test_same_version_replacement_invalidates_stamp(self):
         for name in ("blood", "clang", "cc", "custom-cc"):
             path = Path(name)

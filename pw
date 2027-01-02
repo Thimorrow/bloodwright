@@ -33,13 +33,14 @@ ensure_blood() {
     if [ -n "$api_build" ]; then wait "$api_build"; fi
 }
 build_blood() {
+    build_inputs=$(python3 tools/build_stamp.py begin)
     # The compiler uses one core, so build the three projects side by side.
     (cd runner && blood build --release) >&2 & runner_build=$!
     (cd api && blood build --release) >&2 & api_build=$!
     blood build --release -o form-test >&2
     wait "$runner_build"
     wait "$api_build"
-    python3 tools/build_stamp.py save
+    python3 tools/build_stamp.py save "$build_inputs"
 }
 reuse_build() {
     if ! python3 tools/build_stamp.py check; then
