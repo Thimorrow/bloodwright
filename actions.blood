@@ -301,7 +301,8 @@ const PROBE: str = r#"({
         const obstacle = hitError()
         if (obstacle) { ++alignment; return obstacle }
         const control = el.closest('button,input,a[href]')
-        const navigable = !!control && (control.tagName === 'A' || (!!control.form && ['submit','image'].includes(control.type)))
+        const submits = !!control?.form && ['submit','image'].includes(control.type)
+        const navigable = control?.tagName === 'A' || submits
         const guarded = !force && !trial && !probe.scriptsDisabled && action !== 'hover'
         // Only a single primary click in the top document retires its guard itself.
         const acknowledge = options.receipt && guarded && (button ?? 'left') === 'left' && (clickCount ?? 1) === 1 &&
@@ -310,7 +311,7 @@ const PROBE: str = r#"({
             // After a click on these the browser dispatches further events to the page.
             (checking ? checkbox.localName === 'input' && checkbox.getRootNode() === document :
                 !el.closest('label,input,select,option,summary,[type=reset],[popovertarget],[commandfor]')) && win[binding]
-        const point = JSON.stringify({x,y,navigable,trial,steps,button,clickCount,guarded,acknowledged:!!acknowledge,box:probe.boundingBox(el)})
+        const point = JSON.stringify({x,y,navigable,submits,trial,steps,button,clickCount,guarded,acknowledged:!!acknowledge,box:probe.boundingBox(el)})
         let size = box
         let entered = false
         function check() {
@@ -370,7 +371,6 @@ const PROBE: str = r#"({
                     if (acknowledge) report('?')
                 }
             }
-            const submits = navigable && control.tagName !== 'A'
             const report = outcome => { try { acknowledge(options.receipt + outcome) } catch {} }
             const settle = () => {
                 report(probe.release())
@@ -916,7 +916,13 @@ fn Page.commit_click(mut p: Page, point: str, times: u64, deadline: u64) -> str 
     // scheduled a navigation. A same-document commit also completes
     // this wait, e.g. when a router handles the form without a page load.
     if p.interactive && std.json.Cursor.new(point).bool_or("navigable", false)? {
-        let until = std.sys.Clock.now() + 50000000
+        // Chromium can queue a form request well after mouse-up under load.
+        // Wait for the document signal, never past the caller's action budget.
+        // Cancelled submissions already returned above. Links keep their short grace period.
+        let form = p.engine == "chromium" && std.json.Cursor.new(point).bool_or("submits", false)?
+        let budget: u64 = if form { 500000000 } else { 50000000 }
+        let limit = std.sys.Clock.now() + budget
+        let until = if deadline == 0 { limit } else { std.num.min(limit, deadline * 1000000) }
         while before == p.navigations && same_document == p.same_document_commits && std.sys.Clock.now() < until {
             let now = std.sys.Clock.now()
             let left = if until > now { until - now } else { 0 }

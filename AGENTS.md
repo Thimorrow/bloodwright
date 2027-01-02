@@ -22,3 +22,16 @@ Blood owns browser lifecycle and scheduling. Use explicit error effects and clea
 Keep the browser sandbox enabled. Do not copy external profiles, real cookies or customer data. A test spec is executable code, including at discovery time. Run only trusted fixtures. Limit a new benchmark's run time. Keep cached browser downloads, local upstream checkouts and private logs out of Git.
 
 Report which browser builds and tests actually ran. Do not change upstream assertions to increase a pass count. Update declarations, documentation and tests with any public behavior change.
+
+Use `./pw build --reuse` to reuse a matching release build in the current
+checkout. Verify, conformance and the benchmark suite use this automatically.
+An explicit `./pw build` still forces compilation. A changed binary, source,
+lockfile or compiler invalidates the stamp. Reuse never skips a requested test.
+
+After the build succeeds, `./pw verify` runs independent groups even if an
+earlier one fails. Use `./pw verify --failed` to repeat the failed groups
+from the last completed run in this checkout. See
+`.reference/verify-failed.txt` for their names. The client group contains
+the whole Node client suite. To diagnose a single file, source
+`tools/engines.sh` first and run `node --test client/test/<name>.test.js`.
+A focused retry cannot certify the full suite.

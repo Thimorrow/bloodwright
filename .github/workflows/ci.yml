@@ -23,7 +23,7 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.login == github.repository_owner)) &&
           format('blood-ci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,6 +73,31 @@ jobs:
           blood lint
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
+      - name: Identify native build inputs
+        id: inputs
+        run: |
+          {
+            git ls-files -s -- '*.blood' '*.lock' tools/install-blood-linux.sh tools/build_stamp.py pw .github/workflows/ci.yml
+            python3 tools/build_stamp.py toolchain
+            blood --version
+            uname -sm
+            cat /etc/os-release
+            ldd --version
+            clang --version
+          } | sha256sum | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
+
+      - name: Restore matching driver, runner and API
+        id: binaries
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: bw-linux-v1-${{ runner.environment }}-${{ steps.inputs.outputs.digest }}
+          path: |
+            form-test
+            runner/runner
+            api/api
+            .blood/verified-build.sha256
+
       - name: Build release binaries and install Chromium and Firefox
         run: |
           # Match ./pw install. System Chrome can differ in CDP port-file
@@ -84,12 +109,15 @@ jobs:
             npm ci --prefix bench --ignore-scripts --no-audit --no-fund
             PLAYWRIGHT_BROWSERS_PATH="$PW_BROWSER_DIR" node bench/node_modules/playwright-core/cli.js install --only-shell chromium firefox
           ) & install=$!
-          ./pw build
+          start=$SECONDS
+          ./pw build --reuse
+          echo "Native build: $((SECONDS-start))s, binary cache hit: ${{ steps.binaries.outputs.cache-hit == 'true' }}" >> "$GITHUB_STEP_SUMMARY"
           wait "$install"
 
       - name: Type-check examples and check generated files
         run: |
           node tools/browser-dom.mjs --check
+          python3 tools/test_build_stamp.py
           python3 tools/test_suite_evidence.py
           bench/node_modules/.bin/tsc -p examples
 
@@ -99,7 +127,10 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Test the client, runner and guest form in sandboxed Chromium
-        timeout-minutes: 10
+        # Leave room for cold builds and the remaining groups on the shared runner.
+        timeout-minutes: 24
+        env:
+          CLIENT_WORKERS: ${{ runner.environment == 'self-hosted' && '2' || '4' }}
         run: |
           . ./tools/engines.sh
           [[ "${CHROMIUM:-}" == "$PW_BROWSER_DIR/"* && -x "$CHROMIUM" ]]
@@ -107,7 +138,27 @@ jobs:
           [[ "${FIREFOX:-}" == "$PW_BROWSER_DIR/"* && -x "$FIREFOX" ]]
           "$FIREFOX" --version
           # Each file runs in its own process and passes when it exits with 0.
-          node --test --test-concurrency=4 \
+          failed=()
+          check() {
+            local name=$1
+            shift
+            "$@" || failed+=("$name")
+          }
+          # Avoid competing browser launches while measuring action deadlines,
+          # animation stability and child frame snapshots. Partition the glob
+          # once so each file still runs exactly once in the default mode.
+          isolated=()
+          parallel=()
+          for file in client/test/*.test.js; do
+            case "${file##*/}" in
+              locator-handlers-native.test.js|screenshot.test.js|trace-network-native.test.js)
+                isolated+=("$file") ;;
+              *) parallel+=("$file") ;;
+            esac
+          done
+          # TAP emits failure details immediately, even if a later file times out.
+          check isolated node --test --test-reporter=tap --test-concurrency=1 "${isolated[@]}"
+          check client node --test --test-reporter=tap --test-concurrency="$CLIENT_WORKERS" \
             tools/runner-test.mjs \
             tools/reuse-test.mjs \
             tools/runner-options-test.mjs \
@@ -123,11 +174,15 @@ jobs:
             tools/reference-inline-plan-test.mjs \
             tools/reference-inline-locks-test.mjs \
             tools/spec-gaps-test.mjs \
-            client/test/*.test.js
-          BLOOD_ADAPTIVE_CLICKS=1 BLOOD_FAST_FRAMES=0 node --test client/test/pointer-actions.test.js
-          python3 tools/mcp-test.py
-          ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
-          ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts
+            "${parallel[@]}"
+          check pointer env BLOOD_ADAPTIVE_CLICKS=1 BLOOD_FAST_FRAMES=0 node --test client/test/pointer-actions.test.js
+          check mcp python3 tools/mcp-test.py
+          check workflows ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
+          check examples ./runner/runner --browser chromium examples/guest.spec.ts examples/import.spec.ts
+          if (( ${#failed[@]} )); then
+            printf 'Failed group: %s\n' "${failed[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
   windows:
     # The Windows template is a VM, not a GitHub runner label. Never expose
