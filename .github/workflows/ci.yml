@@ -23,7 +23,7 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.login == github.repository_owner)) &&
           format('blood-ci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,7 +127,10 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Test the client, runner and guest form in sandboxed Chromium
-        timeout-minutes: 10
+        # Leave room for cold builds and the remaining groups on the shared runner.
+        timeout-minutes: 24
+        env:
+          CLIENT_WORKERS: ${{ runner.environment == 'self-hosted' && '2' || '4' }}
         run: |
           . ./tools/engines.sh
           [[ "${CHROMIUM:-}" == "$PW_BROWSER_DIR/"* && -x "$CHROMIUM" ]]
@@ -141,7 +144,21 @@ jobs:
             shift
             "$@" || failed+=("$name")
           }
-          check client node --test --test-concurrency=4 \
+          # Avoid competing browser launches while measuring action deadlines,
+          # animation stability and child frame snapshots. Partition the glob
+          # once so each file still runs exactly once in the default mode.
+          isolated=()
+          parallel=()
+          for file in client/test/*.test.js; do
+            case "${file##*/}" in
+              locator-handlers-native.test.js|screenshot.test.js|trace-network-native.test.js)
+                isolated+=("$file") ;;
+              *) parallel+=("$file") ;;
+            esac
+          done
+          # TAP emits failure details immediately, even if a later file times out.
+          check isolated node --test --test-reporter=tap --test-concurrency=1 "${isolated[@]}"
+          check client node --test --test-reporter=tap --test-concurrency="$CLIENT_WORKERS" \
             tools/runner-test.mjs \
             tools/reuse-test.mjs \
             tools/runner-options-test.mjs \
@@ -157,7 +174,7 @@ jobs:
             tools/reference-inline-plan-test.mjs \
             tools/reference-inline-locks-test.mjs \
             tools/spec-gaps-test.mjs \
-            client/test/*.test.js
+            "${parallel[@]}"
           check pointer env BLOOD_ADAPTIVE_CLICKS=1 BLOOD_FAST_FRAMES=0 node --test client/test/pointer-actions.test.js
           check mcp python3 tools/mcp-test.py
           check workflows ./runner/runner --workers 2 --reuse-browser bench/workflows.spec.ts
