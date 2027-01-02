@@ -78,6 +78,7 @@ jobs:
         run: |
           {
             git ls-files -s -- '*.blood' '*.lock' tools/install-blood-linux.sh tools/build_stamp.py pw .github/workflows/ci.yml
+            python3 tools/build_stamp.py toolchain
             blood --version
             uname -sm
             cat /etc/os-release

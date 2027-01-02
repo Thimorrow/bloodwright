@@ -48,6 +48,20 @@ class BuildStampTest(unittest.TestCase):
             (binary.parent / "main.blood").write_bytes(b"source")
         Path(".blood").mkdir()
 
+    def test_same_version_replacement_invalidates_stamp(self):
+        for name in ("blood", "clang", "cc", "custom-cc"):
+            path = Path(name)
+            path.write_text("#!/bin/sh\necho same-version\n")
+            path.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(Path.cwd()), BLOOD_CC="custom-cc"):
+            before = build_stamp.fingerprint()
+            for name in ("blood", "clang", "cc", "custom-cc"):
+                path = Path(name)
+                original = path.read_text()
+                path.write_text(original + "# replacement\n")
+                self.assertNotEqual(before, build_stamp.fingerprint(), name)
+                path.write_text(original)
+
     @patch("build_stamp.subprocess.check_output", return_value=b"compiler")
     def test_only_matching_builds_are_reused(self, compiler):
         before = build_stamp.fingerprint()
